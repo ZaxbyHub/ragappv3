@@ -1963,6 +1963,12 @@ def _sync_compile_fingerprint(
     )
 
 
+def _instant_model_label() -> str:
+    from app.services.llm_client import instant_endpoint
+
+    return instant_endpoint(settings)[1]
+
+
 def _model_snapshot() -> dict[str, Any]:
     """Non-secret logical-model identifiers recorded with a compile job.
 
@@ -1976,7 +1982,7 @@ def _model_snapshot() -> dict[str, Any]:
         "logical_modes": {
             "thinking": settings.chat_model or "unconfigured",
             "instant": (
-                settings.instant_chat_model or settings.chat_model or "unconfigured"
+                _instant_model_label() or settings.chat_model or "unconfigured"
             ),
         },
         "default_logical_mode": settings.draft_default_logical_mode,

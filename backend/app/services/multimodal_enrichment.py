@@ -207,6 +207,13 @@ class MultimodalProviderClient:
             "max_tokens": max_tokens,
             "temperature": 0.0,
         }
+        # Structured JSON enrichment under a fixed budget: switch a hybrid
+        # model's reasoning off when its family documents the control.
+        from app.services.llm_client import family_no_think_template_kwargs
+
+        no_think = family_no_think_template_kwargs(self.model)
+        if no_think:
+            payload["chat_template_kwargs"] = no_think
         # Enforce the per-request asset-count cap (multimodal_max_assets_per_batch).
         asset_parts = _count_image_parts(messages)
         if asset_parts > settings.multimodal_max_assets_per_batch:

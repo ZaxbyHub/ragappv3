@@ -516,9 +516,9 @@ class RAGEngine:
     def _get_query_planner(self, client: LLMClient) -> QueryPlanner:
         """Return a per-client cached ``QueryPlanner``.
 
-        Mirrors the per-client caching pattern of :meth:`_get_query_transformer`.
-        A single shared instance is correct here because :class:`QueryPlanner`
-        does not bake model identity into its cache keys.
+        Mirrors the per-client caching pattern of :meth:`_get_query_transformer`:
+        :class:`QueryPlanner` bakes the client's live model id into its cache
+        keys (``_cache_model``), so each client keeps its own instance.
         """
         key = id(client)
         planner = self._query_planners.get(key)
@@ -1033,6 +1033,15 @@ class RAGEngine:
         # degraded signal. Fall through to the standard pipeline, whose
         # maintenance gates produce the fallback notice and the
         # "unavailable" abstention basis.
+        # Resolve the effective chat mode once, before the agentic branch, so
+        # the agentic path answers on the selected mode's client too.
+        from app.models.chat_mode import ChatMode  # local to avoid cycles
+        if mode is None:
+            try:
+                mode = ChatMode(settings.default_chat_mode)
+            except ValueError:
+                mode = ChatMode.THINKING
+
         agentic_active = settings.agentic_rag_enabled and not self.maintenance_mode
         if agentic_active:
             logger.info("[query] Agentic RAG enabled — routing through AgenticPlanner")
@@ -1071,14 +1080,19 @@ class RAGEngine:
                     retrieval_mode=active_retrieval_mode,
                     filter_expr=active_filter_expr,
                 )
+                agentic_client = (
+                    self.instant_client
+                    if mode == ChatMode.INSTANT
+                    else self.thinking_client
+                )
                 synthesis_tool = SynthesisTool(
-                    llm_client=self.llm_client,
+                    llm_client=agentic_client,
                     citation_mode=active_citation_mode,
                     system_prompt=agentic_prompt_override,
                 )
                 registry.register(retrieval_tool)
                 registry.register(synthesis_tool)
-                planner = AgenticPlanner(registry, llm_client=self.llm_client)
+                planner = AgenticPlanner(registry, llm_client=agentic_client)
                 result = await planner.plan_and_execute(user_input, vault_id=vault_id)
                 # #715 TQ-instruction-batch-4-07: the planner's source dicts
                 # carried a private _chunk_text evidence channel for
@@ -1176,14 +1190,8 @@ class RAGEngine:
                 )
                 # Fall through to standard pipeline
 
-        # Resolve effective mode and per-mode retrieval budget.
-        from app.models.chat_mode import ChatMode  # local to avoid cycles
-        if mode is None:
-            try:
-                mode = ChatMode(settings.default_chat_mode)
-            except ValueError:
-                mode = ChatMode.THINKING
-
+        # Per-mode retrieval budget (mode resolved above, before the agentic
+        # branch, so both paths honor the selected mode).
         if mode == ChatMode.INSTANT:
             effective_initial_top_k = settings.instant_initial_retrieval_top_k
             effective_reranker_top_n = settings.instant_reranker_top_n
@@ -1416,8 +1424,8 @@ class RAGEngine:
                 logger.warning("Follow-up rewrite skipped: %s", exc)
 
         # Query transformation for broader retrieval (if enabled).
-        # Use the active (mode-selected) client so Instant mode doesn't
-        # pay Thinking latency on query rewrites.
+        # Rewrites run on the auxiliary (Instant-lane, no-think) client so
+        # neither mode pays Thinking latency or reasoning starvation on them.
         transformed_queries: List[Tuple[str, str]] = [('original', retrieval_query)]
         skip_query_transformation = (
             mode == ChatMode.INSTANT and settings.instant_skip_query_transformation
@@ -3757,9 +3765,17 @@ class RAGEngine:
             try:
                 # Forward an explicit per-request temperature when provided
                 # (issue #510 CHAT-003); omitted keeps the provider default.
-                stream_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+                stream_kwargs: Dict[str, Any] = {
+                    "max_tokens": self._candidate_max_tokens(candidate, target, max_tokens)
+                }
                 if temperature is not None:
                     stream_kwargs["temperature"] = temperature
+                fallback_mode = self._fallback_mode(candidate, target)
+                if fallback_mode is not None:
+                    # Cross-lane fallback: the answer now comes from the
+                    # other mode's model; tell the client so the per-message
+                    # badge (and the persisted mode) reflect the model used.
+                    yield {"type": "mode", "mode": fallback_mode}
                 async for chunk in candidate.chat_completion_stream(
                     messages, **stream_kwargs
                 ):
@@ -3852,7 +3868,9 @@ class RAGEngine:
             try:
                 # Forward an explicit per-request temperature when provided
                 # (issue #510 CHAT-003); omitted keeps the provider default.
-                completion_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+                completion_kwargs: Dict[str, Any] = {
+                    "max_tokens": self._candidate_max_tokens(candidate, target, max_tokens)
+                }
                 if temperature is not None:
                     completion_kwargs["temperature"] = temperature
                 content = await candidate.chat_completion(
@@ -3904,6 +3922,33 @@ class RAGEngine:
                 or {"status": "error", "error": str(last_error)}
             )
             raise RAGEngineError(f"LLM chat failed: {last_error}") from last_error
+
+    @staticmethod
+    def _candidate_max_tokens(
+        candidate: LLMClient, target: LLMClient, max_tokens: int
+    ) -> int:
+        """Generation budget for ``candidate`` in a fallback chain.
+
+        The primary keeps the caller's mode budget. A fallback client is
+        capped at its own configured default (e.g. a Thinking-mode 32768
+        budget must not be sent to an Instant model configured for 4096).
+        """
+        if candidate is target:
+            return max_tokens
+        own = getattr(candidate, "max_tokens", None)
+        if isinstance(own, int) and own > 0:
+            return min(max_tokens, own)
+        return max_tokens
+
+    def _fallback_mode(self, candidate: LLMClient, target: LLMClient) -> Optional[str]:
+        """Chat mode a fallback ``candidate`` serves, when it crosses lanes."""
+        if candidate is target:
+            return None
+        if candidate is self._instant_client_override and target is not candidate:
+            return "instant"
+        if candidate is self.thinking_client and target is self._instant_client_override:
+            return "thinking"
+        return None
 
     def _fallback_clients(self, primary: LLMClient) -> List[LLMClient]:
         """Return primary plus distinct fallback clients in configured mode order.

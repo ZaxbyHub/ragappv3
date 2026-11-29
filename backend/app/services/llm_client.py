@@ -112,30 +112,74 @@ class ReasoningDelta:
     text: str
 
 
+# chat_template_kwargs keys that switch a chat template's reasoning off when
+# set to False (issue #554): Qwen3.5+/LFM3 templates read ``enable_thinking``;
+# GigaChat 4 templates read ``reasoning`` (default ON when omitted).
+NO_THINK_TEMPLATE_KEYS = ("enable_thinking", "reasoning")
+
+_LFM3_RE = re.compile(r"lfm-?3")
+
+
+def _family_no_think_key(model: Optional[str]) -> Optional[str]:
+    """Template key verified for the model-name family, or None."""
+    name = model.lower() if isinstance(model, str) else ""
+    if "qwen" in name or _LFM3_RE.search(name):
+        return "enable_thinking"
+    if "gigachat" in name:
+        return "reasoning"
+    return None
+
+
 def select_no_think_chat_template_kwargs(
     model: Optional[str],
+    control: str = "auto",
 ) -> Optional[Dict[str, Any]]:
-    """Select the family-appropriate no-think template control (issue #554).
+    """Select the no-think chat-template control for a model (issue #554).
 
-    Only model families with a *verified* chat-template mechanism get a
-    control: Qwen-family names (matched case-insensitively as a substring,
-    so ``qwen/qwen3.5``, ``Qwen3-Coder-30B`` and org-prefixed variants all
-    match) document the
-    ``chat_template_kwargs={'enable_thinking': False}`` no-think control on
-    their model cards (Qwen3.5+ chat templates). Any other family —
-    including empty/missing names — gets ``None``: the client logs a
-    warning and sends no control, failing open rather than hard-coding a
-    Qwen-specific kwarg for a model that may not honor it (the pre-#554
-    behavior shipped it for every model, e.g. nemotron).
+    ``control`` is the operator's reasoning-control setting:
+
+    * ``"auto"`` — only model families with a *verified* chat-template
+      mechanism get a control, matched case-insensitively as a substring of
+      the model id: Qwen (``qwen/qwen3.5``, ``Qwen3-Coder-30B``) and LFM3
+      (``lfm3-1.7b``, ``LFM-3-Flash``) document
+      ``{'enable_thinking': False}``; GigaChat 4 documents
+      ``{'reasoning': False}``. Any other family — including empty/missing
+      names and models served under an alias — gets ``None``: a warning is
+      logged and no control is sent, failing open rather than handing a
+      model a kwarg it may not honor.
+    * ``"enable_thinking"`` / ``"reasoning"`` — force that key (the
+      operator knows the template; e.g. a GigaChat build served as
+      ``my-hybrid``).
+    * ``"none"`` — never send a template control.
     """
-    if model and "qwen" in model.lower():
-        return {"enable_thinking": False}
+    if control == "none":
+        return None
+    key = control if control in NO_THINK_TEMPLATE_KEYS else _family_no_think_key(model)
+    if key is not None:
+        return {key: False}
     logger.warning(
         "No verified no-think control for model %r; sending none "
-        "(fail open — provider default governs)",
+        "(fail open — provider default governs; set the lane's reasoning "
+        "control in Settings -> Models to force one)",
         model,
     )
     return None
+
+
+def family_no_think_template_kwargs(model: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Name-based no-think control for clients with no reasoning-control
+    setting of their own (wiki curator, multimodal enrichment): verified
+    families only, silently ``None`` otherwise (these clients call per item,
+    so the ``auto`` fail-open warning would repeat on every request)."""
+    key = _family_no_think_key(model)
+    return {key: False} if key is not None else None
+
+
+def requests_no_think(template_kwargs: Optional[Dict[str, Any]]) -> bool:
+    """True when ``template_kwargs`` switches the template's reasoning off."""
+    return any(
+        (template_kwargs or {}).get(key) is False for key in NO_THINK_TEMPLATE_KEYS
+    )
 
 
 def _httpcore_live_pool_counts(
@@ -199,6 +243,7 @@ class LLMClient:
         ttl: Optional[int] = None,
         context_length: Optional[int] = None,
         api_key: Optional[str] = None,
+        no_think_template_kwargs: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the LLM client.
@@ -241,16 +286,23 @@ class LLMClient:
                 ``Authorization: Bearer <key>``; hot-updatable via
                 :meth:`reconfigure`. Never logged; write-only through the
                 settings pipeline.
+            no_think_template_kwargs: The chat-template control that switches
+                THIS client's model's reasoning off (e.g.
+                ``{"reasoning": False}`` for GigaChat 4). Not sent by default;
+                short machine-shaped callers (titles, planners, evaluators)
+                pass it per call via ``chat_completion(chat_template_kwargs=
+                client.no_think_template_kwargs)`` so a reasoning-on default
+                cannot starve a tiny token budget (issue #712). ``None`` means
+                no verified control for this model.
         """
         self.base_url = (base_url or settings.ollama_chat_url).rstrip("/")
         self.model = model or settings.chat_model
         self.api_key = api_key
         self.timeout = timeout
         self.max_tokens = max_tokens
-        # Provider residency/context contracts (issue #571). Factory-fixed
-        # like reasoning_effort: a hot reconfigure never silently flips the
-        # residency posture mid-operation; a settings change applies on
-        # restart when the factories run again.
+        # Provider residency/context contracts (issue #571). Updated only by
+        # an explicit reconfigure() from the settings hot-rebind; ttl rides
+        # every payload, the others apply at the next prime_residency.
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
         self.ttl = ttl
@@ -258,10 +310,13 @@ class LLMClient:
         # Per-client template controls (e.g. Qwen-family Instant no-thinking).
         # Copy so callers cannot mutate the live request policy after creation.
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
-        # Per-client provider-native reasoning control (issue #554). Not part
-        # of reconfigure(): it is factory-fixed so a hot rebind of URL/model
-        # never silently flips the thinking posture mid-operation.
+        # Per-client provider-native reasoning control (issue #554). Changed
+        # only by an explicit reconfigure(reasoning_effort=...) — a URL/model
+        # rebind alone never flips the thinking posture.
         self.reasoning_effort = reasoning_effort
+        self.no_think_template_kwargs = (
+            dict(no_think_template_kwargs) if no_think_template_kwargs else None
+        )
         assert_url_safe(base_url or settings.ollama_chat_url)
         self._circuit_breaker = create_llm_circuit_breaker(name=cb_name)
         self._client: Optional[httpx.AsyncClient] = None
@@ -290,8 +345,23 @@ class LLMClient:
         max_tokens: Optional[int] = None,
         chat_template_kwargs: object = _KEEP_TEMPLATE_KWARGS,
         api_key: Optional[str] = None,
+        *,
+        no_think_template_kwargs: object = _KEEP_TEMPLATE_KWARGS,
+        reasoning_effort: object = _KEEP_REASONING,
+        ttl: object = _KEEP_REASONING,
+        context_length: object = _KEEP_REASONING,
+        keep_alive: object = _KEEP_REASONING,
+        num_ctx: object = _KEEP_REASONING,
     ) -> None:
         """Hot-update base_url, model, default max_tokens, template kwargs and/or api key in place.
+
+        The keyword-only request-policy fields (``no_think_template_kwargs``,
+        ``reasoning_effort``, ``ttl``, ``context_length``, ``keep_alive``,
+        ``num_ctx``) use a keep-unchanged sentinel because ``None`` is
+        meaningful for each (omit the field / no control). They let a saved
+        topology or reasoning-control change reach the running client;
+        ``context_length``/``keep_alive``/``num_ctx`` only matter to
+        :meth:`prime_residency`, which runs at startup.
 
         ``chat_template_kwargs`` uses a sentinel default because ``None`` is a
         MEANINGFUL value here (omit the kwarg from the payload — instant-mode
@@ -334,6 +404,23 @@ class LLMClient:
             normalized = chat_template_kwargs or None
             if normalized != self.chat_template_kwargs:
                 self.chat_template_kwargs = normalized
+                changed = True
+        if no_think_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
+            normalized_nt = (
+                dict(no_think_template_kwargs) if no_think_template_kwargs else None
+            )
+            if normalized_nt != self.no_think_template_kwargs:
+                self.no_think_template_kwargs = normalized_nt
+                changed = True
+        for attr, value in (
+            ("reasoning_effort", reasoning_effort),
+            ("ttl", ttl),
+            ("context_length", context_length),
+            ("keep_alive", keep_alive),
+            ("num_ctx", num_ctx),
+        ):
+            if value is not _KEEP_REASONING and value != getattr(self, attr):
+                setattr(self, attr, value)
                 changed = True
         if api_key is not None and api_key != self.api_key:
             self.api_key = api_key
@@ -745,6 +832,21 @@ class LLMClient:
             # off by the token limit (issue #511 FULL-ENH-01). None when the
             # provider omits the field.
             finish_reason = data["choices"][0].get("finish_reason")
+            if (
+                not (content or "").strip()
+                and finish_reason == "length"
+                and (message.get("reasoning_content") or message.get("reasoning"))
+            ):
+                # Issue #712 starvation signature: the model reasoned until the
+                # token limit and produced no answer. Callers treat empty
+                # content as a failure; this names the cause for operators.
+                logger.warning(
+                    "Model %s spent the whole %s-token budget reasoning and "
+                    "returned no content; set the lane's reasoning control "
+                    "(Settings -> Models) so short calls switch reasoning off",
+                    self.model,
+                    payload.get("max_tokens"),
+                )
 
             # Log connection pool metrics
             self._log_pool_stats()
@@ -1210,21 +1312,19 @@ class LLMClient:
                             # None-safe because reconfigure() stores None when
                             # thinking is (re-)enabled.
                             if (
-                                (self.chat_template_kwargs or {}).get(
-                                    "enable_thinking"
-                                )
-                                is False
+                                requests_no_think(self.chat_template_kwargs)
                                 and not _no_think_leak_warned
                             ):
                                 _no_think_leak_warned = True
                                 logger.warning(
                                     "Model %s produced reasoning content despite "
-                                    "the instant-mode no-think control "
-                                    "(chat_template_kwargs enable_thinking=false); "
+                                    "the no-think control "
+                                    "(chat_template_kwargs %s); "
                                     "the host ignored the control - reasoning is "
                                     "being routed to the reasoning channel. Check "
                                     "the model build/host capability.",
                                     self.model,
+                                    self.chat_template_kwargs,
                                 )
                             _now = time.perf_counter()
                             if _reasoning_started_at is None:
@@ -1561,45 +1661,187 @@ class ModelNotConfiguredError(RuntimeError):
     """
 
 
+def no_think_call_kwargs(client: Any) -> Dict[str, Any]:
+    """Per-call ``chat_completion`` overrides for a short machine-shaped call.
+
+    Titles, planners, query rewrites and distillation run on small token
+    budgets; a reasoning-on default spends the whole budget reasoning and
+    returns empty content (issue #712). This strips the client's
+    ``reasoning_effort`` for the call (a Thinking client carries ``"high"``)
+    and adds the client's no-think template control when one is known for
+    its model. Returns ``{}`` for objects that are not an :class:`LLMClient`
+    (callers may hold duck-typed clients without the override parameters).
+    """
+    if not isinstance(client, LLMClient):
+        return {}
+    kwargs: Dict[str, Any] = {"reasoning_effort": None}
+    if client.no_think_template_kwargs:
+        kwargs["chat_template_kwargs"] = dict(client.no_think_template_kwargs)
+    return kwargs
+
+
+def is_unified_topology(cfg: Any = None) -> bool:
+    """True when one hybrid model serves both chat modes (LLM_TOPOLOGY=unified).
+
+    Every topology helper takes an optional settings object ``cfg`` (default:
+    this module's ``settings``) so callers holding their own reference — the
+    settings routes — resolve through the same single implementation.
+    """
+    return (cfg or settings).llm_topology == "unified"
+
+
+def thinking_endpoint_configured(cfg: Any = None) -> bool:
+    """The Thinking endpoint pair (OLLAMA_CHAT_URL + CHAT_MODEL) is complete."""
+    cfg = cfg or settings
+    return bool(cfg.ollama_chat_url and cfg.chat_model)
+
+
+def instant_endpoint(cfg: Any = None) -> "tuple[str, str, str]":
+    """``(base_url, model, api_key)`` the Instant lane talks to.
+
+    Split topology: the INSTANT_CHAT_* pair, with the instant key falling back
+    to the thinking key (issue #622). Unified topology: the Thinking pair and
+    key — the same hybrid model, switched to its no-think mode per request.
+    Every Instant-configured gate (409 guard, health, ingestion, settings
+    banner, model checker, Draft Room labels) resolves through here so the two
+    topologies cannot drift apart.
+    """
+    cfg = cfg or settings
+    if is_unified_topology(cfg):
+        return (cfg.ollama_chat_url, cfg.chat_model, cfg.chat_api_key)
+    return (
+        cfg.instant_chat_url,
+        cfg.instant_chat_model,
+        cfg.instant_api_key or cfg.chat_api_key,
+    )
+
+
+def instant_endpoint_configured(cfg: Any = None) -> bool:
+    """The Instant lane has a complete endpoint pair in the active topology."""
+    url, model, _ = instant_endpoint(cfg)
+    return bool(url and model)
+
+
+def thinking_no_think_template_kwargs(cfg: Any = None) -> Optional[Dict[str, Any]]:
+    """No-think template control for the Thinking model (per-call use only)."""
+    cfg = cfg or settings
+    return select_no_think_chat_template_kwargs(
+        cfg.chat_model, cfg.thinking_reasoning_control
+    )
+
+
+def instant_no_think_template_kwargs(cfg: Any = None) -> Optional[Dict[str, Any]]:
+    """No-think template control for the Instant model.
+
+    Unified topology reuses the Thinking lane's control — it is the same
+    model, so one operator setting governs both lanes.
+    """
+    cfg = cfg or settings
+    _, model, _ = instant_endpoint(cfg)
+    control = (
+        cfg.thinking_reasoning_control
+        if is_unified_topology(cfg)
+        else cfg.instant_reasoning_control
+    )
+    return select_no_think_chat_template_kwargs(model, control)
+
+
+def thinking_client_settings(cfg: Any = None) -> Dict[str, Any]:
+    """Settings-derived request policy for the Thinking client.
+
+    Shared by :func:`create_thinking_client` and the settings hot-rebind
+    (``LLMClient.reconfigure(**thinking_client_settings())``) so a live
+    settings save and a restart produce the same client.
+
+    The Thinking client sends NO template control by default: hybrid
+    templates (GigaChat 4, Qwen3.5+, LFM3) default reasoning ON, which is the
+    Thinking lane's job. ``no_think_template_kwargs`` is carried for the short
+    machine-shaped calls that must switch it off per call.
+    """
+    cfg = cfg or settings
+    effort = cfg.thinking_reasoning_effort
+    return {
+        "base_url": cfg.ollama_chat_url,
+        "model": cfg.chat_model,
+        "max_tokens": cfg.thinking_max_tokens,
+        "api_key": cfg.chat_api_key or None,
+        "reasoning_effort": (effort or None) if isinstance(effort, str) else "high",
+        "no_think_template_kwargs": thinking_no_think_template_kwargs(cfg),
+        "keep_alive": cfg.ollama_keep_alive,
+        "num_ctx": cfg.ollama_num_ctx,
+    }
+
+
+def instant_client_settings(cfg: Any = None) -> Dict[str, Any]:
+    """Settings-derived request policy for the Instant client.
+
+    ``chat_template_kwargs`` is the no-think control unless
+    ``instant_enable_thinking`` opts out (FU-005, issue #494). LM Studio
+    residency contracts (``ttl`` on every payload, ``context_length`` at
+    priming; issue #571) apply in split topology only — in unified topology
+    the Instant lane shares the Thinking server, whose residency the Thinking
+    client already primes, so LM Studio-only fields are not sent to it.
+    """
+    cfg = cfg or settings
+    base_url, model, api_key = instant_endpoint(cfg)
+    no_think = instant_no_think_template_kwargs(cfg)
+    unified = is_unified_topology(cfg)
+    lm_studio_ttl = getattr(cfg, "lm_studio_ttl", None)
+    lm_studio_ctx = getattr(cfg, "lm_studio_context_length", None)
+    instant_max_tokens = getattr(cfg, "instant_max_tokens", None)
+    return {
+        "base_url": base_url,
+        "model": model,
+        "max_tokens": instant_max_tokens if isinstance(instant_max_tokens, int) else None,
+        # Pydantic guarantees a real bool here; the identity check keeps
+        # partially mocked settings objects (tests) on the default-False branch.
+        "chat_template_kwargs": (
+            None if cfg.instant_enable_thinking is True else no_think
+        ),
+        "no_think_template_kwargs": no_think,
+        "api_key": api_key or None,
+        "ttl": (
+            lm_studio_ttl if isinstance(lm_studio_ttl, int) and not unified else None
+        ),
+        "context_length": (
+            lm_studio_ctx if isinstance(lm_studio_ctx, int) and not unified else None
+        ),
+    }
+
+
 def create_thinking_client(timeout: Optional[float] = None) -> "LLMClient":
-    """Create an LLMClient configured for the Thinking backend (Ollama).
+    """Create an LLMClient configured for the Thinking backend.
 
     Talks to ``settings.ollama_chat_url`` with ``settings.chat_model`` —
     both operator-configured (no shipped default; configure them via
     ``OLLAMA_CHAT_URL``/``CHAT_MODEL`` or Settings -> Models). Carries the
-    Ollama /v1-documented reasoning control ``reasoning_effort='high'``
-    (issue #554): Ollama's OpenAI-compatibility doc lists
-    ``reasoning_effort`` (high/medium/low/max/none) as the supported
-    ``/v1/chat/completions`` request field and documents no ``think``
-    field there (``think`` is native ``/api/chat``-only). Deployments on
-    older Ollama versions that do not recognize the field ignore it, which
-    degrades to the pre-#554 provider-default behavior.
+    Ollama /v1-documented reasoning control ``reasoning_effort`` from
+    ``settings.thinking_reasoning_effort`` (default ``"high"``, issue #554;
+    empty omits the field for providers that reject it). Ollama's
+    OpenAI-compatibility doc lists ``reasoning_effort`` (high/medium/low/
+    max/none) as the supported ``/v1/chat/completions`` request field
+    (``think`` is native ``/api/chat``-only).
 
     The client also carries ``settings.thinking_max_tokens`` as its default
-    generation budget (ENH-015, issue #494): callers that do not pass an
-    explicit ``max_tokens`` get the configured thinking budget instead of
-    the legacy hardcoded 32768. An explicit per-call ``max_tokens`` still
-    wins.
+    generation budget (ENH-015, issue #494). See
+    :func:`thinking_client_settings` for the full request policy.
 
     Read timeout (issue #652): ``timeout`` defaults to
-    ``settings.thinking_request_timeout_seconds`` (300.0 unless configured)
-    instead of a hardcoded constant, so operators can raise it for slow
-    model deployments; an explicit ``timeout=`` argument still wins. This
-    bounds the longest per-read gap on streamed responses, not the total
-    generation; a change requires a restart (the timeout is captured at
-    client construction).
+    ``settings.thinking_request_timeout_seconds`` (300.0 unless configured);
+    an explicit ``timeout=`` argument still wins. This bounds the longest
+    per-read gap on streamed responses, not the total generation; a change
+    requires a restart (the timeout is captured at client construction).
 
     Provider residency contracts (issue #571): the Ollama-native
-    ``keep_alive`` (default ``"-1"``, the same indefinite residency the
-    retired ping loop provided) and ``num_ctx`` (default 4096, Ollama's
-    documented default) are applied by :meth:`LLMClient.prime_residency`
-    at startup — the OpenAI-compatible surface cannot express either.
+    ``keep_alive`` (default ``"-1"``) and ``num_ctx`` (default 4096) are
+    applied by :meth:`LLMClient.prime_residency` at startup — the
+    OpenAI-compatible surface cannot express either.
     """
-    if not settings.ollama_chat_url or not settings.chat_model:
+    if not thinking_endpoint_configured():
         raise ModelNotConfiguredError(
             "Thinking chat model is not configured. Set OLLAMA_CHAT_URL and "
-            "CHAT_MODEL (e.g. an Ollama, LM Studio, or vLLM endpoint), or "
-            "configure it in Settings -> Models."
+            "CHAT_MODEL (e.g. an Ollama, LM Studio, llama.cpp, or vLLM "
+            "endpoint), or configure it in Settings -> Models."
         )
     return LLMClient(
         timeout=(
@@ -1607,15 +1849,28 @@ def create_thinking_client(timeout: Optional[float] = None) -> "LLMClient":
             if timeout is not None
             else settings.thinking_request_timeout_seconds
         ),
-        base_url=settings.ollama_chat_url,
-        model=settings.chat_model,
         cb_name="llm_thinking",
-        max_tokens=settings.thinking_max_tokens,
-        reasoning_effort="high",
-        keep_alive=settings.ollama_keep_alive,
-        num_ctx=settings.ollama_num_ctx,
-        api_key=settings.chat_api_key or None,
+        **thinking_client_settings(),
     )
+
+
+def editorial_no_think_template_kwargs() -> Optional[Dict[str, Any]]:
+    """No-think control for the editorial desk lane (issue #712).
+
+    With an explicit editorial model (DRAFT_EDITORIAL_CHAT_MODEL) the
+    ``editorial_reasoning_control`` setting governs; its default
+    ``enable_thinking`` preserves the pre-existing behavior of sending
+    ``{"enable_thinking": False}`` directly, because that control is meant for
+    editorial models served under an alias the name heuristic cannot see.
+    Without one, the editorial stages run on the Thinking model, so the
+    Thinking lane's control applies (a GigaChat Thinking model needs
+    ``{"reasoning": False}``, not ``enable_thinking``).
+    """
+    if isinstance(settings.editorial_chat_model, str) and settings.editorial_chat_model:
+        return select_no_think_chat_template_kwargs(
+            settings.editorial_chat_model, settings.editorial_reasoning_control
+        )
+    return thinking_no_think_template_kwargs()
 
 
 def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
@@ -1635,6 +1890,13 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
     Read timeout (issue #652): ``timeout`` defaults to
     ``settings.editorial_request_timeout_seconds`` (300.0 unless
     configured); an explicit ``timeout=`` argument still wins.
+
+    No-think control (issue #712): editorial desk stages need short,
+    machine-shaped answers, and a reasoning-on template default burns the
+    whole budget reasoning and can return empty content. The control comes
+    from :func:`editorial_no_think_template_kwargs`;
+    ``editorial_enable_thinking=True`` opts out (provider default governs),
+    mirroring the instant lane.
     """
     base_url = settings.editorial_chat_url or settings.ollama_chat_url
     model = settings.editorial_chat_model or settings.chat_model
@@ -1645,19 +1907,7 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
             "(OLLAMA_CHAT_URL + CHAT_MODEL) it falls back to, or configure "
             "them in Settings -> Models."
         )
-    # No-think control (issue #712): editorial desk stages need short,
-    # machine-shaped answers, and a reasoning-on template default burns the
-    # whole budget reasoning and can return empty content. The control is
-    # sent directly rather than via select_no_think_chat_template_kwargs
-    # because that helper only matches model ids containing "qwen" - a
-    # family served under an unrelated alias would silently miss it. A
-    # sturdier key would be the server-reported chat-template capability or
-    # an explicit operator setting; left as a note until a second family is
-    # actually deployed. editorial_enable_thinking=True opts out (provider
-    # default governs), mirroring the instant lane.
-    editorial_no_think = (
-        None if settings.editorial_enable_thinking else {"enable_thinking": False}
-    )
+    no_think = editorial_no_think_template_kwargs()
     return LLMClient(
         timeout=(
             timeout
@@ -1667,7 +1917,10 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
         base_url=base_url,
         model=model,
         cb_name="llm_editorial",
-        chat_template_kwargs=editorial_no_think,
+        chat_template_kwargs=(
+            None if settings.editorial_enable_thinking is True else no_think
+        ),
+        no_think_template_kwargs=no_think,
         keep_alive=settings.ollama_keep_alive,
         num_ctx=settings.ollama_num_ctx,
         api_key=settings.chat_api_key or None,
@@ -1675,73 +1928,54 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
 
 
 def create_instant_client(timeout: Optional[float] = None) -> "LLMClient":
-    """Create the Instant client (LM Studio, ``settings.instant_chat_url``).
+    """Create the Instant client.
 
-    Both the URL and ``settings.instant_chat_model`` are
-    operator-configured (no shipped default; configure via
-    ``INSTANT_CHAT_URL``/``INSTANT_CHAT_MODEL`` or Settings -> Models).
+    Split topology (default): talks to ``settings.instant_chat_url`` with
+    ``settings.instant_chat_model`` (operator-configured; no shipped
+    default — configure via ``INSTANT_CHAT_URL``/``INSTANT_CHAT_MODEL`` or
+    Settings -> Models). Unified topology (``LLM_TOPOLOGY=unified``): talks
+    to the Thinking pair — the same hybrid model — with its reasoning
+    switched off per request. See :func:`instant_endpoint` and
+    :func:`instant_client_settings`.
+
     ``settings.instant_enable_thinking`` (FU-005, issue #494; default False)
     selects the posture: True sends no control at all and the provider/model
-    chat-template default governs; False sends the family-appropriate
-    no-think control chosen by
-    :func:`select_no_think_chat_template_kwargs` for the configured
-    ``instant_chat_model`` (issue #554) — Qwen-family names get
-    ``chat_template_kwargs={'enable_thinking': False}``, unrecognized
-    families (e.g. nemotron models, whose cards name no template
-    mechanism) log a warning and send nothing, failing open. The client
-    also carries ``settings.instant_max_tokens`` as its default generation
-    budget (ENH-015, issue #494), mirroring ``create_thinking_client``.
+    chat-template default governs; False sends the no-think control chosen
+    by :func:`select_no_think_chat_template_kwargs` from the lane's
+    reasoning-control setting and model id (issue #554) — unrecognized
+    families under ``auto`` log a warning and send nothing, failing open.
+    The client also carries ``settings.instant_max_tokens`` as its default
+    generation budget (ENH-015, issue #494).
 
     Read timeout (issue #652): ``timeout`` defaults to
-    ``settings.instant_request_timeout_seconds`` (120.0 unless configured)
-    instead of a hardcoded constant; an explicit ``timeout=`` argument
-    still wins.
+    ``settings.instant_request_timeout_seconds`` (120.0 unless configured);
+    an explicit ``timeout=`` argument still wins.
 
-    Provider residency contracts (issue #571): every chat payload carries
-    LM Studio's per-request idle ``ttl`` (default 86400s — far more generous
-    than the 60-minute JIT default and the retired ping loop's interval), and
-    ``context_length`` (default 4096) is requested from LM Studio's native
-    model-load endpoint by :meth:`LLMClient.prime_residency` at startup.
-    Note LM Studio's JIT Auto-Evict unloads this model when a DIFFERENT
-    model is requested on the same server.
+    Provider residency contracts (issue #571, split topology only): every
+    chat payload carries LM Studio's per-request idle ``ttl`` (default
+    86400s), and ``context_length`` (default 4096) is requested from LM
+    Studio's native model-load endpoint by :meth:`LLMClient.prime_residency`
+    at startup. Note LM Studio's JIT Auto-Evict unloads this model when a
+    DIFFERENT model is requested on the same server.
     """
-    if not settings.instant_chat_url or not settings.instant_chat_model:
+    if not instant_endpoint_configured():
+        if is_unified_topology():
+            raise ModelNotConfiguredError(
+                "Instant chat is served by the unified model, which is not "
+                "configured. Set OLLAMA_CHAT_URL and CHAT_MODEL, or configure "
+                "them in Settings -> Models."
+            )
         raise ModelNotConfiguredError(
             "Instant chat model is not configured. Set INSTANT_CHAT_URL and "
             "INSTANT_CHAT_MODEL (e.g. an LM Studio or llama-server endpoint), "
             "or configure it in Settings -> Models."
         )
-    # Pydantic guarantees a real bool here; the identity check keeps
-    # partially mocked settings objects (tests) on the default-False branch.
-    chat_template_kwargs = (
-        None
-        if settings.instant_enable_thinking is True
-        else select_no_think_chat_template_kwargs(settings.instant_chat_model)
-    )
-    instant_max_tokens = getattr(settings, "instant_max_tokens", None)
-    lm_studio_ttl = getattr(settings, "lm_studio_ttl", None)
-    lm_studio_ctx = getattr(settings, "lm_studio_context_length", None)
     return LLMClient(
         timeout=(
             timeout
             if timeout is not None
             else settings.instant_request_timeout_seconds
         ),
-        base_url=settings.instant_chat_url,
-        model=settings.instant_chat_model,
         cb_name="llm_instant",
-        max_tokens=instant_max_tokens if isinstance(instant_max_tokens, int) else None,
-        chat_template_kwargs=chat_template_kwargs,
-        ttl=lm_studio_ttl if isinstance(lm_studio_ttl, int) else None,
-        context_length=(
-            lm_studio_ctx if isinstance(lm_studio_ctx, int) else None
-        ),
-        # Instant key override with thinking-key fallback (issue #622): a
-        # deployment that uses one keyed provider for both endpoints sets
-        # only the thinking key; a distinct instant provider sets its own.
-        api_key=(
-            settings.instant_api_key
-            or settings.chat_api_key
-            or None
-        ),
+        **instant_client_settings(),
     )

@@ -168,8 +168,8 @@ def _validate_setting_value(key: str, value) -> bool:
     Returns True if the value is valid, False otherwise.
     """
     try:
-        current = settings.model_dump()
-        current[key] = value
+        current = settings.model_dump(by_alias=True)
+        current[_validation_key(key)] = value
         type(settings).model_validate(current)
         return True
     except Exception:
@@ -190,13 +190,27 @@ def _batch_validate_persisted(converted_pairs: dict) -> bool:
     callers fall back to per-key replay when this returns False.
     """
     try:
-        candidate = settings.model_dump()
-        candidate.update(converted_pairs)
+        candidate = settings.model_dump(by_alias=True)
+        candidate.update(
+            {_validation_key(key): value for key, value in converted_pairs.items()}
+        )
         type(settings).model_validate(candidate)
         return True
     except Exception:
         logger.warning("Persisted settings rejected as a set; falling back to per-key replay")
         return False
+
+
+def _validation_key(key: str) -> str:
+    """Input key Settings validation reads for ``key``.
+
+    Settings has no ``populate_by_name``: an aliased field (e.g.
+    ``editorial_chat_url`` <- ``DRAFT_EDITORIAL_CHAT_URL``) is only read from
+    its alias, so validating a candidate keyed by field name would silently
+    ignore the persisted value instead of validating it.
+    """
+    field_info = type(settings).model_fields.get(key)
+    return (getattr(field_info, "alias", None) or key) if field_info else key
 
 
 def _load_persisted_settings(sqlite_path: str) -> None:
@@ -299,6 +313,21 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             "thinking_request_timeout_seconds",
             "editorial_request_timeout_seconds",
             "instant_request_timeout_seconds",
+            # Chat-model topology + reasoning controls
+            "llm_topology",
+            "thinking_reasoning_control",
+            "instant_reasoning_control",
+            "thinking_reasoning_effort",
+            # Editorial desk lane
+            "editorial_chat_url",
+            "editorial_chat_model",
+            "editorial_enable_thinking",
+            "editorial_reasoning_control",
+            # Provider residency / context contracts (issue #571)
+            "ollama_keep_alive",
+            "ollama_num_ctx",
+            "lm_studio_ttl",
+            "lm_studio_context_length",
             # Instant-mode latency skips
             "instant_skip_query_transformation",
             "instant_skip_retrieval_evaluation",

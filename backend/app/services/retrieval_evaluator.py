@@ -120,9 +120,16 @@ class RetrievalEvaluator:
                 # reasoning_effort: omitting it would re-arm the client's
                 # configured default.
                 retry_kwargs: dict = {}
-                template_control = select_no_think_chat_template_kwargs(
-                    getattr(self._llm_client, "model", None)
+                # Prefer the control the client's factory resolved from the
+                # lane's reasoning-control setting (covers aliased model ids);
+                # fall back to the name-based family selection.
+                template_control = getattr(
+                    self._llm_client, "no_think_template_kwargs", None
                 )
+                if not isinstance(template_control, dict):
+                    template_control = select_no_think_chat_template_kwargs(
+                        getattr(self._llm_client, "model", None)
+                    )
                 if template_control:
                     retry_kwargs["chat_template_kwargs"] = template_control
                 response = await self._llm_client.chat_completion(
