@@ -277,3 +277,145 @@ describe("useSettingsStore (PR B)", () => {
     expect(useSettingsStore.getState().hasChanges()).toBe(false);
   });
 });
+
+describe("useSettingsStore chat topology + provider contracts", () => {
+  it("defaults the new fields to the backend defaults when absent from the response", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const d = useSettingsStore.getState().formData;
+    expect(d.llm_topology).toBe("split");
+    expect(d.thinking_reasoning_control).toBe("auto");
+    expect(d.instant_reasoning_control).toBe("auto");
+    expect(d.editorial_reasoning_control).toBe("enable_thinking");
+    expect(d.thinking_reasoning_effort).toBe("high");
+    expect(d.editorial_chat_url).toBe("");
+    expect(d.editorial_chat_model).toBe("");
+    expect(d.editorial_enable_thinking).toBe(false);
+    expect(d.ollama_keep_alive).toBe("-1");
+    expect(d.ollama_num_ctx).toBe(4096);
+    expect(d.lm_studio_ttl).toBe(86400);
+    expect(d.lm_studio_context_length).toBe(4096);
+  });
+
+  it("decodes persisted values, keeps the empty reasoning effort, and maps unknowns to defaults", () => {
+    useSettingsStore.getState().initializeForm({
+      ...baseSettings(),
+      llm_topology: "unified",
+      thinking_reasoning_control: "reasoning",
+      instant_reasoning_control: "bogus" as never,
+      editorial_reasoning_control: "none",
+      thinking_reasoning_effort: "",
+      editorial_chat_url: "http://editor.local",
+      editorial_chat_model: "editor",
+      editorial_enable_thinking: true,
+      ollama_keep_alive: "30m",
+      ollama_num_ctx: 8192,
+      lm_studio_ttl: 600,
+      lm_studio_context_length: 16384,
+    });
+    const d = useSettingsStore.getState().formData;
+    expect(d.llm_topology).toBe("unified");
+    expect(d.thinking_reasoning_control).toBe("reasoning");
+    expect(d.instant_reasoning_control).toBe("auto");
+    expect(d.editorial_reasoning_control).toBe("none");
+    expect(d.thinking_reasoning_effort).toBe("");
+    expect(d.editorial_chat_url).toBe("http://editor.local");
+    expect(d.editorial_chat_model).toBe("editor");
+    expect(d.editorial_enable_thinking).toBe(true);
+    expect(d.ollama_keep_alive).toBe("30m");
+    expect(d.ollama_num_ctx).toBe(8192);
+    expect(d.lm_studio_ttl).toBe(600);
+    expect(d.lm_studio_context_length).toBe(16384);
+    expect(useSettingsStore.getState().dirtyFields().size).toBe(0);
+  });
+
+  it("maps every new field to the models tab", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const s = useSettingsStore.getState();
+    s.updateFormField("llm_topology", "unified");
+    s.updateFormField("thinking_reasoning_effort", "");
+    s.updateFormField("editorial_chat_model", "editor");
+    s.updateFormField("lm_studio_ttl", 60);
+    expect(useSettingsStore.getState().dirtyByTab().models).toBe(4);
+  });
+
+  it("does not require instant_chat_model in unified topology with default mode instant", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const s = useSettingsStore.getState();
+    s.updateFormField("llm_topology", "unified");
+    s.updateFormField("default_chat_mode", "instant");
+    s.updateFormField("instant_chat_model", "");
+    s.updateFormField("instant_chat_url", "");
+    expect(useSettingsStore.getState().validateForm()).toBe(true);
+    expect(useSettingsStore.getState().errors.instant_chat_model).toBeUndefined();
+  });
+
+  it("requires the Thinking chat model instead in unified topology with default mode instant", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const s = useSettingsStore.getState();
+    s.updateFormField("llm_topology", "unified");
+    s.updateFormField("default_chat_mode", "instant");
+    s.updateFormField("chat_model", "  ");
+    expect(useSettingsStore.getState().validateForm()).toBe(false);
+    const errs = useSettingsStore.getState().errors;
+    expect(errs.chat_model).toBeTruthy();
+    expect(errs.instant_chat_model).toBeUndefined();
+  });
+
+  it("still requires instant_chat_model in split topology with default mode instant", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const s = useSettingsStore.getState();
+    s.updateFormField("default_chat_mode", "instant");
+    s.updateFormField("instant_chat_model", "");
+    expect(useSettingsStore.getState().validateForm()).toBe(false);
+    expect(useSettingsStore.getState().errors.instant_chat_model).toBeTruthy();
+  });
+
+  it("switching topology re-syncs the dependent model errors (UI-030)", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const s = useSettingsStore.getState();
+    s.updateFormField("default_chat_mode", "instant");
+    s.updateFormField("instant_chat_model", "");
+    s.updateFormField("instant_chat_url", "localhost:1234");
+    useSettingsStore.getState().validateForm();
+    expect(useSettingsStore.getState().errors.instant_chat_model).toBeTruthy();
+    expect(useSettingsStore.getState().errors.instant_chat_url).toBeTruthy();
+
+    useSettingsStore.getState().updateFormField("llm_topology", "unified");
+    const errs = useSettingsStore.getState().errors;
+    expect(errs.instant_chat_model).toBeUndefined();
+    expect(errs.instant_chat_url).toBeUndefined();
+  });
+
+  it("validates the editorial URL only when non-empty", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    expect(useSettingsStore.getState().validateForm()).toBe(true);
+
+    useSettingsStore.getState().updateFormField("editorial_chat_url", "editor.local:8000");
+    expect(useSettingsStore.getState().validateForm()).toBe(false);
+    expect(useSettingsStore.getState().errors.editorial_chat_url).toBe(
+      "URL must start with http:// or https://",
+    );
+
+    // Editing re-syncs the planted error away once the value is valid.
+    useSettingsStore
+      .getState()
+      .updateFormField("editorial_chat_url", "https://editor.local:8000");
+    expect(useSettingsStore.getState().errors.editorial_chat_url).toBeUndefined();
+    expect(useSettingsStore.getState().validateForm()).toBe(true);
+  });
+
+  it("rejects non-positive residency integers and an empty keep-alive", () => {
+    useSettingsStore.getState().initializeForm(baseSettings());
+    const s = useSettingsStore.getState();
+    s.updateFormField("ollama_num_ctx", 0);
+    s.updateFormField("lm_studio_ttl", 1.5);
+    s.updateFormField("lm_studio_context_length", -4);
+    s.updateFormField("ollama_keep_alive", "   ");
+    expect(useSettingsStore.getState().validateForm()).toBe(false);
+    const errs = useSettingsStore.getState().errors;
+    expect(errs.ollama_num_ctx).toBeTruthy();
+    expect(errs.lm_studio_ttl).toBeTruthy();
+    expect(errs.lm_studio_context_length).toBeTruthy();
+    expect(errs.ollama_keep_alive).toBeTruthy();
+  });
+});

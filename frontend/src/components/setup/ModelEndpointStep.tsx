@@ -12,6 +12,7 @@ import {
 import {
   probeModelEndpoint,
   updateSettings,
+  type LlmTopology,
   type ProbeEndpointResult,
 } from "@/lib/api";
 import { Loader2, PlugZap } from "lucide-react";
@@ -25,6 +26,10 @@ import { Loader2, PlugZap } from "lucide-react";
  * endpoint is optional: "Skip for now" finishes setup leaving instant
  * unconfigured (the app degrades per the instant-routing contract), and
  * "Skip setup" finishes with no configuration at all.
+ *
+ * Chat setup (llm_topology): "split" (default) keeps the optional instant
+ * endpoint section; "unified" hides it and persists llm_topology="unified"
+ * so the one hybrid Thinking model serves both modes.
  */
 
 const PROVIDER_PRESETS = [
@@ -40,12 +45,18 @@ const PROBE_STATUS_COPY: Record<ProbeEndpointResult["status"], string> = {
   model_mismatch: "Endpoint reachable, but the model is not served.",
 };
 
+const TOPOLOGY_OPTIONS: ReadonlyArray<{ value: LlmTopology; label: string }> = [
+  { value: "split", label: "Separate Thinking + Instant models" },
+  { value: "unified", label: "One hybrid model for both modes" },
+];
+
 interface ModelEndpointStepProps {
   onFinish: () => void;
 }
 
 export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) {
   const [provider, setProvider] = useState<string>("ollama");
+  const [topology, setTopology] = useState<LlmTopology>("split");
   const [thinking, setThinking] = useState({ base_url: "", model: "", api_key: "" });
   const [instant, setInstant] = useState({ base_url: "", model: "", api_key: "" });
   const [probeStatus, setProbeStatus] = useState<ProbeEndpointResult | null>(null);
@@ -85,7 +96,9 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
         payload.chat_model = thinking.model;
         if (thinking.api_key) payload.chat_api_key = thinking.api_key;
       }
-      if (includeInstant && (instant.base_url || instant.model)) {
+      if (topology === "unified") {
+        payload.llm_topology = "unified";
+      } else if (includeInstant && (instant.base_url || instant.model)) {
         payload.instant_chat_url = instant.base_url;
         payload.instant_chat_model = instant.model;
         if (instant.api_key) payload.instant_api_key = instant.api_key;
@@ -199,58 +212,83 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
         )}
       </div>
 
-      <div className="space-y-3 rounded-md border border-border p-3">
-        <p className="font-medium">Instant endpoint (optional)</p>
-        <div className="space-y-2">
-          <Label htmlFor="wizard-instant-base-url">Instant base URL</Label>
-          <Input
-            id="wizard-instant-base-url"
-            type="text"
-            placeholder={preset.placeholder}
-            value={instant.base_url}
-            onChange={(e) =>
-              setInstant((prev) => ({ ...prev, base_url: e.target.value }))
-            }
+      <fieldset className="space-y-2" aria-describedby="wizard-topology-desc">
+        <legend className="text-sm font-medium">Chat setup</legend>
+        {TOPOLOGY_OPTIONS.map((option) => (
+          <label key={option.value} className="flex items-center gap-2 text-sm">
+            <input
+              type="radio"
+              name="wizard-topology"
+              value={option.value}
+              checked={topology === option.value}
+              onChange={() => setTopology(option.value)}
+              disabled={saving}
+              className="h-4 w-4"
+            />
+            {option.label}
+          </label>
+        ))}
+        <p id="wizard-topology-desc" className="text-xs text-muted-foreground">
+          {topology === "unified"
+            ? "Instant mode uses the model above with reasoning switched off per request — no separate Instant endpoint is needed."
+            : "Use a separate, smaller model for Instant mode (optional below)."}
+        </p>
+      </fieldset>
+
+      {topology === "split" && (
+        <div className="space-y-3 rounded-md border border-border p-3">
+          <p className="font-medium">Instant endpoint (optional)</p>
+          <div className="space-y-2">
+            <Label htmlFor="wizard-instant-base-url">Instant base URL</Label>
+            <Input
+              id="wizard-instant-base-url"
+              type="text"
+              placeholder={preset.placeholder}
+              value={instant.base_url}
+              onChange={(e) =>
+                setInstant((prev) => ({ ...prev, base_url: e.target.value }))
+              }
+              disabled={saving}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="wizard-instant-model">Instant model name</Label>
+            <Input
+              id="wizard-instant-model"
+              type="text"
+              value={instant.model}
+              onChange={(e) =>
+                setInstant((prev) => ({ ...prev, model: e.target.value }))
+              }
+              disabled={saving}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="wizard-instant-api-key">
+              Instant API key (optional)
+            </Label>
+            <Input
+              id="wizard-instant-api-key"
+              type="password"
+              placeholder="Defaults to the thinking endpoint's key"
+              value={instant.api_key}
+              onChange={(e) =>
+                setInstant((prev) => ({ ...prev, api_key: e.target.value }))
+              }
+              disabled={saving}
+            />
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            className="w-full"
+            onClick={() => finish(false)}
             disabled={saving}
-          />
+          >
+            Skip for now
+          </Button>
         </div>
-        <div className="space-y-2">
-          <Label htmlFor="wizard-instant-model">Instant model name</Label>
-          <Input
-            id="wizard-instant-model"
-            type="text"
-            value={instant.model}
-            onChange={(e) =>
-              setInstant((prev) => ({ ...prev, model: e.target.value }))
-            }
-            disabled={saving}
-          />
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor="wizard-instant-api-key">
-            Instant API key (optional)
-          </Label>
-          <Input
-            id="wizard-instant-api-key"
-            type="password"
-            placeholder="Defaults to the thinking endpoint's key"
-            value={instant.api_key}
-            onChange={(e) =>
-              setInstant((prev) => ({ ...prev, api_key: e.target.value }))
-            }
-            disabled={saving}
-          />
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          className="w-full"
-          onClick={() => finish(false)}
-          disabled={saving}
-        >
-          Skip for now
-        </Button>
-      </div>
+      )}
 
       {error && (
         <p role="alert" className="text-sm text-destructive text-center">
