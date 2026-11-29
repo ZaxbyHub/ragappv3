@@ -24,6 +24,11 @@ sys.path.append(str(ROOT))
 # repo-root invocation has no PYTHONPATH (issue #727 / T1-28-K-01).
 sys.path.append(str(ROOT / "backend"))
 
+from scripts._backup_cipher import (
+    DEFAULT_ENCRYPTION_CHUNK_SIZE,
+    encrypt_sqlite_snapshot,
+)
+
 from backend.app.config import settings
 from backend.app.services.secret_manager import SecretManager
 
@@ -44,6 +49,16 @@ def snapshot_sqlite(sqlite_path: Path) -> bytes:
         source.close()
 
 
+ENCRYPTION_CHUNK_SIZE = DEFAULT_ENCRYPTION_CHUNK_SIZE
+
+
+def key_version_from_backup_name(path: Path) -> str | None:
+    import re
+
+    match = re.search(r"_k(.+)\.enc$", Path(path).name)
+    return match.group(1) if match else None
+
+
 def backup_sqlite(output_dir: Path) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     key, version = SecretManager().get_aes_key()
@@ -51,7 +66,7 @@ def backup_sqlite(output_dir: Path) -> Path:
     nonce = secrets.token_bytes(12)
     aesgcm = AESGCM(key)
     data = snapshot_sqlite(sqlite_path)
-    ciphertext = aesgcm.encrypt(nonce, data, None)
+    ciphertext = encrypt_sqlite_snapshot(aesgcm, nonce, data, ENCRYPTION_CHUNK_SIZE)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     # Same-second runs must not overwrite each other (issue #727,
     # T1-28-S2-16 naming class): a per-run token keeps the legacy
@@ -59,7 +74,6 @@ def backup_sqlite(output_dir: Path) -> Path:
     run_token = secrets.token_hex(4)
     backup_path = output_dir / f"db_{timestamp}-{run_token}_k{version}.enc"
     with open(backup_path, "wb") as fout:
-        fout.write(nonce)
         fout.write(ciphertext)
     return backup_path
 

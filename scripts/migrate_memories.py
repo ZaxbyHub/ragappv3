@@ -139,26 +139,36 @@ def decrypt_backup(backup_path: Path, target_path: Path | None = None) -> Path:
         return target_path
     
     # Try to decrypt using AESGCM if available
+    key_version = None
     try:
+        from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        
+        from scripts._backup_cipher import BackupCipherError, decrypt_sqlite_snapshot
+        from scripts.backup_sqlite import key_version_from_backup_name
+        from backend.app.services.secret_manager import SecretManagerError
+        from scripts.restore import RestoreError
+
         if not HAS_SECRET_MANAGER or SecretManager is None:
             raise RuntimeError("SecretManager not available for decryption")
 
+        key_version = key_version_from_backup_name(backup_path)
         secret_manager = SecretManager()  # type: ignore
-        key, key_version = secret_manager.get_aes_key()
-        
-        nonce = data[:12]
-        ciphertext = data[12:]
-        plaintext = AESGCM(key).decrypt(nonce, ciphertext, None)
+        key, used_version = secret_manager.get_aes_key(key_version)
+        plaintext = decrypt_sqlite_snapshot(AESGCM(key), data)
         _stage_and_replace(target_path, lambda staged: staged.write_bytes(plaintext))
-        print(f"Restored encrypted backup using key {key_version}")
+        print(f"Restored encrypted backup using key {used_version}")
         return target_path
     except ImportError:
         raise RuntimeError(
             "Backup appears to be encrypted but cryptography library is not available. "
             "Install it with: pip install cryptography"
         )
+    except (SecretManagerError, ValueError, BackupCipherError, InvalidTag) as exc:
+        variable = f"AES_KEY_{key_version.upper()}" if key_version else "AES_KEY"
+        raise RestoreError(
+            f"could not decrypt backup {backup_path} with key version {key_version!r}; "
+            f"configure {variable}: {exc}"
+        ) from exc
 
 
 def _bootstrap_system_flags(pool: SQLiteConnectionPool) -> None:

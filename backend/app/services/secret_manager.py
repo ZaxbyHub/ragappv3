@@ -1,7 +1,10 @@
 """Simple secret manager helper."""
 
+import base64
+import binascii
 import logging
 import os
+import re
 from typing import Optional
 
 from app.services.audit_keys import derive_audit_key
@@ -24,6 +27,18 @@ _weak_key_warned_versions: set[str] = set()
 
 class SecretManagerError(RuntimeError):
     """Raised when a secret cannot be retrieved."""
+
+
+def _decode_aes_key(raw: str) -> bytes:
+    if re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+        return bytes.fromhex(raw)
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except (ValueError, binascii.Error):
+        decoded = b""
+    if len(decoded) == 32:
+        return decoded
+    return raw.encode("utf-8")
 
 
 class SecretManager:
@@ -84,4 +99,4 @@ class SecretManager:
             raise SecretManagerError(
                 f"AES key for version '{version}' is not configured"
             )
-        return key.encode("utf-8"), version
+        return _decode_aes_key(key), version

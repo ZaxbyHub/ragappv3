@@ -31,6 +31,7 @@ import hashlib
 import json
 import logging
 import os
+import inspect
 import re
 import secrets
 import shutil
@@ -39,6 +40,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,9 +51,22 @@ sys.path.append(str(ROOT))
 # same shape scripts/migrate_embeddings.py already ships).
 sys.path.append(str(ROOT / "backend"))
 
+from scripts._backup_cipher import (
+    BackupCipherError,
+    decrypt_sqlite_snapshot,
+    is_chunked,
+)
+
 from backend.app.config import settings
 from backend.app.services.secret_manager import SecretManager
-from scripts.backup_set import _restrict_permissions
+from scripts.backup_set import (
+    BackupError,
+    _list_table_names,
+    _restrict_permissions,
+    scan_tagged_refs,
+    sqlite_file_ids,
+    vector_refs_evidence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +93,55 @@ def _contained(base: Path, candidate: Path) -> bool:
     return True
 
 
-def _default_key_provider() -> tuple:
-    key, version = SecretManager().get_aes_key()
-    return (key, str(version))
+def _default_key_provider(version: Optional[str] = None) -> tuple:
+    key, key_version = SecretManager().get_aes_key(version)
+    return (key, str(key_version))
+
+
+def _key_for_item(provider: Callable, manifest_version: object) -> tuple:
+    version_text = str(manifest_version).strip().lower() if manifest_version is not None else ""
+    version = version_text or None
+    try:
+        signature = inspect.signature(provider)
+    except (TypeError, ValueError):
+        try:
+            return provider()
+        except Exception as exc:
+            raise RestoreError(f"key provider failed for version {version!r}: {exc}") from exc
+    positional = [
+        parameter for parameter in signature.parameters.values()
+        if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    accepts_varargs = any(
+        parameter.kind == parameter.VAR_POSITIONAL
+        for parameter in signature.parameters.values()
+    )
+    try:
+        return provider(version) if positional or accepts_varargs else provider()
+    except Exception as exc:
+        raise RestoreError(f"key provider failed for version {version!r}: {exc}") from exc
+
+
+def _decrypt_failure_hint(
+    manifest_version: object,
+    key_version: object,
+    default_provider: bool,
+    requested: Optional[str],
+) -> str:
+    hint = ""
+    if manifest_version and str(manifest_version) != str(key_version):
+        hint = (
+            " (manifest was encrypted under key version "
+            f"{manifest_version!r}; the current provider serves {key_version!r})"
+        )
+    if default_provider and requested:
+        env_name = f"AES_KEY_{requested.upper()}"
+        if not os.getenv(env_name):
+            hint += (
+                f" (no {env_name} is configured for the manifest's key version "
+                f"{requested!r}; keep each previous version as AES_KEY_V<n> when rotating)"
+            )
+    return hint
 
 
 def _sha256_file(path: Path) -> str:
@@ -604,6 +665,7 @@ def restore_backup_set(
     *,
     lancedb_factory: Optional[Callable[[str], object]] = None,
     key_provider: Optional[Callable[[], tuple]] = None,
+    allow_unverified_vectors: bool = False,
 ) -> dict:
     backup_dir = Path(backup_dir)
     dest_root = Path(dest_root)
@@ -644,6 +706,7 @@ def restore_backup_set(
         _probe_destination_db_held(dest_root / "app.db")
 
         provider = key_provider or _default_key_provider
+        default_provider = key_provider is None
         dest_existed = dest_root.exists()
         roots = _managed_roots(manifest)
 
@@ -738,21 +801,25 @@ def restore_backup_set(
                             f"sqlite artifact digest mismatch: {artifact}"
                         )
                     blob = artifact.read_bytes()
-                    nonce, ciphertext = blob[:12], blob[12:]
-                    key, key_version = provider()
+                    manifest_version = item.get("key_version")
+                    requested = str(manifest_version).strip().lower() if manifest_version is not None else None
+                    requested = requested or None
                     try:
-                        plain = AESGCM(key).decrypt(nonce, ciphertext, None)
+                        key, key_version = _key_for_item(provider, manifest_version)
+                        aesgcm = AESGCM(key)
+                        chunked = is_chunked(blob)
+                        if item.get("cipher") == "aes-gcm-chunked/1" and not chunked:
+                            raise RestoreError("manifest declares chunked cipher but artifact is legacy")
+                        if item.get("cipher") != "aes-gcm-chunked/1" and chunked:
+                            raise RestoreError("artifact is chunked but manifest does not declare its cipher")
+                        plain = decrypt_sqlite_snapshot(aesgcm, blob)
+                    except RestoreError:
+                        raise
                     except Exception as exc:
-                        hint = ""
-                        manifest_version = item.get("key_version")
-                        if manifest_version and str(manifest_version) != str(
-                            key_version
-                        ):
-                            hint = (
-                                " (manifest was encrypted under key version "
-                                f"{manifest_version!r}; the current provider serves "
-                                f"{key_version!r})"
-                            )
+                        hint = _decrypt_failure_hint(
+                            manifest_version, locals().get("key_version"),
+                            default_provider, requested,
+                        )
                         raise RestoreError(
                             f"sqlite artifact failed to decrypt: {exc}{hint}"
                         ) from exc
@@ -835,6 +902,10 @@ def restore_backup_set(
                 for item in manifest.get("items", [])
             ):
                 _verify_generation_binding(manifest, staging)
+                _verify_vector_refs(
+                    manifest, staging,
+                    allow_unverified_vectors=allow_unverified_vectors,
+                )
 
             # Unmanaged destination content is copied into staging while
             # the destination is still untouched; stale SQLite sidecars
@@ -1073,6 +1144,98 @@ def restore_backup_set(
     }
 
 
+def _verify_vector_refs(
+    manifest: dict, staging: Path, *, allow_unverified_vectors: bool
+) -> None:
+    lancedb_item = next(
+        (item for item in manifest.get("items", []) if item.get("kind") == "lancedb"),
+        None,
+    )
+    if lancedb_item is None:
+        return
+    staged_lancedb = staging / str(lancedb_item.get("path", "lancedb"))
+    table_tags = {
+        entry.get("table"): entry.get("tag")
+        for entry in lancedb_item.get("tables", [])
+        if entry.get("table") and entry.get("tag")
+    }
+    probe_db = None
+    try:
+        import lancedb
+    except ImportError as exc:
+        # The staged tree cannot be verified without the library: that is a
+        # failed verification under the restore error contract, whatever the
+        # manifest lists (also why scan_tagged_refs below cannot leak an
+        # ImportError — by the time it runs, the import above succeeded).
+        raise RestoreError(f"cannot verify the staged lancedb tree: {exc}") from exc
+    try:
+        probe_db = lancedb.connect(str(staged_lancedb))
+        if hasattr(probe_db, "list_tables"):
+            names = _list_table_names(probe_db)
+            missing = set(names) - table_tags.keys()
+            if missing:
+                raise RestoreError(
+                    f"real staged tables have no manifest tag: {sorted(missing)}"
+                )
+        elif table_tags:
+            for table_name in table_tags:
+                probe_table = probe_db.open_table(table_name)
+                is_real_table = hasattr(probe_table, "search")
+                del probe_table
+                if not is_real_table:
+                    return
+        else:
+            # Positively identified minimal store: no list_tables support and
+            # no manifest tables — there is nothing to verify. Every OTHER
+            # failure below is a failed verification, never a skip.
+            return
+    except RestoreError:
+        raise
+    except Exception as exc:
+        # Opening or enumerating the staged tree failed (a repeated page
+        # token, an unreadable tree, a malformed enumeration response, a
+        # closed connection): fail closed under the restore error contract.
+        raise RestoreError(
+            f"could not enumerate the staged lancedb tree: {exc}"
+        ) from exc
+    finally:
+        if probe_db is not None:
+            del probe_db
+            gc.collect()
+    try:
+        scans = scan_tagged_refs(staged_lancedb, table_tags)
+        snapshot_ids = sqlite_file_ids(staging / "app.db") if (staging / "app.db").exists() else None
+    except BackupError as exc:
+        raise RestoreError(f"could not verify staged vector references: {exc}") from exc
+    except (sqlite3.Error, OSError) as exc:
+        raise RestoreError(f"could not read staged database for vector references: {exc}") from exc
+    evidence = vector_refs_evidence(scans, snapshot_ids)
+    recorded = lancedb_item.get("vector_refs")
+    if recorded is not None and recorded != evidence:
+        raise RestoreError(
+            f"vector reference evidence mismatch: recorded {recorded!r}, recomputed {evidence!r}"
+        )
+    if evidence["unverifiable"]:
+        names = [entry["table"] for entry in evidence["tables"]]
+        if not allow_unverified_vectors:
+            raise RestoreError(
+                f"{evidence['unverifiable']} vector rows are unverifiable in tables {names}; "
+                "pass --allow-unverified-vectors to override"
+            )
+        logger.warning(
+            "restoring with %d unverifiable vector rows in tables %s",
+            evidence["unverifiable"], names,
+        )
+    if evidence["absent"]:
+        if not allow_unverified_vectors:
+            origin = "source store" if recorded is not None else "set predates verification"
+            raise RestoreError(
+                f"{evidence['absent']} orphan vector references ({origin}); "
+                "pass --allow-unverified-vectors to override"
+            )
+        logger.warning("restoring with %d orphan vector references", evidence["absent"])
+
+
 def _verify_generation_binding(manifest: dict, dest_root: Path) -> None:
     """Cross-check the C1 authoritative generation (#518 G6).
 
@@ -1185,6 +1348,11 @@ def main() -> None:
         default=None,
         help="Destination root (defaults to settings.data_dir)",
     )
+    parser.add_argument(
+        "--allow-unverified-vectors",
+        action="store_true",
+        help="Allow restoring sets with orphan or unverifiable vector file references",
+    )
     args = parser.parse_args()
     dest = args.dest or Path(settings.data_dir)
 
@@ -1196,7 +1364,10 @@ def main() -> None:
             "table versions; install the backend requirements first"
         )
     report = restore_backup_set(
-        args.backup_dir, dest, lancedb_factory=factory
+        args.backup_dir,
+        dest,
+        lancedb_factory=factory,
+        allow_unverified_vectors=args.allow_unverified_vectors,
     )
     print(json.dumps(report, indent=2))
 
