@@ -47,6 +47,12 @@ from app.services.admission import (
     reset_chat_gate,
 )
 from app.services.citation_validator import repair_against_sources_and_memories
+from app.services.llm_client import (
+    instant_endpoint_configured,
+    is_unified_topology,
+    no_think_call_kwargs,
+    thinking_endpoint_configured,
+)
 from app.services.metadata_filter import MetadataFilter
 from app.services.rag_engine import RAGEngine, RAGEngineError
 from app.services.telemetry import (
@@ -341,6 +347,18 @@ class UsedMemory(BaseModel):
     updated_at: Optional[str] = None
 
 
+def admission_class_for_mode(mode: Optional[ChatMode]) -> AdmissionClass:
+    """Admission budget class for a chat turn in ``mode`` (None = default).
+
+    The route-level gate must admit the class the engine would have admitted
+    (rag_engine generation gate): Instant turns use the INSTANT budget, which
+    in split topology is the Instant device's own key and in unified topology
+    maps to the shared ``"llm"`` key (AdmissionController.from_settings).
+    """
+    resolved = mode.value if mode is not None else settings.default_chat_mode
+    return AdmissionClass.INSTANT if resolved == "instant" else AdmissionClass.CHAT
+
+
 def require_mode_configured(mode: Optional[str]) -> None:
     """Raise 409 with setup guidance when a chat mode has no configured endpoint.
 
@@ -350,16 +368,25 @@ def require_mode_configured(mode: Optional[str]) -> None:
     """
     resolved = mode or settings.default_chat_mode
     if resolved == "instant":
-        if not (settings.instant_chat_url and settings.instant_chat_model):
+        # Topology-aware: unified serves Instant from the Thinking pair.
+        if not instant_endpoint_configured(settings):
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    "Instant chat model is not configured. Configure it in "
-                    "Settings -> Models (INSTANT_CHAT_URL + INSTANT_CHAT_MODEL), "
-                    "then retry."
+                    (
+                        "Instant chat is served by the unified model, which is "
+                        "not configured. Configure it in Settings -> Models "
+                        "(OLLAMA_CHAT_URL + CHAT_MODEL), then retry."
+                    )
+                    if is_unified_topology(settings)
+                    else (
+                        "Instant chat model is not configured. Configure it in "
+                        "Settings -> Models (INSTANT_CHAT_URL + INSTANT_CHAT_MODEL), "
+                        "then retry."
+                    )
                 ),
             )
-    elif not (settings.ollama_chat_url and settings.chat_model):
+    elif not thinking_endpoint_configured(settings):
         raise HTTPException(
             status_code=409,
             detail=(
@@ -1322,6 +1349,11 @@ def stream_chat_response(
                         yield f"data: {json.dumps({'type': 'stage', 'stage': chunk['stage']})}\n\n"
                     elif chunk_type == "evidence_candidates":
                         yield _evidence_sse_line(chunk.get("candidates", []))
+                    elif chunk_type == "mode" and chunk.get("mode") in ("instant", "thinking"):
+                        # Cross-lane fallback inside the engine: re-badge the
+                        # turn with the mode whose model is answering.
+                        turn_state["payload"]["mode"] = chunk["mode"]
+                        yield f"data: {json.dumps({'type': 'mode', 'mode': chunk['mode']})}\n\n"
                     elif chunk_type == "reasoning_delta":
                         # Issue #554: provider reasoning on its own additive
                         # SSE event type. Deliberately distinct from the
@@ -1574,12 +1606,13 @@ def stream_chat_response(
                 # Queue depth this arrival joins, sampled before parking
                 # (issue #687, P01-SK2-06) so the queue-wait metric records
                 # the observed depth instead of a constant 0.
+                _admission_class = admission_class_for_mode(mode)
                 _queue_depth = await _admission_controller.queue_depth(
-                    AdmissionClass.CHAT
+                    _admission_class
                 )
                 try:
                     await admission_stack.enter_async_context(
-                        _admission_controller.admit(AdmissionClass.CHAT)
+                        _admission_controller.admit(_admission_class)
                     )
                 except AdmissionRejected as exc:
                     logger.warning("Chat stream admission rejected: %s", exc)
@@ -1592,7 +1625,7 @@ def stream_chat_response(
                 gate_token = mark_chat_gate()
                 admission_stack.callback(lambda: reset_chat_gate(gate_token))
                 get_telemetry().record_queue_wait(
-                    "chat",
+                    _admission_class.value,
                     time.monotonic() - _queue_wait_started,
                     depth=_queue_depth,
                 )
@@ -1838,13 +1871,12 @@ def stream_chat_response(
                 # Sample the queue depth this arrival joins (issue #687,
                 # P01-SK2-06) — inside the entering task, so earlier queued
                 # arrivals have already parked their waiters.
-                sampled_depth = await controller.queue_depth(
-                    AdmissionClass.CHAT
-                )
+                sampled_depth = await controller.queue_depth(admission_class)
                 await admission_stack.enter_async_context(
-                    controller.admit(AdmissionClass.CHAT)
+                    controller.admit(admission_class)
                 )
 
+            admission_class = admission_class_for_mode(mode)
             enter_task = asyncio.create_task(_enter_admission())
             while not enter_task.done():
                 done, _ = await asyncio.wait(
@@ -1861,7 +1893,7 @@ def stream_chat_response(
             gate_token = mark_chat_gate()
             admission_stack.callback(lambda: reset_chat_gate(gate_token))
             get_telemetry().record_queue_wait(
-                "chat",
+                admission_class.value,
                 time.monotonic() - _queue_wait_started,
                 depth=sampled_depth,
             )
@@ -2217,7 +2249,9 @@ async def chat(
     # non-stream requests deadlock (swarm review F-002). Saturation is a
     # bounded overload response, never an unbounded queue.
     try:
-        async with get_admission_controller().admit(AdmissionClass.CHAT):
+        async with get_admission_controller().admit(
+            admission_class_for_mode(effective_mode)
+        ):
             gate_token = mark_chat_gate()
             try:
                 return await non_stream_chat_response(
@@ -3250,7 +3284,12 @@ async def _auto_name_session(
         ]
 
         title = await llm_client.chat_completion(
-            messages=messages, temperature=0.3, max_tokens=20
+            messages=messages,
+            temperature=0.3,
+            max_tokens=20,
+            # A reasoning-on Thinking model would spend the 20-token budget
+            # reasoning and return an empty title (issue #712).
+            **no_think_call_kwargs(llm_client),
         )
 
         # Clean up the title

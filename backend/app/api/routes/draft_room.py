@@ -1963,6 +1963,18 @@ def _sync_compile_fingerprint(
     )
 
 
+def _instant_model_label() -> str:
+    from app.services.llm_client import instant_endpoint
+
+    return instant_endpoint(settings)[1]
+
+
+def _instant_url() -> str:
+    from app.services.llm_client import instant_endpoint
+
+    return instant_endpoint(settings)[0]
+
+
 def _model_snapshot() -> dict[str, Any]:
     """Non-secret logical-model identifiers recorded with a compile job.
 
@@ -1976,7 +1988,7 @@ def _model_snapshot() -> dict[str, Any]:
         "logical_modes": {
             "thinking": settings.chat_model or "unconfigured",
             "instant": (
-                settings.instant_chat_model or settings.chat_model or "unconfigured"
+                _instant_model_label() or settings.chat_model or "unconfigured"
             ),
         },
         "default_logical_mode": settings.draft_default_logical_mode,
@@ -1994,7 +2006,9 @@ def _provider_base_url_for_mode(logical_mode: str) -> str:
     if logical_mode == "editorial":
         return (settings.editorial_chat_url or settings.ollama_chat_url or "").strip()
     if logical_mode == "instant":
-        return (settings.instant_chat_url or settings.ollama_chat_url or "").strip()
+        # Topology-aware like draft_pipeline: unified serves Instant from the
+        # Thinking pair, so a stale INSTANT_CHAT_URL is never probed/judged.
+        return (_instant_url() or settings.ollama_chat_url or "").strip()
     return (settings.ollama_chat_url or "").strip()
 
 
@@ -2093,8 +2107,14 @@ async def _provider_reachable(base_url: str) -> bool:
     """GET /v1/models with a short timeout. Responds even while a model is
     loading (llama.cpp), so this is a liveness check, not a warm one."""
     try:
+        # SSRFSafeTransport: these URLs are operator-settable through the
+        # settings API; re-validate the resolved address at request time.
+        from app.services.ssrf_transport import SSRFSafeTransport
+
         async with httpx.AsyncClient(
-            timeout=_PREFLIGHT_PROBE_TIMEOUT_SECONDS, follow_redirects=False
+            timeout=_PREFLIGHT_PROBE_TIMEOUT_SECONDS,
+            follow_redirects=False,
+            transport=SSRFSafeTransport(),
         ) as probe:
             resp = await probe.get(base_url.rstrip("/") + "/v1/models")
         return resp.status_code < 500

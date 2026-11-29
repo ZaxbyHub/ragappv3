@@ -10,7 +10,7 @@ from html import unescape as _xml_unescape
 from typing import List, Optional, Tuple
 
 from app.config import settings
-from app.services.llm_client import LLMClient
+from app.services.llm_client import LLMClient, no_think_call_kwargs
 from app.services.redis_io import redis_call
 
 logger = logging.getLogger(__name__)
@@ -663,7 +663,10 @@ class QueryTransformer:
                 # generation successes reset it within each request; the
                 # exposure is confined to bursts of retrieval-only traffic.
                 step_back = await self._llm_client.chat_completion(
-                    messages=messages, max_tokens=100, temperature=settings.query_transform_temperature
+                    messages=messages,
+                    max_tokens=100,
+                    temperature=settings.query_transform_temperature,
+                    **no_think_call_kwargs(self._llm_client),
                 )
 
                 if step_back and step_back.strip():
@@ -854,6 +857,7 @@ class QueryTransformer:
                 ],
                 max_tokens=120,
                 temperature=settings.query_transform_temperature,
+                **no_think_call_kwargs(self._llm_client),
             )
         except Exception as exc:  # noqa: BLE001 — defensive
             logger.warning("Follow-up rewrite failed: %s", exc)
@@ -907,7 +911,10 @@ class QueryTransformer:
                 {"role": "user", "content": user_prompt},
             ]
             response = await self._llm_client.chat_completion(
-                messages, max_tokens=350, temperature=settings.hyde_temperature
+                messages,
+                max_tokens=350,
+                temperature=settings.hyde_temperature,
+                **no_think_call_kwargs(self._llm_client),
             )
             response = response.strip()
             if len(response) < 20:
@@ -1203,6 +1210,7 @@ class QueryPlanner:
                 ],
                 max_tokens=300,
                 temperature=0.0,
+                **no_think_call_kwargs(self._llm_client),
             )
         except Exception as e:
             logger.warning("QueryPlanner LLM call failed: %s", e)

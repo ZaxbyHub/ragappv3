@@ -27,7 +27,7 @@ from app.services.circuit_breaker import (
     is_outage_status,
     model_checker_cb,
 )
-from app.services.llm_client import _summarize_provider_body
+from app.services.llm_client import _summarize_provider_body, instant_endpoint
 from app.services.ssrf import assert_url_safe
 from app.services.telemetry import correlation_headers as _correlation_headers
 
@@ -183,7 +183,7 @@ class ModelChecker:
             for u in (
                 settings.ollama_embedding_url,
                 settings.ollama_chat_url,
-                settings.instant_chat_url,
+                instant_endpoint(settings)[0],
             )
             if u
         )
@@ -213,9 +213,9 @@ class ModelChecker:
                 if settings.chat_api_key
                 else None
             )
-            effective_instant_key = (
-                settings.instant_api_key or settings.chat_api_key
-            )
+            # Topology-aware (instant_endpoint): unified probes the Thinking
+            # pair for the Instant row too.
+            instant_url, instant_model, effective_instant_key = instant_endpoint(settings)
             instant_headers = (
                 {"Authorization": f"Bearer {effective_instant_key}"}
                 if effective_instant_key
@@ -233,8 +233,8 @@ class ModelChecker:
                 ),
                 self._check_model_availability(
                     client,
-                    settings.instant_chat_url,
-                    settings.instant_chat_model,
+                    instant_url,
+                    instant_model,
                     headers=instant_headers,
                 ),
             )

@@ -16,6 +16,12 @@ from app.utils.paths import normalize_root_path
 
 logger = logging.getLogger(__name__)
 
+# Chat-model topology and reasoning-control vocabularies (shared with the
+# settings API validators and the LLM client factories).
+LLM_TOPOLOGIES = ("split", "unified")
+REASONING_CONTROLS = ("auto", "enable_thinking", "reasoning", "none")
+REASONING_EFFORTS = ("", "none", "low", "medium", "high", "max")
+
 # The well-known insecure default (issue #494). Compared against in
 # reject_insecure_defaults to REFUSE unchanged secrets: the comparison IS the
 # security guard, so B105 is suppressed at this single definition site.
@@ -222,6 +228,15 @@ class Settings(BaseSettings):
     editorial_enable_thinking: bool = Field(
         default=False, alias="DRAFT_EDITORIAL_ENABLE_THINKING"
     )
+    editorial_reasoning_control: str = Field(
+        default="enable_thinking", alias="DRAFT_EDITORIAL_REASONING_CONTROL"
+    )
+    """Which no-think template control the editorial lane sends when an
+    explicit editorial model (DRAFT_EDITORIAL_CHAT_MODEL) is configured; same
+    vocabulary as ``thinking_reasoning_control``. The ``enable_thinking``
+    default preserves the issue #712 behavior for aliased editorial models.
+    Without an editorial model the stages run on the Thinking model and the
+    Thinking lane's control applies."""
     instant_request_timeout_seconds: float = 120.0
     """Same contract for the Instant client, defaulting to the pre-#652
     hardcoded ``create_instant_client`` constant."""
@@ -236,6 +251,27 @@ class Settings(BaseSettings):
     template default governs. Documented call-role setting per issue #494 FU-005;
     per-provider capability tables belong to model qualification (F2), not this
     switch."""
+
+    # Chat-model topology: "split" runs Thinking and Instant on two endpoint
+    # pairs; "unified" serves both modes from the Thinking pair
+    # (OLLAMA_CHAT_URL + CHAT_MODEL) with one hybrid model whose reasoning is
+    # toggled per request, and ignores the INSTANT_CHAT_* pair.
+    llm_topology: str = "split"  # "split" | "unified"
+    thinking_reasoning_control: str = "auto"
+    """How the Thinking model's chat template switches reasoning OFF for the
+    short machine-shaped calls (titles, planning, distillation, editorial
+    fallback). ``auto`` selects by model-name family (Qwen / LFM3 →
+    ``enable_thinking``, GigaChat → ``reasoning``); ``enable_thinking`` /
+    ``reasoning`` force that ``chat_template_kwargs`` key (for models served
+    under an alias); ``none`` sends no template control. In ``unified``
+    topology this also governs the Instant lane (same model)."""
+    instant_reasoning_control: str = "auto"
+    """Same contract as ``thinking_reasoning_control`` for the Instant model in
+    ``split`` topology (ignored in ``unified``)."""
+    thinking_reasoning_effort: str = "high"
+    """``reasoning_effort`` sent on Thinking-lane chat payloads (Ollama /v1
+    field, issue #554). Empty string omits the field for providers that do
+    not accept it."""
 
     # Provider residency / context-window contracts (issue #571, E08)
     ollama_keep_alive: str = "-1"
@@ -1995,6 +2031,37 @@ class Settings(BaseSettings):
         """Validate default chat mode from env/defaults before startup."""
         if v not in ("instant", "thinking"):
             raise ValueError("default_chat_mode must be 'instant' or 'thinking'")
+        return v
+
+    @field_validator("llm_topology", mode="after")
+    @classmethod
+    def validate_llm_topology(cls, v: str) -> str:
+        if v not in LLM_TOPOLOGIES:
+            raise ValueError("llm_topology must be 'split' or 'unified'")
+        return v
+
+    @field_validator(
+        "thinking_reasoning_control",
+        "instant_reasoning_control",
+        "editorial_reasoning_control",
+        mode="after",
+    )
+    @classmethod
+    def validate_reasoning_control(cls, v: str) -> str:
+        if v not in REASONING_CONTROLS:
+            raise ValueError(
+                "reasoning control must be one of: " + ", ".join(REASONING_CONTROLS)
+            )
+        return v
+
+    @field_validator("thinking_reasoning_effort", mode="after")
+    @classmethod
+    def validate_thinking_reasoning_effort(cls, v: str) -> str:
+        if v not in REASONING_EFFORTS:
+            raise ValueError(
+                "thinking_reasoning_effort must be one of: "
+                + ", ".join(repr(e) for e in REASONING_EFFORTS)
+            )
         return v
 
     @field_validator("draft_default_logical_mode", mode="after")

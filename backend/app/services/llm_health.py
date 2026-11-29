@@ -11,7 +11,14 @@ import httpx
 
 from app.config import settings
 from app.services.embeddings import EmbeddingError, EmbeddingService
-from app.services.llm_client import LLMClient, LLMError
+from app.services.llm_client import (
+    LLMClient,
+    LLMError,
+    instant_endpoint_configured,
+    is_unified_topology,
+    thinking_endpoint_configured,
+)
+from app.services.ssrf_transport import SSRFSafeTransport
 
 
 class LLMHealthChecker:
@@ -116,7 +123,12 @@ class LLMHealthChecker:
 
         try:
             if client is None:
-                client = LLMClient(timeout=self.timeout)
+                # Carry the operator key (issue #622): a keyed provider
+                # answers a key-less probe with 401, which would report a
+                # healthy endpoint as down.
+                client = LLMClient(
+                    timeout=self.timeout, api_key=settings.chat_api_key or None
+                )
                 created_locally = True
                 await client.start()
 
@@ -176,19 +188,26 @@ class LLMHealthChecker:
         a model is loading. Warming is the compile preflight's job
         (draft_room._preflight_providers), not the health check's.
         """
-        if not settings.editorial_chat_url:
+        # Same resolution as create_editorial_client: an unset editorial URL
+        # falls back to the Thinking endpoint, so the lane is configured
+        # whenever either is set.
+        editorial_url = settings.editorial_chat_url or settings.ollama_chat_url
+        if not editorial_url:
             return {
                 "ok": False,
                 "status": "not_configured",
                 "error": "editorial endpoint not configured",
             }
         try:
+            # SSRFSafeTransport: the URL is operator-settable through the
+            # settings API, so re-validate the resolved address at request
+            # time like every other provider call.
             async with httpx.AsyncClient(
-                timeout=self.timeout, follow_redirects=False
+                timeout=self.timeout,
+                follow_redirects=False,
+                transport=SSRFSafeTransport(),
             ) as probe:
-                resp = await probe.get(
-                    settings.editorial_chat_url.rstrip("/") + "/v1/models"
-                )
+                resp = await probe.get(editorial_url.rstrip("/") + "/v1/models")
             if resp.status_code < 500:
                 return {"ok": True, "error": None}
             return {
@@ -215,6 +234,11 @@ class LLMHealthChecker:
         """
         if thinking_client is not None:
             self._thinking_client = thinking_client
+            # check_chat probes the legacy slot; a late-activated thinking
+            # client must reach it too, or check_chat keeps building a bare
+            # throwaway client instead of probing the live one.
+            if self._llm_client is None:
+                self._llm_client = thinking_client
         if instant_client is not None:
             self._instant_client = instant_client
 
@@ -231,26 +255,31 @@ class LLMHealthChecker:
             transition): after an operator clears a pair, the parked client
             must not be probed (it would report a mode healthy whose chat
             requests are 409-guarded). Same gate ``check_chat`` already
-            applies via its not_configured branch.
+            applies via its not_configured branch. In unified topology the
+            Instant mode shares the Thinking endpoint and reports its result.
         """
         thinking_ok = (
             await self._probe_client(self._thinking_client)
             if (
                 self._thinking_client is not None
-                and settings.ollama_chat_url
-                and settings.chat_model
+                and thinking_endpoint_configured(settings)
             )
             else False
         )
-        instant_ok = (
-            await self._probe_client(self._instant_client)
-            if (
-                self._instant_client is not None
-                and settings.instant_chat_url
-                and settings.instant_chat_model
+        if is_unified_topology(settings):
+            # One hybrid model serves both modes: the Thinking probe already
+            # measured the shared endpoint, so a second completion against
+            # the same server would only add load.
+            instant_ok = thinking_ok and self._instant_client is not None
+        else:
+            instant_ok = (
+                await self._probe_client(self._instant_client)
+                if (
+                    self._instant_client is not None
+                    and instant_endpoint_configured(settings)
+                )
+                else False
             )
-            else False
-        )
         editorial_ok = (
             (await self.check_editorial()).get("ok", False)
         )

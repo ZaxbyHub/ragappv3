@@ -7,6 +7,8 @@ from typing import Any, Dict, List
 from .llm_client import LLMClient, select_no_think_chat_template_kwargs
 from .telemetry import get_telemetry
 
+_UNSET = object()
+
 logger = logging.getLogger(__name__)
 
 # One-word verdict budget; the retry widens it so a server that reasons
@@ -120,9 +122,21 @@ class RetrievalEvaluator:
                 # reasoning_effort: omitting it would re-arm the client's
                 # configured default.
                 retry_kwargs: dict = {}
-                template_control = select_no_think_chat_template_kwargs(
-                    getattr(self._llm_client, "model", None)
+                # Prefer the control the client's factory resolved from the
+                # lane's reasoning-control setting (covers aliased model ids);
+                # fall back to the name-based family selection.
+                # A real LLMClient carries the factory-resolved control; None
+                # there is the operator's choice (e.g. control "none") and
+                # must not be overridden by the name heuristic.
+                template_control = getattr(
+                    self._llm_client, "no_think_template_kwargs", _UNSET
                 )
+                if template_control is _UNSET or not (
+                    template_control is None or isinstance(template_control, dict)
+                ):
+                    template_control = select_no_think_chat_template_kwargs(
+                        getattr(self._llm_client, "model", None)
+                    )
                 if template_control:
                     retry_kwargs["chat_template_kwargs"] = template_control
                 response = await self._llm_client.chat_completion(

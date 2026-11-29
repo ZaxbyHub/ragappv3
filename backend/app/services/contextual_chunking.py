@@ -13,7 +13,7 @@ from typing import List
 from app.config import settings
 from app.services.chunking import ProcessedChunk
 from app.services.embeddings import EmbeddingService, resolve_effective_prefixes
-from app.services.llm_client import LLMClient, LLMError
+from app.services.llm_client import LLMClient, LLMError, no_think_call_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +383,10 @@ class ContextualChunker:
                             messages=prompt,
                             temperature=0.3,
                             max_tokens=self._MAX_TOKENS,
+                            # Short machine-shaped context: switch reasoning
+                            # off so a Thinking ingestion client cannot
+                            # starve the budget (issue #712).
+                            **no_think_call_kwargs(self._llm_client),
                         )
                         break  # Success
                     except LLMError as e:

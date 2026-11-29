@@ -706,9 +706,19 @@ class AdmissionController:
             ),
             "vision": max(1, int(getattr(settings, "admission_vision_budget", 2))),
         }
+        # Unified topology serves Instant from the same hybrid model on the
+        # Thinking device, so INSTANT contends for the "llm" budget too. The
+        # mapping is fixed at construction (the process singleton): a live
+        # llm_topology change regroups budgets on the next restart, because
+        # in-flight leases re-derive their key from this map on release.
+        instant_key = (
+            "llm"
+            if getattr(settings, "llm_topology", "split") == "unified"
+            else "instant"
+        )
         class_budgets = {
             AdmissionClass.CHAT: "llm",
-            AdmissionClass.INSTANT: "instant",
+            AdmissionClass.INSTANT: instant_key,
             AdmissionClass.EMBEDDING: "embedding",
             AdmissionClass.RERANKING: "reranking",
             AdmissionClass.VISION: "vision",
