@@ -527,8 +527,10 @@ on and off per request (for example GigaChat 4, or Qwen3.5+) can serve both
 chat modes: set `LLM_TOPOLOGY=unified` (or choose "One hybrid model for both
 modes" under Settings → Models). Instant mode then uses the Thinking endpoint
 and model with reasoning switched off per request, and the `INSTANT_CHAT_*`
-settings are ignored. Switching between `split` and `unified` takes effect
-without a restart, so the two setups can be compared directly. If the model is
+settings are ignored. Switching between `split` and `unified` re-points the
+model clients without a restart, so the two setups can be compared directly;
+concurrency (admission) budgets regroup at the next restart, so restart after
+switching when comparing under load. If the model is
 served under a name the family detection does not recognise, set
 `THINKING_REASONING_CONTROL` to the template key it uses (`reasoning` for
 GigaChat 4, `enable_thinking` for Qwen3.5+ / LFM3).

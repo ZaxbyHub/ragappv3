@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 from html import escape as _xml_escape
 from typing import Any, Dict, List, Optional
 
-from app.services.llm_client import TRUNCATION_FINISH_REASONS, LLMClient, LLMError
+from app.services.llm_client import (
+    TRUNCATION_FINISH_REASONS,
+    LLMClient,
+    LLMError,
+    no_think_call_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +252,8 @@ class ChunkEnrichmentService:
             messages,
             max_tokens=512,
             temperature=0.2,
+            # Fixed-budget JSON curation: switch reasoning off (issue #712).
+            **no_think_call_kwargs(self._llm_client),
             # Issue #571: constrain the curator response to the documented
             # field schema provider-side so malformed output is a provider
             # constraint violation, not a downstream parse failure. The

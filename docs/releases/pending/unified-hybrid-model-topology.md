@@ -61,6 +61,8 @@ length are applied by the startup priming call and take effect on restart (the U
   carries the configured API key.
 - **Draft Room.** An unconfigured Instant endpoint now degrades to the Thinking client at
   stage time (SPEC §14.2), matching the provenance labels that already claimed it.
+- **Ingestion LLM work** (contextual chunking, chunk enrichment) also switches reasoning
+  off per call, so `INGESTION_LLM_MODE=thinking` no longer starves on a hybrid model.
 - **Wiki curator and multimodal enrichment** send the family no-think control for verified
   families (Qwen / LFM3 / GigaChat).
 - **Diagnostics.** A non-streaming call that reasons until `finish_reason=length` with no

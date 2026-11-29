@@ -458,14 +458,14 @@ class RAGEngine:
         transformation/planning and the retrieval evaluator).
 
         These are short, machine-shaped calls (one rewrite, one one-word
-        verdict) that must return non-empty, parseable text. The thinking
-        lane's model pre-opens a think block on EVERY generation in
-        its chat template - there is no template kwarg to disable it, and
-        ``reasoning_effort="none"`` is not honored by this server - so at a
-        small token budget the whole allowance is spent reasoning and the
-        call returns empty content, silently degrading the service to a
-        no-op (issue #712's starvation failure). The instant lane's model
-        renders no think block at all, so it answers deterministically.
+        verdict) that must return non-empty, parseable text. A Thinking-lane
+        model reasons by default, so at a small token budget the whole
+        allowance can be spent reasoning and the call returns empty content,
+        silently degrading the service to a no-op (issue #712's starvation
+        failure). The Instant client carries its model's no-think template
+        control by default (in unified topology: the same hybrid model with
+        reasoning switched off), so it answers deterministically; the aux
+        callers also pass ``no_think_call_kwargs`` for the fallback case.
 
         Routing the aux services to the instant lane keeps the thinking lane
         fully intact for user-facing answers; the aux calls are not the
