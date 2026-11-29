@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,6 +10,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  getSettings,
   probeModelEndpoint,
   updateSettings,
   type LlmTopology,
@@ -27,9 +28,12 @@ import { Loader2, PlugZap } from "lucide-react";
  * unconfigured (the app degrades per the instant-routing contract), and
  * "Skip setup" finishes with no configuration at all.
  *
- * Chat setup (llm_topology): "split" (default) keeps the optional instant
- * endpoint section; "unified" hides it and persists llm_topology="unified"
- * so the one hybrid Thinking model serves both modes.
+ * Chat setup (llm_topology): starts from the server's current value (env or
+ * saved), "split" when it cannot be read. "split" keeps the optional instant
+ * endpoint section; "unified" hides it so the one hybrid Thinking model
+ * serves both modes. llm_topology is sent only when the choice differs from
+ * the server's value, so finishing the wizard never pins an env-provided
+ * topology into saved settings unchanged.
  */
 
 const PROVIDER_PRESETS = [
@@ -57,12 +61,39 @@ interface ModelEndpointStepProps {
 export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) {
   const [provider, setProvider] = useState<string>("ollama");
   const [topology, setTopology] = useState<LlmTopology>("split");
+  const [serverTopology, setServerTopology] = useState<LlmTopology>("split");
+  const topologyTouched = useRef(false);
   const [thinking, setThinking] = useState({ base_url: "", model: "", api_key: "" });
   const [instant, setInstant] = useState({ base_url: "", model: "", api_key: "" });
   const [probeStatus, setProbeStatus] = useState<ProbeEndpointResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const current = await getSettings();
+        const value: LlmTopology =
+          current?.llm_topology === "unified" ? "unified" : "split";
+        if (!active) return;
+        setServerTopology(value);
+        // Do not override a choice the user already made while loading.
+        if (!topologyTouched.current) setTopology(value);
+      } catch {
+        // Unreadable settings: keep the split default.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const chooseTopology = (value: LlmTopology) => {
+    topologyTouched.current = true;
+    setTopology(value);
+  };
 
   const preset =
     PROVIDER_PRESETS.find((p) => p.value === provider) ?? PROVIDER_PRESETS[0];
@@ -96,9 +127,10 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
         payload.chat_model = thinking.model;
         if (thinking.api_key) payload.chat_api_key = thinking.api_key;
       }
-      if (topology === "unified") {
-        payload.llm_topology = "unified";
-      } else if (includeInstant && (instant.base_url || instant.model)) {
+      if (topology !== serverTopology) {
+        payload.llm_topology = topology;
+      }
+      if (topology === "split" && includeInstant && (instant.base_url || instant.model)) {
         payload.instant_chat_url = instant.base_url;
         payload.instant_chat_model = instant.model;
         if (instant.api_key) payload.instant_api_key = instant.api_key;
@@ -221,7 +253,7 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
               name="wizard-topology"
               value={option.value}
               checked={topology === option.value}
-              onChange={() => setTopology(option.value)}
+              onChange={() => chooseTopology(option.value)}
               disabled={saving}
               className="h-4 w-4"
             />

@@ -15,12 +15,14 @@ import { BrowserRouter } from "react-router-dom";
 import SetupPage from "@/pages/SetupPage";
 import * as useAuthStoreModule from "@/stores/useAuthStore";
 
-const { mockProbeModelEndpoint, mockUpdateSettings } = vi.hoisted(() => ({
+const { mockProbeModelEndpoint, mockUpdateSettings, mockGetSettings } = vi.hoisted(() => ({
   mockProbeModelEndpoint: vi.fn(),
   mockUpdateSettings: vi.fn(),
+  mockGetSettings: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
+  getSettings: mockGetSettings,
   probeModelEndpoint: mockProbeModelEndpoint,
   updateSettings: mockUpdateSettings,
 }));
@@ -141,6 +143,7 @@ describe("SetupPage step 2 - chat setup topology", () => {
     vi.clearAllMocks();
     mockUpdateSettings.mockResolvedValue({});
     mockProbeModelEndpoint.mockReset();
+    mockGetSettings.mockReset().mockResolvedValue({ llm_topology: "split" });
   });
 
   it("defaults to separate models and shows the instant section", async () => {
@@ -199,5 +202,56 @@ describe("SetupPage step 2 - chat setup topology", () => {
     });
     const payload = mockUpdateSettings.mock.calls[0][0] as Record<string, unknown>;
     expect(payload.llm_topology).toBeUndefined();
+  });
+
+  it("starts from the server's unified topology and does not re-send it", async () => {
+    mockGetSettings.mockResolvedValue({ llm_topology: "unified" });
+    const { user } = await renderWizard();
+
+    expect(
+      await screen.findByRole("radio", { name: "One hybrid model for both modes" })
+    ).toBeChecked();
+    expect(screen.queryByText("Instant endpoint (optional)")).not.toBeInTheDocument();
+
+    await fillThinkingEndpoint(user);
+    await user.click(screen.getByRole("button", { name: "Save and continue" }));
+
+    await waitFor(() => {
+      expect(mockUpdateSettings).toHaveBeenCalledTimes(1);
+    });
+    expect(mockUpdateSettings).toHaveBeenCalledWith({
+      ollama_chat_url: BASE_URL,
+      chat_model: MODEL,
+    });
+  });
+
+  it("choosing split over a server unified topology sends split and the instant pair", async () => {
+    mockGetSettings.mockResolvedValue({ llm_topology: "unified" });
+    const { user } = await renderWizard();
+
+    await screen.findByRole("radio", { name: "One hybrid model for both modes" });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("radio", { name: "One hybrid model for both modes" })
+      ).toBeChecked()
+    );
+    await user.click(
+      screen.getByRole("radio", { name: "Separate Thinking + Instant models" })
+    );
+    await fillThinkingEndpoint(user);
+    await user.type(screen.getByLabelText("Instant base URL"), "http://localhost:1234");
+    await user.type(screen.getByLabelText("Instant model name"), "lfm3-1.7b");
+    await user.click(screen.getByRole("button", { name: "Save and continue" }));
+
+    await waitFor(() => {
+      expect(mockUpdateSettings).toHaveBeenCalledTimes(1);
+    });
+    expect(mockUpdateSettings).toHaveBeenCalledWith({
+      ollama_chat_url: BASE_URL,
+      chat_model: MODEL,
+      llm_topology: "split",
+      instant_chat_url: "http://localhost:1234",
+      instant_chat_model: "lfm3-1.7b",
+    });
   });
 });
