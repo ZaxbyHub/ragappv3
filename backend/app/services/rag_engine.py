@@ -3942,11 +3942,13 @@ class RAGEngine:
 
     def _fallback_mode(self, candidate: LLMClient, target: LLMClient) -> Optional[str]:
         """Chat mode a fallback ``candidate`` serves, when it crosses lanes."""
-        if candidate is target:
+        instant = self._instant_client_override
+        thinking = self.thinking_client
+        if candidate is target or instant is None or instant is thinking:
             return None
-        if candidate is self._instant_client_override and target is not candidate:
+        if target is thinking and candidate is instant:
             return "instant"
-        if candidate is self.thinking_client and target is self._instant_client_override:
+        if target is instant and candidate is thinking:
             return "thinking"
         return None
 

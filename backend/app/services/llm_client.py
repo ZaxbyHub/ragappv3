@@ -1675,8 +1675,9 @@ def no_think_call_kwargs(client: Any) -> Dict[str, Any]:
     if not isinstance(client, LLMClient):
         return {}
     kwargs: Dict[str, Any] = {"reasoning_effort": None}
-    if client.no_think_template_kwargs:
-        kwargs["chat_template_kwargs"] = dict(client.no_think_template_kwargs)
+    no_think = getattr(client, "no_think_template_kwargs", None)
+    if isinstance(no_think, dict) and no_think:
+        kwargs["chat_template_kwargs"] = dict(no_think)
     return kwargs
 
 
