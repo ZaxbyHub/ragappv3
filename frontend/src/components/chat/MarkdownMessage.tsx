@@ -1,6 +1,15 @@
-import { isValidElement, memo, useMemo, useEffect, useState } from "react";
+import {
+  createContext,
+  isValidElement,
+  memo,
+  useContext,
+  useMemo,
+  useEffect,
+  useState,
+} from "react";
 import type { ReactNode, HTMLAttributes } from "react";
 import ReactMarkdown from "react-markdown";
+import type { Components, ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
@@ -536,6 +545,283 @@ interface MarkdownMessageProps {
   };
 }
 
+// =============================================================================
+// Stable react-markdown component overrides (issue #1223)
+// -----------------------------------------------------------------------------
+// react-markdown uses each `components` entry as the React ELEMENT TYPE for
+// the corresponding hast tag, so an identity change between renders makes
+// React unmount and remount that tag's whole subtree — including
+// MermaidDiagram (re-running its dynamic import + mermaid.render and
+// flashing the "Rendering diagram…" state) and CodeBlock (whose copy
+// feedback resets). The overrides below are module-scope constants: they
+// read the per-message citation/canvas inputs from MarkdownRendererContext
+// instead of closing over them. A context value change re-renders the
+// consumers IN PLACE, so renderer identities, DOM nodes, and subtree state
+// survive every MarkdownMessage re-render — including every streamed frame.
+//
+// (Before this, the overrides were an inline object literal, so every render
+// recreated them. The React Compiler memoized each arrow on its captured
+// inputs, which kept `pre`/`code` stable only while those inputs kept their
+// identity — any `canvas` identity change remounted every code block and
+// diagram — while `span` was keyed on the citation inputs, and
+// AssistantMessage re-derives `citedSources` per streamed frame, so every
+// span subtree (citation chips, span popovers) remounted on every token.)
+// =============================================================================
+
+interface MarkdownRendererInputs {
+  sources?: Source[];
+  memories?: UsedMemory[];
+  wikiRefs?: WikiReference[];
+  kmsRefs?: KMSReference[];
+  onCitationClick?: (source: Source) => void;
+  onMemoryCitationClick?: (memory: UsedMemory) => void;
+  onWikiCitationClick?: (wiki: WikiReference) => void;
+  onKmsCitationClick?: (kms: KMSReference) => void;
+  citedSources: Source[];
+  citationConfidence?: Record<string, number>;
+  messageId?: string;
+  canvas?: MarkdownMessageProps["canvas"];
+}
+
+const MarkdownRendererContext = createContext<MarkdownRendererInputs | null>(null);
+
+/**
+ * Renderer for citation chips produced by the remarkCitations plugin.
+ * The plugin emits ``<span data-citation-type data-citation-label>`` and
+ * CitationAwareSpan picks those up to render the existing interactive chip,
+ * reading all lookup/callback data from the per-message renderer inputs.
+ */
+function renderCitationChip(
+  inputs: MarkdownRendererInputs,
+  type: string,
+  label: string
+): ReactNode {
+  if (type === "W") {
+    const wiki =
+      inputs.wikiRefs?.find((w) => w.wiki_label === label) ??
+      (() => {
+        const m = label.match(/^W(\d+)$/);
+        if (m && inputs.wikiRefs) {
+          const idx = parseInt(m[1], 10) - 1;
+          return idx >= 0 && idx < inputs.wikiRefs.length ? inputs.wikiRefs[idx] : undefined;
+        }
+        return undefined;
+      })();
+    const titleText = wiki
+      ? `Wiki ${label}: ${wiki.title}${wiki.claim_text ? ` — ${wiki.claim_text.slice(0, 100)}` : ""}`
+      : `Wiki ${label}`;
+    return (
+      <button
+        type="button"
+        className="inline-flex items-center align-baseline px-1.5 py-0.5 mx-0.5 rounded-sm border border-primary/40 bg-primary/10 text-primary text-[10px] font-semibold tracking-wide hover:bg-primary/20 hover:border-primary/60 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => wiki && inputs.onWikiCitationClick?.(wiki)}
+        disabled={!wiki}
+        title={titleText}
+        aria-label={titleText}
+        data-citation-type="wiki"
+        data-citation-label={label}
+      >
+        {label}
+      </button>
+    );
+  }
+  if (type === "K") {
+    const kms =
+      inputs.kmsRefs?.find((k) => k.kms_label === label) ??
+      (() => {
+        const m = label.match(/^K(\d+)$/);
+        if (m && inputs.kmsRefs) {
+          const idx = parseInt(m[1], 10) - 1;
+          return idx >= 0 && idx < inputs.kmsRefs.length ? inputs.kmsRefs[idx] : undefined;
+        }
+        return undefined;
+      })();
+    const titleText = kms
+      ? `Knowledge ${label}: ${kms.title}${kms.excerpt ? ` — ${kms.excerpt.slice(0, 100)}` : ""}`
+      : `Knowledge ${label}`;
+    return (
+      <button
+        type="button"
+        className="inline-flex items-center align-baseline px-1.5 py-0.5 mx-0.5 rounded-md border border-success/40 bg-success/10 text-success text-[10px] font-semibold tracking-wide hover:bg-success/20 hover:border-success/60 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => kms && inputs.onKmsCitationClick?.(kms)}
+        disabled={!kms}
+        title={titleText}
+        aria-label={titleText}
+        data-citation-type="kms"
+        data-citation-label={label}
+      >
+        {label}
+      </button>
+    );
+  }
+  if (type === "M") {
+    const memory =
+      inputs.memories?.find((m) => m.memory_label === label) ||
+      (() => {
+        const m = label.match(/^M(\d+)$/);
+        if (m && inputs.memories) {
+          const idx = parseInt(m[1], 10) - 1;
+          return idx >= 0 && idx < inputs.memories.length ? inputs.memories[idx] : undefined;
+        }
+        return undefined;
+      })();
+    const titleText = memory?.content
+      ? `Memory ${label}: ${memory.content.slice(0, 200)}${memory.content.length > 200 ? "…" : ""}`
+      : `Memory ${label}`;
+    return (
+      <button
+        type="button"
+        className="inline-flex items-center align-baseline px-1.5 py-0.5 mx-0.5 rounded-sm border border-warning/40 bg-warning/10 text-warning text-[10px] font-semibold tracking-wide hover:bg-warning/20 hover:border-warning/60 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => memory && inputs.onMemoryCitationClick?.(memory)}
+        disabled={!memory}
+        title={titleText}
+        aria-label={titleText}
+        data-citation-type="memory"
+        data-citation-label={label}
+      >
+        {label}
+      </button>
+    );
+  }
+  // Document citations: type "S" (label like "S1") or legacy filename "F".
+  const lookupName = label;
+  const source =
+    inputs.sources?.find((s) => s.source_label === lookupName) ||
+    inputs.sources?.find((s) => s.filename === lookupName) ||
+    (() => {
+      const m = lookupName.match(/^S(\d+)$/);
+      if (m && inputs.sources) {
+        const idx = parseInt(m[1], 10) - 1;
+        return idx >= 0 && idx < inputs.sources.length ? inputs.sources[idx] : undefined;
+      }
+      return undefined;
+    })();
+  if (source) {
+    const dispIdx = inputs.citedSources.findIndex((s) => s.id === source.id);
+    const confidenceScore = inputs.citationConfidence?.[label];
+    return (
+      <SourceSpanPopover
+        source={source}
+        label={label}
+        confidence={confidenceScore}
+      >
+        <span
+          className="inline-flex items-center align-baseline"
+          data-citation-chip-message={inputs.messageId}
+          tabIndex={inputs.messageId ? -1 : undefined}
+        >
+          <SourceCitation
+            source={source}
+            index={dispIdx >= 0 ? dispIdx : 0}
+            onClick={() => inputs.onCitationClick?.(source)}
+            variant="inline"
+          />
+          {confidenceScore !== undefined && (
+            <CitationConfidence score={confidenceScore} className="ml-0.5" />
+          )}
+        </span>
+      </SourceSpanPopover>
+    );
+  }
+  return <span>[{lookupName}]</span>;
+}
+
+type SpanOverrideProps = HTMLAttributes<HTMLSpanElement> &
+  ExtraProps & {
+    "data-citation-type"?: string;
+    "data-citation-label"?: string;
+  };
+
+function CitationAwareSpan(props: SpanOverrideProps) {
+  // Destructure to separate hast node from DOM props — node must NOT
+  // be spread onto the DOM span (causes node="[object Object]" attr).
+  const { node: _node, className, children, ...domProps } = props;
+  const citeType = domProps["data-citation-type"];
+  const citeLabel = domProps["data-citation-label"];
+  const inputs = useContext(MarkdownRendererContext);
+  if (citeType && citeLabel && inputs) {
+    return renderCitationChip(inputs, citeType, citeLabel);
+  }
+  return <span className={className} {...domProps}>{children}</span>;
+}
+
+function MarkdownCode(props: HTMLAttributes<HTMLElement> & ExtraProps) {
+  const { className, children } = props;
+  return (
+    <code
+      className={
+        className?.startsWith("language-")
+          ? className
+          : "bg-muted px-1 py-0.5 rounded-sm text-[0.85em] font-mono"
+      }
+    >
+      {children}
+    </code>
+  );
+}
+
+function MarkdownPre(props: HTMLAttributes<HTMLPreElement> & ExtraProps) {
+  const { children } = props;
+  const canvas = useContext(MarkdownRendererContext)?.canvas;
+  const codeElement = Array.isArray(children) ? children[0] : children;
+  if (!isValidElement<{ className?: string; children?: ReactNode }>(codeElement)) {
+    return <pre>{children}</pre>;
+  }
+  const className = codeElement.props.className;
+  const lang = className?.startsWith("language-")
+    ? className.replace("language-", "")
+    : "";
+  // Canvas gets the raw text (byte-exact, trailing newline included);
+  // display/copy keep the pre-existing trailing-newline strip.
+  const rawCodeText = codeChildrenToText(codeElement.props.children);
+  const codeText = rawCodeText.replace(/\n$/, "");
+  if (lang === "mermaid") {
+    return <MermaidDiagram chart={codeText} />;
+  }
+  return (
+    <CodeBlock
+      language={lang}
+      code={codeText}
+      canvasEnabled={canvas != null}
+      onOpenInCanvas={canvas ? () => canvas.onOpen(rawCodeText, lang) : undefined}
+    />
+  );
+}
+
+function MarkdownTable(props: HTMLAttributes<HTMLTableElement> & ExtraProps) {
+  const { children } = props;
+  return (
+    <div className="overflow-x-auto my-3">
+      <table className="border-collapse border border-border text-sm w-full">{children}</table>
+    </div>
+  );
+}
+
+function MarkdownTh(props: HTMLAttributes<HTMLTableCellElement> & ExtraProps) {
+  const { children } = props;
+  return (
+    <th className="border border-border bg-muted/50 px-3 py-1.5 text-left font-semibold">{children}</th>
+  );
+}
+
+function MarkdownTd(props: HTMLAttributes<HTMLTableCellElement> & ExtraProps) {
+  const { children } = props;
+  return (
+    <td className="border border-border px-3 py-1.5 align-top">{children}</td>
+  );
+}
+
+// Module constant — the single identity react-markdown sees for every
+// component override, for the lifetime of the app.
+const MARKDOWN_COMPONENTS: Components = {
+  span: CitationAwareSpan,
+  code: MarkdownCode,
+  pre: MarkdownPre,
+  table: MarkdownTable,
+  th: MarkdownTh,
+  td: MarkdownTd,
+};
+
 /**
  * Unified markdown + citation renderer used by both assistant and user messages.
  *
@@ -585,214 +871,36 @@ export const MarkdownMessage = memo(function MarkdownMessage({
   // ``parseCitationSegments``' exported shape.
   void segments;
 
-  // Renderer for citation chips produced by the remarkCitations plugin.
-  // The plugin emits ``<span data-citation-type data-citation-label>`` and
-  // this component picks them up to render the existing interactive chip.
-  // No explicit key is needed: ReactMarkdown assigns positional keys for
-  // each rendered span via its own children-array reconciliation.
-  const renderCitationSpan = (type: string, label: string): ReactNode => {
-    if (type === "W") {
-      const wiki =
-        wikiRefs?.find((w) => w.wiki_label === label) ??
-        (() => {
-          const m = label.match(/^W(\d+)$/);
-          if (m && wikiRefs) {
-            const idx = parseInt(m[1], 10) - 1;
-            return idx >= 0 && idx < wikiRefs.length ? wikiRefs[idx] : undefined;
-          }
-          return undefined;
-        })();
-      const titleText = wiki
-        ? `Wiki ${label}: ${wiki.title}${wiki.claim_text ? ` — ${wiki.claim_text.slice(0, 100)}` : ""}`
-        : `Wiki ${label}`;
-      return (
-        <button
-          type="button"
-          className="inline-flex items-center align-baseline px-1.5 py-0.5 mx-0.5 rounded-sm border border-primary/40 bg-primary/10 text-primary text-[10px] font-semibold tracking-wide hover:bg-primary/20 hover:border-primary/60 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => wiki && onWikiCitationClick?.(wiki)}
-          disabled={!wiki}
-          title={titleText}
-          aria-label={titleText}
-          data-citation-type="wiki"
-          data-citation-label={label}
-        >
-          {label}
-        </button>
-      );
-    }
-    if (type === "K") {
-      const kms =
-        kmsRefs?.find((k) => k.kms_label === label) ??
-        (() => {
-          const m = label.match(/^K(\d+)$/);
-          if (m && kmsRefs) {
-            const idx = parseInt(m[1], 10) - 1;
-            return idx >= 0 && idx < kmsRefs.length ? kmsRefs[idx] : undefined;
-          }
-          return undefined;
-        })();
-      const titleText = kms
-        ? `Knowledge ${label}: ${kms.title}${kms.excerpt ? ` — ${kms.excerpt.slice(0, 100)}` : ""}`
-        : `Knowledge ${label}`;
-      return (
-        <button
-          type="button"
-          className="inline-flex items-center align-baseline px-1.5 py-0.5 mx-0.5 rounded-md border border-success/40 bg-success/10 text-success text-[10px] font-semibold tracking-wide hover:bg-success/20 hover:border-success/60 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => kms && onKmsCitationClick?.(kms)}
-          disabled={!kms}
-          title={titleText}
-          aria-label={titleText}
-          data-citation-type="kms"
-          data-citation-label={label}
-        >
-          {label}
-        </button>
-      );
-    }
-    if (type === "M") {
-      const memory =
-        memories?.find((m) => m.memory_label === label) ||
-        (() => {
-          const m = label.match(/^M(\d+)$/);
-          if (m && memories) {
-            const idx = parseInt(m[1], 10) - 1;
-            return idx >= 0 && idx < memories.length ? memories[idx] : undefined;
-          }
-          return undefined;
-        })();
-      const titleText = memory?.content
-        ? `Memory ${label}: ${memory.content.slice(0, 200)}${memory.content.length > 200 ? "…" : ""}`
-        : `Memory ${label}`;
-      return (
-        <button
-          type="button"
-          className="inline-flex items-center align-baseline px-1.5 py-0.5 mx-0.5 rounded-sm border border-warning/40 bg-warning/10 text-warning text-[10px] font-semibold tracking-wide hover:bg-warning/20 hover:border-warning/60 transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => memory && onMemoryCitationClick?.(memory)}
-          disabled={!memory}
-          title={titleText}
-          aria-label={titleText}
-          data-citation-type="memory"
-          data-citation-label={label}
-        >
-          {label}
-        </button>
-      );
-    }
-    // Document citations: type "S" (label like "S1") or legacy filename "F".
-    const lookupName = label;
-    const source =
-      sources?.find((s) => s.source_label === lookupName) ||
-      sources?.find((s) => s.filename === lookupName) ||
-      (() => {
-        const m = lookupName.match(/^S(\d+)$/);
-        if (m && sources) {
-          const idx = parseInt(m[1], 10) - 1;
-          return idx >= 0 && idx < sources.length ? sources[idx] : undefined;
-        }
-        return undefined;
-      })();
-    if (source) {
-      const dispIdx = citedSources.findIndex((s) => s.id === source.id);
-      const confidenceScore = citationConfidence?.[label];
-      return (
-        <SourceSpanPopover
-          source={source}
-          label={label}
-          confidence={confidenceScore}
-        >
-          <span
-            className="inline-flex items-center align-baseline"
-            data-citation-chip-message={messageId}
-            tabIndex={messageId ? -1 : undefined}
-          >
-            <SourceCitation
-              source={source}
-              index={dispIdx >= 0 ? dispIdx : 0}
-              onClick={() => onCitationClick?.(source)}
-              variant="inline"
-            />
-            {confidenceScore !== undefined && (
-              <CitationConfidence score={confidenceScore} className="ml-0.5" />
-            )}
-          </span>
-        </SourceSpanPopover>
-      );
-    }
-    return <span>[{lookupName}]</span>;
+  // Per-message inputs the module-scope renderer overrides read through
+  // MarkdownRendererContext (issue #1223): a fresh value object here only
+  // re-renders the override consumers in place — the renderer identities
+  // themselves never change, so no pre/span subtree is ever remounted.
+  const rendererInputs: MarkdownRendererInputs = {
+    sources,
+    memories,
+    wikiRefs,
+    kmsRefs,
+    onCitationClick,
+    onMemoryCitationClick,
+    onWikiCitationClick,
+    onKmsCitationClick,
+    citedSources,
+    citationConfidence,
+    messageId,
+    canvas,
   };
 
   return (
     <div className="prose prose-sm dark:prose-invert max-w-none prose-headings:font-semibold prose-headings:font-sans prose-headings:mt-4 prose-headings:mb-1 prose-strong:font-semibold prose-p:leading-relaxed prose-p:mb-3 prose-p:mt-0 prose-li:my-0.5 prose-ul:my-2 prose-ol:my-2 prose-blockquote:border-l-2 prose-blockquote:border-primary/40 prose-blockquote:pl-3 prose-blockquote:italic prose-code:font-mono prose-table:my-3 prose-th:px-3 prose-th:py-1.5 prose-td:px-3 prose-td:py-1.5 prose-th:bg-muted/50">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={{
-          span: (props: HTMLAttributes<HTMLSpanElement> & {
-            "data-citation-type"?: string;
-            "data-citation-label"?: string;
-            node?: unknown;
-          }) => {
-            // Destructure to separate hast node from DOM props — node must NOT
-            // be spread onto the DOM span (causes node="[object Object]" attr).
-            const { node: _node, className, children, ...domProps } = props;
-            const citeType = domProps["data-citation-type"];
-            const citeLabel = domProps["data-citation-label"];
-            if (citeType && citeLabel) {
-              return renderCitationSpan(citeType, citeLabel);
-            }
-            return <span className={className} {...domProps}>{children}</span>;
-          },
-          code: ({ className, children }) => (
-            <code
-              className={
-                className?.startsWith("language-")
-                  ? className
-                  : "bg-muted px-1 py-0.5 rounded-sm text-[0.85em] font-mono"
-              }
-            >
-              {children}
-            </code>
-          ),
-          pre: ({ children }) => {
-            const codeElement = Array.isArray(children) ? children[0] : children;
-            if (!isValidElement<{ className?: string; children?: ReactNode }>(codeElement)) {
-              return <pre>{children}</pre>;
-            }
-            const className = codeElement.props.className;
-            const lang = className?.startsWith("language-")
-              ? className.replace("language-", "")
-              : "";
-            // Canvas gets the raw text (byte-exact, trailing newline included);
-            // display/copy keep the pre-existing trailing-newline strip.
-            const rawCodeText = codeChildrenToText(codeElement.props.children);
-            const codeText = rawCodeText.replace(/\n$/, "");
-            if (lang === "mermaid") {
-              return <MermaidDiagram chart={codeText} />;
-            }
-            return (
-              <CodeBlock
-                language={lang}
-                code={codeText}
-                canvasEnabled={canvas != null}
-                onOpenInCanvas={canvas ? () => canvas.onOpen(rawCodeText, lang) : undefined}
-              />
-            );
-          },
-          table: ({ children }) => (
-            <div className="overflow-x-auto my-3">
-              <table className="border-collapse border border-border text-sm w-full">{children}</table>
-            </div>
-          ),
-          th: ({ children }) => (
-            <th className="border border-border bg-muted/50 px-3 py-1.5 text-left font-semibold">{children}</th>
-          ),
-          td: ({ children }) => (
-            <td className="border border-border px-3 py-1.5 align-top">{children}</td>
-          ),
-        }}
-      >
-        {content}
-      </ReactMarkdown>
+      <MarkdownRendererContext.Provider value={rendererInputs}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {content}
+        </ReactMarkdown>
+      </MarkdownRendererContext.Provider>
       {isStreaming && (
         <span
           className="streaming-caret"
