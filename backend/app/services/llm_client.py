@@ -839,7 +839,7 @@ class LLMClient:
             finish_reason = data["choices"][0].get("finish_reason")
             if (
                 not (content or "").strip()
-                and finish_reason == "length"
+                and finish_reason in TRUNCATION_FINISH_REASONS
                 # A 1-token health probe always stops on length; not starvation.
                 and (payload.get("max_tokens") or 0) > 1
                 and (message.get("reasoning_content") or message.get("reasoning"))
