@@ -16,7 +16,9 @@ from app.config import (
     LLM_TOPOLOGIES,
     REASONING_CONTROLS,
     REASONING_EFFORTS,
+    VECTOR_METRICS,
     apply_legacy_settings_conversion,
+    canonicalize_vector_metric,
     settings,
 )
 from app.limiter import limiter
@@ -29,6 +31,20 @@ from app.services.vector_store import readiness_guard
 router = APIRouter()
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_model_url_shape(v):
+    """Shared shape check for the model endpoint URLs on ``SettingsUpdate``."""
+    if v is None:
+        return v
+    if not isinstance(v, str) or len(v) > 2048:
+        raise ValueError("URL must be a string up to 2048 characters")
+    v = v.strip()
+    if v and not v.startswith(("http://", "https://")):
+        raise ValueError("URL must start with http:// or https://")
+    if "@" in v:
+        raise ValueError("URL must not contain credentials (@)")
+    return v
 
 
 class SettingsUpdate(BaseModel):
@@ -530,7 +546,6 @@ class SettingsUpdate(BaseModel):
         return v
 
     @field_validator(
-        "ollama_embedding_url",
         "ollama_chat_url",
         "instant_chat_url",
         "editorial_chat_url",
@@ -539,18 +554,40 @@ class SettingsUpdate(BaseModel):
     )
     @classmethod
     def validate_ollama_url(cls, v):
-        if v is None:
-            return v
-        if not isinstance(v, str) or len(v) > 2048:
-            raise ValueError("URL must be a string up to 2048 characters")
-        v = v.strip()
-        if v and not v.startswith(("http://", "https://")):
-            raise ValueError("URL must start with http:// or https://")
-        if "@" in v:
-            raise ValueError("URL must not contain credentials (@)")
+        # "" stays valid here: it is the "unconfigured" state of these lanes.
+        return _validate_model_url_shape(v)
+
+    @field_validator("ollama_embedding_url", mode="before")
+    @classmethod
+    def validate_ollama_embedding_url(cls, v):
+        """Embedding has no "unconfigured" mode: an empty URL would be
+        persisted and make EmbeddingService() fail at startup (issue #1245)."""
+        v = _validate_model_url_shape(v)
+        if v is not None and not v:
+            raise ValueError("Embedding URL must not be empty")
         return v
 
-    @field_validator("embedding_model", "chat_model", "instant_chat_model", mode="before")
+    @field_validator("vector_metric")
+    @classmethod
+    def validate_vector_metric(cls, v):
+        """Canonicalize the legacy aliases, then accept only LanceDB metrics
+        (same rule as ``Settings.validate_vector_metric``, issue #1245)."""
+        if v is None:
+            return v
+        v = canonicalize_vector_metric(v)
+        if v not in VECTOR_METRICS:
+            raise ValueError(
+                "vector_metric must be one of: " + ", ".join(sorted(VECTOR_METRICS))
+            )
+        return v
+
+    @field_validator(
+        "embedding_model",
+        "chat_model",
+        "instant_chat_model",
+        "reranker_model",
+        mode="before",
+    )
     @classmethod
     def validate_model_name(cls, v):
         if v is None:
@@ -700,6 +737,34 @@ class SettingsUpdate(BaseModel):
         if stall <= parse_timeout:
             raise ValueError(
                 "jobs_stall_timeout_seconds must be > document_parse_timeout"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _enforce_embedding_probe_budget(self):
+        """Reject an update breaking the embedding probe-shape budget (#1245).
+
+        Mirrors ``Settings.validate_embedding_probe_shape_budget`` against the
+        effective (body-value-else-current) ``embedding_batch_max_chars`` and
+        the live probe shape (env-only fields). setattr persistence bypasses
+        the Settings model validators, so without this the save is accepted
+        live and silently reverted by the startup replay (same rationale as
+        ``_enforce_jobs_stall_coherence``)."""
+        from app.config import settings as _settings
+
+        max_chars = (
+            self.embedding_batch_max_chars
+            if self.embedding_batch_max_chars is not None
+            else _settings.embedding_batch_max_chars
+        )
+        if (
+            _settings.embedding_probe_batch_count
+            * _settings.embedding_probe_batch_chars
+            > max_chars
+        ):
+            raise ValueError(
+                "embedding_probe_batch_count * embedding_probe_batch_chars must "
+                "be <= embedding_batch_max_chars"
             )
         return self
 
@@ -1977,6 +2042,22 @@ def _apply_settings_update(update: SettingsUpdate) -> SettingsResponse:
     return _apply_validated_settings(values)
 
 
+def _clear_embedding_startup_degrade(app, update: SettingsUpdate) -> None:
+    """Lift the startup embedding-config degrade after a saved embedding URL.
+
+    The lifespan sets ``app.state.embedding_config_ok = False`` when the boot
+    URL failed the startup check (issue #1245). A committed save of
+    ``ollama_embedding_url`` has passed the same shape + SSRF checks, and the
+    live service reads the URL per request, so readiness recovers without a
+    restart. An absent attribute (lifespan not run) stays absent.
+    """
+    if update.ollama_embedding_url is None:
+        return
+    if getattr(app.state, "embedding_config_ok", None) is False:
+        app.state.embedding_config_ok = True
+        logger.info("Embedding endpoint saved; startup embedding-config degrade cleared")
+
+
 def _reconcile_file_watcher(request: Request) -> None:
     """Reconcile the running FileWatcher with the saved auto-scan settings.
 
@@ -2043,6 +2124,7 @@ def post_settings(
         # committed and that hook is not exception-tolerant, so a rebind
         # failure must not leave the silent-mismatch window open (issue #695).
         _invalidate_vector_store_readiness(request.app, prior_embedding_config)
+    _clear_embedding_startup_degrade(request.app, update)
     _hot_rebind_llm_clients(request.app, update)
     if (
         update.auto_scan_enabled is not None
@@ -2078,6 +2160,7 @@ def put_settings(
         # committed and that hook is not exception-tolerant, so a rebind
         # failure must not leave the silent-mismatch window open (issue #695).
         _invalidate_vector_store_readiness(request.app, prior_embedding_config)
+    _clear_embedding_startup_degrade(request.app, update)
     _hot_rebind_llm_clients(request.app, update)
     if (
         update.auto_scan_enabled is not None
