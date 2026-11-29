@@ -14,8 +14,11 @@ instead of aborting startup.
 
 - **Boot-time rejections (environment / `.env`).** Startup now fails validation for:
   - `VECTOR_METRIC` outside `cosine`, `l2` or `dot`. The legacy aliases `euclidean`
-    (→ `l2`) and `dot_product` (→ `dot`) still work. Previously any string was accepted
-    and LanceDB rejected it at query time.
+    (→ `l2`) and `dot_product` (→ `dot`) still work. Values are case-sensitive:
+    `COSINE`, `Cosine` or `L2` now fail validation, although LanceDB accepted them. Before
+    this release, an unknown name was accepted and rejected by LanceDB at query time, and
+    an upper-case `L2` was accepted but bypassed the `l2`-specific threshold handling in
+    retrieval.
   - `RERANKER_MODEL` that is empty or whitespace, longer than 256 characters, or contains
     a control character.
   - `MULTIMODAL_TIMEOUT_SECONDS`, `MULTIMODAL_CONCURRENCY`,
@@ -56,6 +59,8 @@ instead of aborting startup.
 
 - Check `.env` / compose for `VECTOR_METRIC`, `RERANKER_MODEL` and the multimodal limits
   listed above. A value that was previously ignored or misbehaved now stops startup with
-  a validation error naming the field.
+  a validation error naming the field. `VECTOR_METRIC` must be lower-case; a persisted
+  upper-case metric (for example `L2` saved through the old API) is skipped on replay and
+  the environment metric applies instead.
 - The Settings UI does not yet check the embedding URL in the browser, so clearing that
   field now shows the server's 422 instead of a client-side message.
