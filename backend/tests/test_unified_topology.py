@@ -676,3 +676,55 @@ class TestAliasedSettingsPlumbing:
 
         monkeypatch.setenv("DRAFT_EDITORIAL_CHAT_URL", "http://meridian:8200")
         assert _compute_effective_sources(None)["editorial_chat_url"] == "env"
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups
+# ---------------------------------------------------------------------------
+
+
+class TestReviewFollowUps:
+    def test_draft_room_preflight_ignores_stale_instant_url_in_unified(self):
+        from app.api.routes import draft_room
+
+        settings.llm_topology = "unified"  # INSTANT_CHAT_URL left over from split
+        assert draft_room._provider_base_url_for_mode("instant") == "http://meridian:8015"
+        settings.llm_topology = "split"
+        assert draft_room._provider_base_url_for_mode("instant") == "http://meridian:8016"
+
+    def test_editorial_fallback_keeps_legacy_control_for_aliased_thinking_model(self):
+        settings.chat_model = "thinker"  # a Qwen build served under an alias
+        assert lc.create_editorial_client().chat_template_kwargs == {
+            "enable_thinking": False
+        }
+        settings.thinking_reasoning_control = "none"
+        assert not lc.create_editorial_client().chat_template_kwargs
+
+    async def test_evaluator_retry_respects_explicit_none_control(self):
+        from app.services.retrieval_evaluator import RetrievalEvaluator
+
+        settings.instant_chat_model = "qwen3.5-instant"
+        settings.instant_reasoning_control = "none"
+        client = lc.create_instant_client()
+        assert client.no_think_template_kwargs is None
+        calls = []
+
+        async def _fake(messages, **kw):
+            calls.append(kw)
+            return ""
+
+        client.chat_completion = _fake
+        evaluator = RetrievalEvaluator(client)
+        try:
+            await evaluator.evaluate("q", [{"text": "chunk", "id": "1"}])
+        except Exception:
+            pass
+        assert len(calls) == 2, calls
+        assert "chat_template_kwargs" not in calls[1]
+
+    def test_unknown_model_warning_is_logged_once(self, caplog):
+        lc._NO_CONTROL_WARNED.discard("warn-once-model")
+        with caplog.at_level("WARNING"):
+            lc.select_no_think_chat_template_kwargs("warn-once-model")
+            lc.select_no_think_chat_template_kwargs("warn-once-model")
+        assert caplog.text.count("warn-once-model") == 1

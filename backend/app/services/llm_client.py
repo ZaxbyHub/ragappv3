@@ -118,6 +118,7 @@ class ReasoningDelta:
 NO_THINK_TEMPLATE_KEYS = ("enable_thinking", "reasoning")
 
 _LFM3_RE = re.compile(r"lfm-?3")
+_NO_CONTROL_WARNED: set = set()
 
 
 def _family_no_think_key(model: Optional[str]) -> Optional[str]:
@@ -157,12 +158,16 @@ def select_no_think_chat_template_kwargs(
     key = control if control in NO_THINK_TEMPLATE_KEYS else _family_no_think_key(model)
     if key is not None:
         return {key: False}
-    logger.warning(
-        "No verified no-think control for model %r; sending none "
-        "(fail open — provider default governs; set the lane's reasoning "
-        "control in Settings -> Models to force one)",
-        model,
-    )
+    # Warn once per model id: factories and hot rebinds re-resolve this on
+    # every client construction (each Draft Room stage builds one).
+    if model not in _NO_CONTROL_WARNED:
+        _NO_CONTROL_WARNED.add(model)
+        logger.warning(
+            "No verified no-think control for model %r; sending none "
+            "(fail open — provider default governs; set the lane's reasoning "
+            "control in Settings -> Models to force one)",
+            model,
+        )
     return None
 
 
@@ -1865,13 +1870,20 @@ def editorial_no_think_template_kwargs() -> Optional[Dict[str, Any]]:
     editorial models served under an alias the name heuristic cannot see.
     Without one, the editorial stages run on the Thinking model, so the
     Thinking lane's control applies (a GigaChat Thinking model needs
-    ``{"reasoning": False}``, not ``enable_thinking``).
+    ``{"reasoning": False}``, not ``enable_thinking``); when ``auto`` finds no
+    verified family, the legacy ``{"enable_thinking": False}`` is kept.
     """
     if isinstance(settings.editorial_chat_model, str) and settings.editorial_chat_model:
         return select_no_think_chat_template_kwargs(
             settings.editorial_chat_model, settings.editorial_reasoning_control
         )
-    return thinking_no_think_template_kwargs()
+    resolved = thinking_no_think_template_kwargs()
+    if resolved is None and settings.thinking_reasoning_control == "auto":
+        # No verified family for the Thinking model (e.g. served under an
+        # alias): keep the pre-existing editorial default rather than send
+        # nothing, so issue #712 starvation cannot return on desk stages.
+        return {"enable_thinking": False}
+    return resolved
 
 
 def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":

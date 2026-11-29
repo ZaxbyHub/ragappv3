@@ -183,7 +183,7 @@ class ModelChecker:
             for u in (
                 settings.ollama_embedding_url,
                 settings.ollama_chat_url,
-                settings.instant_chat_url,
+                instant_endpoint(settings)[0],
             )
             if u
         )

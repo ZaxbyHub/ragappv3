@@ -35,7 +35,10 @@ length are applied by the startup priming call and take effect on restart (the U
   small budgets — e.g. an LFM3 Instant model returned empty content on 120-token rewrites).
 - **Editorial fallback uses the Thinking lane's control.** With no editorial model set, the
   editorial stages run on the Thinking model and now send its control (previously always
-  `enable_thinking`, which a GigaChat Thinking model ignores).
+  `enable_thinking`, which a GigaChat Thinking model ignores). When `auto` recognises no
+  family (e.g. an aliased Thinking model), the previous `enable_thinking` default is kept.
+- **Draft Room** provider preflight and allowlist checks resolve the Instant endpoint through
+  the topology, and the preflight reachability probe re-validates addresses at request time.
 - **Short calls switch reasoning off.** Session titles (20 tokens), the query planner,
   query rewrites/HyDE, context-distiller synthesis and the agentic planner pass the client's
   no-think control per call and drop `reasoning_effort`, so a reasoning-on default can no
@@ -44,11 +47,13 @@ length are applied by the startup priming call and take effect on restart (the U
   the Thinking model.
 - **Instant turns use the Instant admission budget.** The chat routes admitted every turn
   under the Thinking (`chat`) budget, so the Instant budget was never used. In `unified`
-  the Instant budget maps onto the shared `llm` key.
+  the Instant budget maps onto the shared `llm` key. Trade-off: in `split`, an Instant turn
+  that falls back to the Thinking model holds only the Instant budget for that fallback.
 - **Cross-lane fallback.** A fallback to the other lane's model is capped at that model's
   own `max_tokens` (a 32768 Thinking budget is no longer sent to a 4096-context Instant
   model), and the stream emits a `mode` event so the message badge and the persisted mode
-  name the model that answered.
+  name the model that answered. (Streaming turns only; a non-streaming turn still reports
+  the requested mode, with `llm_metrics.fallback_from` naming the original endpoint.)
 - **Health.** In `unified`, Instant health reports the shared endpoint's probe (no second
   probe against the same server). Editorial health falls back to the Thinking URL like the
   editorial client does, instead of reporting "not configured". A late-activated Thinking
