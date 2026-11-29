@@ -65,13 +65,25 @@ import {
 } from "@/stores/useSettingsStore";
 import { useVaultStore } from "@/stores/useVaultStore";
 
+// Instant endpoint fields the Models tab hides in unified topology (the
+// backend ignores them there). Edits left over from split must not be sent:
+// they are no longer validated client-side and the backend would reject an
+// invalid one with a 422 naming a field the user cannot see.
+const UNIFIED_HIDDEN_FIELDS: ReadonlyArray<keyof SettingsFormData> = [
+  "instant_chat_url",
+  "instant_chat_model",
+  "instant_api_key",
+  "instant_reasoning_control",
+];
+
 function pickDirtyPayload(
   formData: SettingsFormData,
   loaded: SettingsFormData,
 ): UpdateSettingsRequest {
   const out: Record<string, unknown> = {};
+  const hidden = formData.llm_topology === "unified" ? UNIFIED_HIDDEN_FIELDS : [];
   (Object.keys(formData) as Array<keyof SettingsFormData>).forEach((k) => {
-    if (formData[k] !== loaded[k]) {
+    if (formData[k] !== loaded[k] && !hidden.includes(k)) {
       out[k as string] = formData[k];
     }
   });

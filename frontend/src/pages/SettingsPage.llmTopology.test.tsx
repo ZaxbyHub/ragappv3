@@ -131,6 +131,26 @@ describe("SettingsPage save -> llm_topology payload", () => {
     expect(useSettingsStore.getState().formData.llm_topology).toBe("unified");
   });
 
+  it("does not send hidden Instant edits left over from split", async () => {
+    mockGetSettings.mockReset().mockResolvedValue(mockSettings);
+    renderSettingsPage();
+
+    fireEvent.click(await screen.findByRole("tab", { name: /models/i }));
+    fireEvent.change(await screen.findByLabelText("Instant chat service URL"), {
+      target: { value: "instant.local" },
+    });
+    fireEvent.click(
+      screen.getByRole("radio", { name: "One hybrid model for both modes" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(mockUpdateSettings).toHaveBeenCalledTimes(1));
+    expect(mockUpdateSettings).toHaveBeenCalledWith({ llm_topology: "unified" });
+    await waitFor(() =>
+      expect(useSettingsStore.getState().dirtyFields().size).toBe(0),
+    );
+  });
+
   it("saves default mode Instant in unified topology without an Instant model", async () => {
     mockGetSettings.mockReset().mockResolvedValue({
       ...mockSettings,
