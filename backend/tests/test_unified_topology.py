@@ -310,11 +310,21 @@ class TestNoThinkCallKwargs:
         client = lc.create_thinking_client()
         fake = _FakeHTTP(message={"role": "assistant", "content": "Night shift"})
         client._client = fake
-        with patch.object(chat_routes, "_persist_session_title", create=True):
-            try:
-                await chat_routes._auto_name_session(1, "deploy checklist", client)
-            except Exception:
-                pass  # persistence is out of scope; the request is what matters
+        # Stub the DB pool so the whole title path runs without swallowing
+        # errors (the route uses ``async with pool.connection_async()``).
+        from contextlib import asynccontextmanager
+        from unittest.mock import MagicMock
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone = MagicMock(return_value=("New Chat",))
+
+        class _Pool:
+            @asynccontextmanager
+            async def connection_async(self):
+                yield conn
+
+        with patch.object(chat_routes, "get_pool", return_value=_Pool()):
+            await chat_routes._auto_name_session(1, "deploy checklist", client)
         assert fake.posts, "title generation must call the model"
         payload = fake.posts[0]["json"]
         assert payload["max_tokens"] == 20
@@ -728,3 +738,228 @@ class TestReviewFollowUps:
             lc.select_no_think_chat_template_kwargs("warn-once-model")
             lc.select_no_think_chat_template_kwargs("warn-once-model")
         assert caplog.text.count("warn-once-model") == 1
+
+
+
+# ---------------------------------------------------------------------------
+# Swarm PR review follow-ups (F-001 .. F-003)
+# ---------------------------------------------------------------------------
+
+
+class TestFallbackModeOnlyOnContent:
+    async def test_failed_fallback_does_not_rebadge_the_turn(self):
+        thinking = lc.create_thinking_client()
+        instant = lc.create_instant_client()
+        from app.services.rag_engine import RAGEngine
+
+        engine = RAGEngine.__new__(RAGEngine)
+        engine.llm_client = thinking
+        engine._thinking_client_override = thinking
+        engine._instant_client_override = instant
+
+        async def _fail(messages, **kw):
+            raise lc.LLMError("down")
+            yield  # pragma: no cover
+
+        thinking.chat_completion_stream = _fail
+        instant.chat_completion_stream = _fail
+        out = [c async for c in engine._stream_llm_response([], client=thinking, max_tokens=64)]
+        assert not [c for c in out if c.get("type") == "mode"], out
+        assert out[-1]["type"] == "error"
+
+
+def _sse_payloads(frames: List[str]) -> List[Dict[str, Any]]:
+    out = []
+    for frame in frames:
+        text = frame if isinstance(frame, str) else frame.decode("utf-8", "replace")
+        for line in text.splitlines():
+            if line.startswith("data: "):
+                out.append(json.loads(line[len("data: "):]))
+    return out
+
+
+class TestChatRouteFallbackWiring:
+    async def test_stream_route_forwards_fallback_mode_after_requested_mode(self):
+        from app.api.routes import chat as chat_routes
+        from app.models.chat_mode import ChatMode
+
+        class _Engine:
+            async def query(self, *args, **kwargs):
+                yield {"type": "mode", "mode": "instant"}
+                yield {"type": "content", "content": "answer"}
+                yield {"type": "done", "sources": [], "memories_used": []}
+
+        response = chat_routes.stream_chat_response(
+            "q", [], _Engine(), mode=ChatMode.THINKING
+        )
+        frames = [f async for f in response.body_iterator]
+        modes = [p["mode"] for p in _sse_payloads(frames) if p.get("type") == "mode"]
+        assert modes == ["thinking", "instant"]
+
+    async def test_stream_route_admits_the_requested_mode_class(self):
+        from contextlib import asynccontextmanager
+
+        from app.api.routes import chat as chat_routes
+        from app.models.chat_mode import ChatMode
+        from app.services.admission import AdmissionClass
+
+        admitted = []
+
+        class _Controller:
+            async def queue_depth(self, cls):
+                return 0
+
+            @asynccontextmanager
+            async def admit(self, cls, **kw):
+                admitted.append(cls)
+                yield
+
+        class _Engine:
+            async def query(self, *args, **kwargs):
+                yield {"type": "content", "content": "a"}
+                yield {"type": "done", "sources": [], "memories_used": []}
+
+        with patch.object(chat_routes, "get_admission_controller", return_value=_Controller()):
+            for mode in (ChatMode.INSTANT, ChatMode.THINKING):
+                response = chat_routes.stream_chat_response("q", [], _Engine(), mode=mode)
+                [f async for f in response.body_iterator]
+        assert admitted == [AdmissionClass.INSTANT, AdmissionClass.CHAT]
+
+
+class TestShortCallNoThinkPayloads:
+    async def test_contextual_chunking_switches_reasoning_off(self):
+        from app.services.chunking import ProcessedChunk
+        from app.services.contextual_chunking import ContextualChunker
+
+        client = lc.create_thinking_client()
+        fake = _FakeHTTP(message={"role": "assistant", "content": "Context."})
+        client._client = fake
+        chunk = ProcessedChunk(text="Deploy at night.", metadata={}, chunk_index=0)
+        await ContextualChunker(client).contextualize_chunks(
+            "Deploy at night. Check backups.", [chunk], "runbook.md"
+        )
+        payload = fake.posts[0]["json"]
+        assert payload["chat_template_kwargs"] == {"reasoning": False}
+        assert "reasoning_effort" not in payload
+
+    async def test_chunk_enrichment_switches_reasoning_off(self):
+        from app.services.chunk_enrichment import ChunkEnrichmentService
+
+        client = lc.create_thinking_client()
+        fake = _FakeHTTP(message={"role": "assistant", "content": '{"summary": "s"}'})
+        client._client = fake
+        await ChunkEnrichmentService(client)._generate_enrichment("c1", "text", "Doc", "Sec")
+        payload = fake.posts[0]["json"]
+        assert payload["chat_template_kwargs"] == {"reasoning": False}
+        assert "reasoning_effort" not in payload
+
+    async def test_curator_payload_carries_family_no_think(self):
+        from app.services import wiki_curator_client as wcc
+
+        posted = []
+
+        class _Resp:
+            status_code = 200
+            headers = {}
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": "{}"}}]}
+
+        class _Client:
+            def __init__(self, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, json=None, headers=None):
+                posted.append(json)
+                return _Resp()
+
+        client = wcc.CuratorClient(base_url="http://meridian:8015", model="gigachat4-miniplus")
+        with patch.object(wcc, "assert_curator_url_safe"), patch.object(wcc.httpx, "AsyncClient", _Client):
+            try:
+                await client.propose([{"role": "user", "content": "x"}])
+            except ValueError:
+                pass  # response parsing is out of scope; the payload is asserted below
+        assert posted and posted[0]["chat_template_kwargs"] == {"reasoning": False}
+
+    async def test_multimodal_payload_carries_family_no_think(self):
+        from app.services import multimodal_enrichment as mm
+
+        posted = []
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"choices": [{"message": {"content": "{}"}}]}
+
+            def raise_for_status(self):
+                return None
+
+        class _HTTP:
+            async def post(self, url, json=None, headers=None):
+                posted.append(json)
+                return _Resp()
+
+        client = mm.MultimodalProviderClient(base_url="http://meridian:8017", model="lfm3-flash")
+        client._client = _HTTP()
+        with patch.object(mm.MultimodalProviderClient, "_assert_policy"):
+            try:
+                await client.chat_multimodal([{"role": "user", "content": "x"}], max_tokens=64)
+            except mm.MultimodalProviderError:
+                pass  # response handling is out of scope; the payload is asserted below
+        assert posted and posted[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    async def test_model_checker_probes_unified_instant_on_thinking_pair(self):
+        from app.services import model_checker as mc
+
+        settings.llm_topology = "unified"
+        probed = []
+
+        async def _check(self, client, url, model, headers=None):
+            probed.append((url, model))
+            return {"available": True}
+
+        with patch.object(mc.ModelChecker, "_check_model_availability", _check), patch.object(
+            mc, "assert_url_safe"
+        ):
+            await mc.ModelChecker().check_models()
+        assert ("http://meridian:8015", "gigachat4-miniplus") in probed
+        assert ("http://meridian:8016", "lfm3-1.7b") not in probed
+
+
+class TestDraftRoomPreflightTransport:
+    async def test_reachability_probe_revalidates_addresses(self):
+        from app.api.routes import draft_room
+        from app.services.ssrf_transport import SSRFSafeTransport
+
+        seen = {}
+
+        class _Resp:
+            status_code = 200
+
+        class _Client:
+            def __init__(self, **kw):
+                seen.update(kw)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url):
+                return _Resp()
+
+        with patch.object(draft_room.httpx, "AsyncClient", _Client):
+            assert await draft_room._provider_reachable("http://meridian:8015")
+        assert isinstance(seen.get("transport"), SSRFSafeTransport)
+        assert seen.get("follow_redirects") is False

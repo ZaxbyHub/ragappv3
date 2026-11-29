@@ -3770,12 +3770,11 @@ class RAGEngine:
                 }
                 if temperature is not None:
                     stream_kwargs["temperature"] = temperature
-                fallback_mode = self._fallback_mode(candidate, target)
-                if fallback_mode is not None:
-                    # Cross-lane fallback: the answer now comes from the
-                    # other mode's model; tell the client so the per-message
-                    # badge (and the persisted mode) reflect the model used.
-                    yield {"type": "mode", "mode": fallback_mode}
+                # Cross-lane fallback: the answer comes from the other mode's
+                # model. The client re-badges (and the route persists) the
+                # mode only once this candidate yields visible content, so a
+                # fallback that itself fails never relabels the turn.
+                pending_mode = self._fallback_mode(candidate, target)
                 async for chunk in candidate.chat_completion_stream(
                     messages, **stream_kwargs
                 ):
@@ -3788,6 +3787,9 @@ class RAGEngine:
                         # next fallback client below).
                         yield {"type": "reasoning_delta", "text": chunk.text}
                         continue
+                    if pending_mode is not None:
+                        yield {"type": "mode", "mode": pending_mode}
+                        pending_mode = None
                     emitted_content = True
                     yield {"type": "content", "content": chunk}
 

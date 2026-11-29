@@ -268,7 +268,7 @@ way the shipped CUDA images are pinned (see the comments in
 | `EMBEDDING_MODEL` | microsoft/harrier-oss-v1-0.6b | Embedding model name |
 | `CHAT_MODEL` | *(empty — configure at setup)* | Thinking chat model name, as your endpoint knows it |
 | `INSTANT_CHAT_MODEL` | *(empty — optional)* | Instant chat model name |
-| `LLM_TOPOLOGY` | split | `split`: Thinking and Instant on separate endpoints. `unified`: one hybrid model (the Thinking pair) serves both modes, with reasoning switched off per request for Instant |
+| `LLM_TOPOLOGY` | split | `split`: Thinking and Instant on separate endpoints. `unified`: one hybrid model (the Thinking pair) serves both modes, with reasoning switched off per request for Instant. Switches live; concurrency (admission) budgets regroup on restart |
 | `THINKING_REASONING_CONTROL` / `INSTANT_REASONING_CONTROL` | auto | How each lane's chat template switches reasoning off: `auto` (by model family), `enable_thinking`, `reasoning`, or `none` |
 | `THINKING_REASONING_EFFORT` | high | `reasoning_effort` sent on Thinking requests; empty omits it |
 | `DEFAULT_CHAT_MODE` | thinking | Default mode for new chats (`thinking` or `instant`) |
