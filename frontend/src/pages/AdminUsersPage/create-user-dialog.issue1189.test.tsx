@@ -63,7 +63,7 @@ vi.mock('@/components/ui/select', async () => {
   };
 });
 
-const onCreate = vi.fn().mockResolvedValue(undefined);
+const onCreate = vi.fn().mockResolvedValue(true);
 
 function renderDialog() {
   return render(
@@ -89,7 +89,7 @@ async function submit() {
 describe('CreateUserDialog — issue #1189 admin-user creation contract', () => {
   beforeEach(() => {
     onCreate.mockClear();
-    onCreate.mockResolvedValue(undefined);
+    onCreate.mockResolvedValue(true);
   });
 
   it('AC1: shows two password fields and states the password must change at first sign-in', () => {
@@ -169,6 +169,43 @@ describe('CreateUserDialog — issue #1189 admin-user creation contract', () => 
 
     await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
     expect(onCreate).toHaveBeenCalledWith('newuser', '', 'Password123', 'member');
+  });
+
+  it('#1224 AC2: a successful create resets every field', async () => {
+    renderDialog();
+
+    fill('create-username', 'newuser');
+    fill('create-fullname', 'Alice Admin');
+    fill('create-password', 'Password123');
+    fill('create-confirm-password', 'Password123');
+    await submit();
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect((document.getElementById('create-username') as HTMLInputElement).value).toBe('');
+      expect((document.getElementById('create-fullname') as HTMLInputElement).value).toBe('');
+      expect((document.getElementById('create-password') as HTMLInputElement).value).toBe('');
+      expect((document.getElementById('create-confirm-password') as HTMLInputElement).value).toBe('');
+    });
+  });
+
+  it('#1224 AC1: a failed create keeps the username/full name and clears only the passwords', async () => {
+    // runDialogMutation resolves false when POST /users/ fails (the error
+    // toast is raised by the page; the dialog only needs the flag).
+    onCreate.mockResolvedValue(false);
+    renderDialog();
+
+    fill('create-username', 'newuser');
+    fill('create-fullname', 'Alice Admin');
+    fill('create-password', 'Password123');
+    fill('create-confirm-password', 'Password123');
+    await submit();
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect((document.getElementById('create-username') as HTMLInputElement).value).toBe('newuser');
+    expect((document.getElementById('create-fullname') as HTMLInputElement).value).toBe('Alice Admin');
+    expect((document.getElementById('create-password') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('create-confirm-password') as HTMLInputElement).value).toBe('');
   });
 
   it('AC1: cancelling the dialog clears the confirm entry', async () => {

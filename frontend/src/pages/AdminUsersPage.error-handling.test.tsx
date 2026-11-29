@@ -593,6 +593,11 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('Failed to reset password'));
+
+    // #1224: a failed reset keeps the typed passwords so the admin can
+    // retry (the dialog stays open).
+    expect((document.getElementById('new-password') as HTMLInputElement).value).toBe('Password123!');
+    expect((document.getElementById('confirm-password') as HTMLInputElement).value).toBe('Password123!');
   });
 
   // ============================================================
@@ -615,11 +620,13 @@ describe('AdminUsersPage error handling', () => {
 
     // Fill form - use id selectors to avoid ambiguity
     const usernameInput = document.getElementById('create-username')!;
+    const fullNameInput = document.getElementById('create-fullname')!;
     const passwordInput = document.getElementById('create-password')!;
     // #1189: the create dialog requires the password to be entered twice.
     const confirmInput = document.getElementById('create-confirm-password')!;
     await act(async () => {
       fireEvent.change(usernameInput, { target: { value: 'newuser' } });
+      fireEvent.change(fullNameInput, { target: { value: 'Alice Admin' } });
       fireEvent.change(passwordInput, { target: { value: 'Password123!' } });
       fireEvent.change(confirmInput, { target: { value: 'Password123!' } });
     });
@@ -633,6 +640,14 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('Username already exists'));
+
+    // #1224 AC1: a failed create keeps the entered username and full name
+    // (the dialog stays open so the admin can retry); only the password
+    // fields are cleared.
+    expect((document.getElementById('create-username') as HTMLInputElement).value).toBe('newuser');
+    expect((document.getElementById('create-fullname') as HTMLInputElement).value).toBe('Alice Admin');
+    expect((document.getElementById('create-password') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('create-confirm-password') as HTMLInputElement).value).toBe('');
   });
 
   it('handleCreateUser: uses generic fallback when error has no response.detail', async () => {
@@ -650,11 +665,13 @@ describe('AdminUsersPage error handling', () => {
     await vi.waitFor(() => expect(screen.getByTestId('dialog')).toBeInTheDocument());
 
     const usernameInput = document.getElementById('create-username')!;
+    const fullNameInput = document.getElementById('create-fullname')!;
     const passwordInput = document.getElementById('create-password')!;
     // #1189: the create dialog requires the password to be entered twice.
     const confirmInput = document.getElementById('create-confirm-password')!;
     await act(async () => {
       fireEvent.change(usernameInput, { target: { value: 'newuser' } });
+      fireEvent.change(fullNameInput, { target: { value: 'Alice Admin' } });
       fireEvent.change(passwordInput, { target: { value: 'Password123!' } });
       fireEvent.change(confirmInput, { target: { value: 'Password123!' } });
     });
@@ -667,6 +684,13 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('Failed to create user'));
+
+    // #1224 AC1: a failed create keeps the entered username and full name;
+    // only the password fields are cleared.
+    expect((document.getElementById('create-username') as HTMLInputElement).value).toBe('newuser');
+    expect((document.getElementById('create-fullname') as HTMLInputElement).value).toBe('Alice Admin');
+    expect((document.getElementById('create-password') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('create-confirm-password') as HTMLInputElement).value).toBe('');
   });
 
   // ============================================================

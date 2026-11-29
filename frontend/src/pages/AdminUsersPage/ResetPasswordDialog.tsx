@@ -18,7 +18,8 @@ import type { User } from "./types";
 interface ResetPasswordDialogProps {
   open: boolean;
   user: User | null;
-  onResetPassword: (user: User, newPassword: string) => Promise<void>;
+  /** Resolves true only when the reset mutation succeeded (#1224). */
+  onResetPassword: (user: User, newPassword: string) => Promise<boolean>;
   onOpenChange: (open: boolean) => void;
   onClose?: () => void;
 }
@@ -46,9 +47,13 @@ export function ResetPasswordDialog({
     }
     setIsResetting(true);
     try {
-      await onResetPassword(user, newPassword);
-      setNewPassword("");
-      setConfirmPassword("");
+      const reset = await onResetPassword(user, newPassword);
+      if (reset) {
+        // #1224: only a successful reset clears the fields; a failed one
+        // keeps them so the admin can adjust and retry after the toast.
+        setNewPassword("");
+        setConfirmPassword("");
+      }
     } finally {
       setIsResetting(false);
     }
