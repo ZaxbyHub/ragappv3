@@ -435,18 +435,35 @@ async def llm_mode_health(
     return await llm_checker.check_chat_modes()
 
 
+# Throttle for the degraded-embedding re-check (issue #1245): /api/healthz is
+# unauthenticated, so a probe flood must not tie up executor threads with DNS
+# lookups. The last result is reused for this many seconds for the same URL;
+# a changed URL is re-checked at once. Per-worker, like _deep_cache.
+_EMBEDDING_RECHECK_TTL_SECONDS = 30.0
+_embedding_recheck_cache: dict = {"url": None, "ts": 0.0, "unusable": True}
+
+
 async def _embedding_endpoint_still_unusable() -> bool:
     """Re-run the embedding startup URL check against the live setting.
 
     Off the event loop: the SSRF guard resolves the hostname (issue #1245).
+    An empty URL short-circuits without a thread; other results are cached
+    for ``_EMBEDDING_RECHECK_TTL_SECONDS`` per URL.
     """
-    try:
-        await asyncio.to_thread(
-            EmbeddingService.validate_base_url, settings.ollama_embedding_url
-        )
-    except (EmbeddingError, URLBlocked):
+    url = settings.ollama_embedding_url
+    if not url or not url.strip():
         return True
-    return False
+    cache = _embedding_recheck_cache
+    now = time.monotonic()
+    if cache["url"] == url and now - cache["ts"] < _EMBEDDING_RECHECK_TTL_SECONDS:
+        return cache["unusable"]
+    try:
+        await asyncio.to_thread(EmbeddingService.validate_base_url, url)
+        unusable = False
+    except (EmbeddingError, URLBlocked):
+        unusable = True
+    cache.update(url=url, ts=time.monotonic(), unusable=unusable)
+    return unusable
 
 
 @router.get("/healthz")

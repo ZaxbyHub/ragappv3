@@ -127,6 +127,22 @@ def _error_locs(exc: ValidationError) -> list:
     return [err["loc"] for err in exc.errors()]
 
 
+@pytest.fixture(autouse=True)
+def _reset_embedding_recheck_cache():
+    """Module-level healthz re-check cache (issue #1245): reset before and
+    after every test so a cached result never leaks between tests."""
+    from app.api.routes import health as health_module
+
+    def _reset():
+        health_module._embedding_recheck_cache.update(
+            url=None, ts=0.0, unusable=True
+        )
+
+    _reset()
+    yield
+    _reset()
+
+
 def _fail_dns(monkeypatch):
     """Make every hostname resolution fail (a compose service still starting)."""
 
@@ -462,8 +478,9 @@ def test_env_rejects_non_positive_multimodal_limits(field):
 # ── AC14 ─────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("method", ["put", "post"])
 def test_readiness_clears_after_embedding_url_fixed(
-    admin_client, healthy_app_state, monkeypatch
+    admin_client, healthy_app_state, monkeypatch, method
 ):
     monkeypatch.setattr(settings, "ollama_embedding_url", "")
     healthy_app_state.embedding_config_ok = False
@@ -472,7 +489,7 @@ def test_readiness_clears_after_embedding_url_fixed(
     assert resp.status_code == 503, resp.text
     assert MISCONFIGURED_ISSUE in resp.json()["issues"]
 
-    resp = admin_client.put(
+    resp = getattr(admin_client, method)(
         "/api/settings", json={"ollama_embedding_url": VALID_EMBEDDING_URL}
     )
     assert resp.status_code == 200, resp.text
@@ -482,3 +499,48 @@ def test_readiness_clears_after_embedding_url_fixed(
     resp = admin_client.get("/api/healthz")
     assert resp.status_code == 200, resp.text
     assert MISCONFIGURED_ISSUE not in json.dumps(resp.json())
+
+
+# ── healthz re-check throttle ────────────────────────────────────────────
+
+
+def test_healthz_embedding_recheck_is_throttled(healthy_app_state, monkeypatch):
+    """While degraded, the unauthenticated healthz probe re-validates the
+    embedding URL at most once per TTL (no DNS per probe), and an empty URL
+    short-circuits without calling the validator at all."""
+    from app.api.routes import health as health_module
+
+    calls: list = []
+
+    def _counting_validate(url):
+        calls.append(url)
+        raise health_module.URLBlocked("host did not resolve")
+
+    monkeypatch.setattr(
+        health_module.EmbeddingService,
+        "validate_base_url",
+        staticmethod(_counting_validate),
+    )
+    monkeypatch.setattr(settings, "ollama_embedding_url", UNRESOLVABLE_EMBEDDING_URL)
+    healthy_app_state.embedding_config_ok = False
+    client = TestClient(app)
+
+    for _ in range(2):
+        resp = client.get("/api/healthz")
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["issues"] == [MISCONFIGURED_ISSUE]
+    assert calls == [UNRESOLVABLE_EMBEDDING_URL]
+
+    # After the TTL the check runs again.
+    health_module._embedding_recheck_cache["ts"] -= (
+        health_module._EMBEDDING_RECHECK_TTL_SECONDS + 1
+    )
+    resp = client.get("/api/healthz")
+    assert resp.status_code == 503, resp.text
+    assert len(calls) == 2
+
+    # Empty URL: reported without invoking the validator.
+    monkeypatch.setattr(settings, "ollama_embedding_url", "")
+    resp = client.get("/api/healthz")
+    assert resp.json()["issues"] == [MISCONFIGURED_ISSUE]
+    assert len(calls) == 2
