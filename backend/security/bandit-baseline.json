@@ -4263,13 +4263,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4058,
+      "line_number": 4060,
       "line_range": [
-        4057,
-        4058,
         4059,
         4060,
-        4061
+        4061,
+        4062,
+        4063
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4287,13 +4287,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4059,
+      "line_number": 4061,
       "line_range": [
-        4057,
-        4058,
         4059,
         4060,
-        4061
+        4061,
+        4062,
+        4063
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4311,13 +4311,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4060,
+      "line_number": 4062,
       "line_range": [
-        4057,
-        4058,
         4059,
         4060,
-        4061
+        4061,
+        4062,
+        4063
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4335,13 +4335,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4212,
+      "line_number": 4214,
       "line_range": [
-        4211,
-        4212,
         4213,
         4214,
-        4215
+        4215,
+        4216,
+        4217
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4359,13 +4359,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4213,
+      "line_number": 4215,
       "line_range": [
-        4211,
-        4212,
         4213,
         4214,
-        4215
+        4215,
+        4216,
+        4217
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4383,13 +4383,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4214,
+      "line_number": 4216,
       "line_range": [
-        4211,
-        4212,
         4213,
         4214,
-        4215
+        4215,
+        4216,
+        4217
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4407,13 +4407,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4233,
+      "line_number": 4235,
       "line_range": [
-        4230,
-        4231,
         4232,
         4233,
-        4234
+        4234,
+        4235,
+        4236
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -4431,11 +4431,11 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 4327,
+      "line_number": 4329,
       "line_range": [
-        4327,
-        4328,
-        4329
+        4329,
+        4330,
+        4331
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
