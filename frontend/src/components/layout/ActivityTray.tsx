@@ -307,14 +307,18 @@ export function ActivityTray() {
     // (viewport bottom to its top edge, +8px), so the tray sits above the
     // composer however tall it wraps. `max()` keeps 10rem/13.5rem (the old
     // `bottom-40`/`md:bottom-54`) as the floor: the tray only ever moves up,
-    // and routes without a composer keep the #1158 anchors exactly.
+    // and routes without a composer keep the #1158 anchors exactly. The
+    // clearance itself is capped at `100dvh - 6rem` so a composer pushed high
+    // (below-lg evidence sheet at 85vh) cannot lift the tray off screen: the
+    // expanded tray with an empty-height list measures 79px, so 6rem (96px)
+    // keeps its top edge >= ~17px. The floor still wins over that cap.
     // A labelled <section> carries the region landmark role implicitly —
     // AC1's `getByRole("region", { name: /activity/i })` resolves against
     // the implicit role (jsx-a11y forbids the explicit attribute).
     <section
       ref={sectionRef}
       aria-label="Activity"
-      className="fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,var(--composer-clearance,0px))] md:bottom-[max(13.5rem,var(--composer-clearance,0px))]"
+      className="fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))]"
       onBlurCapture={(e) => {
         // Deliberate external focus ONLY: a focusout whose relatedTarget is
         // a concrete node outside the tray means the user moved focus away
@@ -390,11 +394,11 @@ export function ActivityTray() {
         )}
         {!collapsed && rows.length > 0 && (
           // #1256: the list keeps its 18rem cap but never grows past the
-          // space above the anchor (the same max(floor, clearance) the
-          // section's `bottom` uses, per breakpoint) minus 5rem for the
+          // space above the anchor (the same expression the section's
+          // `bottom` uses, per breakpoint) minus 5rem for the
           // header/Hide rows and a top margin, so the panel's top edge stays
           // on screen.
-          <ul className="max-h-[min(18rem,calc(100dvh-max(10rem,var(--composer-clearance,0px))-5rem))] md:max-h-[min(18rem,calc(100dvh-max(13.5rem,var(--composer-clearance,0px))-5rem))] overflow-y-auto px-3 py-2">
+          <ul className="max-h-[min(18rem,calc(100dvh-max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] md:max-h-[min(18rem,calc(100dvh-max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] overflow-y-auto px-3 py-2">
             {rows.map((row) => {
               const denied = deniedCancelKeysRef.current.has(row.key);
               const cancellable = row.cancellable && !denied;

@@ -227,7 +227,17 @@ test.describe("ui-layout geometry (issue #1256)", () => {
   test("composer clearance tracks the composer when the evidence sheet opens at 390x844", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await login(page);
-    await openChatWithVault(page);
+    // Route entry through the client router (PageShell's page transition
+    // animates the new route in with a translate), so the "mount" check
+    // measures the Composer's own mount path — before any vault switch,
+    // which would republish through the ResizeObserver.
+    // (The nav rail is hidden at 390, so drive the router with a history
+    // push + popstate, which React Router's BrowserRouter listens to.)
+    await page.evaluate(() => {
+      window.history.pushState({}, "", "/chat");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await expect(page.getByLabel("Message input")).toBeVisible({ timeout: 20_000 });
 
     // The Composer publishes innerHeight - top + 8 of its root (the element
     // that holds the vault pill, attachment chips and the card); the card is
@@ -262,7 +272,15 @@ test.describe("ui-layout geometry (issue #1256)", () => {
         )
         .toBe(true);
     };
-    await tracks("initial");
+    // Let the route-entry animation settle, then the published value must
+    // match the settled composer (no later event is allowed to fix it up).
+    await page.waitForTimeout(800);
+    const settled = await facts();
+    console.log(`[1256][clearance mount] ${JSON.stringify(settled)}`);
+    expect(Math.abs(settled.published - settled.expected), "mount-path clearance").toBeLessThanOrEqual(2);
+
+    await openChatWithVault(page, page.url().replace(/^https?:\/\/[^/]+/, ""));
+    await tracks("after vault selection");
 
     await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
     await page.getByLabel("Message input").press("Enter");
@@ -275,6 +293,62 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     // The sheet and the chat column's padding animate (~500ms).
     await page.waitForTimeout(1_000);
     await tracks("sheet open");
+  });
+
+  test("activity tray stays on screen above the full-height evidence sheet at 800x900", async ({ page }) => {
+    await page.setViewportSize({ width: 800, height: 900 });
+    await login(page);
+    await resetJobs(page.request);
+    await seedFiveTrayJobs(page.request);
+    await openChatWithVault(page);
+
+    const region = await trayRegion(page);
+    const header = region.getByRole("button", { name: /^activity/i });
+    await header.click(); // expand-only
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect(region.getByRole("listitem").first()).toBeAttached({ timeout: 20_000 });
+
+    await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
+    await page.getByLabel("Message input").press("Enter");
+    const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
+    await expect(chip).toBeVisible({ timeout: 20_000 });
+    await chip.click();
+    const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
+    await expect(sheet).toBeVisible({ timeout: 10_000 });
+    // Largest snap point (85vh).
+    await sheet.getByRole("button", { name: /expand|maximize|full/i }).click();
+    await page.waitForTimeout(1_000);
+
+    const sheetBox = await requireBox(sheet, "evidence sheet");
+    expect(sheetBox.height, "sheet at its largest snap").toBeGreaterThan(900 * 0.8);
+    const trayBox = await requireBox(region, "Activity region");
+    console.log(`[1256][tray+sheet 800x900] tray=${JSON.stringify(trayBox)} sheet=${JSON.stringify(sheetBox)}`);
+    expect(trayBox.y, "Activity region top edge").toBeGreaterThanOrEqual(0);
+  });
+
+  test("a leading header control never squeezes the title at 390x844", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await login(page);
+    // /draft-room/1 is served by the stub's a11y seed ("A11Y Fixture Draft");
+    // its header passes a ~137px "back" control as `before`.
+    await page.request.post(`${STUB_ORIGIN}/_e2e/a11y-seed`, { data: {} });
+    try {
+      await page.goto("/draft-room/1");
+      const heading = page.getByRole("heading", { level: 1, name: "A11Y Fixture Draft" });
+      await expect(heading).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator('[data-slot="page-title-before"]').first()).toBeVisible();
+      await page.waitForTimeout(400);
+      const facts = await heading.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const lineHeight = parseFloat(getComputedStyle(el).lineHeight);
+        return { width: rect.width, height: rect.height, lineHeight, lines: rect.height / lineHeight };
+      });
+      console.log(`[1256][draft header 390] ${JSON.stringify(facts)}`);
+      expect.soft(facts.lines, "h1 line count").toBeLessThanOrEqual(2.1);
+      expect(facts.width, "h1 width").toBeGreaterThanOrEqual(200);
+    } finally {
+      await page.request.post(`${STUB_ORIGIN}/_e2e/a11y-reset`, { data: {} });
+    }
   });
 
   test("source cards fit the evidence pane and ellipsize long filenames", async ({ page }) => {

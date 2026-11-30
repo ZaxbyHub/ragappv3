@@ -41,7 +41,10 @@ export function PageTitleHeader({ title, description, actions, before, srOnly, i
       {/* Issue #1256 (U-08): a leading control is grouped with the title so
           `justify-between` separates only (leading group | actions). */}
       {before ? (
-        <div className="flex min-w-0 items-center gap-3">
+        // Wraps: when the title cannot fit beside a wide leading control
+        // (e.g. a "back" button on a phone), the chip drops to its own line
+        // at full width instead of being squeezed.
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <span data-slot="page-title-before" className="shrink-0">
             {before}
           </span>

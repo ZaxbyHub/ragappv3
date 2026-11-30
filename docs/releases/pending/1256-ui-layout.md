@@ -7,16 +7,23 @@ PR: (this PR)
 
 - On /chat the composer publishes its top edge as the `--composer-clearance`
   CSS variable (viewport bottom to composer top, +8px; removed on unmount).
-  The tray anchors at `max(10rem | 13.5rem, --composer-clearance)`, so it
-  sits above the composer however tall it wraps, collapsed or expanded. The
-  #1158 anchors (`bottom-40` / `md:bottom-54`) stay the floor: the tray only
-  moves up, and routes without a composer keep their anchor.
+  The tray anchors at `max(10rem | 13.5rem, min(--composer-clearance,
+  100dvh - 6rem))`, so it sits above the composer however tall it wraps,
+  collapsed or expanded. The #1158 anchors (`bottom-40` / `md:bottom-54`)
+  stay the floor: the tray only moves up, and routes without a composer keep
+  their anchor. The `100dvh - 6rem` cap stops a composer pushed high (the
+  below-lg evidence sheet at 85vh) from lifting the tray off screen; the tray
+  then sits over the sheet instead of above the composer.
 - The composer also re-publishes the clearance when it moves without
-  resizing (the below-lg evidence sheet pads the chat column), and once more
-  on the first frame after mount.
+  resizing (the below-lg evidence sheet pads the chat column), and on every
+  frame after mount until its position has held still (max 2s), so the
+  route-entry animation cannot leave a stale value.
 - The expanded job list keeps its 18rem cap and never grows past the space
-  above the anchor (same floor as the anchor at each breakpoint), so the
-  panel's top edge stays on screen on phones and short desktop windows.
+  above the anchor (the same expression as the anchor at each breakpoint),
+  so the panel's top edge stays on screen. Residual case: on a viewport so
+  short that the floor itself (10rem / 13.5rem) plus the tray header
+  exceeds the height (below roughly 240px / 300px tall), the floor wins, as
+  before this change.
 - Below 768px the tray starts collapsed when no preference is stored. A
   stored `activity-tray-collapsed` value still wins.
 - **This default reaches only browsers that have never stored
@@ -47,8 +54,11 @@ PR: (this PR)
   (bounded by the viewport), so typical vault names are not cut; longer names
   still truncate and carry a `title` tooltip.
 - `PageTitleHeader` groups a leading `before` control with the title chip
-  (`[data-slot="page-title-before"]`), so the icon sits beside the title on
-  every page that passes one. Headers without `before` render unchanged.
+  (`[data-slot="page-title-before"]`), so the leading control sits beside
+  the title whenever both fit on one line; when they do not (a wide "back"
+  control on a phone), the group wraps and the title drops to its own line
+  at full width instead of being squeezed. Headers without `before` render
+  unchanged.
 - Settings and Profile moved from the scrolling nav list into the nav footer
   (a labelled "Account" group above Theme / Log out; a 2x2 grid when the nav
   is expanded, one column when it is collapsed), so they are visible without
@@ -57,7 +67,7 @@ PR: (this PR)
 
 ## Tests and CI
 
-- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (ten
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (twelve
   geometry legs at 390x844, 1024x768, 1280x800 and 1440x900), appended to the
   CI "Run e2e smoke suite" list.
 - New Vitest specs `ActivityTray.mobileDefault.test.tsx` and
