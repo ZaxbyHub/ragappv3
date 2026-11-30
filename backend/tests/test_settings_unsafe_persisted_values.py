@@ -501,6 +501,21 @@ def test_readiness_clears_after_embedding_url_fixed(
     assert MISCONFIGURED_ISSUE not in json.dumps(resp.json())
 
 
+@pytest.mark.parametrize("method", ["put", "post"])
+def test_blocked_embedding_url_save_keeps_startup_degrade(
+    admin_client, healthy_app_state, monkeypatch, method
+):
+    monkeypatch.setattr(settings, "ollama_embedding_url", "")
+    healthy_app_state.embedding_config_ok = False
+
+    resp = getattr(admin_client, method)(
+        "/api/settings", json={"ollama_embedding_url": UNRESOLVABLE_EMBEDDING_URL}
+    )
+    assert resp.status_code == 422, resp.text
+    assert settings.ollama_embedding_url == ""
+    assert app.state.embedding_config_ok is False
+
+
 # ── healthz re-check throttle ────────────────────────────────────────────
 
 
