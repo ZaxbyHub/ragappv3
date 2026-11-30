@@ -224,6 +224,59 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     }
   });
 
+  test("composer clearance tracks the composer when the evidence sheet opens at 390x844", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await login(page);
+    await openChatWithVault(page);
+
+    // The Composer publishes innerHeight - top + 8 of its root (the element
+    // that holds the vault pill, attachment chips and the card); the card is
+    // the textarea's parent and lies inside it.
+    const card = page.getByLabel("Message input").locator("..");
+    const composerRoot = card.locator("..");
+    const facts = async () => {
+      const published = await page.evaluate(() =>
+        parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--composer-clearance")),
+      );
+      const rootBox = await requireBox(composerRoot, "composer root");
+      const cardBox = await requireBox(card, "composer card");
+      const innerHeight = await page.evaluate(() => window.innerHeight);
+      return {
+        published,
+        expected: innerHeight - rootBox.y + 8,
+        cardExpected: innerHeight - cardBox.y + 8,
+      };
+    };
+    const tracks = async (tag: string) => {
+      await expect
+        .poll(
+          async () => {
+            const f = await facts();
+            console.log(`[1256][clearance ${tag}] ${JSON.stringify(f)}`);
+            return (
+              Math.abs(f.published - f.expected) <= 2 &&
+              f.published >= f.cardExpected - 2
+            );
+          },
+          { timeout: 5_000, message: `--composer-clearance must track the composer @${tag}` },
+        )
+        .toBe(true);
+    };
+    await tracks("initial");
+
+    await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
+    await page.getByLabel("Message input").press("Enter");
+    const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
+    await expect(chip).toBeVisible({ timeout: 20_000 });
+    await chip.click();
+    await expect(page.getByRole("dialog").filter({ hasText: "Evidence" }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    // The sheet and the chat column's padding animate (~500ms).
+    await page.waitForTimeout(1_000);
+    await tracks("sheet open");
+  });
+
   test("source cards fit the evidence pane and ellipsize long filenames", async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page);

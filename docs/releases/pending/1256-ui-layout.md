@@ -11,10 +11,22 @@ PR: (this PR)
   sits above the composer however tall it wraps, collapsed or expanded. The
   #1158 anchors (`bottom-40` / `md:bottom-54`) stay the floor: the tray only
   moves up, and routes without a composer keep their anchor.
+- The composer also re-publishes the clearance when it moves without
+  resizing (the below-lg evidence sheet pads the chat column), and once more
+  on the first frame after mount.
 - The expanded job list keeps its 18rem cap and never grows past the space
-  above the anchor, so the panel's top edge stays on screen on phones.
+  above the anchor (same floor as the anchor at each breakpoint), so the
+  panel's top edge stays on screen on phones and short desktop windows.
 - Below 768px the tray starts collapsed when no preference is stored. A
   stored `activity-tray-collapsed` value still wins.
+- **This default reaches only browsers that have never stored
+  `activity-tray-collapsed`.** The tray writes its current state to that key
+  on every mount (the unchanged #1158 persistence), so anyone who has already
+  opened the app keeps their stored value (usually `"false"`, expanded) on
+  their phone too. Conversely, a first visit below 768px stores `"true"`, so
+  later desktop visits in that browser also start collapsed until the user
+  expands the tray. Changing that persistence contract is a maintainer
+  decision and is not part of this change.
 
 ## Chat panes and rows (U-04, U-05, U-06)
 
@@ -45,7 +57,7 @@ PR: (this PR)
 
 ## Tests and CI
 
-- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (nine
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (ten
   geometry legs at 390x844, 1024x768, 1280x800 and 1440x900), appended to the
   CI "Run e2e smoke suite" list.
 - New Vitest specs `ActivityTray.mobileDefault.test.tsx` and

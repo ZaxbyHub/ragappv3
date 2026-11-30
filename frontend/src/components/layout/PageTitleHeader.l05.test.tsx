@@ -59,5 +59,7 @@ describe("PageTitleHeader (issue #776 shared header)", () => {
     expect(slot?.getAttribute("data-slot")).toBe("page-title-before");
     expect(slot?.firstElementChild?.tagName).toBe("BUTTON");
     expect(slot?.nextElementSibling).toBe(chip);
+    // The leading group is the root row's first child (ahead of any actions).
+    expect(group?.parentElement?.firstElementChild).toBe(group);
   });
 });

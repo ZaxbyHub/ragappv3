@@ -390,8 +390,11 @@ export function ActivityTray() {
         )}
         {!collapsed && rows.length > 0 && (
           // #1256: the list keeps its 18rem cap but never grows past the
-          // space above the anchor, so the panel's top edge stays on screen.
-          <ul className="max-h-[min(18rem,calc(100dvh-var(--composer-clearance,10rem)-5rem))] overflow-y-auto px-3 py-2">
+          // space above the anchor (the same max(floor, clearance) the
+          // section's `bottom` uses, per breakpoint) minus 5rem for the
+          // header/Hide rows and a top margin, so the panel's top edge stays
+          // on screen.
+          <ul className="max-h-[min(18rem,calc(100dvh-max(10rem,var(--composer-clearance,0px))-5rem))] md:max-h-[min(18rem,calc(100dvh-max(13.5rem,var(--composer-clearance,0px))-5rem))] overflow-y-auto px-3 py-2">
             {rows.map((row) => {
               const denied = deniedCancelKeysRef.current.has(row.key);
               const cancellable = row.cancellable && !denied;

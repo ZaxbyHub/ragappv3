@@ -626,7 +626,10 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
   // bottom to this composer's top edge (+8px) as `--composer-clearance`, so
   // the fixed Activity tray anchors above the composer however tall it wraps.
   // Removed on unmount: routes without a composer fall back to the tray's
-  // own floor anchors.
+  // own floor anchors. The composer can also MOVE without resizing (ChatShell
+  // pads the chat column's <main> while the below-lg evidence sheet is open),
+  // so the observer also watches the nearest <main>: a padding change resizes
+  // its content box. One rAF re-measure catches late layout shifts at mount.
   useEffect(() => {
     const root = rootRef?.current;
     if (!root) return;
@@ -639,11 +642,16 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
       );
     };
     publish();
+    const frame =
+      typeof requestAnimationFrame !== "undefined" ? requestAnimationFrame(publish) : null;
     const observer =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
     observer?.observe(root);
+    const column = root.parentElement?.closest("main");
+    if (column) observer?.observe(column);
     window.addEventListener("resize", publish);
     return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
       observer?.disconnect();
       window.removeEventListener("resize", publish);
       docStyle.removeProperty("--composer-clearance");
