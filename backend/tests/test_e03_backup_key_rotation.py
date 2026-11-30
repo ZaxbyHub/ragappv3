@@ -138,6 +138,219 @@ def test_rotated_key_version_restores_set_with_its_manifest_version_key(
     )
 
 
+def test_unversioned_fallback_key_is_labeled_and_restorable_after_rotation(
+    tmp_path, monkeypatch
+):
+    fallback_key = "fallback-key-material-32-bytes!!"
+    _clear_aes_env(
+        monkeypatch, AES_KEY_VERSION="v2", AES_KEY=fallback_key
+    )
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_set_module.settings, "data_dir", src)
+
+    out = tmp_path / "set"
+    backup_set_module.create_backup_set(out)
+    manifest = json.loads(
+        (out / "backup_manifest.json").read_text(encoding="utf-8")
+    )
+    sqlite_item = next(
+        item for item in manifest["items"] if item.get("kind") == "sqlite"
+    )
+    assert sqlite_item["key_version"] == "fallback=aes-key"
+
+    _clear_aes_env(
+        monkeypatch,
+        AES_KEY_VERSION="v3",
+        AES_KEY=fallback_key,
+        AES_KEY_DEFAULT=KEY_V2,
+        AES_KEY_V3=KEY_V2,
+    )
+    dest = tmp_path / "restored"
+    restore_module.restore_backup_set(out, dest)
+    assert _file_ids(dest / "app.db") == SEEDED_FILE_IDS
+
+
+def test_default_label_resolves_original_aes_key_not_aes_key_default(
+    tmp_path, monkeypatch
+):
+    fallback_key = KEY_V1
+    _clear_aes_env(
+        monkeypatch, AES_KEY_VERSION="v2", AES_KEY=fallback_key
+    )
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_set_module.settings, "data_dir", src)
+
+    out = tmp_path / "set"
+    backup_set_module.create_backup_set(out)
+    manifest = json.loads(
+        (out / "backup_manifest.json").read_text(encoding="utf-8")
+    )
+    sqlite_item = next(
+        item for item in manifest["items"] if item.get("kind") == "sqlite"
+    )
+    assert sqlite_item["key_version"] == "fallback=aes-key"
+
+    # No AES_KEY_V2 was used at creation. When restoring an "fallback=aes-key"
+    # label, the AES_KEY source used to encrypt must be used even when a
+    # conflicting AES_KEY_DEFAULT value is configured.
+    _clear_aes_env(
+        monkeypatch,
+        AES_KEY_VERSION="v2",
+        AES_KEY=fallback_key,
+        AES_KEY_DEFAULT=KEY_V2,
+    )
+    dest = tmp_path / "restored"
+    restore_module.restore_backup_set(out, dest)
+    assert _file_ids(dest / "app.db") == SEEDED_FILE_IDS
+
+
+def test_legacy_unversioned_label_restores_with_aes_key_unversioned(
+    tmp_path, monkeypatch
+):
+    legacy_key = KEY_V1
+    _clear_aes_env(
+        monkeypatch,
+        AES_KEY_VERSION="v2",
+        AES_KEY_UNVERSIONED=legacy_key,
+        AES_KEY=KEY_V2,
+    )
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_set_module.settings, "data_dir", src)
+    out = tmp_path / "set"
+    backup_set_module.create_backup_set(
+        out, key_provider=lambda: (legacy_key.encode(), "unversioned")
+    )
+
+    dest = tmp_path / "restored"
+    restore_module.restore_backup_set(out, dest)
+    assert _file_ids(dest / "app.db") == SEEDED_FILE_IDS
+
+
+def test_default_setting_fallback_records_unversioned_and_restores_original_key(
+    tmp_path, monkeypatch
+):
+    original_key = KEY_V1
+    _clear_aes_env(
+        monkeypatch, AES_KEY_VERSION="default", AES_KEY=original_key
+    )
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_set_module.settings, "data_dir", src)
+
+    out = tmp_path / "set"
+    backup_set_module.create_backup_set(out)
+    manifest = json.loads(
+        (out / "backup_manifest.json").read_text(encoding="utf-8")
+    )
+    sqlite_item = next(
+        item for item in manifest["items"] if item.get("kind") == "sqlite"
+    )
+    assert sqlite_item["key_version"] == "fallback=aes-key"
+
+    _clear_aes_env(
+        monkeypatch,
+        AES_KEY_VERSION="default",
+        AES_KEY=original_key,
+        AES_KEY_DEFAULT=KEY_V2,
+    )
+    dest = tmp_path / "restored"
+    restore_module.restore_backup_set(out, dest)
+    assert _file_ids(dest / "app.db") == SEEDED_FILE_IDS
+
+
+def test_legacy_default_label_prefers_aes_key_default(tmp_path, monkeypatch):
+    legacy_key = KEY_V1
+    _clear_aes_env(
+        monkeypatch,
+        AES_KEY_VERSION="v2",
+        AES_KEY_DEFAULT=legacy_key,
+        AES_KEY=KEY_V2,
+    )
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_set_module.settings, "data_dir", src)
+    out = tmp_path / "set"
+    backup_set_module.create_backup_set(
+        out, key_provider=lambda: (legacy_key.encode(), "default")
+    )
+
+    dest = tmp_path / "restored"
+    restore_module.restore_backup_set(out, dest)
+    assert _file_ids(dest / "app.db") == SEEDED_FILE_IDS
+
+
+def test_unversioned_fallback_key_labels_legacy_file_with_recoverable_provider(
+    tmp_path, monkeypatch
+):
+    fallback_key = "fallback-key-material-32-bytes!!"
+    _clear_aes_env(
+        monkeypatch, AES_KEY_VERSION="v2", AES_KEY=fallback_key
+    )
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_sqlite_module.settings, "data_dir", src)
+
+    legacy_path = backup_sqlite_module.backup_sqlite(tmp_path / "legacy")
+    assert legacy_path.name.endswith("_kfallback=aes-key.enc")
+
+    _clear_aes_env(
+        monkeypatch,
+        AES_KEY_VERSION="v3",
+        AES_KEY=fallback_key,
+        AES_KEY_V3=KEY_V2,
+    )
+    target = tmp_path / "restored.db"
+    migrate_memories.decrypt_backup(legacy_path, target)
+    assert _file_ids(target) == SEEDED_FILE_IDS
+
+
+def test_rotated_aes_key_set_restore_hint_names_original_aes_key(
+    tmp_path, monkeypatch
+):
+    original_key = "original-key-material-32-bytes!!"
+    rotated_key = "rotated-key-material-32-bytes!!!"
+    _clear_aes_env(monkeypatch, AES_KEY=original_key)
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_set_module.settings, "data_dir", src)
+    out = tmp_path / "set"
+    backup_set_module.create_backup_set(out)
+
+    _clear_aes_env(monkeypatch, AES_KEY=rotated_key)
+    with pytest.raises(restore_module.RestoreError) as failure:
+        restore_module.restore_backup_set(out, tmp_path / "restored")
+
+    message = str(failure.value)
+    assert "set AES_KEY to the key in use when the backup was created" in message
+    assert "AES_KEY_FALLBACK" not in message
+    assert "AES_KEY_V" not in message
+
+
+def test_rotated_aes_key_legacy_restore_hint_names_original_aes_key(
+    tmp_path, monkeypatch
+):
+    original_key = "original-key-material-32-bytes!!"
+    rotated_key = "rotated-key-material-32-bytes!!!"
+    _clear_aes_env(monkeypatch, AES_KEY=original_key)
+    src = tmp_path / "src"
+    _seed_app_db(src / "app.db")
+    monkeypatch.setattr(backup_sqlite_module.settings, "data_dir", src)
+    legacy_path = backup_sqlite_module.backup_sqlite(tmp_path / "legacy")
+    assert legacy_path.name.endswith("_kfallback=aes-key.enc")
+
+    _clear_aes_env(monkeypatch, AES_KEY=rotated_key)
+    with pytest.raises(restore_module.RestoreError) as failure:
+        migrate_memories.decrypt_backup(legacy_path, tmp_path / "restored.db")
+
+    message = str(failure.value)
+    assert "set AES_KEY to the key in use when the backup was created" in message
+    assert "AES_KEY_FALLBACK" not in message
+    assert "AES_KEY_V" not in message
+
+
 def test_rotated_legacy_file_decrypts_with_the_version_its_name_records(
     tmp_path, monkeypatch
 ):

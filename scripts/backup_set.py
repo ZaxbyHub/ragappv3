@@ -34,8 +34,8 @@ docs/operations.md and docs/admin-guide.md.
 import argparse
 import gc
 import hashlib
-import logging
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -55,15 +55,15 @@ sys.path.append(str(ROOT))
 # only resolves with backend/ itself on the path (issue #727 / T1-28-K-01).
 sys.path.append(str(ROOT / "backend"))
 
-from scripts._backup_cipher import (
+from backend.app.config import settings  # noqa: E402
+from backend.app.services.secret_manager import SecretManager  # noqa: E402
+
+from scripts._backup_cipher import (  # noqa: E402
     DEFAULT_ENCRYPTION_CHUNK_SIZE,
     encrypt_sqlite_snapshot,
     is_chunked,
 )
-
-from backend.app.config import settings
-from backend.app.services.secret_manager import SecretManager
-from scripts.backup_sqlite import snapshot_sqlite
+from scripts.backup_sqlite import snapshot_sqlite  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,10 @@ _VECTOR_RESNAPSHOT_LIMIT = 3
 
 class BackupError(Exception):
     """A backup set could not be created (refusal or failure)."""
+
+
+class SnapshotCleanupError(BackupError):
+    """A plaintext SQLite snapshot could not be removed."""
 
 
 @dataclass
@@ -179,25 +183,78 @@ def sqlite_file_ids(db_path: Path) -> Optional[set[str]]:
     return result
 
 
-def sqlite_file_ids_from_bytes(snapshot: bytes) -> Optional[set[str]]:
+def _read_snapshot_bytes(
+    snapshot: bytes,
+    reader: Callable[[sqlite3.Connection], object],
+    description: str,
+):
     import tempfile
 
-    fd, name = tempfile.mkstemp(suffix=".refs.db")
+    fd = -1
+    name = None
+    conn = None
+    result = None
+    failure = None
+    cleanup_failures = []
+    unlink_failure = None
     try:
+        fd, name = tempfile.mkstemp(suffix=".snapshot.db")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         view = memoryview(snapshot)
         while view:
             written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("snapshot write made no progress")
             view = view[written:]
         os.close(fd)
         fd = -1
-        return sqlite_file_ids(Path(name))
+        quoted = urllib.parse.quote(str(Path(name).resolve()))
+        conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
+        result = reader(conn)
+    except Exception as exc:
+        failure = exc
     finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception as exc:  # noqa: BLE001 — cleanup must be reported
+                cleanup_failures.append(exc)
         if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(name)
-        except OSError:
-            pass
+            try:
+                os.close(fd)
+            except OSError as exc:
+                cleanup_failures.append(exc)
+        if name is not None:
+            try:
+                os.unlink(name)
+            except OSError as exc:
+                unlink_failure = exc
+                cleanup_failures.append(exc)
+    if cleanup_failures:
+        leftover = f"; leftover path: {name}" if name is not None else ""
+        errors = "; ".join(str(exc) for exc in cleanup_failures)
+        cause = (
+            unlink_failure
+            if unlink_failure is not None
+            else cleanup_failures[0]
+        )
+        raise SnapshotCleanupError(
+            f"could not clean up plaintext SQLite snapshot{leftover}: {errors}"
+        ) from cause
+    if failure is not None:
+        if isinstance(failure, BackupError):
+            raise failure
+        raise BackupError(
+            f"could not read {description} from SQLite snapshot: {failure}"
+        ) from failure
+    return result
+
+
+def sqlite_file_ids_from_bytes(snapshot: bytes) -> Optional[set[str]]:
+    return _read_snapshot_bytes(
+        snapshot, _sqlite_file_ids_from_connection, "files"
+    )
 
 
 def _read_generation_binding(conn: sqlite3.Connection) -> Optional[dict]:
@@ -414,59 +471,15 @@ def _rollback_tags(created_tags: Sequence[tuple]) -> List[str]:
 def _snapshot_generation_binding(snapshot_bytes: bytes) -> Optional[dict]:
     """Latest authoritative index-generation row FROM THE SNAPSHOT BYTES.
 
-    Writes the plaintext snapshot to a private temp file and reads it
-    READ-ONLY (``Connection.deserialize`` proved unreliable for large
-    snapshots on this sqlite build), selecting the highest-id
-    ``index_generation:%`` row from ``migration_journal`` — the C1
-    authoritative generation at snapshot time (issue #518: bind the
-    manifest to the generation actually frozen in the set, never the live
-    DB's newer rows). Returns None when the snapshot has no such row
-    (fresh installs); readers treat absence as legacy.
+    Reads the serialized SQLite image from a private temporary file,
+    selecting the highest-id ``index_generation:%`` row from
+    ``migration_journal`` — the C1 authoritative generation at snapshot
+    time (issue #518: bind the manifest to the generation actually frozen
+    in the set, never the live DB's newer rows). Returns None when the
+    snapshot has no such row (fresh installs); readers treat absence as
+    legacy.
     """
-    import tempfile
-
-    fd = -1
-    tmp_path = None
-    fd, tmp_path = tempfile.mkstemp(suffix=".snap.db")
-    try:
-        # Write fully (short writes truncate the snapshot silently) and
-        # guarantee the fd closes even on failure (PR #595 review F-004).
-        view = memoryview(snapshot_bytes)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.close(fd)
-        fd = -1
-        conn = sqlite3.connect(f"file:{tmp_path}?mode=ro", uri=True)
-        try:
-            row = conn.execute(
-                "SELECT id, migration_name, detail FROM migration_journal"
-                " WHERE migration_name LIKE 'index_generation:%'"
-                " ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-        finally:
-            conn.close()
-    except (sqlite3.Error, OSError):
-        logger.warning(
-            "generation binding unreadable from snapshot; manifest will"
-            " carry no generation field",
-            exc_info=True,
-        )
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-    if row is None:
-        return None
-    return {"id": int(row[0]), "name": str(row[1]), "detail": str(row[2] or "")}
+    return _read_snapshot_bytes(snapshot_bytes, _read_generation_binding, "generation")
 
 
 def _tree_item(
@@ -530,28 +543,30 @@ def _reconcile_vector_refs(
     if snapshot_ids is None and live_ids is None:
         raced = set()
     deleted = set()
-    orphans = set()
-    for table_name, scan in scans.items():
-        refs = scan.refs
-        candidate_ids = absent & refs.file_ids
-        if not candidate_ids:
-            continue
-        live_refs = scan_tagged_refs(live_lancedb_dir, {table_name: table_tags[table_name]}, latest=True)
-        now = live_refs[table_name].refs.file_ids
-        deleted.update(candidate_ids - now)
-        orphans.update(candidate_ids & now & ((live_ids or set()) | candidate_ids))
+    if absent:
+        live_refs = scan_tagged_refs(live_lancedb_dir, table_tags, latest=True)
+        if set(live_refs) != set(scans):
+            dropped = sorted(set(scans) - set(live_refs))
+            added = sorted(set(live_refs) - set(scans))
+            return _ReconcileVerdict(
+                "restart", absent, evidence["unverifiable"], scans,
+                f"live table inventory changed (dropped: {dropped}; added: {added})",
+            )
+        for table_name, scan in scans.items():
+            candidate_ids = absent & scan.refs.file_ids
+            now = live_refs[table_name].refs.file_ids
+            deleted.update(candidate_ids - now)
     if deleted:
         return _ReconcileVerdict("restart", absent, evidence["unverifiable"], scans, f"post-tag deletion: {sorted(deleted)}")
     if raced:
         state.scans = scans
         return _ReconcileVerdict("resnapshot", absent, evidence["unverifiable"], scans, f"raced ingest: {sorted(raced)}")
-    if orphans or absent:
+    if absent:
         state.scans = scans
         logger.warning("backup contains %d vector file references absent from the snapshot", len(absent))
         if evidence["unverifiable"]:
             logger.warning("backup contains %d unverifiable vector references in %s", evidence["unverifiable"], sorted(name for name, scan in scans.items() if scan.refs.unverifiable))
         return _ReconcileVerdict("publish", absent, evidence["unverifiable"], scans, f"source orphans: {sorted(absent)}")
-    return _ReconcileVerdict("restart", absent, evidence["unverifiable"], scans, "reference reconciliation did not converge")
 
 
 def _write_set(
@@ -776,10 +791,16 @@ def create_backup_set(
                 "merge into an existing set"
             )
     output_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging = output_dir.with_name(f"{output_dir.name}.partial-{secrets.token_hex(4)}")
-    if staging.exists():
-        shutil.rmtree(staging)
+    staging: Optional[Path] = None
     created_tags: List[tuple] = []
+
+    def _new_staging_path() -> Path:
+        while True:
+            candidate = output_dir.with_name(
+                f"{output_dir.name}.partial-{secrets.token_hex(4)}"
+            )
+            if not candidate.exists():
+                return candidate
 
     def _fail_after_created_tags() -> None:
         """Roll back the tags this run created; keep staging as evidence
@@ -793,8 +814,16 @@ def create_backup_set(
                 staging,
                 sorted(remaining),
             )
-        else:
-            shutil.rmtree(staging, ignore_errors=True)
+        elif staging is not None:
+            try:
+                shutil.rmtree(staging)
+            except OSError as cleanup_exc:
+                logger.warning(
+                    "could not remove failed backup staging directory %s; "
+                    "leftover retained for operator cleanup: %s",
+                    staging,
+                    cleanup_exc,
+                )
 
     try:
         for attempt in range(_VECTOR_REF_ATTEMPTS):
@@ -803,7 +832,22 @@ def create_backup_set(
                 if remaining:
                     raise BackupError(f"could not roll back retry tags: {sorted(remaining)}")
                 created_tags.clear()
-                shutil.rmtree(staging, ignore_errors=True)
+            staging = _new_staging_path()
+            if attempt and lancedb_dir is not None and Path(lancedb_dir).exists():
+                try:
+                    import lancedb
+
+                    live_db = lancedb.connect(str(lancedb_dir))
+                    lancedb_tables = {
+                        name: live_db.open_table(name)
+                        for name in _list_table_names(live_db)
+                    }
+                    del live_db
+                    gc.collect()
+                except Exception as exc:  # noqa: BLE001 — fail closed on refresh
+                    raise BackupError(
+                        f"could not refresh live lancedb tables: {exc}"
+                    ) from exc
             try:
                 _write_set(
                     staging,
@@ -815,6 +859,8 @@ def create_backup_set(
                     created_tags=created_tags,
                 )
                 break
+            except SnapshotCleanupError:
+                raise
             except BackupError as exc:
                 remaining = _rollback_tags(created_tags)
                 if remaining:
@@ -824,7 +870,15 @@ def create_backup_set(
                     raise BackupError(
                         f"vector reference reconciliation exhausted attempts: {exc}"
                     ) from exc
-                shutil.rmtree(staging, ignore_errors=True)
+                try:
+                    shutil.rmtree(staging)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "could not remove failed backup staging directory %s; "
+                        "leftover retained for operator cleanup: %s",
+                        staging,
+                        cleanup_exc,
+                    )
                 continue
     except BaseException:
         _fail_after_created_tags()

@@ -238,10 +238,14 @@ roles, not capacity claims.
   detected generation change restarts the attempt, and the producer refuses
   when retries cannot converge. A source store with orphan vectors, rows with
   no usable file reference, or a snapshot without a `files` table produces
-  evidence and a warning; restore refuses that set unless
-  `--allow-unverified-vectors` is supplied. The override does not bypass an
-  evidence mismatch. The full `file_id` column is read at backup and restore,
-  so scan cost grows with vector count.
+  evidence and a warning. Restore refuses orphan or unverifiable vector
+  references by default, including orphans in legacy sets;
+  `--allow-unverified-vectors` can override those refusals. A recorded/recomputed
+  reference-evidence mismatch remains fatal when the set includes SQLite; only
+  a SQLite-less set may explicitly override it, and that result is reported as
+  unverified (`verified: false`). The option never bypasses refusal of an
+  untagged staged LanceDB table. The full `file_id` column is read at backup and
+  restore, so scan cost grows with vector count.
 - The additional live SQLite checks use a read-only URI connection with a
   30-second busy timeout. They do not modify the logical main database or WAL
   contents and do not checkpoint the database. SQLite may create or update the

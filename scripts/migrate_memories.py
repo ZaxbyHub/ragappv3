@@ -109,6 +109,14 @@ def _stage_and_replace(target_path: Path, fill) -> None:
         raise
 
 
+def _safe_key_version_text(value: object) -> str:
+    text = "".join(
+        char if char.isascii() and (char.isalnum() or char in "._-=") else "?"
+        for char in str(value)
+    )
+    return text if len(text) <= 64 else text[:61] + "..."
+
+
 def decrypt_backup(backup_path: Path, target_path: Path | None = None) -> Path:
     """
     Decrypt and restore a backup file.
@@ -138,16 +146,23 @@ def decrypt_backup(backup_path: Path, target_path: Path | None = None) -> Path:
         print(f"Restored plain SQLite backup to {target_path}")
         return target_path
     
-    # Try to decrypt using AESGCM if available
-    key_version = None
+    # Try to decrypt using AESGCM if available.
     try:
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        from scripts._backup_cipher import BackupCipherError, decrypt_sqlite_snapshot
-        from scripts.backup_sqlite import key_version_from_backup_name
-        from backend.app.services.secret_manager import SecretManagerError
-        from scripts.restore import RestoreError
+    except ImportError as exc:
+        raise RuntimeError(
+            "Backup appears to be encrypted but cryptography library is not available. "
+            "Install it with: pip install cryptography"
+        ) from exc
 
+    from backend.app.services.secret_manager import SecretManagerError
+    from scripts._backup_cipher import BackupCipherError, decrypt_sqlite_snapshot
+    from scripts.backup_sqlite import key_version_from_backup_name
+    from scripts.restore import RestoreError
+
+    key_version = None
+    try:
         if not HAS_SECRET_MANAGER or SecretManager is None:
             raise RuntimeError("SecretManager not available for decryption")
 
@@ -158,16 +173,19 @@ def decrypt_backup(backup_path: Path, target_path: Path | None = None) -> Path:
         _stage_and_replace(target_path, lambda staged: staged.write_bytes(plaintext))
         print(f"Restored encrypted backup using key {used_version}")
         return target_path
-    except ImportError:
-        raise RuntimeError(
-            "Backup appears to be encrypted but cryptography library is not available. "
-            "Install it with: pip install cryptography"
-        )
     except (SecretManagerError, ValueError, BackupCipherError, InvalidTag) as exc:
-        variable = f"AES_KEY_{key_version.upper()}" if key_version else "AES_KEY"
+        safe_version = _safe_key_version_text(key_version) if key_version else None
+        if safe_version == "fallback=aes-key":
+            guidance = (
+                "set AES_KEY to the key in use when the backup was created "
+                "to recover backups encrypted with the fallback key"
+            )
+        else:
+            variable = f"AES_KEY_{safe_version.upper()}" if safe_version else "AES_KEY"
+            guidance = f"configure {variable}"
         raise RestoreError(
-            f"could not decrypt backup {backup_path} with key version {key_version!r}; "
-            f"configure {variable}: {exc}"
+            f"could not decrypt backup {backup_path} with key version {safe_version!r}; "
+            f"{guidance}: {exc}"
         ) from exc
 
 

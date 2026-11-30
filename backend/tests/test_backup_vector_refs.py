@@ -4,7 +4,10 @@ import builtins
 import gc
 import hashlib
 import json
+import re
+import shutil
 import sqlite3
+from pathlib import Path
 
 import lancedb
 import pyarrow as pa
@@ -324,6 +327,260 @@ def test_orphan_evidence_is_refused_by_default_and_override_restores(tmp_path, m
     gc.collect()
 
 
+@pytest.mark.parametrize("has_sqlite", [True, False])
+@pytest.mark.parametrize("allow_unverified_vectors", [False, True])
+def test_restore_refuses_multiple_lancedb_items_before_staging(
+    tmp_path, monkeypatch, has_sqlite, allow_unverified_vectors
+):
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+
+    manifest_path = output / "backup_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    lancedb_item = next(item for item in manifest["items"] if item["kind"] == "lancedb")
+    second_path = "lancedb-second"
+    shutil.copytree(output / lancedb_item["path"], output / second_path)
+    second_item = dict(lancedb_item, name="lancedb-second", path=second_path)
+    manifest["items"].append(second_item)
+    if not has_sqlite:
+        manifest["items"] = [
+            item for item in manifest["items"] if item["kind"] != "sqlite"
+        ]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    dest = tmp_path / "dest"
+    sentinel = dest / "nested" / "sentinel.bin"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"destination bytes stay unchanged")
+    original_bytes = sentinel.read_bytes()
+
+    lock_constructions = []
+
+    class UnexpectedRestoreLock:
+        def __init__(self, *_args, **_kwargs):
+            lock_constructions.append(True)
+            raise RuntimeError("restore lock must not be constructed")
+
+    monkeypatch.setattr(restore, "_RestoreLock", UnexpectedRestoreLock)
+
+    staging_mkdir_calls = []
+    original_mkdir = Path.mkdir
+
+    def record_staging_mkdir(path, *args, **kwargs):
+        if ".staging-" in path.name:
+            staging_mkdir_calls.append(path)
+        return original_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", record_staging_mkdir)
+
+    with pytest.raises(restore.RestoreError, match="multiple LanceDB items"):
+        restore.restore_backup_set(
+            output,
+            dest,
+            key_provider=_provider,
+            allow_unverified_vectors=allow_unverified_vectors,
+        )
+
+    assert lock_constructions == []
+    assert staging_mkdir_calls == []
+    assert sentinel.read_bytes() == original_bytes
+    assert list(tmp_path.glob("dest.staging-*")) == []
+
+    fresh_parent = tmp_path / "fresh-parent"
+    fresh_dest = fresh_parent / "dest"
+    assert not fresh_parent.exists()
+    with pytest.raises(restore.RestoreError, match="multiple LanceDB items"):
+        restore.restore_backup_set(
+            output,
+            fresh_dest,
+            key_provider=_provider,
+            allow_unverified_vectors=allow_unverified_vectors,
+        )
+    assert not fresh_parent.exists()
+    assert not fresh_dest.exists()
+
+
+def _make_sqlite_less_set(manifest_path, *, remove_evidence=True):
+    manifest = json.loads(manifest_path.read_text())
+    manifest["items"] = [
+        item for item in manifest["items"] if item["kind"] != "sqlite"
+    ]
+    item = next(item for item in manifest["items"] if item["kind"] == "lancedb")
+    if remove_evidence:
+        item.pop("vector_refs", None)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_sqlite_less_restore_does_not_verify_matching_unbound_database(
+    tmp_path, monkeypatch, caplog
+):
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+    manifest_path = output / "backup_manifest.json"
+    _make_sqlite_less_set(manifest_path, remove_evidence=False)
+
+    dest = tmp_path / "dest"
+    _db(dest / "app.db", file_ids=(1, 99))
+    original_db = (dest / "app.db").read_bytes()
+    assert original_db != (source / "app.db").read_bytes()
+
+    with pytest.raises(restore.RestoreError, match="not bound"):
+        restore.restore_backup_set(output, dest, key_provider=_provider)
+    assert (dest / "app.db").read_bytes() == original_db
+
+    report = restore.restore_backup_set(
+        output,
+        dest,
+        key_provider=_provider,
+        allow_unverified_vectors=True,
+    )
+    assert report["verified"] is False
+    assert "not bound" in caplog.text
+    assert (dest / "app.db").read_bytes() == original_db
+    gc.collect()
+
+
+def test_sqlite_less_restore_checks_preserved_destination_database(
+    tmp_path, monkeypatch
+):
+    """A destination DB that disagrees with evidence is refused by default."""
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+    manifest_path = output / "backup_manifest.json"
+    _make_sqlite_less_set(manifest_path, remove_evidence=False)
+
+    dest = tmp_path / "dest"
+    _db(dest / "app.db", file_ids=(99,))
+    with pytest.raises(restore.RestoreError, match="vector reference evidence mismatch"):
+        restore.restore_backup_set(output, dest, key_provider=_provider)
+    assert sqlite_file_ids_for_test(dest / "app.db") == {"99"}
+    gc.collect()
+
+
+def test_sqlite_less_restore_override_reports_unbound_database_mismatch(
+    tmp_path, monkeypatch
+):
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+    manifest_path = output / "backup_manifest.json"
+    _make_sqlite_less_set(manifest_path, remove_evidence=False)
+
+    dest = tmp_path / "dest"
+    _db(dest / "app.db", file_ids=(99,))
+    original_scan = restore.scan_tagged_refs
+    scanned_final_pair = []
+
+    def _scan_final_pair(lancedb_path, table_tags):
+        staged_db = lancedb_path.parent / "app.db"
+        assert staged_db.exists()
+        assert sqlite_file_ids_for_test(staged_db) == {"99"}
+        scanned_final_pair.append(True)
+        return original_scan(lancedb_path, table_tags)
+
+    monkeypatch.setattr(restore, "scan_tagged_refs", _scan_final_pair)
+    report = restore.restore_backup_set(
+        output, dest, key_provider=_provider, allow_unverified_vectors=True
+    )
+    assert report["verified"] is False
+    assert scanned_final_pair == [True]
+    assert sqlite_file_ids_for_test(dest / "app.db") == {"99"}
+    gc.collect()
+
+
+def test_connection_without_table_enumeration_requires_override(
+    tmp_path, monkeypatch
+):
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+
+    class MinimalConnection:
+        def open_table(self, _name):
+            return object()
+
+    monkeypatch.setattr(lancedb, "connect", lambda _path: MinimalConnection())
+    with pytest.raises(restore.RestoreError, match="cannot verify"):
+        restore.restore_backup_set(output, tmp_path / "denied", key_provider=_provider)
+
+    report = restore.restore_backup_set(
+        output,
+        tmp_path / "allowed",
+        key_provider=_provider,
+        allow_unverified_vectors=True,
+    )
+    assert report["verified"] is False
+    gc.collect()
+
+
+def test_operator_key_version_hint_is_sanitized_and_bounded(tmp_path, monkeypatch):
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+    manifest_path = output / "backup_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    sqlite_item = next(item for item in manifest["items"] if item["kind"] == "sqlite")
+    sqlite_item["key_version"] = "v2\nInjected: " + "x" * 512
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(
+        restore.SecretManager,
+        "get_aes_key",
+        lambda _self, _version=None: (b"x" * 32, "v1"),
+    )
+
+    with pytest.raises(restore.RestoreError) as caught:
+        restore.restore_backup_set(output, tmp_path / "dest")
+    message = str(caught.value)
+    assert "Injected:" not in message
+    assert "x" * 100 not in message
+    assert "\n" not in message and "\r" not in message
+    assert len(message) < 500
+    match = re.search(r"manifest was encrypted under key version '([^']*)'", message)
+    assert match is not None
+    assert len(match.group(1)) <= 64
+    gc.collect()
+
+
+def test_missing_key_error_sanitizes_manifest_key_version(tmp_path, monkeypatch):
+    source, output, db, table = _make_set(tmp_path, monkeypatch, ["1"])
+    del table, db
+    gc.collect()
+    manifest_path = output / "backup_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    sqlite_item = next(item for item in manifest["items"] if item["kind"] == "sqlite")
+    sqlite_item["key_version"] = "v2\nInjected: " + "x" * 512
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(
+        restore.SecretManager,
+        "get_aes_key",
+        lambda _self, version=None: (_ for _ in ()).throw(
+            RuntimeError(f"AES key for version '{version}' is not configured")
+        ),
+    )
+
+    with pytest.raises(restore.RestoreError) as caught:
+        restore.restore_backup_set(output, tmp_path / "dest")
+    message = str(caught.value)
+    assert "Injected:" not in message
+    assert "x" * 100 not in message
+    assert "\n" not in message and "\r" not in message
+    match = re.search(r"key provider failed for version '([^']*)'", message)
+    assert match is not None
+    assert len(match.group(1)) <= 64
+    gc.collect()
+
+
+def sqlite_file_ids_for_test(path):
+    conn = sqlite3.connect(path)
+    try:
+        return {str(row[0]) for row in conn.execute("SELECT id FROM files")}
+    finally:
+        conn.close()
+
+
 def test_legacy_set_without_evidence_is_refused_by_default(tmp_path, monkeypatch):
     """An older set with orphan vectors and NO vector_refs field (predates
     verification): restore refuses without the override and warns under it.
@@ -600,7 +857,6 @@ def test_resnapshot_rebuilds_scans_and_evidence(tmp_path, monkeypatch):
     )
     assert report["verified"] is True
     gc.collect()
-
 
 
 @pytest.mark.parametrize("mode", ["live-wal", "crash-wal", "clean-wal", "rollback"])

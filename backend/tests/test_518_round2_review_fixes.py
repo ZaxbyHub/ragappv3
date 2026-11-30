@@ -447,6 +447,9 @@ def test_new_lancedb_cli_passes_factory_and_checks_out(tmp_path, monkeypatch):
             checkouts.append(tag)
 
     class _FakeDb:
+        def list_tables(self):
+            return ["chunks"]
+
         def open_table(self, name):
             assert name == "chunks"
             return _FakeTableHandle()
@@ -462,6 +465,7 @@ def test_new_lancedb_cli_passes_factory_and_checks_out(tmp_path, monkeypatch):
     monkeypatch.setattr(
         restore_module, "_default_key_provider", _StaticKeyProvider()
     )
+    monkeypatch.setattr(restore_module, "_verify_vector_refs", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         sys, "argv", ["restore.py", str(out), "--dest", str(tmp_path / "d")]
     )

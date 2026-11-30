@@ -28,10 +28,10 @@ import argparse
 import gc
 import glob
 import hashlib
+import inspect
 import json
 import logging
 import os
-import inspect
 import re
 import secrets
 import shutil
@@ -40,7 +40,6 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,15 +50,14 @@ sys.path.append(str(ROOT))
 # same shape scripts/migrate_embeddings.py already ships).
 sys.path.append(str(ROOT / "backend"))
 
-from scripts._backup_cipher import (
-    BackupCipherError,
+from backend.app.config import settings  # noqa: E402
+from backend.app.services.secret_manager import SecretManager  # noqa: E402
+
+from scripts._backup_cipher import (  # noqa: E402
     decrypt_sqlite_snapshot,
     is_chunked,
 )
-
-from backend.app.config import settings
-from backend.app.services.secret_manager import SecretManager
-from scripts.backup_set import (
+from scripts.backup_set import (  # noqa: E402
     BackupError,
     _list_table_names,
     _restrict_permissions,
@@ -98,16 +96,28 @@ def _default_key_provider(version: Optional[str] = None) -> tuple:
     return (key, str(key_version))
 
 
+def _safe_version_text(value: object) -> str:
+    text = "".join(
+        char if char.isascii() and (char.isalnum() or char in "._-=") else "?"
+        for char in str(value)
+    )
+    return text if len(text) <= 64 else text[:61] + "..."
+
+
 def _key_for_item(provider: Callable, manifest_version: object) -> tuple:
     version_text = str(manifest_version).strip().lower() if manifest_version is not None else ""
     version = version_text or None
+    safe_version = _safe_version_text(version) if version else None
     try:
         signature = inspect.signature(provider)
     except (TypeError, ValueError):
         try:
             return provider()
         except Exception as exc:
-            raise RestoreError(f"key provider failed for version {version!r}: {exc}") from exc
+            raise RestoreError(
+                f"key provider failed for version {safe_version!r} "
+                f"({type(exc).__name__})"
+            ) from exc
     positional = [
         parameter for parameter in signature.parameters.values()
         if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
@@ -119,7 +129,18 @@ def _key_for_item(provider: Callable, manifest_version: object) -> tuple:
     try:
         return provider(version) if positional or accepts_varargs else provider()
     except Exception as exc:
-        raise RestoreError(f"key provider failed for version {version!r}: {exc}") from exc
+        detail = str(exc)
+        if version:
+            detail = detail.replace(version, safe_version)
+            detail = detail.replace(version.upper(), safe_version)
+        safe_detail = "".join(
+            char if char.isascii() and char.isprintable() else "?"
+            for char in detail
+        )
+        raise RestoreError(
+            f"key provider failed for version {safe_version!r}: "
+            f"{safe_detail[:256]}"
+        ) from exc
 
 
 def _decrypt_failure_hint(
@@ -129,17 +150,25 @@ def _decrypt_failure_hint(
     requested: Optional[str],
 ) -> str:
     hint = ""
+    safe_manifest_version = _safe_version_text(manifest_version)
+    safe_key_version = _safe_version_text(key_version)
+    safe_requested = _safe_version_text(requested) if requested else ""
     if manifest_version and str(manifest_version) != str(key_version):
         hint = (
             " (manifest was encrypted under key version "
-            f"{manifest_version!r}; the current provider serves {key_version!r})"
+            f"{safe_manifest_version!r}; the current provider serves {safe_key_version!r})"
         )
-    if default_provider and requested:
-        env_name = f"AES_KEY_{requested.upper()}"
+    if safe_requested == "fallback=aes-key":
+        hint += (
+            " (set AES_KEY to the key in use when the backup was created "
+            "to recover backups encrypted with the fallback key)"
+        )
+    elif default_provider and safe_requested:
+        env_name = f"AES_KEY_{safe_requested.upper()}"
         if not os.getenv(env_name):
             hint += (
                 f" (no {env_name} is configured for the manifest's key version "
-                f"{requested!r}; keep each previous version as AES_KEY_V<n> when rotating)"
+                f"{safe_requested!r}; keep each previous version as AES_KEY_V<n> when rotating)"
             )
     return hint
 
@@ -677,6 +706,10 @@ def restore_backup_set(
         raise RestoreError(
             f"unsupported manifest schema {manifest.get('schema')!r}"
         )
+    if sum(
+        item.get("kind") == "lancedb" for item in manifest.get("items", [])
+    ) > 1:
+        raise RestoreError("manifest contains multiple LanceDB items")
 
     # --- Guards (nothing written yet) ---
     if _is_link_or_junction(dest_root):
@@ -902,16 +935,22 @@ def restore_backup_set(
                 for item in manifest.get("items", [])
             ):
                 _verify_generation_binding(manifest, staging)
-                _verify_vector_refs(
-                    manifest, staging,
-                    allow_unverified_vectors=allow_unverified_vectors,
-                )
 
             # Unmanaged destination content is copied into staging while
             # the destination is still untouched; stale SQLite sidecars
             # are excluded so they cannot replay over the restored bytes.
             if dest_existed:
                 _copy_unmanaged_into_staging(dest_root, staging, roots)
+
+            if any(
+                item.get("kind") == "lancedb"
+                for item in manifest.get("items", [])
+            ):
+                vectors_verified = _verify_vector_refs(
+                    manifest, staging,
+                    allow_unverified_vectors=allow_unverified_vectors,
+                )
+                verified = verified and vectors_verified
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -1146,13 +1185,13 @@ def restore_backup_set(
 
 def _verify_vector_refs(
     manifest: dict, staging: Path, *, allow_unverified_vectors: bool
-) -> None:
+) -> bool:
     lancedb_item = next(
         (item for item in manifest.get("items", []) if item.get("kind") == "lancedb"),
         None,
     )
     if lancedb_item is None:
-        return
+        return True
     staged_lancedb = staging / str(lancedb_item.get("path", "lancedb"))
     table_tags = {
         entry.get("table"): entry.get("tag")
@@ -1177,18 +1216,18 @@ def _verify_vector_refs(
                 raise RestoreError(
                     f"real staged tables have no manifest tag: {sorted(missing)}"
                 )
-        elif table_tags:
-            for table_name in table_tags:
-                probe_table = probe_db.open_table(table_name)
-                is_real_table = hasattr(probe_table, "search")
-                del probe_table
-                if not is_real_table:
-                    return
         else:
-            # Positively identified minimal store: no list_tables support and
-            # no manifest tables — there is nothing to verify. Every OTHER
-            # failure below is a failed verification, never a skip.
-            return
+            if not allow_unverified_vectors:
+                raise RestoreError(
+                    "cannot verify staged lancedb tables because the connection "
+                    "does not support table enumeration; pass "
+                    "--allow-unverified-vectors to override"
+                )
+            logger.warning(
+                "allowing unverified vector references because the staged "
+                "lancedb connection does not support table enumeration"
+            )
+            return False
     except RestoreError:
         raise
     except Exception as exc:
@@ -1211,10 +1250,31 @@ def _verify_vector_refs(
         raise RestoreError(f"could not read staged database for vector references: {exc}") from exc
     evidence = vector_refs_evidence(scans, snapshot_ids)
     recorded = lancedb_item.get("vector_refs")
+    has_sqlite_item = any(
+        item.get("kind") == "sqlite" for item in manifest.get("items", [])
+    )
     if recorded is not None and recorded != evidence:
+        if not has_sqlite_item and allow_unverified_vectors:
+            logger.warning(
+                "allowing vector reference evidence mismatch for a SQLite-less "
+                "set; the preserved destination database is not bound to the set"
+            )
+            return False
         raise RestoreError(
             f"vector reference evidence mismatch: recorded {recorded!r}, recomputed {evidence!r}"
         )
+    if not has_sqlite_item:
+        if not allow_unverified_vectors:
+            raise RestoreError(
+                "vector references cannot be verified against a SQLite-less "
+                "set because the preserved destination database is not bound "
+                "to the set; pass --allow-unverified-vectors to override"
+            )
+        logger.warning(
+            "allowing unverified vector references for a SQLite-less set; "
+            "the preserved destination database is not bound to the set"
+        )
+        return False
     if evidence["unverifiable"]:
         names = [entry["table"] for entry in evidence["tables"]]
         if not allow_unverified_vectors:
@@ -1234,6 +1294,7 @@ def _verify_vector_refs(
                 "pass --allow-unverified-vectors to override"
             )
         logger.warning("restoring with %d orphan vector references", evidence["absent"])
+    return True
 
 
 def _verify_generation_binding(manifest: dict, dest_root: Path) -> None:
