@@ -40,6 +40,11 @@ instead of aborting startup.
   - once the configured URL becomes usable, for example when a compose service that was
     still starting now resolves. While degraded, `/api/healthz` re-checks the URL at most
     once every 30 seconds per worker.
+- **SSRF guard: unencodable hostnames are blocked, not crashed on.** A hostname that IDNA
+  encoding rejects (an empty label such as `a..b`, or a label over 63 characters) used
+  to raise `UnicodeError` out of the SSRF guard. That crashed startup when it was the
+  embedding URL and returned a 500 on a settings save. It is now reported as a blocked
+  URL: a degraded start at boot, and a 422 on save.
 - **Strict TEI model validation.** `STRICT_EMBEDDING_MODEL_CHECK` validation is skipped
   when the app starts degraded. It is not re-run after the endpoint recovers; it runs
   again only at the next restart.

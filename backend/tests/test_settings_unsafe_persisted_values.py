@@ -98,6 +98,8 @@ MISCONFIGURED_ISSUE = "embedding endpoint misconfigured at startup"
 # a public address passes the private-range guard without network access.
 VALID_EMBEDDING_URL = "http://8.8.8.8:8080/v1/embeddings"
 UNRESOLVABLE_EMBEDDING_URL = "http://embed-not-up.invalid:8080/v1/embeddings"
+# IDNA encoding rejects a label longer than 63 characters before any DNS call.
+OVERLONG_LABEL_EMBEDDING_URL = "http://" + "a" * 70 + ".example:8080/v1/embeddings"
 
 MULTIMODAL_LIMIT_FIELDS = (
     "multimodal_timeout_seconds",
@@ -332,6 +334,22 @@ def test_startup_degrades_on_unusable_embedding_url(
         asyncio.run(service.close())
 
 
+def test_startup_degrades_on_idna_unencodable_embedding_host(monkeypatch, caplog):
+    # Real getaddrinfo: IDNA encoding fails before any DNS lookup, so this
+    # needs no network and exercises the guard's UnicodeError path.
+    monkeypatch.setattr(settings, "ollama_embedding_url", OVERLONG_LABEL_EMBEDDING_URL)
+    monkeypatch.setattr(settings, "redis_url", "")
+    fresh_app = FastAPI()
+    with caplog.at_level(logging.ERROR, logger="app.lifespan"):
+        service = lifespan_mod._create_embedding_service(fresh_app)
+    try:
+        assert isinstance(service, EmbeddingService)
+        assert fresh_app.state.embedding_config_ok is False
+        assert "a" * 70 not in caplog.text
+    finally:
+        asyncio.run(service.close())
+
+
 # ── AC4 ──────────────────────────────────────────────────────────────────
 
 
@@ -501,15 +519,18 @@ def test_readiness_clears_after_embedding_url_fixed(
     assert MISCONFIGURED_ISSUE not in json.dumps(resp.json())
 
 
+@pytest.mark.parametrize(
+    "blocked_url", [UNRESOLVABLE_EMBEDDING_URL, OVERLONG_LABEL_EMBEDDING_URL]
+)
 @pytest.mark.parametrize("method", ["put", "post"])
 def test_blocked_embedding_url_save_keeps_startup_degrade(
-    admin_client, healthy_app_state, monkeypatch, method
+    admin_client, healthy_app_state, monkeypatch, method, blocked_url
 ):
     monkeypatch.setattr(settings, "ollama_embedding_url", "")
     healthy_app_state.embedding_config_ok = False
 
     resp = getattr(admin_client, method)(
-        "/api/settings", json={"ollama_embedding_url": UNRESOLVABLE_EMBEDDING_URL}
+        "/api/settings", json={"ollama_embedding_url": blocked_url}
     )
     assert resp.status_code == 422, resp.text
     assert settings.ollama_embedding_url == ""
