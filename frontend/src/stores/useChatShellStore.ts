@@ -7,6 +7,9 @@ export type RightPaneTab = "evidence" | "preview" | "wiki";
 
 interface ChatShellState {
   sessionRailOpen: boolean;
+  /** True only while the rail is closed because openRightPane() collapsed it
+   *  (issue #1256 U-05); closeRightPane() restores the rail only then. */
+  sessionRailAutoCollapsed: boolean;
   rightPaneOpen: boolean;
   rightPaneWidth: number;
   sessionRailWidth: number;
@@ -59,6 +62,17 @@ const MIN_SESSION_RAIL_WIDTH = 240;
 const MAX_SESSION_RAIL_WIDTH = 400;
 const DEFAULT_SESSION_RAIL_WIDTH = 320;
 
+// Issue #1256 (U-05): at 1024-1599px the nav rail (240) + session rail (320)
+// + evidence pane (400) leave the transcript under ~500px, so opening the
+// pane auto-collapses the session rail there and closing it restores the rail
+// unless the user changed the rail meanwhile. Below lg the rail is not a
+// desktop column and at >=1600px there is room for all three: untouched.
+const RAIL_AUTO_COLLAPSE_BELOW = 1600;
+const shouldAutoCollapseRail = () => {
+  if (typeof window === "undefined") return false;
+  return window.innerWidth >= 1024 && window.innerWidth < RAIL_AUTO_COLLAPSE_BELOW;
+};
+
 // Load pinned sessions from localStorage
 const loadPinnedSessions = (): number[] => {
   if (typeof window === "undefined") return [];
@@ -103,6 +117,7 @@ const isDesktopViewport = () => {
 
 export const useChatShellStore = create<ChatShellState>((set, get) => ({
   sessionRailOpen: isDesktopViewport(),
+  sessionRailAutoCollapsed: false,
   rightPaneOpen: false,
   rightPaneWidth: DEFAULT_RIGHT_PANE_WIDTH,
   sessionRailWidth: DEFAULT_SESSION_RAIL_WIDTH,
@@ -116,18 +131,37 @@ export const useChatShellStore = create<ChatShellState>((set, get) => ({
   selectedEvidenceMessageId: null,
   evidenceReturnFocusId: null,
   activeRightTab: "evidence",
-  toggleSessionRail: () => set((state) => ({ sessionRailOpen: !state.sessionRailOpen })),
-  toggleRightPane: () => set((state) => ({ rightPaneOpen: !state.rightPaneOpen })),
+  toggleSessionRail: () =>
+    set((state) => ({ sessionRailOpen: !state.sessionRailOpen, sessionRailAutoCollapsed: false })),
+  toggleRightPane: () => {
+    if (get().rightPaneOpen) get().closeRightPane();
+    else get().openRightPane();
+  },
   setRightPaneWidth: (width) => set({ rightPaneWidth: Math.max(MIN_RIGHT_PANE_WIDTH, Math.min(MAX_RIGHT_PANE_WIDTH, width)) }),
   setSessionRailWidth: (width) => set({ sessionRailWidth: Math.max(MIN_SESSION_RAIL_WIDTH, Math.min(MAX_SESSION_RAIL_WIDTH, width)) }),
   setActiveSessionId: (id) => set({ activeSessionId: id }),
   setActiveSessionTitle: (title) => set({ activeSessionTitle: title }),
   requestSessionListRefresh: () =>
     set((state) => ({ sessionListRefreshToken: state.sessionListRefreshToken + 1 })),
-  openSessionRail: () => set({ sessionRailOpen: true }),
-  closeSessionRail: () => set({ sessionRailOpen: false }),
-  openRightPane: () => set({ rightPaneOpen: true }),
-  closeRightPane: () => set({ rightPaneOpen: false }),
+  // A manual rail choice clears the auto-collapse marker, so closing the
+  // pane never overrides it (issue #1256 Design 4).
+  openSessionRail: () => set({ sessionRailOpen: true, sessionRailAutoCollapsed: false }),
+  closeSessionRail: () => set({ sessionRailOpen: false, sessionRailAutoCollapsed: false }),
+  openRightPane: () =>
+    set((state) =>
+      // Only the closed -> open transition collapses the rail: re-opening an
+      // already-open pane (another citation click) must not re-collapse a
+      // rail the user reopened while the pane was showing.
+      !state.rightPaneOpen && state.sessionRailOpen && shouldAutoCollapseRail()
+        ? { rightPaneOpen: true, sessionRailOpen: false, sessionRailAutoCollapsed: true }
+        : { rightPaneOpen: true }
+    ),
+  closeRightPane: () =>
+    set((state) =>
+      state.sessionRailAutoCollapsed
+        ? { rightPaneOpen: false, sessionRailOpen: true, sessionRailAutoCollapsed: false }
+        : { rightPaneOpen: false }
+    ),
   setSessionSearchQuery: (query) => set({ sessionSearchQuery: query }),
   togglePinSession: (sessionId) => {
     // Issue #685 (T1-13-S2-11): re-read storage instead of trusting the

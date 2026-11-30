@@ -50,7 +50,14 @@ describe("PageTitleHeader (issue #776 shared header)", () => {
       />
     );
     expect(screen.getByRole("heading", { level: 1, name: "Canvas" }).id).toBe("canvas-page-heading");
-    const row = screen.getByRole("heading", { level: 1 }).closest("div")?.parentElement;
-    expect(row?.firstElementChild?.tagName).toBe("BUTTON");
+    // Issue #1256 (U-08): the before slot is wrapped in
+    // [data-slot="page-title-before"] and grouped with the title chip; it
+    // still renders first, ahead of the chip that holds the heading.
+    const chip = screen.getByRole("heading", { level: 1 }).closest("div");
+    const group = chip?.parentElement;
+    const slot = group?.firstElementChild;
+    expect(slot?.getAttribute("data-slot")).toBe("page-title-before");
+    expect(slot?.firstElementChild?.tagName).toBe("BUTTON");
+    expect(slot?.nextElementSibling).toBe(chip);
   });
 });

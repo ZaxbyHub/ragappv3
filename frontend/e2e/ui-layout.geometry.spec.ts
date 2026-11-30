@@ -1,0 +1,424 @@
+// frontend/e2e/ui-layout.geometry.spec.ts — issue #1256 (ui-layout) geometry
+// acceptance checks against the REAL built app (vite preview :4173) with the
+// stub backend (:9090). Layout cannot be measured in jsdom, so every leg here
+// reads bounding boxes / computed styles from Chromium.
+//
+// Selectors follow the existing e2e specs (roles / aria-labels read from the
+// component code):
+//   * composer card      the "Message input" textarea's parent  (Composer.tsx)
+//   * send button        aria-label="Send message"              (Composer.tsx)
+//   * Activity tray      region named "Activity"                (ActivityTray.tsx)
+//   * session rail       aside[aria-label="Chat sessions"]      (ChatShell.tsx)
+//   * evidence pane      aside[aria-label="Details panel"]      (ChatShell.tsx)
+//   * chat column        main:not(#main-content) (chat-width-budget.a07 locator)
+//   * leading header     [data-slot="page-title-before"]       (PageTitleHeader.tsx)
+//
+// Fixtures: the vaults and titled sessions below are created through the
+// stub's real POST routes with `e2e_fixture: true`, and POST
+// /_e2e/reset-fixtures drops exactly those in afterAll (tray seeds go through
+// /_e2e/jobs and /_e2e/reset-jobs, as in activity-tray.audit1115).
+
+import { test, expect, type Locator, type Page, type APIRequestContext } from "@playwright/test";
+
+const STUB_PORT = process.env.E2E_STUB_PORT || "9090";
+const STUB_ORIGIN = `http://localhost:${STUB_PORT}`;
+
+const LONG_SESSION_TITLE =
+  "Draft onboarding checklist for new field technicians in the northern region";
+const TYPICAL_VAULT_NAME = "Engineering Standards Library";
+const LONG_VAULT_NAME =
+  "Northern Region Field Operations and Maintenance Standards Library";
+const LONG_FILENAME =
+  "Q3-2026 Fleet Operations Review - FINAL (approved by ops council).docx";
+
+type Box = { x: number; y: number; width: number; height: number };
+
+/** Strict open-rectangle overlap test (touching edges is NOT an overlap). */
+function boxesIntersect(a: Box, b: Box): boolean {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
+/** A present bounding box or a named failure (never a silent null pass). */
+async function requireBox(locator: Locator, label: string): Promise<Box> {
+  const box = await locator.boundingBox();
+  expect(box, `${label} must expose a bounding box`).not.toBeNull();
+  return box as Box;
+}
+
+/** Real login form (chat-smoke idiom). Lands on /documents. */
+async function login(page: Page) {
+  await page.goto("/login");
+  await page.fill("#login-username", "e2e-user");
+  await page.fill("#login-password", "e2e-pass");
+  await page.getByRole("button", { name: /sign in/i }).click();
+  // Wait for the POST to land before navigating (goto() aborts the in-flight
+  // login request and the refresh cookie never gets set).
+  await page.waitForURL((url) => !url.pathname.endsWith("/login"), {
+    timeout: 20_000,
+  });
+  await page.goto("/documents");
+  // The app shell's main landmark (the nav rail is hidden below md).
+  await expect(page.locator("#main-content")).toBeVisible({ timeout: 20_000 });
+}
+
+/**
+ * Open `path` on /chat and make "E2E Vault" the active vault — idempotently:
+ * the menu is only used when the header vault button does not already name
+ * it (#1254 auto-selects a vault on first run).
+ */
+async function openChatWithVault(page: Page, path = "/chat") {
+  await page.goto(path);
+  await expect(page.getByLabel("Message input")).toBeVisible({ timeout: 20_000 });
+  const active = page.getByRole("button", { name: /e2e vault.*active vault/is });
+  if (!(await active.isVisible())) {
+    await page
+      .getByRole("button", { name: /active vault|all vaults selected/i })
+      .first()
+      .click();
+    await page.getByRole("menuitem", { name: /^e2e vault/i }).click();
+  }
+  await expect(active).toBeVisible({ timeout: 10_000 });
+}
+
+async function resetJobs(request: APIRequestContext) {
+  const res = await request.post(`${STUB_ORIGIN}/_e2e/reset-jobs`, { timeout: 10_000 });
+  expect(res.ok(), "resetting tray seed state failed").toBeTruthy();
+}
+
+/** Five running jobs (one per family), as in activity-tray.audit1115. */
+async function seedFiveTrayJobs(request: APIRequestContext) {
+  for (const family of ["wiki", "draft-room", "kms", "reindex", "ingest"]) {
+    const res = await request.post(`${STUB_ORIGIN}/_e2e/jobs`, {
+      data: { family },
+      timeout: 10_000,
+    });
+    expect(res.ok(), `seeding ${family} job failed`).toBeTruthy();
+  }
+}
+
+/** Create a vault fixture unless one with that name already exists. */
+async function ensureVault(request: APIRequestContext, name: string) {
+  const list = await request.get(`${STUB_ORIGIN}/api/vaults`);
+  expect(list.ok()).toBeTruthy();
+  const { vaults } = (await list.json()) as { vaults: Array<{ name: string }> };
+  if (vaults.some((v) => v.name === name)) return;
+  const res = await request.post(`${STUB_ORIGIN}/api/vaults`, {
+    data: { name, e2e_fixture: true },
+  });
+  expect(res.ok(), `creating vault "${name}" failed`).toBeTruthy();
+}
+
+/** Create a session fixture in the E2E vault; returns its id. */
+async function createSession(request: APIRequestContext, title?: string): Promise<number> {
+  const res = await request.post(`${STUB_ORIGIN}/api/chat/sessions`, {
+    data: { vault_id: 1, title, e2e_fixture: true },
+  });
+  expect(res.ok(), "creating a chat session failed").toBeTruthy();
+  return ((await res.json()) as { id: number }).id;
+}
+
+/** The Activity tray region. */
+async function trayRegion(page: Page): Promise<Locator> {
+  const region = page.getByRole("region", { name: /activity/i });
+  await expect(region).toBeVisible({ timeout: 20_000 });
+  return region;
+}
+
+/** Text-overflow facts of an element that should ellipsize. */
+async function overflowFacts(locator: Locator) {
+  return locator.evaluate((el) => ({
+    textOverflow: getComputedStyle(el).textOverflow,
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+}
+
+/** Assert the tray box clears the composer card and Send, top edge on screen. */
+async function expectTrayClearsComposer(page: Page, region: Locator, tag: string) {
+  const card = page.getByLabel("Message input").locator("..");
+  const send = page.getByRole("button", { name: "Send message" });
+  // Poll: the anchor follows the composer's measured top edge, so allow the
+  // layout to settle (fonts, vault pill) before the verdict.
+  await expect
+    .poll(
+      async () => {
+        const trayBox = await requireBox(region, `Activity region @${tag}`);
+        const cardBox = await requireBox(card, `composer card @${tag}`);
+        const sendBox = await requireBox(send, `Send @${tag}`);
+        const verdict = {
+          overlapsCard: boxesIntersect(trayBox, cardBox),
+          overlapsSend: boxesIntersect(trayBox, sendBox),
+          topOnScreen: trayBox.y >= 0,
+        };
+        console.log(
+          `[1256][${tag}] tray=${JSON.stringify(trayBox)} card=${JSON.stringify(cardBox)} send=${JSON.stringify(sendBox)} ${JSON.stringify(verdict)}`,
+        );
+        return verdict;
+      },
+      { timeout: 5_000, message: `tray must clear the composer @${tag}` },
+    )
+    .toEqual({ overlapsCard: false, overlapsSend: false, topOnScreen: true });
+}
+
+test.describe("ui-layout geometry (issue #1256)", () => {
+  test.beforeAll(async ({ request }) => {
+    await ensureVault(request, TYPICAL_VAULT_NAME);
+    await ensureVault(request, LONG_VAULT_NAME);
+  });
+
+  test.afterAll(async ({ request }) => {
+    await request.post(`${STUB_ORIGIN}/_e2e/reset-fixtures`, { timeout: 10_000 });
+    await request.post(`${STUB_ORIGIN}/_e2e/reset-jobs`, { timeout: 10_000 });
+  });
+
+  test("activity tray clears the composer at 390x844", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await login(page);
+    await resetJobs(page.request);
+    await seedFiveTrayJobs(page.request);
+    await openChatWithVault(page);
+    await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
+
+    const region = await trayRegion(page);
+    const header = region.getByRole("button", { name: /^activity/i });
+    await expect(header).toHaveText(/Activity \(5\)/, { timeout: 20_000 });
+    // Default state on a phone with no stored preference: it clears the
+    // composer, and it is the collapsed pill.
+    await expectTrayClearsComposer(page, region, "390x844 default");
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+
+    // Expanded: the header expands it; the panel still clears the composer
+    // and its top edge stays on screen.
+    await header.click();
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+    await expectTrayClearsComposer(page, region, "390x844 expanded");
+  });
+
+  test("activity tray clears the composer card at 1024x768 and 1440x900", async ({ page }) => {
+    await login(page);
+    for (const viewport of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+    ]) {
+      const tag = `${viewport.width}x${viewport.height}`;
+      await page.setViewportSize(viewport);
+      await resetJobs(page.request);
+      await seedFiveTrayJobs(page.request);
+      await openChatWithVault(page);
+
+      const region = await trayRegion(page);
+      const header = region.getByRole("button", { name: /^activity/i });
+      // Desktop default (no stored preference) is expanded; the header
+      // click is expand-only, so it is a no-op here but makes the leg
+      // independent of any stored preference.
+      await header.click();
+      await expect(header).toHaveAttribute("aria-expanded", "true");
+      await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+      await expectTrayClearsComposer(page, region, `${tag} expanded`);
+    }
+  });
+
+  test("source cards fit the evidence pane and ellipsize long filenames", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page);
+    const sessionId = await createSession(page.request);
+    await openChatWithVault(page, `/chat/${sessionId}`);
+
+    const composer = page.getByLabel("Message input");
+    await composer.fill("LONGSRC: summarize the fleet operations review");
+    await composer.press("Enter");
+    await expect(
+      page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first(),
+    ).toBeVisible({ timeout: 20_000 });
+
+    await page.getByRole("button", { name: "Show details panel" }).click();
+    const pane = page.locator('aside[aria-label="Details panel"]');
+    const list = pane.getByRole("list", { name: "Sources list" });
+    const items = list.getByRole("listitem");
+    await expect(items).toHaveCount(2, { timeout: 10_000 });
+    // The pane animates its width open (300ms transition).
+    await expect
+      .poll(async () => (await requireBox(pane, "Details panel")).width, { timeout: 5_000 })
+      .toBeGreaterThanOrEqual(399);
+    await page.waitForTimeout(400);
+
+    const paneBox = await requireBox(pane, "Details panel");
+    const paneRight = paneBox.x + paneBox.width;
+    for (let i = 0; i < 2; i += 1) {
+      const itemBox = await requireBox(items.nth(i), `Sources list item ${i}`);
+      console.log(
+        `[1256][sources] pane=${JSON.stringify(paneBox)} item${i}=${JSON.stringify(itemBox)}`,
+      );
+      expect
+        .soft(itemBox.x + itemBox.width, `Sources list item ${i} right edge`)
+        .toBeLessThanOrEqual(paneRight + 0.5);
+    }
+
+    const filename = list.getByText(LONG_FILENAME, { exact: true });
+    await expect(filename).toBeVisible();
+    const facts = await overflowFacts(filename);
+    console.log(`[1256][sources] filename=${JSON.stringify(facts)}`);
+    expect(facts.textOverflow).toBe("ellipsis");
+    expect(facts.scrollWidth).toBeGreaterThan(facts.clientWidth);
+  });
+
+  test("transcript keeps at least 640px with the evidence pane open at 1440x900", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page);
+    await openChatWithVault(page);
+
+    const rail = page.locator('aside[aria-label="Chat sessions"]');
+    // Default at 1440: the session rail is open.
+    await expect
+      .poll(async () => (await requireBox(rail, "Chat sessions rail")).width, { timeout: 5_000 })
+      .toBeGreaterThan(0);
+
+    await page.getByRole("button", { name: "Show details panel" }).click();
+    await expect(page.getByRole("button", { name: "Hide details panel" })).toBeVisible();
+
+    const chatColumn = page.locator("main:not(#main-content)");
+    // Rail and pane animate their widths (300ms); poll the settled layout.
+    // Collapsed: no content width left (clientWidth excludes the aside's
+    // 1px `md:border-r`, which is all its bounding box keeps).
+    await expect
+      .poll(async () => rail.evaluate((el) => el.clientWidth), { timeout: 5_000 })
+      .toBe(0);
+    expect((await requireBox(rail, "Chat sessions rail")).width).toBeLessThanOrEqual(1);
+    await expect
+      .poll(async () => (await requireBox(chatColumn, "chat column")).width, { timeout: 5_000 })
+      .toBeGreaterThanOrEqual(640);
+  });
+
+  test("a long session title ellipsizes and keeps its More options button inside the rail", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page);
+    await createSession(page.request, LONG_SESSION_TITLE);
+    await openChatWithVault(page);
+
+    const rail = page.locator('aside[aria-label="Chat sessions"]');
+    const titleName = `Chat session: ${LONG_SESSION_TITLE}`;
+    const titleButton = rail.getByRole("button", { name: titleName });
+    await expect(titleButton.first()).toBeVisible({ timeout: 20_000 });
+    // `has` is queried relative to each listitem, so it is root-less.
+    const row = rail
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("button", { name: titleName }) })
+      .first();
+    const more = row.getByRole("button", { name: "More options" });
+    await expect(more).toBeAttached();
+    await page.waitForTimeout(400); // rail width transition
+
+    const railBox = await requireBox(rail, "Chat sessions rail");
+    const moreBox = await requireBox(more, "More options");
+    console.log(`[1256][session] rail=${JSON.stringify(railBox)} more=${JSON.stringify(moreBox)}`);
+    expect.soft(moreBox.x, "More options left edge").toBeGreaterThanOrEqual(railBox.x);
+    expect.soft(moreBox.y, "More options top edge").toBeGreaterThanOrEqual(railBox.y);
+    expect
+      .soft(moreBox.x + moreBox.width, "More options right edge")
+      .toBeLessThanOrEqual(railBox.x + railBox.width);
+    expect
+      .soft(moreBox.y + moreBox.height, "More options bottom edge")
+      .toBeLessThanOrEqual(railBox.y + railBox.height);
+
+    const titleSpan = titleButton.first().locator("span").first();
+    const facts = await overflowFacts(titleSpan);
+    console.log(`[1256][session] title=${JSON.stringify(facts)}`);
+    expect(facts.textOverflow).toBe("ellipsis");
+    expect(facts.scrollWidth).toBeGreaterThan(facts.clientWidth);
+  });
+
+  test("vault menu shows a typical vault name without truncation", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page);
+    await openChatWithVault(page);
+
+    await page.getByRole("button", { name: /e2e vault.*active vault/is }).click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+    const name = menu.getByText(TYPICAL_VAULT_NAME, { exact: true });
+    await expect(name).toBeVisible();
+    // Radix animates the menu in (zoom-in-95); measure the settled box.
+    await page.waitForTimeout(300);
+
+    const facts = await overflowFacts(name);
+    const menuBox = await requireBox(menu, "vault menu content");
+    console.log(`[1256][vault-menu] menu=${JSON.stringify(menuBox)} name=${JSON.stringify(facts)}`);
+    expect(facts.scrollWidth).toBeLessThanOrEqual(facts.clientWidth);
+    expect(menuBox.width).toBeGreaterThanOrEqual(224);
+    expect(menuBox.width).toBeLessThanOrEqual(384);
+  });
+
+  test("page header keeps the leading icon beside the title", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page);
+    await page.goto("/review-queue");
+
+    const heading = page.getByRole("heading", { level: 1 }).first();
+    await expect(heading).toBeVisible({ timeout: 20_000 });
+    const before = page.locator('[data-slot="page-title-before"]').first();
+    await expect(before).toBeVisible();
+    const chip = heading.locator("..");
+
+    const beforeBox = await requireBox(before, "page-title-before");
+    const chipBox = await requireBox(chip, "title chip");
+    const gap = chipBox.x - (beforeBox.x + beforeBox.width);
+    console.log(`[1256][header] before=${JSON.stringify(beforeBox)} chip=${JSON.stringify(chipBox)} gap=${gap}`);
+    expect(Math.abs(gap)).toBeLessThanOrEqual(16);
+  });
+
+  test("Settings and Profile are visible without scrolling the nav", async ({ page }) => {
+    await login(page);
+    for (const viewport of [
+      { width: 1280, height: 800 },
+      { width: 1440, height: 900 },
+    ]) {
+      const tag = `${viewport.width}x${viewport.height}`;
+      await page.setViewportSize(viewport);
+      await page.goto("/documents");
+      const nav = page.getByRole("navigation", { name: "Main navigation" });
+      await expect(nav).toBeVisible({ timeout: 20_000 });
+      // The stub user is superadmin, so every admin item renders above.
+      await expect(nav.getByRole("link", { name: "Organizations" })).toBeAttached();
+      await expect(nav.getByRole("button", { name: "Collapse sidebar" })).toBeVisible();
+      await page.waitForTimeout(400); // nav width transition
+
+      for (const label of ["Settings", "Profile"]) {
+        const link = nav.getByRole("link", { name: label, exact: true });
+        await expect(link, `${label} @${tag}`).toBeInViewport({ ratio: 1 });
+        const hit = await link.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          const top = document.elementFromPoint(
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+          );
+          return top !== null && (top === el || el.contains(top));
+        });
+        expect.soft(hit, `${label} must be the topmost element at its centre @${tag}`).toBe(true);
+      }
+    }
+  });
+
+  test("vault card icon keeps its size beside a two-line name", async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await login(page);
+    await page.goto("/vaults");
+
+    const title = page.getByRole("heading", { name: LONG_VAULT_NAME, exact: true });
+    await expect(title).toBeVisible({ timeout: 20_000 });
+    const titleBox = await requireBox(title, "long vault card title");
+    const lineHeight = await title.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight));
+    // Precondition: the name really wraps at this width.
+    expect(titleBox.height, "the long vault name must wrap").toBeGreaterThan(lineHeight * 1.5);
+
+    const icon = title.locator("xpath=preceding-sibling::*[1]");
+    const iconBox = await requireBox(icon, "vault card icon");
+    console.log(`[1256][vault-card] title=${JSON.stringify(titleBox)} icon=${JSON.stringify(iconBox)}`);
+    expect(iconBox.width).toBeCloseTo(20, 0);
+  });
+});

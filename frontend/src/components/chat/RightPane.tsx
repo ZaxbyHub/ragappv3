@@ -257,7 +257,7 @@ function SourceListItem({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
             <FileText className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-            <span className="text-sm font-medium truncate">
+            <span className="text-sm font-medium truncate" title={source.filename}>
               {source.filename}
             </span>
           </div>
@@ -984,7 +984,14 @@ export function RightPane() {
                     </div>
                   </div>
                 ) : (
-                  <ScrollArea className="h-full min-w-[320px]">
+                  // Issue #1256 (U-04): a plain scroller like the virtualized
+                  // branch's. Radix ScrollArea's `display: table` viewport
+                  // child grew to the widest filename, so `truncate` never
+                  // engaged and cards overflowed the pane. Every list item is
+                  // a native button, so the scroller needs no tabIndex for
+                  // axe scrollable-region-focusable (same as the virtualized
+                  // branch).
+                  <div className="h-full w-full min-w-0 overflow-y-auto">
                     {/* #868: explicit list semantics on the non-virtualized
                         Sources variant — each SourceListItem (a native
                         button) sits in a listitem wrapper. */}
@@ -1001,7 +1008,7 @@ export function RightPane() {
                         </div>
                       ))}
                     </div>
-                  </ScrollArea>
+                  </div>
                 )}
               </div>
               {hasCandidates && (

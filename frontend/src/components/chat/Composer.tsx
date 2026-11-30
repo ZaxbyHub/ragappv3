@@ -608,7 +608,7 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
     [activeVaultId, addUploads, attachToChat, inRouter, allowedExtensions, allowedExtensionsLoaded]
   );
 
-  const { getRootProps, getInputProps, isDragActive, open: openFilePicker } = useDropzone({
+  const { getRootProps, getInputProps, isDragActive, open: openFilePicker, rootRef } = useDropzone({
     noClick: true,
     noKeyboard: true,
     onDrop: (files, _rejections, event) => {
@@ -621,6 +621,35 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
       enqueueFiles(files, guard);
     },
   });
+
+  // Issue #1256 (U-01), layout only: publish the distance from the viewport
+  // bottom to this composer's top edge (+8px) as `--composer-clearance`, so
+  // the fixed Activity tray anchors above the composer however tall it wraps.
+  // Removed on unmount: routes without a composer fall back to the tray's
+  // own floor anchors.
+  useEffect(() => {
+    const root = rootRef?.current;
+    if (!root) return;
+    const docStyle = document.documentElement.style;
+    const publish = () => {
+      const rect = root.getBoundingClientRect();
+      docStyle.setProperty(
+        "--composer-clearance",
+        `${Math.ceil(window.innerHeight - rect.top + 8)}px`,
+      );
+    };
+    publish();
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
+    observer?.observe(root);
+    window.addEventListener("resize", publish);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", publish);
+      docStyle.removeProperty("--composer-clearance");
+    };
+  }, [rootRef]);
+
   const openAttachmentPicker = () => {
     const guard = attachmentGuardRef.current;
     if (isStreaming || (inRouter && !guard) || (guard && !guard.isCurrent())) return;

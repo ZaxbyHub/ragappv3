@@ -1,0 +1,61 @@
+# UI layout fixes — Activity tray clears the composer, evidence pane collapses the session rail, long names truncate, pinned account links
+
+Issue: #1256 (ui-layout; vision UI/UX pass findings U-01, U-04 to U-10)
+PR: (this PR)
+
+## Activity tray (U-01)
+
+- On /chat the composer publishes its top edge as the `--composer-clearance`
+  CSS variable (viewport bottom to composer top, +8px; removed on unmount).
+  The tray anchors at `max(10rem | 13.5rem, --composer-clearance)`, so it
+  sits above the composer however tall it wraps, collapsed or expanded. The
+  #1158 anchors (`bottom-40` / `md:bottom-54`) stay the floor: the tray only
+  moves up, and routes without a composer keep their anchor.
+- The expanded job list keeps its 18rem cap and never grows past the space
+  above the anchor, so the panel's top edge stays on screen on phones.
+- Below 768px the tray starts collapsed when no preference is stored. A
+  stored `activity-tray-collapsed` value still wins.
+
+## Chat panes and rows (U-04, U-05, U-06)
+
+- Opening the evidence (details) pane at 1024-1599px wide auto-collapses the
+  session rail; closing the pane restores it unless the user toggled, opened
+  or closed the rail in between. At 1600px and wider, and below 1024px,
+  nothing changes. No pane width constant changed.
+- The non-virtualized Sources list now scrolls in a plain container (like the
+  virtualized branch), so long filenames ellipsize inside the pane instead of
+  widening every card past its edge. Filenames carry a `title` tooltip.
+- Session rows truncate long titles with an ellipsis and keep the More
+  options button inside the rail. The 40-character title cap is unchanged;
+  the full title is in the `title` tooltip.
+
+## Header, navigation and vault surfaces (U-07 to U-10)
+
+- The header vault menu sizes to its content between 14rem and 24rem
+  (bounded by the viewport), so typical vault names are not cut; longer names
+  still truncate and carry a `title` tooltip.
+- `PageTitleHeader` groups a leading `before` control with the title chip
+  (`[data-slot="page-title-before"]`), so the icon sits beside the title on
+  every page that passes one. Headers without `before` render unchanged.
+- Settings and Profile moved from the scrolling nav list into the nav footer
+  (a labelled "Account" group above Theme / Log out; a 2x2 grid when the nav
+  is expanded, one column when it is collapsed), so they are visible without
+  scrolling at 1280x800 and 1440x900.
+- Vault card icons keep their 20px size beside a wrapping vault name.
+
+## Tests and CI
+
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (nine
+  geometry legs at 390x844, 1024x768, 1280x800 and 1440x900), appended to the
+  CI "Run e2e smoke suite" list.
+- New Vitest specs `ActivityTray.mobileDefault.test.tsx` and
+  `useChatShellStore.railAutoCollapse.test.ts`.
+- The e2e stub gains additive fixtures: `POST /api/chat/sessions` honours a
+  string `title`, a `LONGSRC` marker streams a second long-filename source,
+  and `POST /_e2e/reset-fixtures` drops the vaults and sessions a spec created
+  with `e2e_fixture: true`. The default exchange is unchanged.
+
+## Rollback
+
+Revert this PR's squash-merge commit. The change is frontend layout plus test
+fixtures only: no API, migration or settings change.

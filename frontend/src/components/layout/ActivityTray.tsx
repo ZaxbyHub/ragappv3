@@ -72,14 +72,24 @@ function errorStatus(e: unknown): number | undefined {
  * write-back shape as NavigationRail's sidebar-expanded preference. */
 const COLLAPSED_STORAGE_KEY = "activity-tray-collapsed";
 
+/** Below md (768px) the tray starts collapsed when no preference is stored
+ * (#1256 U-01): an expanded panel covers most of a phone screen. */
+const MOBILE_DEFAULT_COLLAPSED_BELOW = 768;
+
 export function ActivityTray() {
   const { rows, loading, refresh } = useActivityJobs();
   const [collapsed, setCollapsed] = useState(() => {
     try {
-      return localStorage.getItem(COLLAPSED_STORAGE_KEY) === "true";
+      const stored = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+      // A stored "true"/"false" always wins (#1158 persistence contract).
+      if (stored === "true" || stored === "false") return stored === "true";
     } catch {
-      return false;
+      // Storage unavailable: fall through to the viewport default.
     }
+    return (
+      typeof window !== "undefined" &&
+      window.innerWidth < MOBILE_DEFAULT_COLLAPSED_BELOW
+    );
   });
   useEffect(() => {
     try {
@@ -293,13 +303,18 @@ export function ActivityTray() {
     // base in the trace geometry probe. 216px clears every measured band
     // with >=15px margin; the expanded box grows upward, so the bottom edge
     // is the only collision surface.
+    // #1256 (U-01): on /chat the Composer publishes `--composer-clearance`
+    // (viewport bottom to its top edge, +8px), so the tray sits above the
+    // composer however tall it wraps. `max()` keeps 10rem/13.5rem (the old
+    // `bottom-40`/`md:bottom-54`) as the floor: the tray only ever moves up,
+    // and routes without a composer keep the #1158 anchors exactly.
     // A labelled <section> carries the region landmark role implicitly —
     // AC1's `getByRole("region", { name: /activity/i })` resolves against
     // the implicit role (jsx-a11y forbids the explicit attribute).
     <section
       ref={sectionRef}
       aria-label="Activity"
-      className="fixed bottom-40 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] md:bottom-54"
+      className="fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,var(--composer-clearance,0px))] md:bottom-[max(13.5rem,var(--composer-clearance,0px))]"
       onBlurCapture={(e) => {
         // Deliberate external focus ONLY: a focusout whose relatedTarget is
         // a concrete node outside the tray means the user moved focus away
@@ -374,7 +389,9 @@ export function ActivityTray() {
           </div>
         )}
         {!collapsed && rows.length > 0 && (
-          <ul className="max-h-72 overflow-auto px-3 py-2">
+          // #1256: the list keeps its 18rem cap but never grows past the
+          // space above the anchor, so the panel's top edge stays on screen.
+          <ul className="max-h-[min(18rem,calc(100dvh-var(--composer-clearance,10rem)-5rem))] overflow-y-auto px-3 py-2">
             {rows.map((row) => {
               const denied = deniedCancelKeysRef.current.has(row.key);
               const cancellable = row.cancellable && !denied;

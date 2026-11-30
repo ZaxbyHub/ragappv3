@@ -382,11 +382,14 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
         `}
         role={asListItem ? "listitem" : undefined}
       >
-        <div className="flex flex-col items-start gap-2">
-          <div className="flex items-center justify-between gap-2">
+        {/* #1256 (U-06): every wrapper down to the title row is bounded by
+            the rail (w-full + min-w-0), so the title truncates and the
+            More options button stays inside the rail. */}
+        <div className="flex w-full min-w-0 flex-col items-start gap-2">
+          <div className="flex w-full min-w-0 items-center justify-between gap-2">
             <HugeiconsIcon icon={Message01Icon} strokeWidth={1.2} size={16} className={isActive ? "text-accent-foreground" : "text-muted-foreground"} aria-hidden="true" />
 
-            <div className="w-full">
+            <div className="w-full min-w-0">
               {isEditing ? (
                 <div className="flex items-center gap-2">
                   <Input
@@ -425,7 +428,7 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
                   </Button>
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   {/* #866: the title carries the row's activation, roving
                       tabIndex, and keyboard contract (arrows delegate to the
                       container's handler; Enter/Space activate). */}
@@ -444,9 +447,9 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
                         onClick();
                       }
                     }}
-                    className="flex items-center justify-between gap-2 w-full text-left rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                   >
-                    <span className={`truncate font-medium${isActive ? " text-foreground" : ""}`}>{truncatedTitle}</span>
+                    <span className={`truncate font-medium${isActive ? " text-foreground" : ""}`} title={displayTitle}>{truncatedTitle}</span>
                     {session.forked_from_session_id != null && (
                       <span title="Branched conversation"><GitBranch className="h-3 w-3 text-muted-foreground shrink-0" aria-hidden="true" /></span>
                     )}
@@ -455,7 +458,7 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
                     )}
                   </button>
                   {!isEditing && (
-                    <div className="justify-items-end">
+                    <div className="shrink-0">
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
