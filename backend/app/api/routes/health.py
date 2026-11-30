@@ -27,8 +27,10 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.services.embeddings import EmbeddingError, EmbeddingService
 from app.services.llm_health import LLMHealthChecker
 from app.services.model_checker import ModelChecker
+from app.services.ssrf import URLBlocked
 
 logger = logging.getLogger(__name__)
 
@@ -433,6 +435,37 @@ async def llm_mode_health(
     return await llm_checker.check_chat_modes()
 
 
+# Throttle for the degraded-embedding re-check (issue #1245): /api/healthz is
+# unauthenticated, so a probe flood must not tie up executor threads with DNS
+# lookups. The last result is reused for this many seconds for the same URL;
+# a changed URL is re-checked at once. Per-worker, like _deep_cache.
+_EMBEDDING_RECHECK_TTL_SECONDS = 30.0
+_embedding_recheck_cache: dict = {"url": None, "ts": 0.0, "unusable": True}
+
+
+async def _embedding_endpoint_still_unusable() -> bool:
+    """Re-run the embedding startup URL check against the live setting.
+
+    Off the event loop: the SSRF guard resolves the hostname (issue #1245).
+    An empty URL short-circuits without a thread; other results are cached
+    for ``_EMBEDDING_RECHECK_TTL_SECONDS`` per URL.
+    """
+    url = settings.ollama_embedding_url
+    if not url or not url.strip():
+        return True
+    cache = _embedding_recheck_cache
+    now = time.monotonic()
+    if cache["url"] == url and now - cache["ts"] < _EMBEDDING_RECHECK_TTL_SECONDS:
+        return cache["unusable"]
+    try:
+        await asyncio.to_thread(EmbeddingService.validate_base_url, url)
+        unusable = False
+    except (EmbeddingError, URLBlocked):
+        unusable = True
+    cache.update(url=url, ts=time.monotonic(), unusable=unusable)
+    return unusable
+
+
 @router.get("/healthz")
 async def healthz(request: Request):
     """
@@ -498,6 +531,16 @@ async def healthz(request: Request):
             )
     if not getattr(state, "embedding_service", None):
         issues.append("embedding_service not initialized")
+    # Embedding endpoint that failed the startup check (issue #1245): the
+    # lifespan degraded instead of aborting. Re-evaluated live so a node whose
+    # endpoint became usable (DNS now resolves, URL fixed) recovers without a
+    # restart; a settings save of the URL also clears the flag. Absent
+    # attribute stays inert, mirroring upload_migration_ok.
+    if getattr(state, "embedding_config_ok", None) is False:
+        if await _embedding_endpoint_still_unusable():
+            issues.append("embedding endpoint misconfigured at startup")
+        else:
+            state.embedding_config_ok = True
     pool = getattr(state, "db_pool", None)
     if pool is not None:
         recent_wait = getattr(pool, "recent_capacity_wait", None)

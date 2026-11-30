@@ -137,7 +137,8 @@ def _check_url(
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, parsed_port or 80, type=socket.SOCK_STREAM)
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
+            # UnicodeError: IDNA encoding rejects an empty or >63-char label.
             raise blocked_exc(
                 f"{label} host {host!r} did not resolve: {e}"
             ) from e

@@ -51,6 +51,9 @@ LEGACY_SETTINGS_CONVERSIONS: tuple[tuple[str, str, int], ...] = (
 )
 
 
+# LanceDB distance types the app supports (hamming is binary-vector only).
+VECTOR_METRICS: frozenset[str] = frozenset({"cosine", "l2", "dot"})
+
 VECTOR_METRIC_ALIASES: Mapping[str, str] = {
     "euclidean": "l2",
     "dot_product": "dot",
@@ -60,9 +63,10 @@ VECTOR_METRIC_ALIASES: Mapping[str, str] = {
 def canonicalize_vector_metric(value: object) -> object:
     """Map the two supported legacy vector metric aliases to LanceDB names.
 
-    Unknown values deliberately pass through unchanged for existing
-    API, environment, and persisted-setting compatibility. No separate
-    validation rejects values outside this narrow backward-compatibility mapping.
+    Unknown values pass through this mapping unchanged; the ``vector_metric``
+    validators on ``Settings`` and the settings API then reject anything
+    outside ``VECTOR_METRICS`` (issue #1245), and startup replay skips such a
+    persisted value instead of applying it.
     """
     if isinstance(value, str):
         return VECTOR_METRIC_ALIASES.get(value, value)
@@ -1864,6 +1868,46 @@ class Settings(BaseSettings):
                 "be <= embedding_batch_max_chars"
             )
         return self
+
+    @field_validator("vector_metric", mode="after")
+    @classmethod
+    def validate_vector_metric(cls, v: str) -> str:
+        """Only LanceDB metrics; aliases are canonicalized before this runs
+        (``_convert_legacy_fields_at_construction``), issue #1245."""
+        return cls._validate_enum(v, set(VECTOR_METRICS), "vector_metric")
+
+    @field_validator("reranker_model", mode="after")
+    @classmethod
+    def validate_reranker_model(cls, v: str) -> str:
+        """Same shape rule as the settings API model-name validator (#1245)."""
+        if len(v) > 256:
+            raise ValueError("reranker_model must be at most 256 characters")
+        v = v.strip()
+        if not v:
+            raise ValueError("reranker_model must not be empty")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError("reranker_model must not contain control characters")
+        return v
+
+    @field_validator(
+        "multimodal_timeout_seconds",
+        "multimodal_concurrency",
+        "multimodal_max_assets_per_batch",
+        "multimodal_max_asset_bytes",
+        "multimodal_max_total_payload_bytes",
+        "multimodal_max_pixels",
+        "multimodal_max_attempts",
+        mode="after",
+    )
+    @classmethod
+    def validate_multimodal_positive_limits(cls, v, info):
+        """Multimodal limits must be > 0, matching the settings API (#1245):
+        ``multimodal_concurrency=0`` would size a zero-permit semaphore."""
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be > 0")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"{info.field_name} must be a finite number")
+        return v
 
     @field_validator("document_parsing_strategy", mode="after")
     @classmethod
