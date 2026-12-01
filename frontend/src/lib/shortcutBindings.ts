@@ -23,16 +23,16 @@ export function loadShortcutBindings(): ShortcutBindings {
       if (typeof combo !== "string" || combo.length === 0) {
         continue;
       }
-      // Issue #775: a showShortcuts combo in the palette's reserved set is
-      // dead state — focusSearch's default claims it on /chat and the palette
-      // claims it everywhere else — so a value persisted by a pre-#775 build
-      // is ignored here rather than stranding the shortcut (the dialog and
-      // its Reset control would otherwise be unreachable). Review PRR-203:
-      // the dead entry is dropped from the NEXT write too — every write path
-      // rebuilds from this filtered view — so it does not survive an
-      // unrelated rebind; until then it stays unread in storage and every
-      // consumer falls back to the default.
-      if (id === "showShortcuts" && PALETTE_TOGGLE_COMBOS.has(combo)) {
+      // Issue #775, generalized by issue #1254: a combo in the palette's
+      // reserved set is dead state for EVERY id — the palette claims it on
+      // every route — so a value persisted by an older build (e.g. the
+      // pre-#1254 focusSearch default "Ctrl+K") is ignored here and its
+      // holder falls back to its default rather than stranding the shortcut.
+      // Review PRR-203: the dead entry is dropped from the NEXT write too —
+      // every write path rebuilds from this filtered view — so it does not
+      // survive an unrelated rebind; until then it stays unread in storage
+      // and every consumer falls back to the default.
+      if (PALETTE_TOGGLE_COMBOS.has(combo)) {
         continue;
       }
       bindings[id] = combo;
@@ -117,6 +117,13 @@ export function comboFromEvent(e: { key: string; ctrlKey: boolean; metaKey: bool
  * read-time guard in loadShortcutBindings — exactly one owner per combo.
  */
 export const PALETTE_TOGGLE_COMBOS: ReadonlySet<string> = new Set(["Ctrl+K"]);
+
+/**
+ * Issue #1254: the focus-session-search default, in comboFromEvent's
+ * normalized form. Ctrl/Cmd+K has one meaning (the command palette) on every
+ * route, so the session search moved to Ctrl/Cmd+/.
+ */
+export const FOCUS_SEARCH_DEFAULT_COMBO = "Ctrl+/";
 
 /**
  * True when an event target is a text-entry surface (issue #775). Tolerates

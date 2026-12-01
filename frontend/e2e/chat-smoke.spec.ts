@@ -28,12 +28,21 @@ async function login(page: Page) {
   await page.goto("/chat");
   await expect(page.getByLabel("Message input")).toBeVisible({ timeout: 20_000 });
   // The composer refuses to send without an active vault ("Please select a
-  // vault before starting a chat"), and a fresh context defaults to "All
-  // vaults" — select the stub's concrete vault so the send path is live.
-  await page
-    .getByRole("button", { name: /all vaults.*all vaults selected/is })
-    .click();
-  await page.getByRole("menuitem", { name: /e2e vault/i }).click();
+  // vault before starting a chat") — make the stub's concrete vault active so
+  // the send path is live.
+  // AMEND (issue #1254, Design 12): idempotent — a first-run context now
+  // auto-selects the first vault with documents (the stub's E2E Vault), so the
+  // menu is only used when the header does not already name it.
+  const alreadyActive = await page
+    .getByRole("button", { name: /e2e vault.*active vault/is })
+    .waitFor({ state: "visible", timeout: 5_000 })
+    .then(() => true, () => false);
+  if (!alreadyActive) {
+    await page
+      .getByRole("button", { name: /all vaults.*all vaults selected/is })
+      .click();
+    await page.getByRole("menuitem", { name: /e2e vault/i }).click();
+  }
   await expect(
     page.getByRole("button", { name: /e2e vault.*active vault/is })
   ).toBeVisible({ timeout: 10_000 });

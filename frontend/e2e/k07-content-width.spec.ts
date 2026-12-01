@@ -53,6 +53,14 @@ async function seed(page: Page) {
 // the one on top, while the header carries a second identical button —
 // prefer the gate-scoped control when present to avoid strict-mode hits.
 async function selectE2eVault(page: Page) {
+  // AMEND (issue #1254, Design 12): idempotent — a first-run context now
+  // auto-selects the first vault with documents (the stub's E2E Vault), so the
+  // menu is only used when the header does not already name it.
+  const alreadyActive = await page
+    .getByRole("button", { name: /e2e vault.*active vault/is })
+    .waitFor({ state: "visible", timeout: 5_000 })
+    .then(() => true, () => false);
+  if (alreadyActive) return;
   const gateBtn = page
     .getByTestId("vault-gate")
     .getByRole("button", { name: /all vaults.*all vaults selected/is });

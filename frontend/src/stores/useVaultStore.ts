@@ -45,19 +45,45 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       // null is a valid "All Vaults" selection — only replace a non-null ID that
       // no longer exists in the fetched vault list (e.g. vault was deleted).
       const isValid = currentId === null || vaults.some((v) => v.id === currentId);
+      // Issue #1254 (U-22): a first run (no persisted choice at all — an
+      // explicit "All Vaults" choice is persisted as "all") lands in a
+      // concrete vault, preferring the first one that has documents. A
+      // throwing storage read counts as "no persisted choice".
+      let hasPersistedChoice = false;
+      try {
+        hasPersistedChoice = localStorage.getItem("kv_active_vault_id") !== null;
+      } catch {
+        hasPersistedChoice = false;
+      }
+      const firstRunVault =
+        currentId === null && !hasPersistedChoice && vaults.length > 0
+          ? (vaults.find((v) => (v.indexed_file_count ?? v.file_count ?? 0) > 0) ?? vaults[0])
+          : undefined;
       // Commit the state slice first, pure of side effects (#780): persisting
       // the corrected selection below is best-effort, so a storage failure
       // (e.g. QuotaExceededError) must not discard an already-successful fetch.
       set(
-        isValid
-          ? { vaults, loading: false, error: null }
-          : { vaults, activeVaultId: vaults[0]?.id ?? null, loading: false, error: null },
+        firstRunVault
+          ? { vaults, activeVaultId: firstRunVault.id, loading: false, error: null }
+          : isValid
+            ? { vaults, loading: false, error: null }
+            : { vaults, activeVaultId: vaults[0]?.id ?? null, loading: false, error: null },
       );
+      if (firstRunVault) {
+        try {
+          get().setActiveVault(firstRunVault.id);
+        } catch {
+          // localStorage unavailable: keep the in-memory first-run selection.
+        }
+      }
       if (!isValid) {
         // Same pattern addVault uses (59f387b3): the state above already
         // reflects the correction; the persisted selection is secondary.
         try {
-          get().setActiveVault(vaults[0]?.id ?? null);
+          // Issue #1254: with no vault to fall back to, remove the key rather
+          // than persisting an explicit "all" the user never chose.
+          if (vaults[0]) get().setActiveVault(vaults[0].id);
+          else localStorage.removeItem("kv_active_vault_id");
         } catch {
           // localStorage unavailable (quota/private mode): keep the corrected
           // in-memory selection.
@@ -75,11 +101,10 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     // this in a best-effort try/catch (fetchVaults/removeVault below,
     // addVault) must therefore commit the corrected state slice FIRST — the
     // guard only contains the persistence failure, never the state change.
-    if (id != null) {
-      localStorage.setItem("kv_active_vault_id", String(id));
-    } else {
-      localStorage.removeItem("kv_active_vault_id");
-    }
+    // Issue #1254: an explicit "All Vaults" choice (null) is persisted as
+    // "all" so it is distinguishable from a first run (key absent);
+    // getInitialVaultId parses "all" back to null.
+    localStorage.setItem("kv_active_vault_id", id != null ? String(id) : "all");
     set({ activeVaultId: id });
   },
 
@@ -118,8 +143,11 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       ...(isActiveVault && { activeVaultId: null }),
     });
     if (isActiveVault) {
+      // Issue #1254: remove the key directly (NOT setActiveVault(null), which
+      // now persists an explicit "all"), so a deleted selection re-enters the
+      // first-run rule on the next fetch.
       try {
-        get().setActiveVault(null);
+        localStorage.removeItem("kv_active_vault_id");
       } catch {
         // localStorage unavailable: the in-memory selection is already cleared.
       }

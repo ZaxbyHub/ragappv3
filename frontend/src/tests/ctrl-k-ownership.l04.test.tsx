@@ -1,6 +1,10 @@
 // Issue #775 AC1: the app-shell palette and chat-session search share the
 // default Ctrl/Cmd+K combo. Mount both real consumers so one keypress is
 // observed at the document boundary and the /chat owner wins deterministically.
+//
+// AMEND (issue #1254, Design 7): Ctrl/Cmd+K has one meaning on every route,
+// so the single /chat action is now "the palette opens" and the session
+// search is focused zero times (the one-keypress-one-action count holds).
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -40,8 +44,8 @@ describe("#775 Ctrl-K ownership", () => {
     // Wait through the document listeners and React commit before inspecting
     // the final owner. A transient palette render must not satisfy the check.
     await vi.waitFor(() => {
-      expect(searchFocusCount).toBe(1);
-      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(searchFocusCount).toBe(0);
+      expect(screen.queryByRole("dialog")).not.toBeNull();
     });
   });
 });

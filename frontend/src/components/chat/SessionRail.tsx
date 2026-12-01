@@ -47,6 +47,7 @@ import {
 import {
   comboFromEvent,
   effectiveBinding,
+  FOCUS_SEARCH_DEFAULT_COMBO,
   isEditableTarget,
 } from "@/lib/shortcutBindings";
 import { useChatShellStore } from "@/stores/useChatShellStore";
@@ -217,16 +218,17 @@ export function ChatSearchInput({
 }: ChatSearchInputProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Focus-search shortcut (default Ctrl/Cmd+K; rebindable per-browser via
-  // issue #573 AC4 — the effective binding is read at event time so a
-  // persisted override applies on every mount).
+  // Focus-search shortcut (default Ctrl/Cmd+/ since issue #1254 — Ctrl/Cmd+K
+  // always toggles the command palette; rebindable per-browser via issue #573
+  // AC4 — the effective binding is read at event time so a persisted
+  // override applies on every mount).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || e.isComposing) return;
       const combo = comboFromEvent(e);
-      if (combo === null || combo !== effectiveBinding("focusSearch", "Ctrl+K")) return;
+      if (combo === null || combo !== effectiveBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO)) return;
       // Printable bindings do not run from an editor. Modifier bindings such
-      // as Ctrl+K retain the chat search behavior from editable surfaces.
+      // as Ctrl+/ retain the chat search behavior from editable surfaces.
       if (isEditableTarget(e.target) && !e.ctrlKey && !e.metaKey) return;
       const input = inputRef.current;
       if (!input || !canFocusChatSearch(input)) return;
@@ -252,6 +254,8 @@ export function ChatSearchInput({
     onChange("");
     inputRef.current?.focus();
   }, [onChange]);
+  // Issue #1254: the hint shows the effective binding, not a literal combo.
+  const focusSearchCombo = effectiveBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO);
 
   return (
     <div className={className}>
@@ -282,7 +286,14 @@ export function ChatSearchInput({
             </Button>
           )}
           <kbd className="hidden sm:inline-flex h-5 select-none items-center gap-1 rounded-sm border bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground">
-            <span className="text-xs">Ctrl</span>K
+            {focusSearchCombo.startsWith("Ctrl+") ? (
+              <>
+                <span className="text-xs">Ctrl</span>
+                {focusSearchCombo.slice("Ctrl+".length)}
+              </>
+            ) : (
+              focusSearchCombo
+            )}
           </kbd>
         </div>
       </div>

@@ -51,8 +51,17 @@ async function seed(page: Page) {
 // delete actions are vault-gated (a fresh context defaults to "All vaults",
 // which selects no concrete vault and hides every Delete affordance).
 async function selectE2eVault(page: Page) {
-  await page.getByRole("button", { name: /all vaults.*all vaults selected/is }).click();
-  await page.getByRole("menuitem", { name: /e2e vault/i }).click();
+  // AMEND (issue #1254, Design 12): idempotent — a first-run context now
+  // auto-selects the first vault with documents (the stub's E2E Vault), so the
+  // menu is only used when the header does not already name it.
+  const alreadyActive = await page
+    .getByRole("button", { name: /e2e vault.*active vault/is })
+    .waitFor({ state: "visible", timeout: 5_000 })
+    .then(() => true, () => false);
+  if (!alreadyActive) {
+    await page.getByRole("button", { name: /all vaults.*all vaults selected/is }).click();
+    await page.getByRole("menuitem", { name: /e2e vault/i }).click();
+  }
   await expect(
     page.getByRole("button", { name: /e2e vault.*active vault/is })
   ).toBeVisible({ timeout: 10_000 });

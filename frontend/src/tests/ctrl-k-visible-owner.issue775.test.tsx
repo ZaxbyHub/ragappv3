@@ -18,6 +18,11 @@
 //
 // PRR-307 (which-owner): the flagship case also pins WHICH owner wins —
 // the visible search input focuses and the palette stays closed.
+//
+// AMEND (issue #1254, Design 7): Ctrl/Cmd+K now has one meaning on every
+// route — the palette — so the visible search no longer claims it; the
+// visible-instance ownership rule this file pins still governs the
+// focus-search binding, whose default is now Ctrl/Cmd+/.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
@@ -79,19 +84,33 @@ describe("issue #775 review PRR-101 — the visible ChatSearchInput owns Ctrl+K"
     }
   });
 
-  it("a hidden desktop instance yields; the visible instance focuses and the palette stays closed", () => {
+  // AMEND (issue #1254, Design 7): was "a hidden desktop instance yields;
+  // the visible instance focuses and the palette stays closed" on Ctrl+K.
+  // Ctrl+K now opens the palette with NO search focus; the hidden/visible
+  // ownership rule is pinned on focusSearch's new default Ctrl+/.
+  it("a hidden desktop instance yields on Ctrl+/; Ctrl+K opens the palette even with a visible search", () => {
     const { first, second } = renderPair(false, true);
     const firstFocus = countFocus(first);
     const secondFocus = countFocus(second);
 
-    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(document.body, { key: "/", ctrlKey: true });
 
     expect(secondFocus(), "the VISIBLE search input must receive the shortcut").toBe(1);
     expect(firstFocus(), "the hidden instance must not claim the combo").toBe(0);
     expect(
       screen.queryByRole("dialog"),
-      "with a visible search claimant the palette stays closed (PRR-307)"
+      "the focus-search combo never opens the palette (PRR-307)"
     ).toBeNull();
+
+    second.blur();
+    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+
+    expect(
+      screen.queryByRole("dialog"),
+      "Ctrl+K opens the palette even while the session search is visible"
+    ).not.toBeNull();
+    expect(secondFocus(), "the visible search must not claim Ctrl+K").toBe(1);
+    expect(firstFocus()).toBe(0);
   });
 
   it("with NO visible claimant (sheet closed on mobile) the palette opens", () => {
@@ -116,6 +135,8 @@ describe("issue #775 review PRR-101 — the visible ChatSearchInput owns Ctrl+K"
     ).not.toBeNull();
   });
 
+  // AMEND (issue #1254, Design 7): the fallback claim is exercised on the
+  // focus-search default Ctrl+/ (was Ctrl+K, which the palette now owns).
   it("without checkVisibility support the pre-review claim behavior is preserved", () => {
     // No per-element overrides: jsdom exposes no checkVisibility, mirroring
     // older browsers — the first instance claims exactly as before the fix.
@@ -129,7 +150,7 @@ describe("issue #775 review PRR-101 — the visible ChatSearchInput owns Ctrl+K"
     const inputs = screen.getAllByLabelText("Search chat sessions");
     const firstFocus = countFocus(inputs[0]);
 
-    fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(document.body, { key: "/", ctrlKey: true });
 
     expect(firstFocus(), "fallback keeps the first-registrant claim").toBe(1);
     expect(screen.queryByRole("dialog")).toBeNull();
