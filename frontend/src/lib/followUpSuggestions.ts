@@ -88,7 +88,17 @@ function stripLeadingOpener(text: string): string {
 // with its block markers removed, so a heading is never fused with the next
 // line and a list marker never reaches a chip.
 function firstContentLine(text: string): string {
+  let inFence = false;
   for (const rawLine of text.split(/\r?\n/)) {
+    // Skip fenced code blocks, thematic breaks and table rows: none of them
+    // reads as a topic.
+    if (/^\s*(?:```|~~~)/.test(rawLine)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^\s*(?:[-*_]\s*){3,}$/.test(rawLine)) continue;
+    if (/^\s*\|/.test(rawLine)) continue;
     const line = rawLine
       .replace(/^>\s*/, "")
       .replace(/^#{1,6}\s+/, "")

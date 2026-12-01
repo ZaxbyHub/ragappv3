@@ -28,4 +28,15 @@ describe("deriveFollowUps markdown structure (issue #1254)", () => {
       expect(suggestion).not.toMatch(LIST_MARKER);
     }
   });
+
+  it("code fences, thematic breaks and table rows never become the topic", () => {
+    for (const answer of [
+      "```python\ndef foo(): pass\n```\nCoolant service interval is 500 h.",
+      "---\nCoolant service interval is 500 h.",
+      "| Col | Col2 |\n| --- | --- |\nCoolant service interval is 500 h.",
+    ]) {
+      const [first] = deriveFollowUps(answer, []);
+      expect(first, answer).toBe("What are the key risks around Coolant service interval is 500 h?");
+    }
+  });
 });

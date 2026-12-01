@@ -117,4 +117,17 @@ describe("Composer mode pin release (issue #1254 AC3)", () => {
     });
     expect(useChatModeStore.getState().chatMode).toBe("instant");
   });
+
+  it("a click before the server default loads pins the mode instead of releasing it", async () => {
+    useSettingsStore.setState({ settings: null });
+    render(<Composer onSend={vi.fn()} onStop={vi.fn()} isStreaming={false} />);
+    await waitFor(() => expect(getLlmModeHealthMock).toHaveBeenCalled());
+
+    act(() => {
+      fireEvent.click(screen.getByRole("radio", { name: "Thinking" }));
+    });
+
+    // The assumed "thinking" fallback must not count as the server default.
+    expect(useChatModeStore.getState().chatMode).toBe("thinking");
+  });
 });

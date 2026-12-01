@@ -124,4 +124,30 @@ describe("useSendMessage server default mode (issue #1254 AC2)", () => {
     // chatStream(messages, callbacks, vaultId, mode, ...)
     expect(apiMocks.chatStream.mock.calls[0][3]).toBe("thinking");
   });
+
+  it("applies no health fallback while health has never been probed", async () => {
+    // Issue #1254 Design 3: an unknown health state (lastCheckedAt === null)
+    // is not "down", so the send path must not fall back from the default.
+    // Stale "instant down" values must be ignored while unknown; a known
+    // probe with these values would fall back to thinking.
+    useLlmHealthStore.setState({
+      thinking: true,
+      instant: false,
+      lastCheckedAt: null,
+      checkFailed: false,
+    });
+    useSettingsStore.setState({
+      settings: { default_chat_mode: "instant" } as SettingsResponse,
+    });
+    useChatStore.setState({ input: "Which mode answers this?" });
+
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSendMessage(1, refresh));
+    await act(async () => {
+      await result.current.handleSend();
+    });
+
+    expect(apiMocks.chatStream).toHaveBeenCalledTimes(1);
+    expect(apiMocks.chatStream.mock.calls[0][3]).toBe("instant");
+  });
 });

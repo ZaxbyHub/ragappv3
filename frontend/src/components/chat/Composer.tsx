@@ -277,7 +277,10 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
   const serverDefaultMode: "instant" | "thinking" = defaultChatMode ?? "thinking";
   // Clicking the server default releases the pin; any other mode pins it.
   const selectChatMode = (mode: "instant" | "thinking") => {
-    if (mode === serverDefaultMode) clearStoredChatMode();
+    // Until the server default is known, a click always pins: releasing a
+    // pin against an assumed default could follow the opposite mode once
+    // settings load.
+    if (defaultChatMode !== undefined && mode === serverDefaultMode) clearStoredChatMode();
     else setStoredChatMode(mode);
   };
   const pinnedSuffix = (mode: "instant" | "thinking") =>
