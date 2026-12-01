@@ -227,11 +227,41 @@ roles, not capacity claims.
 
 ## Scheduled backups
 
-- One-shot consistent set (safe while the app runs — WAL-safe SQLite
-  snapshot via the sqlite3 backup API, LanceDB tables version-tagged
-  `backup-*` BEFORE the copy, manifest with sha256 digests binding app.db +
-  lancedb + vaults + draft-room):
+- One-shot consistent set (the SQLite snapshot is WAL-safe while the app
+  runs, and LanceDB tables are version-tagged `backup-*` BEFORE the copy;
+  cross-store checks address ingest and delete interleavings, but do not cover
+  an embedding reindex or embedding-migration swap in progress — see the limit
+  below. The manifest binds app.db + lancedb + vaults + draft-room):
   `python scripts/backup_set.py --output backups/set-$(date +%Y%m%d-%H%M%S)`
+- Before publishing, the producer scans each tagged table's `file_id` values.
+  A raced ingest causes a fresh SQLite snapshot; a post-tag vector deletion or
+  detected generation change restarts the attempt, and the producer refuses
+  when retries cannot converge. A source store with orphan vectors, rows with
+  no usable file reference, or a snapshot without a `files` table produces
+  evidence and a warning. Restore refuses orphan or unverifiable vector
+  references by default, including orphans in legacy sets;
+  `--allow-unverified-vectors` can override those refusals. A recorded/recomputed
+  reference-evidence mismatch remains fatal when the set includes SQLite; only
+  a SQLite-less set may explicitly override it, and that result is reported as
+  unverified (`verified: false`). The option never bypasses refusal of an
+  untagged staged LanceDB table. The full `file_id` column is read at backup and
+  restore, so scan cost grows with vector count.
+- The additional live SQLite checks use a read-only URI connection with a
+  30-second busy timeout. They do not modify the logical main database or WAL
+  contents and do not checkpoint the database. SQLite may create or update the
+  `-shm` index file and may create an empty `-wal` beside a WAL-mode database
+  that no other process has open. The snapshot itself still opens the database
+  through its existing sqlite backup API. If the live database cannot be read
+  (for example, it is locked, unreadable, or not a database), backup fails
+  instead of treating the store as a fresh install.
+- Artifacts larger than 64 MiB use the chunked encrypted container. Readers
+  predating this format cannot open such artifacts; a downgrade requires this
+  version's reader or a fresh backup.
+- The consistency guarantee does NOT cover an embedding reindex or
+  embedding-migration swap in progress: the application replaces the vector
+  table before it records the change. Do not run a backup while a reindex or
+  embedding migration is running. If a set may have overlapped one, discard it
+  and take a fresh backup after the operation completes.
 - **Encryption scope, stated plainly (swarm review F-009): only `app.db` is
   encrypted** (AES-GCM, key from the `AES_KEY`/`AES_KEY_V1` environment
   variable via SecretManager — set it before backup AND restore, or the

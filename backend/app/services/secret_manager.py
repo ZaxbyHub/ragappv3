@@ -1,7 +1,10 @@
 """Simple secret manager helper."""
 
+import base64
+import binascii
 import logging
 import os
+import re
 from typing import Optional
 
 from app.services.audit_keys import derive_audit_key
@@ -24,6 +27,23 @@ _weak_key_warned_versions: set[str] = set()
 
 class SecretManagerError(RuntimeError):
     """Raised when a secret cannot be retrieved."""
+
+
+def _decode_aes_key(raw: str) -> bytes:
+    if re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+        return bytes.fromhex(raw)
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except (ValueError, binascii.Error):
+        decoded = b""
+    if len(decoded) == 32:
+        return decoded
+    return raw.encode("utf-8")
+
+
+def _safe_version_label(version: str) -> str:
+    """Return a bounded version label safe for operator-facing output."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "?", version)[:64]
 
 
 class SecretManager:
@@ -78,10 +98,26 @@ class SecretManager:
     def get_aes_key(self, version: Optional[str] = None) -> tuple[bytes, str]:
         """Return the AES key and version."""
         version = (version or self.default_aes_version).lower()
-        env_name = f"AES_KEY_{version.upper()}"
-        key = os.getenv(env_name) or os.getenv("AES_KEY")
-        if not key:
-            raise SecretManagerError(
-                f"AES key for version '{version}' is not configured"
-            )
-        return key.encode("utf-8"), version
+        if version == "fallback=aes-key":
+            key = os.getenv("AES_KEY")
+            if key:
+                return _decode_aes_key(key), version
+        elif version == "default":
+            key = os.getenv("AES_KEY_DEFAULT")
+            if key:
+                return _decode_aes_key(key), "default"
+            key = os.getenv("AES_KEY")
+            if key:
+                return _decode_aes_key(key), "fallback=aes-key"
+        else:
+            env_name = f"AES_KEY_{version.upper()}"
+            key = os.getenv(env_name)
+            if key:
+                return _decode_aes_key(key), version
+            key = os.getenv("AES_KEY")
+            if key:
+                return _decode_aes_key(key), "fallback=aes-key"
+        safe_version = _safe_version_label(version)
+        raise SecretManagerError(
+            f"AES key for version '{safe_version}' is not configured"
+        )
