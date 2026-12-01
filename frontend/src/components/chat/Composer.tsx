@@ -52,6 +52,7 @@ import {
   getChatInputCapSnapshot,
 } from "@/hooks/useSendMessage";
 import { useEscapeToStop } from "@/hooks/useEscapeToStop";
+import { usePublishedClearance } from "@/hooks/usePublishedClearance";
 import { toast } from "sonner";
 import { currentDraftGeneration, getDraftKey } from "@/lib/chatDrafts";
 import { normalizeAllowedExtension, serverAcceptsFilename } from "@/lib/uploadLimits";
@@ -608,7 +609,7 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
     [activeVaultId, addUploads, attachToChat, inRouter, allowedExtensions, allowedExtensionsLoaded]
   );
 
-  const { getRootProps, getInputProps, isDragActive, open: openFilePicker } = useDropzone({
+  const { getRootProps, getInputProps, isDragActive, open: openFilePicker, rootRef } = useDropzone({
     noClick: true,
     noKeyboard: true,
     onDrop: (files, _rejections, event) => {
@@ -621,6 +622,17 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
       enqueueFiles(files, guard);
     },
   });
+
+  // Issue #1256 (U-01), layout only: publish the distance from the viewport
+  // bottom to this composer's top edge (+8px) as `--composer-clearance`, so
+  // the fixed Activity tray anchors above the composer however tall it wraps.
+  // Removed on unmount: routes without a composer fall back to the tray's
+  // own floor anchors. The composer can also MOVE without resizing (ChatShell
+  // pads the chat column's <main> while the below-lg evidence sheet is open),
+  // so the nearest <main> is observed too; the hook's post-mount settle loop
+  // covers PageShell's route-entry transform (usePublishedClearance.ts).
+  usePublishedClearance(rootRef, "--composer-clearance", { observe: "nearest-main" });
+
   const openAttachmentPicker = () => {
     const guard = attachmentGuardRef.current;
     if (isStreaming || (inRouter && !guard) || (guard && !guard.isCurrent())) return;

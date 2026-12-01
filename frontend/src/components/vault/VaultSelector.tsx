@@ -119,7 +119,10 @@ export function VaultSelector({ className }: VaultSelectorProps) {
           </span>
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-56">
+      {/* #1256 (U-07): sized to content between 14rem and 24rem (viewport-
+          bounded) so typical vault names are not cut beside the badge and
+          file count; longer names still truncate with an ellipsis. */}
+      <DropdownMenuContent align="start" className="w-auto min-w-56 max-w-[min(24rem,calc(100vw-2rem))]">
         <DropdownMenuLabel>Select Vault</DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuItem
@@ -142,7 +145,7 @@ export function VaultSelector({ className }: VaultSelectorProps) {
             <Database className="mr-2 h-4 w-4" aria-hidden="true" />
             <div className="flex flex-1 items-center justify-between min-w-0">
               <div className="flex items-center gap-2 truncate">
-                <span className="truncate">{vault.name}</span>
+                <span className="truncate" title={vault.name}>{vault.name}</span>
                 {vault.current_user_permission && (
                   <span className="text-[10px] px-1.5 py-0.5 rounded-full border text-muted-foreground">
                     {vault.current_user_permission}

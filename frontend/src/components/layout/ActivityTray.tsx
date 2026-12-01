@@ -31,6 +31,7 @@ import {
   retryDraftJob,
 } from "@/lib/api/draftRoom";
 import { cancelWikiJob, retryWikiJob } from "@/lib/api/wiki";
+import { useChatShellStore } from "@/stores/useChatShellStore";
 import {
   Activity,
   ChevronDown,
@@ -68,26 +69,72 @@ function errorStatus(e: unknown): number | undefined {
 
 /** Persisted collapse preference (#1158 AC1): the tray remounts on every
  * route change (PageShell per-route), so the Hide choice must live outside
- * the component or every navigation re-expands it. Same lazy-initializer +
- * write-back shape as NavigationRail's sidebar-expanded preference. */
+ * the component or every navigation re-expands it. Read by a lazy
+ * initializer; written ONLY by an explicit user toggle (Hide / expand), never
+ * on mount (#1256 Decision B), so the viewport default below is not frozen
+ * into storage by a mere visit. */
 const COLLAPSED_STORAGE_KEY = "activity-tray-collapsed";
+
+/** One-time reset of the preference (#1256 F-001). Builds before #1256 wrote
+ * `activity-tray-collapsed` on EVERY mount, so a returning browser holds an
+ * automatic value that would beat the phone default below. The first tray
+ * initialization in a browser without this marker discards that legacy value
+ * and writes the marker; from then on only an explicit toggle writes the key,
+ * and a stored value wins. A "new-build preference" is therefore exactly the
+ * marker plus the key. */
+const PREF_VERSION_STORAGE_KEY = "activity-tray-pref-version";
+const PREF_VERSION = "2";
+
+/** The stored collapsed preference, or null when none is stored (or storage
+ * is unavailable). Runs the one-time legacy reset first; idempotent, so a
+ * StrictMode double initializer call is harmless. */
+function readCollapsedPreference(): boolean | null {
+  try {
+    if (localStorage.getItem(PREF_VERSION_STORAGE_KEY) !== PREF_VERSION) {
+      localStorage.removeItem(COLLAPSED_STORAGE_KEY);
+      localStorage.setItem(PREF_VERSION_STORAGE_KEY, PREF_VERSION);
+    }
+    const stored = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    // A stored "true"/"false" always wins (#1158 persistence contract).
+    if (stored === "true" || stored === "false") return stored === "true";
+  } catch {
+    // Storage unavailable: fall through to the viewport default.
+  }
+  return null;
+}
+
+/** Below md (768px) the tray starts collapsed when no preference is stored
+ * (#1256 U-01): an expanded panel covers most of a phone screen. */
+const MOBILE_DEFAULT_COLLAPSED_BELOW = 768;
 
 export function ActivityTray() {
   const { rows, loading, refresh } = useActivityJobs();
   const [collapsed, setCollapsed] = useState(() => {
-    try {
-      return localStorage.getItem(COLLAPSED_STORAGE_KEY) === "true";
-    } catch {
-      return false;
-    }
+    const stored = readCollapsedPreference();
+    if (stored !== null) return stored;
+    return (
+      typeof window !== "undefined" &&
+      window.innerWidth < MOBILE_DEFAULT_COLLAPSED_BELOW
+    );
   });
-  useEffect(() => {
+  function setCollapsedByUser(next: boolean) {
+    // Persist only a real change (#1256 F-004): a click on the header of an
+    // already-expanded tray is a no-op and must not freeze the current
+    // viewport default into storage.
+    if (next === collapsed) return;
+    setCollapsed(next);
     try {
-      localStorage.setItem(COLLAPSED_STORAGE_KEY, String(collapsed));
+      localStorage.setItem(COLLAPSED_STORAGE_KEY, String(next));
     } catch {
       // Quota/private-mode: the preference stays session-only.
     }
-  }, [collapsed]);
+  }
+  // #1256: below lg, while the evidence sheet is open (either snap), the
+  // tray ignores `--composer-clearance` and keeps its floor anchor, so it
+  // stays behind the sheet (z-50 over the tray's z-40) as on master and
+  // reappears in place when the sheet closes. The user's collapsed state is
+  // neither changed nor persisted. `=== true` tolerates partial store mocks.
+  const behindSheet = useChatShellStore((s) => s.evidenceSheetOpen) === true;
   const activeCount = rows.filter((r) => !r.terminal).length;
   // Row-keyed in-flight marker: the clicked action's button is disabled
   // until its request settles, so a double-click cannot double-POST
@@ -101,6 +148,9 @@ export function ActivityTray() {
   const sectionRef = useRef<HTMLElement | null>(null);
   const focusedKeyRef = useRef<string | null>(null);
   const focusInTrayRef = useRef(false);
+  // #1256: the job list is itself a tab stop; true while it holds focus, so
+  // the guard below can restore focus when the list unmounts under it.
+  const listFocusedRef = useRef(false);
   // R8 (Stage B + r2 follow-up): the null-blur disambiguation callbacks must
   // not outlive a NEWER in-tray focus — a stale callback would clear the
   // marker for a row focused after the blur and disable its later
@@ -276,6 +326,12 @@ export function ActivityTray() {
       sectionRef.current
         ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
         ?.focus();
+    } else if (rows.length === 0 && listFocusedRef.current && focusCleared) {
+      // #1256: the focused job list unmounted with its last row.
+      listFocusedRef.current = false;
+      sectionRef.current
+        ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
+        ?.focus();
     }
     prevRowKeysRef.current = currentKeys;
   }, [rows]);
@@ -293,13 +349,42 @@ export function ActivityTray() {
     // base in the trace geometry probe. 216px clears every measured band
     // with >=15px margin; the expanded box grows upward, so the bottom edge
     // is the only collision surface.
+    // #1256 (U-01): on /chat the Composer publishes `--composer-clearance`
+    // (viewport bottom to its top edge, +8px), so the tray sits above the
+    // composer however tall it wraps. `max()` keeps 10rem/13.5rem (the old
+    // `bottom-40`/`md:bottom-54`) as the floor: the tray only ever moves up,
+    // and routes without a clearance keep the #1158 anchors exactly. The
+    // clearance itself is capped so a composer pushed high (a tall draft on a
+    // short viewport) cannot lift the tray over the chat header: the header
+    // is `h-14` (its bottom measures 56px at 320-1440px widths), so the tray
+    // keeps its top edge at or below 4rem (an 8px gap). The cap is 100dvh
+    // minus that 4rem and the tray's own chrome: 5rem expanded (header + Hide rows with an
+    // empty list measure 79px), 2.5rem for the collapsed pill (38px). When
+    // even the pill cannot fit between the header and the composer, it sits
+    // over the composer's top, never over the header. The floor still wins
+    // over that cap.
+    // On /documents the table publishes `--documents-clearance` the same way
+    // (viewport bottom to the table's top edge, +8px; DocumentTable.tsx): the
+    // fixed `md:bottom-54` only cleared the All Vaults layout, and a selected
+    // vault lifts the table under it (the upload dropzone drops a 52px
+    // notice). The anchor takes the larger of the two clearances (only one
+    // is ever published), under the same floor and cap; routes that publish
+    // neither keep the #1158 anchors.
+    // While the below-lg evidence sheet is open (`behindSheet`) the anchor is
+    // the plain floor with no clearance term, behind the sheet.
     // A labelled <section> carries the region landmark role implicitly —
     // AC1's `getByRole("region", { name: /activity/i })` resolves against
     // the implicit role (jsx-a11y forbids the explicit attribute).
     <section
       ref={sectionRef}
       aria-label="Activity"
-      className="fixed bottom-40 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] md:bottom-54"
+      className={
+        behindSheet
+          ? "fixed bottom-40 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] md:bottom-54"
+          : collapsed
+            ? "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-6.5rem))] md:bottom-[max(13.5rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-6.5rem))]"
+            : "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))] md:bottom-[max(13.5rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))]"
+      }
       onBlurCapture={(e) => {
         // Deliberate external focus ONLY: a focusout whose relatedTarget is
         // a concrete node outside the tray means the user moved focus away
@@ -342,7 +427,7 @@ export function ActivityTray() {
             // moment later (observed live against the built app — the
             // decision-time-empty click raced the first fetch). Collapsing
             // is owned by the Hide button inside the expanded list.
-            setCollapsed(false);
+            setCollapsedByUser(false);
           }}
           className="flex w-full items-center gap-2 px-3 py-2 text-sm font-medium text-foreground"
         >
@@ -365,7 +450,7 @@ export function ActivityTray() {
           <div className="flex items-center justify-end border-t px-3 py-1">
             <button
               type="button"
-              onClick={() => setCollapsed(true)}
+              onClick={() => setCollapsedByUser(true)}
               className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
             >
               <ChevronDown className="h-3 w-3" aria-hidden="true" />
@@ -374,7 +459,66 @@ export function ActivityTray() {
           </div>
         )}
         {!collapsed && rows.length > 0 && (
-          <ul className="max-h-72 overflow-auto px-3 py-2">
+          // #1256: the list keeps its 18rem cap but never grows past the
+          // space above the anchor (the same expression the section's
+          // `bottom` uses, per breakpoint) minus 5rem for the header/Hide
+          // rows and 4rem for the chat header, so the whole panel fits
+          // between the chat header and the composer (or above the
+          // documents table: the larger clearance, as in `bottom`). The 4rem applies only
+          // on /chat, written `min(4rem, clearance)`: the composer's
+          // clearance always exceeds 4rem there, and without a composer it
+          // is 0, so other routes keep the composer-free formula (a
+          // 360px-tall viewport would otherwise squeeze the list to zero). Behind the evidence sheet (plain floor anchor) the
+          // list is capped so the whole panel stays under the sheet's 45vh
+          // peek top: 45vh minus the floor (10rem / md:13.5rem), the
+          // header/Hide rows (5rem) and an 0.5rem margin. Keep the 45vh in
+          // sync with ChatShell's SheetContent peek and <main> padding
+          // (ActivityTray.mobileDefault.test.tsx fails when they differ). At the 85vh snap the panel
+          // is covered either way.
+          // tabIndex: the clamp can make the list scroll, and kms/reindex
+          // rows carry no buttons, so the region must be focusable itself
+          // (axe scrollable-region-focusable). The list only renders with
+          // rows, so the tab stop is unconditional.
+          <ul
+            // eslint-disable-next-line jsx-a11y-x/no-noninteractive-tabindex -- scrollable region whose kms/reindex rows have no buttons must be keyboard reachable (axe scrollable-region-focusable)
+            tabIndex={0}
+            aria-label="Background jobs"
+            onFocus={(e) => {
+              listFocusedRef.current = e.target === e.currentTarget;
+              if (listFocusedRef.current) {
+                // A newer list focus outlives any pending null-blur check.
+                for (const id of pendingBlurIdsRef.current) {
+                  window.clearTimeout(id);
+                }
+                pendingBlurIdsRef.current.clear();
+              }
+            }}
+            onBlur={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.relatedTarget != null) {
+                listFocusedRef.current = false;
+                return;
+              }
+              // R8 parity with the row guard (#1256 F-002): a null
+              // relatedTarget is either the list unmounting (keep the flag
+              // so the guard restores focus to the header) or a deliberate
+              // blur to <body> (clear it, never steal focus back). Decide
+              // after a macrotask: a removed list is disconnected by then.
+              const blurred = e.currentTarget;
+              const id = window.setTimeout(() => {
+                pendingBlurIdsRef.current.delete(id);
+                if (blurred.isConnected && document.activeElement !== blurred) {
+                  listFocusedRef.current = false;
+                }
+              }, 0);
+              pendingBlurIdsRef.current.add(id);
+            }}
+            className={
+              behindSheet
+                ? "max-h-[clamp(0px,calc(45vh-15.5rem),18rem)] md:max-h-[clamp(0px,calc(45vh-19rem),18rem)] overflow-y-auto px-3 py-2"
+                : "max-h-[clamp(0px,calc(100dvh-max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] md:max-h-[clamp(0px,calc(100dvh-max(13.5rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] overflow-y-auto px-3 py-2"
+            }
+          >
             {rows.map((row) => {
               const denied = deniedCancelKeysRef.current.has(row.key);
               const cancellable = row.cancellable && !denied;
