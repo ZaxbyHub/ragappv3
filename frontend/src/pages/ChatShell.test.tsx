@@ -292,32 +292,62 @@ describe("ChatShell Mobile Layout", () => {
     });
   });
 
-  describe("test_evidence_sheet_full_flag (issue #1256 Decision A)", () => {
-    it("publishes evidenceSheetFull only while the below-lg sheet is at its 85vh snap, and clears it on collapse and unmount", () => {
-      const setEvidenceSheetFull = vi.fn();
-      (mockStoreState as unknown as Record<string, unknown>).setEvidenceSheetFull = setEvidenceSheetFull;
+  describe("test_evidence_sheet_open_flag (issue #1256)", () => {
+    it("publishes evidenceSheetOpen while the below-lg sheet is open at either snap, and clears it on close and unmount", () => {
+      const setEvidenceSheetOpen = vi.fn();
+      (mockStoreState as unknown as Record<string, unknown>).setEvidenceSheetOpen = setEvidenceSheetOpen;
       mockStoreState.rightPaneOpen = true;
       mockStoreState.activeRightTab = "evidence";
       matchMediaMatches = true; // below-lg
 
-      const { unmount } = render(
+      const view = render(
         <BrowserRouter>
           <ChatShell />
         </BrowserRouter>
       );
-      // Peek (45vh): nothing published.
-      expect(setEvidenceSheetFull).not.toHaveBeenCalled();
+      // Peek (45vh): published.
+      expect(setEvidenceSheetOpen).toHaveBeenCalledTimes(1);
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(true);
 
+      // Snapping between 45vh and 85vh keeps the flag set (no re-publish).
       fireEvent.click(screen.getByRole("button", { name: "Expand evidence sheet" }));
-      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(true);
-
       fireEvent.click(screen.getByRole("button", { name: "Collapse evidence sheet" }));
-      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(false);
+      expect(setEvidenceSheetOpen).toHaveBeenCalledTimes(1);
 
-      fireEvent.click(screen.getByRole("button", { name: "Expand evidence sheet" }));
-      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(true);
-      unmount();
-      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(false);
+      // Closing the pane clears it.
+      mockStoreState.rightPaneOpen = false;
+      view.rerender(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(false);
+
+      // Re-opening publishes again; unmount clears it.
+      mockStoreState.rightPaneOpen = true;
+      view.rerender(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(true);
+      view.unmount();
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(false);
+    });
+
+    it("does not publish evidenceSheetOpen at lg+ with the pane open", () => {
+      const setEvidenceSheetOpen = vi.fn();
+      (mockStoreState as unknown as Record<string, unknown>).setEvidenceSheetOpen = setEvidenceSheetOpen;
+      mockStoreState.rightPaneOpen = true;
+      mockStoreState.activeRightTab = "evidence";
+      matchMediaMatches = false; // lg+
+
+      render(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      expect(setEvidenceSheetOpen).not.toHaveBeenCalled();
     });
   });
 

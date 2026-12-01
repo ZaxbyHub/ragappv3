@@ -102,14 +102,12 @@ export function ActivityTray() {
       // Quota/private-mode: the preference stays session-only.
     }
   }
-  // #1256 Decision A: below lg, while the evidence sheet sits at its 85vh
-  // snap, the composer rides near the top of the viewport and an expanded
-  // tray cannot fit above it — render the collapsed pill instead. This is a
-  // render-only override: the user's `collapsed` state and the stored
-  // preference are untouched, so the tray returns to the user's state when
-  // the sheet shrinks or closes. `=== true` tolerates partial store mocks.
-  const sheetForcesCollapse = useChatShellStore((s) => s.evidenceSheetFull) === true;
-  const shownCollapsed = collapsed || sheetForcesCollapse;
+  // #1256: below lg, while the evidence sheet is open (either snap), the
+  // tray ignores `--composer-clearance` and keeps its floor anchor, so it
+  // stays behind the sheet (z-50 over the tray's z-40) as on master and
+  // reappears in place when the sheet closes. The user's collapsed state is
+  // neither changed nor persisted. `=== true` tolerates partial store mocks.
+  const behindSheet = useChatShellStore((s) => s.evidenceSheetOpen) === true;
   const activeCount = rows.filter((r) => !r.terminal).length;
   // Row-keyed in-flight marker: the clicked action's button is disabled
   // until its request settles, so a double-click cannot double-POST
@@ -321,12 +319,11 @@ export function ActivityTray() {
     // `bottom-40`/`md:bottom-54`) as the floor: the tray only ever moves up,
     // and routes without a composer keep the #1158 anchors exactly. The
     // clearance itself is capped at `100dvh - 6rem` so a composer pushed high
-    // (below-lg evidence sheet at 85vh) cannot lift the tray off screen: the
+    // (a tall draft on a short viewport) cannot lift the tray off screen: the
     // expanded tray with an empty-height list measures 79px, so 6rem (96px)
     // keeps its top edge >= ~17px. The floor still wins over that cap.
-    // #1256 Decision A: the collapsed pill (~38px) uses a `100dvh - 3rem` cap
-    // instead, so with the sheet at 85vh (composer card top ~60-73px) the
-    // pill sits at ~[10,48] — on screen and above the composer card.
+    // While the below-lg evidence sheet is open (`behindSheet`) the anchor is
+    // the plain floor with no clearance term, behind the sheet.
     // A labelled <section> carries the region landmark role implicitly —
     // AC1's `getByRole("region", { name: /activity/i })` resolves against
     // the implicit role (jsx-a11y forbids the explicit attribute).
@@ -334,8 +331,8 @@ export function ActivityTray() {
       ref={sectionRef}
       aria-label="Activity"
       className={
-        shownCollapsed
-          ? "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-3rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-3rem))]"
+        behindSheet
+          ? "fixed bottom-40 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] md:bottom-54"
           : "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))]"
       }
       onBlurCapture={(e) => {
@@ -372,7 +369,7 @@ export function ActivityTray() {
       <div className="rounded-lg border bg-background/95 shadow-lg backdrop-blur">
         <button
           type="button"
-          aria-expanded={!shownCollapsed}
+          aria-expanded={!collapsed}
           onClick={() => {
             // Expand-only by design: an automated helper (or a user) can
             // click "Activity" while the first poll is still in flight, and
@@ -399,7 +396,7 @@ export function ActivityTray() {
             ? "No active background jobs"
             : `${activeCount} active background job${activeCount === 1 ? "" : "s"}`}
         </span>
-        {!shownCollapsed && (
+        {!collapsed && (
           <div className="flex items-center justify-end border-t px-3 py-1">
             <button
               type="button"
@@ -411,13 +408,24 @@ export function ActivityTray() {
             </button>
           </div>
         )}
-        {!shownCollapsed && rows.length > 0 && (
+        {!collapsed && rows.length > 0 && (
           // #1256: the list keeps its 18rem cap but never grows past the
           // space above the anchor (the same expression the section's
           // `bottom` uses, per breakpoint) minus 5rem for the
           // header/Hide rows and a top margin, so the panel's top edge stays
-          // on screen.
-          <ul className="max-h-[min(18rem,calc(100dvh-max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] md:max-h-[min(18rem,calc(100dvh-max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] overflow-y-auto px-3 py-2">
+          // on screen. Behind the evidence sheet (plain floor anchor) the
+          // list is capped so the whole panel stays under the sheet's 45vh
+          // peek top: 45vh minus the floor (10rem / md:13.5rem), the
+          // header/Hide rows (5rem) and an 0.5rem margin. Keep the 45vh in
+          // sync with ChatShell's SheetContent. At the 85vh snap the panel
+          // is covered either way.
+          <ul
+            className={
+              behindSheet
+                ? "max-h-[clamp(0px,calc(45vh-15.5rem),18rem)] md:max-h-[clamp(0px,calc(45vh-19rem),18rem)] overflow-y-auto px-3 py-2"
+                : "max-h-[min(18rem,calc(100dvh-max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] md:max-h-[min(18rem,calc(100dvh-max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] overflow-y-auto px-3 py-2"
+            }
+          >
             {rows.map((row) => {
               const denied = deniedCancelKeysRef.current.has(row.key);
               const cancellable = row.cancellable && !denied;

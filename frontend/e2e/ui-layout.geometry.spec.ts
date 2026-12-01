@@ -165,23 +165,138 @@ async function expectTrayClearsComposer(page: Page, region: Locator, tag: string
     .toEqual({ overlapsCard: false, overlapsSend: false, topOnScreen: true });
 }
 
-/** Ask a question, open its S1 citation in the below-lg evidence sheet and
- * snap the sheet to its largest (85vh) point. Returns the sheet. */
-async function openFullEvidenceSheet(page: Page, viewportHeight: number): Promise<Locator> {
+/** Ask a question and open its S1 citation in the below-lg evidence sheet at
+ * its 45vh peek. The chip is activated from the keyboard: an expanded tray
+ * can sit over the transcript before the sheet opens. Returns the sheet. */
+async function openEvidenceSheetPeek(page: Page, viewportHeight: number): Promise<Locator> {
   await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
   await page.getByLabel("Message input").press("Enter");
   const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
   await expect(chip).toBeVisible({ timeout: 20_000 });
-  await chip.click();
+  await chip.focus();
+  await page.keyboard.press("Enter");
   const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
   await expect(sheet).toBeVisible({ timeout: 10_000 });
-  // Largest snap point (85vh); the height and the chat column's padding
-  // animate.
-  await sheet.getByRole("button", { name: /expand|maximize|full/i }).click();
+  // The sheet height and the chat column's padding animate.
+  await page.waitForTimeout(1_000);
+  const sheetBox = await requireBox(sheet, "evidence sheet");
+  expect(sheetBox.height, "sheet at its 45vh peek").toBeGreaterThan(viewportHeight * 0.4);
+  expect(sheetBox.height, "sheet at its 45vh peek").toBeLessThan(viewportHeight * 0.5);
+  return sheet;
+}
+
+/** Snap the open evidence sheet to its largest (85vh) point. */
+async function expandEvidenceSheet(page: Page, sheet: Locator, viewportHeight: number) {
+  await sheet.getByRole("button", { name: "Expand evidence sheet" }).click();
   await page.waitForTimeout(1_000);
   const sheetBox = await requireBox(sheet, "evidence sheet");
   expect(sheetBox.height, "sheet at its largest snap").toBeGreaterThan(viewportHeight * 0.8);
-  return sheet;
+}
+
+/**
+ * The Activity tray sits behind the open evidence sheet: a lower z-index, the
+ * topmost element at the tray's centre and at its top edge belongs to the
+ * sheet (not the tray), the chat header's right-hand controls are not
+ * covered at their centres, and the tray box clears the composer card.
+ */
+async function expectTrayBehindSheet(page: Page, region: Locator, sheet: Locator, tag: string) {
+  const headerControls: Array<[string, Locator]> = [
+    ["Export chat", page.getByRole("button", { name: /^export chat$/i })],
+    ["Share conversation", page.getByRole("button", { name: /^share conversation/i })],
+    ["vault selector", page.getByRole("button", { name: /e2e vault.*active vault/is })],
+  ];
+  await expect
+    .poll(
+      async () => {
+        const sheetHandle = await sheet.elementHandle();
+        const stacking = await region.evaluate((tray, sheetEl) => {
+          const r = tray.getBoundingClientRect();
+          const x = r.x + r.width / 2;
+          const topAt = (y: number) => {
+            const hit = document.elementFromPoint(x, y);
+            return {
+              inTray: !!hit && tray.contains(hit),
+              inSheet: !!hit && !!sheetEl && (sheetEl as Element).contains(hit),
+            };
+          };
+          return {
+            trayZ: Number(getComputedStyle(tray).zIndex),
+            sheetZ: sheetEl ? Number(getComputedStyle(sheetEl as Element).zIndex) : NaN,
+            centre: topAt(r.y + r.height / 2),
+            topEdge: topAt(r.y + 2),
+          };
+        }, sheetHandle);
+        const headerBlocked: string[] = [];
+        for (const [label, control] of headerControls) {
+          const box = await requireBox(control, `${label} @${tag}`);
+          const blocked = await page.evaluate(
+            ([cx, cy]) =>
+              !!document.elementFromPoint(cx, cy)?.closest('section[aria-label="Activity"]'),
+            [box.x + box.width / 2, box.y + box.height / 2],
+          );
+          if (blocked) headerBlocked.push(label);
+        }
+        const trayBox = await requireBox(region, `Activity region @${tag}`);
+        const cardBox = await requireBox(
+          page.getByLabel("Message input").locator(".."),
+          `composer card @${tag}`,
+        );
+        const verdict = {
+          trayBelowSheet: stacking.trayZ < stacking.sheetZ,
+          centreCoveredBySheet: !stacking.centre.inTray && stacking.centre.inSheet,
+          topEdgeCoveredBySheet: !stacking.topEdge.inTray && stacking.topEdge.inSheet,
+          headerBlocked,
+          overlapsCard: boxesIntersect(trayBox, cardBox),
+        };
+        console.log(
+          `[1256][behind-sheet ${tag}] tray=${JSON.stringify(trayBox)} card=${JSON.stringify(cardBox)} ${JSON.stringify(stacking)} ${JSON.stringify(verdict)}`,
+        );
+        return verdict;
+      },
+      { timeout: 5_000, message: `tray must stay behind the evidence sheet @${tag}` },
+    )
+    .toEqual({
+      trayBelowSheet: true,
+      centreCoveredBySheet: true,
+      topEdgeCoveredBySheet: true,
+      headerBlocked: [],
+      overlapsCard: false,
+    });
+}
+
+/**
+ * Shared body of the "tray behind the open evidence sheet" legs: with the
+ * tray expanded (five rows), open the below-lg sheet at its 45vh peek, then
+ * snap it to 85vh; at both snaps the tray stays behind the sheet with its
+ * expanded state kept. Escape closes the sheet and the tray is back in place,
+ * expanded, with the stored preference unchanged.
+ */
+async function expectTrayBehindSheetAtBothSnaps(page: Page, region: Locator, viewportHeight: number, tag: string) {
+  const header = region.getByRole("button", { name: /^activity/i });
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+
+  const sheet = await openEvidenceSheetPeek(page, viewportHeight);
+  // The user's expanded state is kept (no forced pill), behind the sheet.
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expectTrayBehindSheet(page, region, sheet, `${tag} sheet 45vh`);
+  await expectTrayClearsComposer(page, region, `${tag} sheet 45vh`);
+
+  await expandEvidenceSheet(page, sheet, viewportHeight);
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expectTrayBehindSheet(page, region, sheet, `${tag} sheet 85vh`);
+  await expectTrayClearsComposer(page, region, `${tag} sheet 85vh`);
+
+  await page.keyboard.press("Escape");
+  await expect(sheet).toBeHidden({ timeout: 10_000 });
+  await expect(region).toBeVisible();
+  await expect(header).toHaveAttribute("aria-expanded", "true");
+  await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+  await expectTrayClearsComposer(page, region, `${tag} sheet closed`);
+  expect(
+    await page.evaluate(() => localStorage.getItem("activity-tray-collapsed")),
+    "the sheet never writes the tray preference",
+  ).toBe("false");
 }
 
 test.describe("ui-layout geometry (issue #1256)", () => {
@@ -314,7 +429,7 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     await tracks("sheet open");
   });
 
-  test("activity tray stays on screen above the full-height evidence sheet at 800x900", async ({ page }) => {
+  test("activity tray stays behind the open evidence sheet at both snaps and reappears expanded at 800x900", async ({ page }) => {
     await page.setViewportSize({ width: 800, height: 900 });
     await login(page);
     await resetJobs(page.request);
@@ -322,29 +437,11 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     await openChatWithVault(page);
 
     const region = await trayRegion(page);
-    const header = region.getByRole("button", { name: /^activity/i });
-    await header.click(); // expand-only
-    await expect(header).toHaveAttribute("aria-expanded", "true");
-    await expect(region.getByRole("listitem").first()).toBeAttached({ timeout: 20_000 });
-
-    const sheet = await openFullEvidenceSheet(page, 900);
-    // Decision A: at the 85vh snap the tray renders its collapsed pill (the
-    // user's expanded preference is kept), on screen and clear of the
-    // composer card.
-    await expect(header).toHaveAttribute("aria-expanded", "false");
-    await expectTrayClearsComposer(page, region, "800x900 sheet 85vh");
-    const trayBox = await requireBox(region, "Activity region");
-    console.log(`[1256][tray+sheet 800x900] tray=${JSON.stringify(trayBox)}`);
-    expect(trayBox.y, "Activity region top edge").toBeGreaterThanOrEqual(0);
-
-    // Closing the sheet hands the tray back to the user's (expanded) state.
-    await page.keyboard.press("Escape");
-    await expect(sheet).toBeHidden({ timeout: 10_000 });
-    await expect(header).toHaveAttribute("aria-expanded", "true");
-    await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+    await region.getByRole("button", { name: /^activity/i }).click(); // expand-only
+    await expectTrayBehindSheetAtBothSnaps(page, region, 900, "800x900");
   });
 
-  test("activity tray pill stays on screen and clears the composer with the full-height evidence sheet at 390x844", async ({ page }) => {
+  test("activity tray stays behind the open evidence sheet at both snaps and reappears expanded at 390x844", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await login(page);
     await resetJobs(page.request);
@@ -352,24 +449,30 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     await openChatWithVault(page);
 
     const region = await trayRegion(page);
-    const header = region.getByRole("button", { name: /^activity/i });
-    // Expand first so the leg proves the sheet (not the phone default)
-    // collapses the tray.
-    await header.click(); // expand-only
-    await expect(header).toHaveAttribute("aria-expanded", "true");
-    await expect(region.getByRole("listitem").first()).toBeAttached({ timeout: 20_000 });
+    // Expand first (the phone default is collapsed) so the leg proves the
+    // sheet keeps the user's expanded state behind it.
+    await region.getByRole("button", { name: /^activity/i }).click(); // expand-only
+    await expectTrayBehindSheetAtBothSnaps(page, region, 844, "390x844");
+  });
 
-    const sheet = await openFullEvidenceSheet(page, 844);
-    await expect(header).toHaveAttribute("aria-expanded", "false");
-    await expectTrayClearsComposer(page, region, "390x844 sheet 85vh");
-    const trayBox = await requireBox(region, "Activity region");
-    console.log(`[1256][tray+sheet 390x844] tray=${JSON.stringify(trayBox)}`);
-    expect(trayBox.y, "Activity region top edge").toBeGreaterThanOrEqual(0);
-    expect(trayBox.y + trayBox.height, "Activity region bottom edge").toBeLessThanOrEqual(844);
+  test("activity tray with a stored expanded preference stays behind the open evidence sheet at 375x667", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await login(page);
+    await resetJobs(page.request);
+    await seedFiveTrayJobs(page.request);
+    // Pick the vault while the tray is still at its collapsed phone default,
+    // then store the expanded preference and reload: the tray mounts
+    // expanded from storage, not from a click.
+    await openChatWithVault(page);
+    await page.evaluate(() => localStorage.setItem("activity-tray-collapsed", "false"));
+    await page.reload();
+    await expect(page.getByLabel("Message input")).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("button", { name: /e2e vault.*active vault/is })).toBeVisible({
+      timeout: 10_000,
+    });
 
-    await page.keyboard.press("Escape");
-    await expect(sheet).toBeHidden({ timeout: 10_000 });
-    await expect(header).toHaveAttribute("aria-expanded", "true");
+    const region = await trayRegion(page);
+    await expectTrayBehindSheetAtBothSnaps(page, region, 667, "375x667");
   });
 
   test("a leading header control never squeezes the title at 390x844", async ({ page }) => {

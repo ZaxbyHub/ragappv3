@@ -11,24 +11,37 @@ PR: (this PR)
   100dvh - 6rem))`, so it sits above the composer however tall it wraps,
   collapsed or expanded. The #1158 anchors (`bottom-40` / `md:bottom-54`)
   stay the floor: the tray only moves up, and routes without a composer keep
-  their anchor. The `100dvh - 6rem` cap (`100dvh - 3rem` for the collapsed
-  pill) stops a composer pushed high from lifting the tray off screen.
-- Below 1024px, while the evidence sheet is at its full (85vh) height, the
-  composer rides near the top of the viewport and an expanded tray cannot fit
-  above it, so the tray shows its collapsed pill there, on screen and above
-  the composer card. This does not change or store the user's preference:
-  when the sheet shrinks back or closes, the tray returns to the user's
-  collapsed or expanded state.
+  their anchor. The `100dvh - 6rem` cap stops a composer pushed high (a tall
+  draft on a short viewport) from lifting the tray off screen.
+- Below 1024px, while the evidence sheet is open (at its 45vh peek or its
+  85vh full height), the tray stays behind the sheet, as before this change:
+  it ignores `--composer-clearance` and keeps its `bottom-40` /
+  `md:bottom-54` anchor under the sheet (the sheet is `z-50`, the tray
+  `z-40`). The expanded job list is capped there so the whole panel stays
+  below the 45vh peek's top edge (before this change a tray with several
+  rows poked out above the peek sheet into the chat column). The tray keeps
+  the user's collapsed or expanded state, writes nothing to storage, and
+  reappears in place when the sheet closes. The chat header controls and the
+  composer stay uncovered at both snaps.
 - The composer also re-publishes the clearance when it moves without
   resizing (the below-lg evidence sheet pads the chat column), and on every
   frame after mount until its position has held still (max 2s), so the
   route-entry animation cannot leave a stale value.
 - The expanded job list keeps its 18rem cap and never grows past the space
   above the anchor (the same expression as the anchor at each breakpoint),
-  so the panel's top edge stays on screen. Residual case: on a viewport so
-  short that the floor itself (10rem / 13.5rem) plus the tray header
-  exceeds the height (below roughly 240px / 300px tall), the floor wins, as
-  before this change.
+  so the panel's top edge stays on screen. Residual cases:
+  - On a viewport so short that the floor itself (10rem / 13.5rem) plus the
+    tray header exceeds the height (below roughly 240px / 300px tall), the
+    floor wins, as before this change.
+  - When the composer is taller than the space the cap leaves (for example
+    a 20-line draft at 320x568, where the composer card's top edge reaches
+    about 69px), the tray, held on screen by the cap (about 17-96px
+    expanded, 58-96px collapsed), still overlaps the top of the composer
+    card, and the expanded tray also covers the chat header's right-hand
+    controls (vault selector, Share, Export). The card overlap predates
+    this change: the tray overlapped the same card lower down at its fixed
+    anchor (212-408px expanded, 370-408px collapsed). Covering the header
+    controls does not: before this change the tray stayed below them.
 - Below 768px the tray starts collapsed when no preference is stored. A
   stored `activity-tray-collapsed` value (`"true"` / `"false"`) still wins.
 - The tray now writes `activity-tray-collapsed` only when the user collapses
@@ -71,12 +84,13 @@ PR: (this PR)
 
 ## Tests and CI
 
-- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (thirteen
-  geometry legs at 390x844, 800x900, 1024x768, 1280x800 and 1440x900),
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (fourteen
+  geometry legs at 375x667, 390x844, 800x900, 1024x768, 1280x800 and
+  1440x900),
   appended to the CI "Run e2e smoke suite" list.
 - New Vitest specs `ActivityTray.mobileDefault.test.tsx` and
   `useChatShellStore.railAutoCollapse.test.ts`; `ChatShell.test.tsx` pins the
-  full-height-sheet flag.
+  open-evidence-sheet flag.
 - The e2e stub gains additive fixtures: `POST /api/chat/sessions` honours a
   string `title`, a `LONGSRC` marker streams a second long-filename source,
   and `POST /_e2e/reset-fixtures` drops the vaults and sessions a spec created

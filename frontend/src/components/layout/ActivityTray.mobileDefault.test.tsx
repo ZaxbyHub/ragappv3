@@ -108,7 +108,7 @@ function trayHeader(): HTMLElement {
 
 beforeEach(() => {
   installBackingLocalStorage();
-  useChatShellStore.setState({ evidenceSheetFull: false });
+  useChatShellStore.setState({ evidenceSheetOpen: false });
   mockUseActivityJobs.mockImplementation(() => ({
     rows: [
       {
@@ -201,37 +201,62 @@ describe("ActivityTray persists only explicit toggles (issue #1256 Decision B)",
   });
 });
 
-describe("ActivityTray under the full-height evidence sheet (issue #1256 Decision A)", () => {
-  it("renders collapsed without writing the key and restores the user's state when the flag clears", () => {
+describe("ActivityTray behind the open evidence sheet (issue #1256)", () => {
+  function trayClass(): string {
+    return screen.getByRole("region", { name: "Activity" }).className;
+  }
+
+  it("keeps the user's expanded state, drops the composer clearance and writes nothing while the sheet is open", () => {
     setInnerWidth(800);
     renderTray();
-    // User state: expanded (absent key at >=768), one row listed.
+    // User state: expanded (absent key at >=768), one row listed, riding the
+    // composer clearance.
     expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(trayClass()).toContain("--composer-clearance");
 
-    act(() => useChatShellStore.getState().setEvidenceSheetFull(true));
-    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("listitem")).toBeNull();
-    expect(screen.queryByRole("button", { name: /hide/i })).toBeNull();
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(true));
+    // No forced pill: the user's expanded state renders, at the plain floor
+    // anchor (bottom-40 / md:bottom-54) with no clearance term.
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(trayClass()).not.toContain("--composer-clearance");
+    expect(trayClass().split(/\s+/)).toEqual(
+      expect.arrayContaining(["fixed", "bottom-40", "md:bottom-54", "z-40"]),
+    );
+    // The list is capped under the 45vh peek top so the panel stays behind
+    // the sheet.
+    expect(screen.getByRole("list").className).not.toContain("--composer-clearance");
+    expect(screen.getByRole("list").className).toContain("45vh");
     expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
 
-    act(() => useChatShellStore.getState().setEvidenceSheetFull(false));
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(false));
     expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
     expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(trayClass()).toContain("--composer-clearance");
     expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
   });
 
-  it("keeps a stored expanded preference untouched while forced collapsed", () => {
+  it("keeps a collapsed state collapsed and a stored preference untouched while the sheet is open", () => {
     setInnerWidth(390);
+    // Phone default (no key): collapsed, and the sheet does not change it.
+    const absent = renderTray();
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(true));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(false));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+    absent.unmount();
+
+    // Stored "false" (expanded) stays expanded and stays "false".
     window.localStorage.setItem(TRAY_KEY, "false");
     renderTray();
     expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
-
-    act(() => useChatShellStore.getState().setEvidenceSheetFull(true));
-    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(true));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
     expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
-
-    act(() => useChatShellStore.getState().setEvidenceSheetFull(false));
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(false));
     expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
     expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
   });

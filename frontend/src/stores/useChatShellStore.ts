@@ -25,11 +25,12 @@ interface ChatShellState {
   /** Message whose citation chip should regain focus when the pane closes. */
   evidenceReturnFocusId: string | null;
   activeRightTab: RightPaneTab;
-  /** True only while the below-lg evidence sheet sits at its full (85vh)
-   *  snap (issue #1256 Decision A); ChatShell owns it and clears it on
-   *  unmount. ActivityTray renders its collapsed pill while it is set. */
-  evidenceSheetFull: boolean;
-  setEvidenceSheetFull: (full: boolean) => void;
+  /** True while the below-lg evidence sheet is open, at either snap (issue
+   *  #1256); ChatShell owns it and clears it on close, at lg, and on
+   *  unmount. While it is set ActivityTray drops the composer clearance and
+   *  stays at its floor anchor, behind the sheet. */
+  evidenceSheetOpen: boolean;
+  setEvidenceSheetOpen: (open: boolean) => void;
   toggleSessionRail: () => void;
   toggleRightPane: () => void;
   setRightPaneWidth: (width: number) => void;
@@ -136,8 +137,8 @@ export const useChatShellStore = create<ChatShellState>((set, get) => ({
   selectedEvidenceMessageId: null,
   evidenceReturnFocusId: null,
   activeRightTab: "evidence",
-  evidenceSheetFull: false,
-  setEvidenceSheetFull: (full) => set({ evidenceSheetFull: full }),
+  evidenceSheetOpen: false,
+  setEvidenceSheetOpen: (open) => set({ evidenceSheetOpen: open }),
   toggleSessionRail: () =>
     set((state) => ({ sessionRailOpen: !state.sessionRailOpen, sessionRailAutoCollapsed: false })),
   toggleRightPane: () => {
