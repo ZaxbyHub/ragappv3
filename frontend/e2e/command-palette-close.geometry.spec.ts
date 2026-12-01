@@ -69,6 +69,11 @@ test.describe("command palette close button (issue #1254 U-16)", () => {
       const close = dialog.getByRole("button", { name: "Close" });
       await expect(input).toBeVisible();
       await expect(close).toBeVisible();
+      // Measure the settled layout: the dialog opens with a zoom/slide
+      // animation whose transform skews bounding boxes mid-flight.
+      await dialog.evaluate((el) =>
+        Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished))
+      );
 
       const inputBox = await requireBox(input, "palette search input");
       const closeBox = await requireBox(close, "palette close button");
