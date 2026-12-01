@@ -577,6 +577,81 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     expect(violations).toEqual([]);
   });
 
+  test("expanded activity tray clears the documents table and its first row's actions, with a vault and with All Vaults", async ({ page }) => {
+    await login(page);
+    // A selected vault adds the folder tree beside the table and moves the
+    // table up and left (#1254 auto-selects a vault on first run); All
+    // Vaults is the layout the audit1115 spec measured.
+    for (const vault of ["1", "all"]) {
+      for (const viewport of [
+        { width: 1024, height: 768 },
+        { width: 1280, height: 800 },
+        { width: 1440, height: 900 },
+      ]) {
+        const tag = `vault=${vault} ${viewport.width}x${viewport.height}`;
+        await page.setViewportSize(viewport);
+        await page.evaluate((id) => localStorage.setItem("kv_active_vault_id", id), vault);
+        await resetJobs(page.request);
+        // The ingest seed materializes a documents-table row.
+        await seedFiveTrayJobs(page.request);
+        await page.goto("/documents");
+
+        const table = page.locator("table").first();
+        await expect(table).toBeVisible({ timeout: 20_000 });
+        const firstRow = table.locator("tbody tr").first();
+        const actions = firstRow.getByRole("button", {
+          name: /^(download|delete) document$/i,
+        });
+        await expect(actions.first()).toBeVisible({ timeout: 20_000 });
+        const region = await trayRegion(page);
+        const header = region.getByRole("button", { name: /^activity/i });
+        await expect(header).toHaveAttribute("aria-expanded", "true");
+        await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+
+        // Poll: the anchor follows the table's measured top edge, so let the
+        // page transition and late-loading content above the table settle.
+        await expect
+          .poll(
+            async () =>
+              boxesIntersect(
+                await requireBox(region, `Activity tray @${tag}`),
+                await requireBox(table, `documents table @${tag}`),
+              ),
+            { timeout: 5_000, message: `tray must not overlap the documents table @${tag}` },
+          )
+          .toBe(false);
+
+        // The first row's action buttons: hit-test their centre, so a tray
+        // painted over them (z-40, fixed) fails even when the boxes are
+        // measured from the wrong element.
+        const count = await actions.count();
+        const boxes: Box[] = [];
+        for (let i = 0; i < count; i += 1) {
+          boxes.push(await requireBox(actions.nth(i), `first-row action ${i} @${tag}`));
+        }
+        const left = Math.min(...boxes.map((b) => b.x));
+        const right = Math.max(...boxes.map((b) => b.x + b.width));
+        const top = Math.min(...boxes.map((b) => b.y));
+        const bottom = Math.max(...boxes.map((b) => b.y + b.height));
+        const centre = { x: (left + right) / 2, y: (top + bottom) / 2 };
+        const trayBox = await requireBox(region, `Activity tray @${tag}`);
+        const tableBox = await requireBox(table, `documents table @${tag}`);
+        console.log(
+          `[1256][documents ${tag}] tray=${JSON.stringify(trayBox)} table=${JSON.stringify(tableBox)} actions=${JSON.stringify({ left, top, right, bottom })}`,
+        );
+        const hitInTray = await page.evaluate(({ x, y }) => {
+          const hit = document.elementFromPoint(x, y);
+          return hit !== null && hit.closest('[aria-label="Activity"]') !== null;
+        }, centre);
+        expect
+          .soft(hitInTray, `the first row's actions must not be under the tray @${tag}`)
+          .toBe(false);
+        // The tray's top edge stays on screen.
+        expect.soft(trayBox.y, `tray top edge @${tag}`).toBeGreaterThanOrEqual(0);
+      }
+    }
+  });
+
   test("a leading header control never squeezes the title at 390x844", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await login(page);
