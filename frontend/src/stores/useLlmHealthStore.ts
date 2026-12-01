@@ -5,6 +5,11 @@ interface LlmHealthState {
   thinking: boolean;
   instant: boolean;
   lastCheckedAt: number | null;
+  /**
+   * True when the most recent probe REQUEST failed (issue #1254): the
+   * availability is then unknown rather than reported down by the server.
+   */
+  checkFailed: boolean;
   refreshing: boolean;
   refresh: () => Promise<void>;
 }
@@ -19,6 +24,7 @@ export const useLlmHealthStore = create<LlmHealthState>((set, get) => ({
   thinking: false,
   instant: false,
   lastCheckedAt: null,
+  checkFailed: false,
   refreshing: false,
   refresh: async () => {
     if (get().refreshing) return;
@@ -29,6 +35,7 @@ export const useLlmHealthStore = create<LlmHealthState>((set, get) => ({
         thinking: !!status.thinking,
         instant: !!status.instant,
         lastCheckedAt: Date.now(),
+        checkFailed: false,
         refreshing: false,
       });
     } catch {
@@ -37,6 +44,7 @@ export const useLlmHealthStore = create<LlmHealthState>((set, get) => ({
         thinking: false,
         instant: false,
         lastCheckedAt: Date.now(),
+        checkFailed: true,
         refreshing: false,
       });
     }

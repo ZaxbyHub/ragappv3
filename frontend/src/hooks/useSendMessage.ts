@@ -552,12 +552,17 @@ export function useSendMessage(
       // toggle so the highlighted mode and the sent payload never diverge.
       // Read .getState() (not hook subscriptions) to capture values at send
       // time and avoid stale closures.
+      // Issue #1254: the default is the SERVER's saved value (the `settings`
+      // slice PageShell fills), never the Settings form, and a health state
+      // that has never been probed (`lastCheckedAt === null`) is unknown, not
+      // down, so it applies no fallback.
       const health = useLlmHealthStore.getState();
+      const healthKnown = health.lastCheckedAt !== null;
       const effectiveMode = computeEffectiveChatMode({
         stored: useChatModeStore.getState().chatMode,
-        defaultMode: useSettingsStore.getState().formData.default_chat_mode,
-        thinkingHealthy: health.thinking,
-        instantHealthy: health.instant,
+        defaultMode: useSettingsStore.getState().settings?.default_chat_mode,
+        thinkingHealthy: healthKnown ? health.thinking : true,
+        instantHealthy: healthKnown ? health.instant : true,
       });
 
       // Optimistically attribute the in-flight assistant message to the
