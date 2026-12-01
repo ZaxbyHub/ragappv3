@@ -69,7 +69,7 @@ function highlightQueryTerms(text: string, query: string): React.ReactNode[] {
   const seen = new Set<string>();
   const rawTerms = query
     .split(/\s+/)
-    .map((term) => term.replace(/^["'(\[]+/, "").replace(/[?!.,;:"')\]]+$/, ""))
+    .map((term) => term.replace(/^["'([]+/, "").replace(/[?!.,;:"')\]]+$/, ""))
     .filter((term) => term.length >= 3 || /\d/.test(term))
     .filter((term) => term.length > 0 && !HIGHLIGHT_STOPWORDS.has(term.toLowerCase()))
     .filter((term) => {
