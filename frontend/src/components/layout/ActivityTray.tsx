@@ -318,10 +318,15 @@ export function ActivityTray() {
     // composer however tall it wraps. `max()` keeps 10rem/13.5rem (the old
     // `bottom-40`/`md:bottom-54`) as the floor: the tray only ever moves up,
     // and routes without a composer keep the #1158 anchors exactly. The
-    // clearance itself is capped at `100dvh - 6rem` so a composer pushed high
-    // (a tall draft on a short viewport) cannot lift the tray off screen: the
-    // expanded tray with an empty-height list measures 79px, so 6rem (96px)
-    // keeps its top edge >= ~17px. The floor still wins over that cap.
+    // clearance itself is capped so a composer pushed high (a tall draft on a
+    // short viewport) cannot lift the tray over the chat header: the header
+    // is `h-14` (its bottom measures 56px at 320-1440px widths), so the tray
+    // keeps its top edge at or below 4rem (an 8px gap). The cap is 100dvh
+    // minus that 4rem and the tray's own chrome: 5rem expanded (header + Hide rows with an
+    // empty list measure 79px), 2.5rem for the collapsed pill (38px). When
+    // even the pill cannot fit between the header and the composer, it sits
+    // over the composer's top, never over the header. The floor still wins
+    // over that cap.
     // While the below-lg evidence sheet is open (`behindSheet`) the anchor is
     // the plain floor with no clearance term, behind the sheet.
     // A labelled <section> carries the region landmark role implicitly —
@@ -333,7 +338,9 @@ export function ActivityTray() {
       className={
         behindSheet
           ? "fixed bottom-40 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] md:bottom-54"
-          : "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))]"
+          : collapsed
+            ? "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-6.5rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-6.5rem))]"
+            : "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-9rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-9rem))]"
       }
       onBlurCapture={(e) => {
         // Deliberate external focus ONLY: a focusout whose relatedTarget is
@@ -411,9 +418,14 @@ export function ActivityTray() {
         {!collapsed && rows.length > 0 && (
           // #1256: the list keeps its 18rem cap but never grows past the
           // space above the anchor (the same expression the section's
-          // `bottom` uses, per breakpoint) minus 5rem for the
-          // header/Hide rows and a top margin, so the panel's top edge stays
-          // on screen. Behind the evidence sheet (plain floor anchor) the
+          // `bottom` uses, per breakpoint) minus 5rem for the header/Hide
+          // rows and 4rem for the chat header, so the whole panel fits
+          // between the chat header and the composer. The 4rem applies only
+          // on /chat, written `min(4rem, clearance)`: the composer's
+          // clearance always exceeds 4rem there, and without a composer it
+          // is 0, so other routes keep the list room they had (a 360px-tall
+          // viewport would otherwise squeeze the list to zero height, which
+          // axe flags as an unfocusable scroll region). Behind the evidence sheet (plain floor anchor) the
           // list is capped so the whole panel stays under the sheet's 45vh
           // peek top: 45vh minus the floor (10rem / md:13.5rem), the
           // header/Hide rows (5rem) and an 0.5rem margin. Keep the 45vh in
@@ -423,7 +435,7 @@ export function ActivityTray() {
             className={
               behindSheet
                 ? "max-h-[clamp(0px,calc(45vh-15.5rem),18rem)] md:max-h-[clamp(0px,calc(45vh-19rem),18rem)] overflow-y-auto px-3 py-2"
-                : "max-h-[min(18rem,calc(100dvh-max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] md:max-h-[min(18rem,calc(100dvh-max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))-5rem))] overflow-y-auto px-3 py-2"
+                : "max-h-[clamp(0px,calc(100dvh-max(10rem,min(var(--composer-clearance,0px),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] md:max-h-[clamp(0px,calc(100dvh-max(13.5rem,min(var(--composer-clearance,0px),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] overflow-y-auto px-3 py-2"
             }
           >
             {rows.map((row) => {

@@ -165,6 +165,26 @@ describe("ActivityTray mobile default (issue #1256)", () => {
   });
 });
 
+describe("ActivityTray stays below the chat header (issue #1256)", () => {
+  it("caps the anchor and the list at 4rem from the top plus the tray's own chrome", async () => {
+    const user = userEvent.setup();
+    setInnerWidth(390);
+    renderTray();
+    const region = screen.getByRole("region", { name: "Activity" });
+    // Collapsed pill: 4rem header allowance + 2.5rem pill.
+    expect(region.className).toContain("min(var(--composer-clearance,0px),100dvh-6.5rem)");
+
+    await user.click(trayHeader());
+    // Expanded: 4rem header allowance + 5rem header/Hide rows, for the anchor
+    // and for the list's remaining height (the 4rem only where a composer
+    // publishes a clearance).
+    expect(region.className).toContain("min(var(--composer-clearance,0px),100dvh-9rem)");
+    expect(screen.getByRole("list").className).toContain(
+      "max-h-[clamp(0px,calc(100dvh-max(10rem,min(var(--composer-clearance,0px),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)]",
+    );
+  });
+});
+
 describe("ActivityTray persists only explicit toggles (issue #1256 Decision B)", () => {
   it("mounting with no stored key leaves the key absent", () => {
     for (const width of [390, 1024]) {

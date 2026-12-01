@@ -8,11 +8,12 @@ PR: (this PR)
 - On /chat the composer publishes its top edge as the `--composer-clearance`
   CSS variable (viewport bottom to composer top, +8px; removed on unmount).
   The tray anchors at `max(10rem | 13.5rem, min(--composer-clearance,
-  100dvh - 6rem))`, so it sits above the composer however tall it wraps,
-  collapsed or expanded. The #1158 anchors (`bottom-40` / `md:bottom-54`)
-  stay the floor: the tray only moves up, and routes without a composer keep
-  their anchor. The `100dvh - 6rem` cap stops a composer pushed high (a tall
-  draft on a short viewport) from lifting the tray off screen.
+  100dvh - 4rem - chrome))`, so it sits above the composer however tall it
+  wraps, collapsed or expanded. The #1158 anchors (`bottom-40` /
+  `md:bottom-54`) stay the floor: the tray only moves up, and routes without
+  a composer keep their anchor. The cap keeps the tray's top edge at or below
+  4rem, under the 56px (`h-14`) chat header: `chrome` is 5rem for the
+  expanded tray's header and Hide rows and 2.5rem for the collapsed pill.
 - Below 1024px, while the evidence sheet is open (at its 45vh peek or its
   85vh full height), the tray stays behind the sheet, as before this change:
   it ignores `--composer-clearance` and keeps its `bottom-40` /
@@ -28,20 +29,25 @@ PR: (this PR)
   frame after mount until its position has held still (max 2s), so the
   route-entry animation cannot leave a stale value.
 - The expanded job list keeps its 18rem cap and never grows past the space
-  above the anchor (the same expression as the anchor at each breakpoint),
-  so the panel's top edge stays on screen. Residual cases:
+  between the chat header (4rem) and the anchor, less the tray's 5rem of
+  header and Hide rows, so the whole panel fits between the chat header and
+  the composer: the header's vault selector, Share and Export controls stay
+  uncovered. The 4rem header allowance applies only where the composer
+  publishes a clearance (/chat); other routes keep the list room they had.
+  Residual cases:
   - On a viewport so short that the floor itself (10rem / 13.5rem) plus the
     tray header exceeds the height (below roughly 240px / 300px tall), the
     floor wins, as before this change.
-  - When the composer is taller than the space the cap leaves (for example
-    a 20-line draft at 320x568, where the composer card's top edge reaches
-    about 69px), the tray, held on screen by the cap (about 17-96px
-    expanded, 58-96px collapsed), still overlaps the top of the composer
-    card, and the expanded tray also covers the chat header's right-hand
-    controls (vault selector, Share, Export). The card overlap predates
-    this change: the tray overlapped the same card lower down at its fixed
-    anchor (212-408px expanded, 370-408px collapsed). Covering the header
-    controls does not: before this change the tray stayed below them.
+  - When the composer is so tall that even the collapsed pill cannot fit
+    between the chat header and the composer card (for example a 20-line
+    draft at 320x568, where the card's top edge reaches about 69px), the
+    tray stays just below the header and sits over the top of the composer
+    card: the pill at about 66-104px (35px over the card), the expanded
+    tray at about 65-144px (75px over the card, its job list at zero
+    height). This
+    matches master, where the tray also sat over the card in this state, at
+    its fixed anchor (370-408px collapsed, 212-408px expanded). The header
+    controls stay uncovered.
 - Below 768px the tray starts collapsed when no preference is stored. A
   stored `activity-tray-collapsed` value (`"true"` / `"false"`) still wins.
 - The tray now writes `activity-tray-collapsed` only when the user collapses
@@ -84,7 +90,7 @@ PR: (this PR)
 
 ## Tests and CI
 
-- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (fourteen
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (fifteen
   geometry legs at 375x667, 390x844, 800x900, 1024x768, 1280x800 and
   1440x900),
   appended to the CI "Run e2e smoke suite" list.

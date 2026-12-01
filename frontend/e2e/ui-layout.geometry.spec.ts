@@ -193,6 +193,28 @@ async function expandEvidenceSheet(page: Page, sheet: Locator, viewportHeight: n
   expect(sheetBox.height, "sheet at its largest snap").toBeGreaterThan(viewportHeight * 0.8);
 }
 
+/** The chat header's right-hand controls whose centre point lands inside
+ * the Activity tray (`document.elementFromPoint`); empty when none is
+ * covered. */
+async function headerControlsUnderTray(page: Page, tag: string): Promise<string[]> {
+  const headerControls: Array<[string, Locator]> = [
+    ["Export chat", page.getByRole("button", { name: /^export chat$/i })],
+    ["Share conversation", page.getByRole("button", { name: /^share conversation/i })],
+    ["vault selector", page.getByRole("button", { name: /e2e vault.*active vault/is })],
+  ];
+  const blocked: string[] = [];
+  for (const [label, control] of headerControls) {
+    const box = await requireBox(control, `${label} @${tag}`);
+    const underTray = await page.evaluate(
+      ([cx, cy]) =>
+        !!document.elementFromPoint(cx, cy)?.closest('section[aria-label="Activity"]'),
+      [box.x + box.width / 2, box.y + box.height / 2],
+    );
+    if (underTray) blocked.push(label);
+  }
+  return blocked;
+}
+
 /**
  * The Activity tray sits behind the open evidence sheet: a lower z-index, the
  * topmost element at the tray's centre and at its top edge belongs to the
@@ -200,11 +222,6 @@ async function expandEvidenceSheet(page: Page, sheet: Locator, viewportHeight: n
  * covered at their centres, and the tray box clears the composer card.
  */
 async function expectTrayBehindSheet(page: Page, region: Locator, sheet: Locator, tag: string) {
-  const headerControls: Array<[string, Locator]> = [
-    ["Export chat", page.getByRole("button", { name: /^export chat$/i })],
-    ["Share conversation", page.getByRole("button", { name: /^share conversation/i })],
-    ["vault selector", page.getByRole("button", { name: /e2e vault.*active vault/is })],
-  ];
   await expect
     .poll(
       async () => {
@@ -226,16 +243,7 @@ async function expectTrayBehindSheet(page: Page, region: Locator, sheet: Locator
             topEdge: topAt(r.y + 2),
           };
         }, sheetHandle);
-        const headerBlocked: string[] = [];
-        for (const [label, control] of headerControls) {
-          const box = await requireBox(control, `${label} @${tag}`);
-          const blocked = await page.evaluate(
-            ([cx, cy]) =>
-              !!document.elementFromPoint(cx, cy)?.closest('section[aria-label="Activity"]'),
-            [box.x + box.width / 2, box.y + box.height / 2],
-          );
-          if (blocked) headerBlocked.push(label);
-        }
+        const headerBlocked = await headerControlsUnderTray(page, tag);
         const trayBox = await requireBox(region, `Activity region @${tag}`);
         const cardBox = await requireBox(
           page.getByLabel("Message input").locator(".."),
@@ -473,6 +481,43 @@ test.describe("ui-layout geometry (issue #1256)", () => {
 
     const region = await trayRegion(page);
     await expectTrayBehindSheetAtBothSnaps(page, region, 667, "375x667");
+  });
+
+  test("expanded activity tray clears the chat header controls and the composer at 375x667", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await login(page);
+    await resetJobs(page.request);
+    await seedFiveTrayJobs(page.request);
+    // Pick the vault with the tray at its collapsed phone default, then mount
+    // it expanded from a stored preference.
+    await openChatWithVault(page);
+    await page.evaluate(() => localStorage.setItem("activity-tray-collapsed", "false"));
+    await page.reload();
+    await expect(page.getByLabel("Message input")).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("button", { name: /e2e vault.*active vault/is })).toBeVisible({
+      timeout: 10_000,
+    });
+
+    const region = await trayRegion(page);
+    const header = region.getByRole("button", { name: /^activity/i });
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+    // No sheet: the tray rides above the composer, and its list is capped so
+    // the whole panel fits below the chat header.
+    await expectTrayClearsComposer(page, region, "375x667 expanded no sheet");
+    await expect
+      .poll(
+        async () => {
+          const blocked = await headerControlsUnderTray(page, "375x667 expanded no sheet");
+          const trayBox = await requireBox(region, "Activity region");
+          console.log(
+            `[1256][header 375x667] tray=${JSON.stringify(trayBox)} headerBlocked=${JSON.stringify(blocked)}`,
+          );
+          return blocked;
+        },
+        { timeout: 5_000, message: "the expanded tray must not cover the chat header controls" },
+      )
+      .toEqual([]);
   });
 
   test("a leading header control never squeezes the title at 390x844", async ({ page }) => {
