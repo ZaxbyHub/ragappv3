@@ -552,19 +552,27 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     expect(dims.buttons, "fixture rows must carry no buttons").toBe(0);
     expect(dims.scroll, "the clamped list must scroll at 1280x360").toBeGreaterThan(dims.client);
     await page.addScriptTag({ path: AXE_PATH });
+    // Full default rule set, argument-less (the a11y-gate contract,
+    // scripts/check_l07_a11y_gate_wired.py); keep only nodes in the tray.
     const violations = await page.evaluate(async () => {
       const tray = document.querySelector('section[aria-label="Activity"]');
       const res = await (
         window as unknown as {
           axe: {
-            run: (
-              ctx: Element | null,
-              opts: object,
-            ) => Promise<{ violations: Array<{ id: string }> }>;
+            run: () => Promise<{
+              violations: Array<{ id: string; nodes: Array<{ target: string[] }> }>;
+            }>;
           };
         }
-      ).axe.run(tray, { runOnly: { type: "rule", values: ["scrollable-region-focusable"] } });
-      return res.violations.map((v) => v.id);
+      ).axe.run();
+      return res.violations
+        .filter((v) =>
+          v.nodes.some((n) => {
+            const el = document.querySelector(n.target[n.target.length - 1]);
+            return el !== null && tray !== null && tray.contains(el);
+          }),
+        )
+        .map((v) => v.id);
     });
     expect(violations).toEqual([]);
   });
