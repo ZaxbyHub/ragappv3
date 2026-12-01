@@ -33,11 +33,21 @@ PR: (this PR)
   header and Hide rows, so the whole panel fits between the chat header and
   the composer: the header's vault selector, Share and Export controls stay
   uncovered. The 4rem header allowance applies only where the composer
-  publishes a clearance (/chat); other routes keep the list room they had.
+  publishes a clearance (/chat). On short viewports the list shrinks so the
+  panel stays on screen and scrolls; for example, at 1280x360 off /chat it
+  is about 64px tall where master gave it 288px and pushed the panel's top
+  off screen. The list is keyboard-focusable whenever it has rows, so its
+  hidden rows stay reachable even when none of them has a button (kms and
+  reindex rows never do).
   Residual cases:
   - On a viewport so short that the floor itself (10rem / 13.5rem) plus the
     tray header exceeds the height (below roughly 240px / 300px tall), the
     floor wins, as before this change.
+  - At 320x568 on /chat the composer card alone (about 311px even when
+    empty) leaves no room, so the expanded tray shows its header and Hide
+    rows with a zero-height job list, with or without a draft. The same
+    happens on /chat at 1280x360. Master showed the rows there but covered
+    the composer and its Send button.
   - When the composer is so tall that even the collapsed pill cannot fit
     between the chat header and the composer card (for example a 20-line
     draft at 320x568, where the card's top edge reaches about 69px), the
@@ -46,7 +56,8 @@ PR: (this PR)
     tray at about 65-144px (75px over the card, its job list at zero
     height). This
     matches master, where the tray also sat over the card in this state, at
-    its fixed anchor (370-408px collapsed, 212-408px expanded). The header
+    its fixed anchor (370-408px collapsed, 57-408px expanded with five
+    jobs). The header
     controls stay uncovered.
 - Below 768px the tray starts collapsed when no preference is stored. A
   stored `activity-tray-collapsed` value (`"true"` / `"false"`) still wins.
@@ -90,9 +101,9 @@ PR: (this PR)
 
 ## Tests and CI
 
-- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (fifteen
-  geometry legs at 375x667, 390x844, 800x900, 1024x768, 1280x800 and
-  1440x900),
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (sixteen
+  legs at 375x667, 390x844, 800x900, 1024x768, 1280x360, 1280x800 and
+  1440x900, one of them an axe check on a scrolling job list),
   appended to the CI "Run e2e smoke suite" list.
 - New Vitest specs `ActivityTray.mobileDefault.test.tsx` and
   `useChatShellStore.railAutoCollapse.test.ts`; `ChatShell.test.tsx` pins the

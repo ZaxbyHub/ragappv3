@@ -423,15 +423,19 @@ export function ActivityTray() {
           // between the chat header and the composer. The 4rem applies only
           // on /chat, written `min(4rem, clearance)`: the composer's
           // clearance always exceeds 4rem there, and without a composer it
-          // is 0, so other routes keep the list room they had (a 360px-tall
-          // viewport would otherwise squeeze the list to zero height, which
-          // axe flags as an unfocusable scroll region). Behind the evidence sheet (plain floor anchor) the
+          // is 0, so other routes keep the composer-free formula (a
+          // 360px-tall viewport would otherwise squeeze the list to zero). Behind the evidence sheet (plain floor anchor) the
           // list is capped so the whole panel stays under the sheet's 45vh
           // peek top: 45vh minus the floor (10rem / md:13.5rem), the
           // header/Hide rows (5rem) and an 0.5rem margin. Keep the 45vh in
           // sync with ChatShell's SheetContent. At the 85vh snap the panel
           // is covered either way.
+          // tabIndex: the clamp can make the list scroll, and kms/reindex
+          // rows carry no buttons, so the region must be focusable itself
+          // (axe scrollable-region-focusable).
           <ul
+            tabIndex={rows.length > 0 ? 0 : undefined}
+            aria-label="Background jobs"
             className={
               behindSheet
                 ? "max-h-[clamp(0px,calc(45vh-15.5rem),18rem)] md:max-h-[clamp(0px,calc(45vh-19rem),18rem)] overflow-y-auto px-3 py-2"

@@ -19,9 +19,11 @@
 // /_e2e/jobs and /_e2e/reset-jobs, as in activity-tray.audit1115).
 
 import { test, expect, type Locator, type Page, type APIRequestContext } from "@playwright/test";
+import path from "node:path";
 
 const STUB_PORT = process.env.E2E_STUB_PORT || "9090";
 const STUB_ORIGIN = `http://localhost:${STUB_PORT}`;
+const AXE_PATH = path.resolve(__dirname, "../node_modules/axe-core/axe.min.js");
 
 const LONG_SESSION_TITLE =
   "Draft onboarding checklist for new field technicians in the northern region";
@@ -518,6 +520,53 @@ test.describe("ui-layout geometry (issue #1256)", () => {
         { timeout: 5_000, message: "the expanded tray must not cover the chat header controls" },
       )
       .toEqual([]);
+  });
+
+  test("a scrolling activity job list without row buttons stays keyboard-focusable at 1280x360", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 360 });
+    await login(page);
+    await resetJobs(page.request);
+    // kms and reindex rows are never cancellable, so the rows carry no
+    // buttons; at 360px tall the clamp makes the list scroll.
+    for (const family of ["kms", "reindex", "kms", "reindex"]) {
+      const res = await page.request.post(`${STUB_ORIGIN}/_e2e/jobs`, {
+        data: { family },
+        timeout: 10_000,
+      });
+      expect(res.ok(), `seeding ${family} job failed`).toBeTruthy();
+    }
+    await page.goto("/documents");
+    const region = await trayRegion(page);
+    await expect(region.getByRole("button", { name: /^activity/i })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    await expect(region.getByRole("listitem")).toHaveCount(4, { timeout: 20_000 });
+    const list = region.getByRole("list", { name: "Background jobs" });
+    const dims = await list.evaluate((el) => ({
+      client: el.clientHeight,
+      scroll: el.scrollHeight,
+      buttons: el.querySelectorAll("button").length,
+    }));
+    console.log(`[1256][tray list 1280x360] ${JSON.stringify(dims)}`);
+    expect(dims.buttons, "fixture rows must carry no buttons").toBe(0);
+    expect(dims.scroll, "the clamped list must scroll at 1280x360").toBeGreaterThan(dims.client);
+    await page.addScriptTag({ path: AXE_PATH });
+    const violations = await page.evaluate(async () => {
+      const tray = document.querySelector('section[aria-label="Activity"]');
+      const res = await (
+        window as unknown as {
+          axe: {
+            run: (
+              ctx: Element | null,
+              opts: object,
+            ) => Promise<{ violations: Array<{ id: string }> }>;
+          };
+        }
+      ).axe.run(tray, { runOnly: { type: "rule", values: ["scrollable-region-focusable"] } });
+      return res.violations.map((v) => v.id);
+    });
+    expect(violations).toEqual([]);
   });
 
   test("a leading header control never squeezes the title at 390x844", async ({ page }) => {
