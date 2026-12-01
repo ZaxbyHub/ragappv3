@@ -182,10 +182,15 @@ async function openEvidenceSheetPeek(page: Page, viewportHeight: number): Promis
   await page.getByLabel("Message input").press("Enter");
   const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
   await expect(chip).toBeVisible({ timeout: 20_000 });
-  await chip.focus();
-  await page.keyboard.press("Enter");
+  // The chip can be replaced by a re-render right after it first appears, so
+  // a focus taken on the old node lands on <body> and Enter does nothing.
+  // Retry focus+Enter until the sheet opens (opening it is idempotent).
   const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
-  await expect(sheet).toBeVisible({ timeout: 10_000 });
+  await expect(async () => {
+    await chip.focus();
+    await page.keyboard.press("Enter");
+    await expect(sheet).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
   // The sheet height and the chat column's padding animate.
   await page.waitForTimeout(1_000);
   const sheetBox = await requireBox(sheet, "evidence sheet");
