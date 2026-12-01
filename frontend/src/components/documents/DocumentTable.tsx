@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { Card, CardContent } from "@/components/ui/card";
@@ -106,6 +106,74 @@ export function DocumentTable({
   onSort,
 }: DocumentTableProps) {
   const tableScrollRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  // Issue #1256 (U-01), layout only: publish the distance from the viewport
+  // bottom to this table's top edge (+8px) as `--documents-clearance`, so the
+  // fixed Activity tray anchors above the table, as it does above the chat
+  // composer (`--composer-clearance`, Composer.tsx). A fixed #1158 anchor
+  // cannot: the table's top moves with the content above it (with a vault
+  // selected the upload dropzone drops its 52px "Select a vault" notice).
+  // The tray keeps its own floor (`md:bottom-54`), so a table below the fold
+  // changes nothing. The top is measured in the page's unscrolled
+  // coordinates (plus the scroll container's scrollTop), so scrolling never
+  // moves the tray; any ancestor resizing (stats, upload queue, banners
+  // appearing above) republishes it. Below md the card is display:none and
+  // nothing is published. Removed on unmount. After mount, a short rAF loop
+  // republishes until the top has held still for 10 frames (max 2s):
+  // PageShell animates each route in with a transform that no resize event
+  // reports.
+  useEffect(() => {
+    const card = cardRef.current;
+    if (!card) return;
+    const docStyle = document.documentElement.style;
+    let scroller: HTMLElement | null = card.parentElement;
+    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) {
+      scroller = scroller.parentElement;
+    }
+    let lastTop = Number.NaN;
+    const publish = () => {
+      const rect = card.getBoundingClientRect();
+      if (rect.height === 0) {
+        lastTop = Number.NaN;
+        docStyle.removeProperty("--documents-clearance");
+        return;
+      }
+      lastTop = rect.top + (scroller?.scrollTop ?? 0);
+      docStyle.setProperty(
+        "--documents-clearance",
+        `${Math.ceil(window.innerHeight - lastTop + 8)}px`,
+      );
+    };
+    publish();
+    let frame: number | null = null;
+    if (typeof requestAnimationFrame !== "undefined") {
+      const startedAt = performance.now();
+      let stableFrames = 0;
+      const settle = () => {
+        const previousTop = lastTop;
+        publish();
+        stableFrames = Math.abs(lastTop - previousTop) < 0.5 ? stableFrames + 1 : 0;
+        frame =
+          stableFrames >= 10 || performance.now() - startedAt > 2000
+            ? null
+            : requestAnimationFrame(settle);
+      };
+      frame = requestAnimationFrame(settle);
+    }
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
+    for (let el: HTMLElement | null = card; el && el !== scroller; el = el.parentElement) {
+      observer?.observe(el);
+    }
+    window.addEventListener("resize", publish);
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      observer?.disconnect();
+      window.removeEventListener("resize", publish);
+      docStyle.removeProperty("--documents-clearance");
+    };
+  }, []);
 
   // Header checkbox state derives from the selection INTERSECTED with the
   // visible rows — never from size coincidence (selection.size ===
@@ -153,7 +221,7 @@ export function DocumentTable({
         );
 
   return (
-    <Card className="hidden md:block">
+    <Card ref={cardRef} className="hidden md:block">
       <CardContent className="p-0">
         <div ref={tableScrollRef} className="overflow-auto" style={{ maxHeight: "70vh" }}>
           <table
