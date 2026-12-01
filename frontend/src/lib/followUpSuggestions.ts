@@ -84,9 +84,24 @@ function stripLeadingOpener(text: string): string {
   return text;
 }
 
+// Issue #1254 (U-02): the topic comes from the answer's FIRST non-empty line
+// with its block markers removed, so a heading is never fused with the next
+// line and a list marker never reaches a chip.
+function firstContentLine(text: string): string {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine
+      .replace(/^>\s*/, "")
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")
+      .trim();
+    if (stripAnswerChrome(line)) return line;
+  }
+  return "";
+}
+
 function topicFrom(assistantAnswer: string): string {
   const cleaned = stripLeadingOpener(
-    stripAnswerChrome(assistantAnswer)
+    stripAnswerChrome(firstContentLine(assistantAnswer))
       .replace(/[?.!]+\s*$/, "")
       .trim()
       .replace(/^(please|could you|can you|would you)\s+/i, "")
