@@ -281,3 +281,29 @@ describe("ActivityTray behind the open evidence sheet (issue #1256)", () => {
     expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
   });
 });
+
+describe("ActivityTray job list focus (issue #1256)", () => {
+  it("restores focus to the tray header when the focused job list loses its last row", () => {
+    setInnerWidth(1024);
+    const view = renderTray();
+    const list = screen.getByRole("list", { name: "Background jobs" });
+    expect(list).toHaveAttribute("tabindex", "0");
+    act(() => list.focus());
+    expect(list).toHaveFocus();
+
+    mockUseActivityJobs.mockImplementation(() => ({
+      rows: [],
+      loading: false,
+      refresh: vi.fn(),
+    }));
+    view.rerender(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ActivityTray />
+      </QueryClientProvider>,
+    );
+
+    expect(trayHeader()).toHaveFocus();
+  });
+});

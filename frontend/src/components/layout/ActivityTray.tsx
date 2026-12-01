@@ -121,6 +121,9 @@ export function ActivityTray() {
   const sectionRef = useRef<HTMLElement | null>(null);
   const focusedKeyRef = useRef<string | null>(null);
   const focusInTrayRef = useRef(false);
+  // #1256: the job list is itself a tab stop; true while it holds focus, so
+  // the guard below can restore focus when the list unmounts under it.
+  const listFocusedRef = useRef(false);
   // R8 (Stage B + r2 follow-up): the null-blur disambiguation callbacks must
   // not outlive a NEWER in-tray focus — a stale callback would clear the
   // marker for a row focused after the blur and disable its later
@@ -296,6 +299,12 @@ export function ActivityTray() {
       sectionRef.current
         ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
         ?.focus();
+    } else if (rows.length === 0 && listFocusedRef.current && focusCleared) {
+      // #1256: the focused job list unmounted with its last row.
+      listFocusedRef.current = false;
+      sectionRef.current
+        ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
+        ?.focus();
     }
     prevRowKeysRef.current = currentKeys;
   }, [rows]);
@@ -436,6 +445,15 @@ export function ActivityTray() {
           <ul
             tabIndex={rows.length > 0 ? 0 : undefined}
             aria-label="Background jobs"
+            onFocus={(e) => {
+              listFocusedRef.current = e.target === e.currentTarget;
+            }}
+            onBlur={(e) => {
+              // A null relatedTarget is the unmount signature: keep the flag.
+              if (e.target === e.currentTarget && e.relatedTarget != null) {
+                listFocusedRef.current = false;
+              }
+            }}
             className={
               behindSheet
                 ? "max-h-[clamp(0px,calc(45vh-15.5rem),18rem)] md:max-h-[clamp(0px,calc(45vh-19rem),18rem)] overflow-y-auto px-3 py-2"
