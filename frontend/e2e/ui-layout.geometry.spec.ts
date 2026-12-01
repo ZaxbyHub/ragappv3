@@ -587,6 +587,9 @@ test.describe("ui-layout geometry (issue #1256)", () => {
         { width: 1024, height: 768 },
         { width: 1280, height: 800 },
         { width: 1440, height: 900 },
+        // Tall desktop: the #1158 anchor covered the first row's actions here
+        // in both layouts.
+        { width: 1920, height: 1080 },
       ]) {
         const tag = `vault=${vault} ${viewport.width}x${viewport.height}`;
         await page.setViewportSize(viewport);
@@ -643,9 +646,9 @@ test.describe("ui-layout geometry (issue #1256)", () => {
           const hit = document.elementFromPoint(x, y);
           return hit !== null && hit.closest('[aria-label="Activity"]') !== null;
         }, centre);
-        expect
-          .soft(hitInTray, `the first row's actions must not be under the tray @${tag}`)
-          .toBe(false);
+        expect(hitInTray, `the first row's actions must not be under the tray @${tag}`).toBe(
+          false,
+        );
         // The tray's top edge stays on screen.
         expect.soft(trayBox.y, `tray top edge @${tag}`).toBeGreaterThanOrEqual(0);
       }

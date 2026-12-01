@@ -19,15 +19,20 @@ PR: (this PR)
   (viewport bottom to the table card's top, +8px; removed on unmount and
   while the card is hidden below 768px). The tray anchors at the larger of
   the two clearances under the same floor and cap, so it sits above the
-  table. The #1158 `md:bottom-54` anchor cleared the table only in the All
-  Vaults layout: with a vault selected the upload dropzone drops its "Select
+  table. The #1158 `md:bottom-54` anchor was measured at 1024x768-1440x900
+  in the All Vaults layout only. With a vault selected the upload dropzone drops its "Select
   a vault to upload documents" notice, which lifts the table 52px (the folder
   tree also moves it right, under the tray's column), and at 1440x900 the expanded tray (bottom edge 684px)
   overlapped the table from its 648.5px top, Actions header included; this
   also happened on master whenever a vault was selected. Now, with a vault
-  selected at 1440x900, the tray spans 288-639px; at 1024x768 and 1280x800,
-  and with All Vaults at every width, the table sits below the floor anchor
-  and nothing changes. The table's top is measured in unscrolled page
+  selected at 1440x900, the tray spans 288-639px. On a tall desktop
+  (1920x1080) the old anchor (513-864px) also covered the table and the
+  first row's Download/Delete buttons in both layouts, on master too; the
+  tray now spans 288-639px with a vault and 340-691px with All Vaults. At
+  1024x768 and 1280x800, and with All Vaults up to 1440x900, the table sits
+  below the floor anchor and nothing changes. The bulk "Delete Selected"
+  toolbar button, which sits just above the table card, can still be under
+  the expanded tray at 1440x900 with a vault selected, as on master. The table's top is measured in unscrolled page
   coordinates, so scrolling the page does not move the tray (scrolled content
   can still pass under it, as on master); content appearing above the table
   (stats, the upload queue, banners) re-publishes it.
