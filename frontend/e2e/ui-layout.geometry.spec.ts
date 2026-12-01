@@ -16,7 +16,14 @@
 // Fixtures: the vaults and titled sessions below are created through the
 // stub's real POST routes with `e2e_fixture: true`, and POST
 // /_e2e/reset-fixtures drops exactly those in afterAll (tray seeds go through
-// /_e2e/jobs and /_e2e/reset-jobs, as in activity-tray.audit1115).
+// /_e2e/jobs and /_e2e/reset-jobs, as in activity-tray.audit1115). Legs that
+// need the a11y seed (/_e2e/a11y-seed) post it themselves and undo it with
+// /_e2e/a11y-reset, so the spec passes alone and in any smoke-list order.
+//
+// Tray preference: the tray runs a one-time reset of `activity-tray-collapsed`
+// on its first mount in a browser (it writes `activity-tray-pref-version`).
+// Every leg below stores a preference only after the app has mounted, so
+// the marker is already present and the stored value wins.
 
 import { test, expect, type Locator, type Page, type APIRequestContext } from "@playwright/test";
 import path from "node:path";
@@ -279,11 +286,22 @@ async function expectTrayBehindSheet(page: Page, region: Locator, sheet: Locator
  * tray expanded (five rows), open the below-lg sheet at its 45vh peek, then
  * snap it to 85vh; at both snaps the tray stays behind the sheet with its
  * expanded state kept. Escape closes the sheet and the tray is back in place,
- * expanded, with the stored preference unchanged.
+ * expanded, with the stored preference unchanged (`storedPref` before and
+ * after: null when the tray is expanded by default and was never toggled).
  */
-async function expectTrayBehindSheetAtBothSnaps(page: Page, region: Locator, viewportHeight: number, tag: string) {
+async function expectTrayBehindSheetAtBothSnaps(
+  page: Page,
+  region: Locator,
+  viewportHeight: number,
+  tag: string,
+  storedPref: string | null,
+) {
   const header = region.getByRole("button", { name: /^activity/i });
   await expect(header).toHaveAttribute("aria-expanded", "true");
+  expect(
+    await page.evaluate(() => localStorage.getItem("activity-tray-collapsed")),
+    "stored tray preference before the sheet opens",
+  ).toBe(storedPref);
   await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
 
   const sheet = await openEvidenceSheetPeek(page, viewportHeight);
@@ -306,7 +324,7 @@ async function expectTrayBehindSheetAtBothSnaps(page: Page, region: Locator, vie
   expect(
     await page.evaluate(() => localStorage.getItem("activity-tray-collapsed")),
     "the sheet never writes the tray preference",
-  ).toBe("false");
+  ).toBe(storedPref);
 }
 
 test.describe("ui-layout geometry (issue #1256)", () => {
@@ -316,8 +334,9 @@ test.describe("ui-layout geometry (issue #1256)", () => {
   });
 
   test.afterAll(async ({ request }) => {
-    await request.post(`${STUB_ORIGIN}/_e2e/reset-fixtures`, { timeout: 10_000 });
-    await request.post(`${STUB_ORIGIN}/_e2e/reset-jobs`, { timeout: 10_000 });
+    const fixtures = await request.post(`${STUB_ORIGIN}/_e2e/reset-fixtures`, { timeout: 10_000 });
+    expect(fixtures.ok(), "resetting the e2e_fixture vaults/sessions failed").toBeTruthy();
+    await resetJobs(request);
   });
 
   test("activity tray clears the composer at 390x844", async ({ page }) => {
@@ -358,13 +377,19 @@ test.describe("ui-layout geometry (issue #1256)", () => {
 
       const region = await trayRegion(page);
       const header = region.getByRole("button", { name: /^activity/i });
-      // Desktop default (no stored preference) is expanded; the header
-      // click is expand-only, so it is a no-op here but makes the leg
-      // independent of any stored preference.
+      // The header click is expand-only: at 1024 (no stored preference,
+      // desktop default expanded) it changes nothing and writes nothing; at
+      // 1440 it re-expands the pill the 1024 iteration collapsed.
       await header.click();
       await expect(header).toHaveAttribute("aria-expanded", "true");
       await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
       await expectTrayClearsComposer(page, region, `${tag} expanded`);
+
+      // Collapsed pill (Hide): it also clears the composer card and Send.
+      await region.getByRole("button", { name: /^hide$/i }).click();
+      await expect(header).toHaveAttribute("aria-expanded", "false");
+      await expect(region.getByRole("listitem")).toHaveCount(0);
+      await expectTrayClearsComposer(page, region, `${tag} collapsed`);
     }
   });
 
@@ -447,8 +472,10 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     await openChatWithVault(page);
 
     const region = await trayRegion(page);
-    await region.getByRole("button", { name: /^activity/i }).click(); // expand-only
-    await expectTrayBehindSheetAtBothSnaps(page, region, 900, "800x900");
+    // Expand-only: already expanded at 800 (no stored preference), so the
+    // click writes nothing.
+    await region.getByRole("button", { name: /^activity/i }).click();
+    await expectTrayBehindSheetAtBothSnaps(page, region, 900, "800x900", null);
   });
 
   test("activity tray stays behind the open evidence sheet at both snaps and reappears expanded at 390x844", async ({ page }) => {
@@ -462,7 +489,7 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     // Expand first (the phone default is collapsed) so the leg proves the
     // sheet keeps the user's expanded state behind it.
     await region.getByRole("button", { name: /^activity/i }).click(); // expand-only
-    await expectTrayBehindSheetAtBothSnaps(page, region, 844, "390x844");
+    await expectTrayBehindSheetAtBothSnaps(page, region, 844, "390x844", "false");
   });
 
   test("activity tray with a stored expanded preference stays behind the open evidence sheet at 375x667", async ({ page }) => {
@@ -482,7 +509,7 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     });
 
     const region = await trayRegion(page);
-    await expectTrayBehindSheetAtBothSnaps(page, region, 667, "375x667");
+    await expectTrayBehindSheetAtBothSnaps(page, region, 667, "375x667", "false");
   });
 
   test("expanded activity tray clears the chat header controls and the composer at 375x667", async ({ page }) => {
@@ -579,79 +606,93 @@ test.describe("ui-layout geometry (issue #1256)", () => {
 
   test("expanded activity tray clears the documents table and its first row's actions, with a vault and with All Vaults", async ({ page }) => {
     await login(page);
-    // A selected vault adds the folder tree beside the table and moves the
-    // table up and left (#1254 auto-selects a vault on first run); All
-    // Vaults is the layout the audit1115 spec measured.
-    for (const vault of ["1", "all"]) {
-      for (const viewport of [
-        { width: 1024, height: 768 },
-        { width: 1280, height: 800 },
-        { width: 1440, height: 900 },
-        // Tall desktop: the #1158 anchor covered the first row's actions here
-        // in both layouts.
-        { width: 1920, height: 1080 },
-      ]) {
-        const tag = `vault=${vault} ${viewport.width}x${viewport.height}`;
-        await page.setViewportSize(viewport);
-        await page.evaluate((id) => localStorage.setItem("kv_active_vault_id", id), vault);
-        await resetJobs(page.request);
-        // The ingest seed materializes a documents-table row.
-        await seedFiveTrayJobs(page.request);
-        await page.goto("/documents");
+    // Self-seeded (k06 idiom): the a11y seed's folders and the other
+    // seed-gated rows are part of the measured layout, so the leg no longer
+    // depends on k06/k07/k08 having left the seed behind. Its document row
+    // is dropped by the first resetJobs below, exactly as when those specs
+    // ran first. Undone (with the running tray jobs) in `finally`, so later
+    // legs see neither.
+    const seeded = await page.request.post(`${STUB_ORIGIN}/_e2e/a11y-seed`, { data: {} });
+    expect(seeded.ok(), "stub control /_e2e/a11y-seed failed").toBeTruthy();
+    try {
+      // A selected vault adds the folder tree beside the table and moves the
+      // table up and left (#1254 auto-selects a vault on first run); All
+      // Vaults is the layout the audit1115 spec measured.
+      for (const vault of ["1", "all"]) {
+        for (const viewport of [
+          { width: 1024, height: 768 },
+          { width: 1280, height: 800 },
+          { width: 1440, height: 900 },
+          // Tall desktop: the #1158 anchor covered the first row's actions here
+          // in both layouts.
+          { width: 1920, height: 1080 },
+        ]) {
+          const tag = `vault=${vault} ${viewport.width}x${viewport.height}`;
+          await page.setViewportSize(viewport);
+          await page.evaluate((id) => localStorage.setItem("kv_active_vault_id", id), vault);
+          await resetJobs(page.request);
+          // The ingest seed materializes a documents-table row.
+          await seedFiveTrayJobs(page.request);
+          await page.goto("/documents");
 
-        const table = page.locator("table").first();
-        await expect(table).toBeVisible({ timeout: 20_000 });
-        const firstRow = table.locator("tbody tr").first();
-        const actions = firstRow.getByRole("button", {
-          name: /^(download|delete) document$/i,
-        });
-        await expect(actions.first()).toBeVisible({ timeout: 20_000 });
-        const region = await trayRegion(page);
-        const header = region.getByRole("button", { name: /^activity/i });
-        await expect(header).toHaveAttribute("aria-expanded", "true");
-        await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+          const table = page.locator("table").first();
+          await expect(table).toBeVisible({ timeout: 20_000 });
+          const firstRow = table.locator("tbody tr").first();
+          const actions = firstRow.getByRole("button", {
+            name: /^(download|delete) document$/i,
+          });
+          await expect(actions.first()).toBeVisible({ timeout: 20_000 });
+          const region = await trayRegion(page);
+          const header = region.getByRole("button", { name: /^activity/i });
+          await expect(header).toHaveAttribute("aria-expanded", "true");
+          await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
 
-        // Poll: the anchor follows the table's measured top edge, so let the
-        // page transition and late-loading content above the table settle.
-        await expect
-          .poll(
-            async () =>
-              boxesIntersect(
-                await requireBox(region, `Activity tray @${tag}`),
-                await requireBox(table, `documents table @${tag}`),
-              ),
-            { timeout: 5_000, message: `tray must not overlap the documents table @${tag}` },
-          )
-          .toBe(false);
+          // Poll: the anchor follows the table's measured top edge, so let the
+          // page transition and late-loading content above the table settle.
+          await expect
+            .poll(
+              async () =>
+                boxesIntersect(
+                  await requireBox(region, `Activity tray @${tag}`),
+                  await requireBox(table, `documents table @${tag}`),
+                ),
+              { timeout: 5_000, message: `tray must not overlap the documents table @${tag}` },
+            )
+            .toBe(false);
 
-        // The first row's action buttons: hit-test their centre, so a tray
-        // painted over them (z-40, fixed) fails even when the boxes are
-        // measured from the wrong element.
-        const count = await actions.count();
-        const boxes: Box[] = [];
-        for (let i = 0; i < count; i += 1) {
-          boxes.push(await requireBox(actions.nth(i), `first-row action ${i} @${tag}`));
+          // The first row's action buttons: hit-test their centre, so a tray
+          // painted over them (z-40, fixed) fails even when the boxes are
+          // measured from the wrong element.
+          const count = await actions.count();
+          const boxes: Box[] = [];
+          for (let i = 0; i < count; i += 1) {
+            boxes.push(await requireBox(actions.nth(i), `first-row action ${i} @${tag}`));
+          }
+          const left = Math.min(...boxes.map((b) => b.x));
+          const right = Math.max(...boxes.map((b) => b.x + b.width));
+          const top = Math.min(...boxes.map((b) => b.y));
+          const bottom = Math.max(...boxes.map((b) => b.y + b.height));
+          const centre = { x: (left + right) / 2, y: (top + bottom) / 2 };
+          const trayBox = await requireBox(region, `Activity tray @${tag}`);
+          const tableBox = await requireBox(table, `documents table @${tag}`);
+          console.log(
+            `[1256][documents ${tag}] tray=${JSON.stringify(trayBox)} table=${JSON.stringify(tableBox)} actions=${JSON.stringify({ left, top, right, bottom })}`,
+          );
+          const hitInTray = await page.evaluate(({ x, y }) => {
+            const hit = document.elementFromPoint(x, y);
+            return hit !== null && hit.closest('[aria-label="Activity"]') !== null;
+          }, centre);
+          expect(hitInTray, `the first row's actions must not be under the tray @${tag}`).toBe(
+            false,
+          );
+          // The tray's top edge stays on screen.
+          expect.soft(trayBox.y, `tray top edge @${tag}`).toBeGreaterThanOrEqual(0);
         }
-        const left = Math.min(...boxes.map((b) => b.x));
-        const right = Math.max(...boxes.map((b) => b.x + b.width));
-        const top = Math.min(...boxes.map((b) => b.y));
-        const bottom = Math.max(...boxes.map((b) => b.y + b.height));
-        const centre = { x: (left + right) / 2, y: (top + bottom) / 2 };
-        const trayBox = await requireBox(region, `Activity tray @${tag}`);
-        const tableBox = await requireBox(table, `documents table @${tag}`);
-        console.log(
-          `[1256][documents ${tag}] tray=${JSON.stringify(trayBox)} table=${JSON.stringify(tableBox)} actions=${JSON.stringify({ left, top, right, bottom })}`,
-        );
-        const hitInTray = await page.evaluate(({ x, y }) => {
-          const hit = document.elementFromPoint(x, y);
-          return hit !== null && hit.closest('[aria-label="Activity"]') !== null;
-        }, centre);
-        expect(hitInTray, `the first row's actions must not be under the tray @${tag}`).toBe(
-          false,
-        );
-        // The tray's top edge stays on screen.
-        expect.soft(trayBox.y, `tray top edge @${tag}`).toBeGreaterThanOrEqual(0);
       }
+    } finally {
+      const unseeded = await page.request.post(`${STUB_ORIGIN}/_e2e/a11y-reset`, { data: {} });
+      expect(unseeded.ok(), "stub control /_e2e/a11y-reset failed").toBeTruthy();
+      await resetJobs(page.request);
     }
   });
 
@@ -825,7 +866,9 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     const chipBox = await requireBox(chip, "title chip");
     const gap = chipBox.x - (beforeBox.x + beforeBox.width);
     console.log(`[1256][header] before=${JSON.stringify(beforeBox)} chip=${JSON.stringify(chipBox)} gap=${gap}`);
-    expect(Math.abs(gap)).toBeLessThanOrEqual(16);
+    // Signed: beside the chip (no overlap) and within 16px of it.
+    expect(gap, "leading control must not overlap the title chip").toBeGreaterThanOrEqual(0);
+    expect(gap, "leading control within 16px of the title chip").toBeLessThanOrEqual(16);
   });
 
   test("Settings and Profile are visible without scrolling the nav", async ({ page }) => {

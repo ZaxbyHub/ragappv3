@@ -52,6 +52,7 @@ import {
   getChatInputCapSnapshot,
 } from "@/hooks/useSendMessage";
 import { useEscapeToStop } from "@/hooks/useEscapeToStop";
+import { usePublishedClearance } from "@/hooks/usePublishedClearance";
 import { toast } from "sonner";
 import { currentDraftGeneration, getDraftKey } from "@/lib/chatDrafts";
 import { normalizeAllowedExtension, serverAcceptsFilename } from "@/lib/uploadLimits";
@@ -628,54 +629,9 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
   // Removed on unmount: routes without a composer fall back to the tray's
   // own floor anchors. The composer can also MOVE without resizing (ChatShell
   // pads the chat column's <main> while the below-lg evidence sheet is open),
-  // so the observer also watches the nearest <main>: a padding change resizes
-  // its content box. After mount, a short rAF loop re-publishes every frame
-  // until the composer's top has held still for 10 frames (max 2s): PageShell
-  // animates each route in with a transform (motion `y: 8`), which
-  // getBoundingClientRect includes but no resize/observer event reports. The
-  // loop needs no knowledge of the animation's duration or owner.
-  useEffect(() => {
-    const root = rootRef?.current;
-    if (!root) return;
-    const docStyle = document.documentElement.style;
-    let lastTop = Number.NaN;
-    const publish = () => {
-      const rect = root.getBoundingClientRect();
-      lastTop = rect.top;
-      docStyle.setProperty(
-        "--composer-clearance",
-        `${Math.ceil(window.innerHeight - rect.top + 8)}px`,
-      );
-    };
-    publish();
-    let frame: number | null = null;
-    if (typeof requestAnimationFrame !== "undefined") {
-      const startedAt = performance.now();
-      let stableFrames = 0;
-      const settle = () => {
-        const previousTop = lastTop;
-        publish();
-        stableFrames = Math.abs(lastTop - previousTop) < 0.5 ? stableFrames + 1 : 0;
-        frame =
-          stableFrames >= 10 || performance.now() - startedAt > 2000
-            ? null
-            : requestAnimationFrame(settle);
-      };
-      frame = requestAnimationFrame(settle);
-    }
-    const observer =
-      typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
-    observer?.observe(root);
-    const column = root.parentElement?.closest("main");
-    if (column) observer?.observe(column);
-    window.addEventListener("resize", publish);
-    return () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      observer?.disconnect();
-      window.removeEventListener("resize", publish);
-      docStyle.removeProperty("--composer-clearance");
-    };
-  }, [rootRef]);
+  // so the nearest <main> is observed too; the hook's post-mount settle loop
+  // covers PageShell's route-entry transform (usePublishedClearance.ts).
+  usePublishedClearance(rootRef, "--composer-clearance", { observe: "nearest-main" });
 
   const openAttachmentPicker = () => {
     const guard = attachmentGuardRef.current;

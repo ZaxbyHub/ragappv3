@@ -202,7 +202,11 @@ const E2E_TERMINAL_JOB_STATUSES = ["completed", "failed", "cancelled"];
 
 // Issue #1256: vaults/sessions a spec created with `e2e_fixture: true` in the
 // POST body. POST /_e2e/reset-fixtures drops exactly these (never the seeded
-// E2E Vault, walkthrough-created vaults, or other specs' sessions).
+// E2E Vault, walkthrough-created vaults, or other specs' sessions). It is not
+// a full reset: it leaves `onboarding.vault_created` set (creating a fixture
+// vault flips it; /_e2e/onboarding resets onboarding) and keeps sessions the
+// app created itself (POST /api/chat/sessions without `e2e_fixture`, e.g.
+// when a spec sends its first message in a new chat).
 const e2eFixtureVaultIds = new Set();
 const e2eFixtureSessionIds = new Set();
 
@@ -1406,7 +1410,9 @@ const server = http.createServer(async (req, res) => {
     }
     // Issue #1256: drop the vaults/sessions a spec created with
     // `e2e_fixture: true` (mirrors /_e2e/reset-jobs; the ui-layout geometry
-    // spec calls it in afterAll so later specs see the default lists).
+    // spec calls it in afterAll). Later specs see the default vault list, but
+    // not a pristine stub: onboarding.vault_created stays set and sessions the
+    // app created itself are kept (see resetE2eFixtures).
     if (method === "POST" && path === "/_e2e/reset-fixtures") {
       await readBody(req);
       resetE2eFixtures();

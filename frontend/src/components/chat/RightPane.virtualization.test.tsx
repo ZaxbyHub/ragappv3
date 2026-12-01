@@ -209,6 +209,26 @@ const plainSourcesScroller = (sourcesContent: HTMLElement): HTMLElement | null =
   return scroller && scroller.classList.contains("overflow-y-auto") ? scroller : null;
 };
 
+// The negative check looks at the WHOLE Sources tab (#1256 F-005b), as the
+// base ScrollArea check did: no overflow-y-auto scroller other than the
+// virtualizer's own (the parent of the inline-positioned sizing list), and
+// no ScrollArea. Checking only the first "Sources list" would let a stray
+// plain scroller rendered beside the virtualized list pass.
+const expectNoPlainSourcesScroller = (sourcesContent: HTMLElement) => {
+  const virtualizerScrollers = new Set(
+    Array.from(
+      sourcesContent.querySelectorAll<HTMLElement>('[role="list"][aria-label="Sources list"]'),
+    )
+      .filter((list) => list.style.position)
+      .map((list) => list.parentElement),
+  );
+  const plainScrollers = Array.from(
+    sourcesContent.querySelectorAll<HTMLElement>(".overflow-y-auto"),
+  ).filter((el) => !virtualizerScrollers.has(el));
+  expect(plainScrollers).toHaveLength(0);
+  expect(sourcesContent.querySelector('[data-testid="scroll-area"]')).not.toBeInTheDocument();
+};
+
 describe("RightPane virtualization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -305,7 +325,7 @@ describe("RightPane virtualization", () => {
       render(<RightPane />);
 
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      expect(plainSourcesScroller(sourcesContent)).toBeNull();
+      expectNoPlainSourcesScroller(sourcesContent);
       expect(screen.queryByLabelText("Sources list")).not.toBeInTheDocument();
     });
   });
@@ -483,7 +503,7 @@ describe("RightPane virtualization", () => {
 
       // The plain scroller should NOT be in the sources tab content
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      expect(plainSourcesScroller(sourcesContent)).toBeNull();
+      expectNoPlainSourcesScroller(sourcesContent);
     });
   });
 
@@ -633,7 +653,7 @@ describe("RightPane virtualization", () => {
 
       rerender(<RightPane />);
       expect(screen.getByLabelText("Sources list")).toBeInTheDocument();
-      expect(plainSourcesScroller(screen.getByTestId("tab-content-sources"))).toBeNull();
+      expectNoPlainSourcesScroller(screen.getByTestId("tab-content-sources"));
     });
   });
 
