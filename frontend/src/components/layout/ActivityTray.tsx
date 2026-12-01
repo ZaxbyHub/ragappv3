@@ -75,6 +75,34 @@ function errorStatus(e: unknown): number | undefined {
  * into storage by a mere visit. */
 const COLLAPSED_STORAGE_KEY = "activity-tray-collapsed";
 
+/** One-time reset of the preference (#1256 F-001). Builds before #1256 wrote
+ * `activity-tray-collapsed` on EVERY mount, so a returning browser holds an
+ * automatic value that would beat the phone default below. The first tray
+ * initialization in a browser without this marker discards that legacy value
+ * and writes the marker; from then on only an explicit toggle writes the key,
+ * and a stored value wins. A "new-build preference" is therefore exactly the
+ * marker plus the key. */
+const PREF_VERSION_STORAGE_KEY = "activity-tray-pref-version";
+const PREF_VERSION = "2";
+
+/** The stored collapsed preference, or null when none is stored (or storage
+ * is unavailable). Runs the one-time legacy reset first; idempotent, so a
+ * StrictMode double initializer call is harmless. */
+function readCollapsedPreference(): boolean | null {
+  try {
+    if (localStorage.getItem(PREF_VERSION_STORAGE_KEY) !== PREF_VERSION) {
+      localStorage.removeItem(COLLAPSED_STORAGE_KEY);
+      localStorage.setItem(PREF_VERSION_STORAGE_KEY, PREF_VERSION);
+    }
+    const stored = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    // A stored "true"/"false" always wins (#1158 persistence contract).
+    if (stored === "true" || stored === "false") return stored === "true";
+  } catch {
+    // Storage unavailable: fall through to the viewport default.
+  }
+  return null;
+}
+
 /** Below md (768px) the tray starts collapsed when no preference is stored
  * (#1256 U-01): an expanded panel covers most of a phone screen. */
 const MOBILE_DEFAULT_COLLAPSED_BELOW = 768;
@@ -82,19 +110,18 @@ const MOBILE_DEFAULT_COLLAPSED_BELOW = 768;
 export function ActivityTray() {
   const { rows, loading, refresh } = useActivityJobs();
   const [collapsed, setCollapsed] = useState(() => {
-    try {
-      const stored = localStorage.getItem(COLLAPSED_STORAGE_KEY);
-      // A stored "true"/"false" always wins (#1158 persistence contract).
-      if (stored === "true" || stored === "false") return stored === "true";
-    } catch {
-      // Storage unavailable: fall through to the viewport default.
-    }
+    const stored = readCollapsedPreference();
+    if (stored !== null) return stored;
     return (
       typeof window !== "undefined" &&
       window.innerWidth < MOBILE_DEFAULT_COLLAPSED_BELOW
     );
   });
   function setCollapsedByUser(next: boolean) {
+    // Persist only a real change (#1256 F-004): a click on the header of an
+    // already-expanded tray is a no-op and must not freeze the current
+    // viewport default into storage.
+    if (next === collapsed) return;
     setCollapsed(next);
     try {
       localStorage.setItem(COLLAPSED_STORAGE_KEY, String(next));
@@ -445,22 +472,46 @@ export function ActivityTray() {
           // list is capped so the whole panel stays under the sheet's 45vh
           // peek top: 45vh minus the floor (10rem / md:13.5rem), the
           // header/Hide rows (5rem) and an 0.5rem margin. Keep the 45vh in
-          // sync with ChatShell's SheetContent. At the 85vh snap the panel
+          // sync with ChatShell's SheetContent peek and <main> padding
+          // (ActivityTray.mobileDefault.test.tsx fails when they differ). At the 85vh snap the panel
           // is covered either way.
           // tabIndex: the clamp can make the list scroll, and kms/reindex
           // rows carry no buttons, so the region must be focusable itself
-          // (axe scrollable-region-focusable).
+          // (axe scrollable-region-focusable). The list only renders with
+          // rows, so the tab stop is unconditional.
           <ul
-            tabIndex={rows.length > 0 ? 0 : undefined}
+            // eslint-disable-next-line jsx-a11y-x/no-noninteractive-tabindex -- scrollable region whose kms/reindex rows have no buttons must be keyboard reachable (axe scrollable-region-focusable)
+            tabIndex={0}
             aria-label="Background jobs"
             onFocus={(e) => {
               listFocusedRef.current = e.target === e.currentTarget;
+              if (listFocusedRef.current) {
+                // A newer list focus outlives any pending null-blur check.
+                for (const id of pendingBlurIdsRef.current) {
+                  window.clearTimeout(id);
+                }
+                pendingBlurIdsRef.current.clear();
+              }
             }}
             onBlur={(e) => {
-              // A null relatedTarget is the unmount signature: keep the flag.
-              if (e.target === e.currentTarget && e.relatedTarget != null) {
+              if (e.target !== e.currentTarget) return;
+              if (e.relatedTarget != null) {
                 listFocusedRef.current = false;
+                return;
               }
+              // R8 parity with the row guard (#1256 F-002): a null
+              // relatedTarget is either the list unmounting (keep the flag
+              // so the guard restores focus to the header) or a deliberate
+              // blur to <body> (clear it, never steal focus back). Decide
+              // after a macrotask: a removed list is disconnected by then.
+              const blurred = e.currentTarget;
+              const id = window.setTimeout(() => {
+                pendingBlurIdsRef.current.delete(id);
+                if (blurred.isConnected && document.activeElement !== blurred) {
+                  listFocusedRef.current = false;
+                }
+              }, 0);
+              pendingBlurIdsRef.current.add(id);
             }}
             className={
               behindSheet

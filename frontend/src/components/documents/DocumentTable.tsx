@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { Link } from "react-router-dom";
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { Card, CardContent } from "@/components/ui/card";
@@ -11,6 +11,7 @@ import { FileIcon } from "@/lib/fileIcon";
 import { formatFileSize, formatDate } from "@/lib/formatters";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { DocumentProgressCell, documentProgress } from "./documentProgress";
+import { usePublishedClearance } from "@/hooks/usePublishedClearance";
 import type {
   Document,
   DocumentWikiStatus,
@@ -119,61 +120,12 @@ export function DocumentTable({
   // coordinates (plus the scroll container's scrollTop), so scrolling never
   // moves the tray; any ancestor resizing (stats, upload queue, banners
   // appearing above) republishes it. Below md the card is display:none and
-  // nothing is published. Removed on unmount. After mount, a short rAF loop
-  // republishes until the top has held still for 10 frames (max 2s):
-  // PageShell animates each route in with a transform that no resize event
-  // reports.
-  useEffect(() => {
-    const card = cardRef.current;
-    if (!card) return;
-    const docStyle = document.documentElement.style;
-    let scroller: HTMLElement | null = card.parentElement;
-    while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) {
-      scroller = scroller.parentElement;
-    }
-    let lastTop = Number.NaN;
-    const publish = () => {
-      const rect = card.getBoundingClientRect();
-      if (rect.height === 0) {
-        lastTop = Number.NaN;
-        docStyle.removeProperty("--documents-clearance");
-        return;
-      }
-      lastTop = rect.top + (scroller?.scrollTop ?? 0);
-      docStyle.setProperty(
-        "--documents-clearance",
-        `${Math.ceil(window.innerHeight - lastTop + 8)}px`,
-      );
-    };
-    publish();
-    let frame: number | null = null;
-    if (typeof requestAnimationFrame !== "undefined") {
-      const startedAt = performance.now();
-      let stableFrames = 0;
-      const settle = () => {
-        const previousTop = lastTop;
-        publish();
-        stableFrames = Math.abs(lastTop - previousTop) < 0.5 ? stableFrames + 1 : 0;
-        frame =
-          stableFrames >= 10 || performance.now() - startedAt > 2000
-            ? null
-            : requestAnimationFrame(settle);
-      };
-      frame = requestAnimationFrame(settle);
-    }
-    const observer =
-      typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
-    for (let el: HTMLElement | null = card; el && el !== scroller; el = el.parentElement) {
-      observer?.observe(el);
-    }
-    window.addEventListener("resize", publish);
-    return () => {
-      if (frame !== null) cancelAnimationFrame(frame);
-      observer?.disconnect();
-      window.removeEventListener("resize", publish);
-      docStyle.removeProperty("--documents-clearance");
-    };
-  }, []);
+  // nothing is published. Removed on unmount (usePublishedClearance.ts).
+  usePublishedClearance(cardRef, "--documents-clearance", {
+    observe: "ancestors-to-scroller",
+    scrollCompensation: true,
+    removeWhenHidden: true,
+  });
 
   // Header checkbox state derives from the selection INTERSECTED with the
   // visible rows — never from size coincidence (selection.size ===

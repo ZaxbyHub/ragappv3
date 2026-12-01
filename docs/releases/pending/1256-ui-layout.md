@@ -88,8 +88,14 @@ PR: (this PR)
   app therefore no longer freezes the viewport default into storage: a phone
   visit does not make later desktop visits start collapsed, and a browser
   that has never toggled the tray gets the default for its current width.
-  Values stored by earlier versions (which wrote on every mount) are still
-  read and still win.
+  Earlier versions wrote the key on every mount, so most returning browsers
+  hold a value nobody chose. The tray therefore runs a one-time reset: the
+  first time it mounts in a browser without the `activity-tray-pref-version`
+  marker, it discards any stored `activity-tray-collapsed` value and writes
+  the marker (`"2"`). Returning users get the default for their width once;
+  from then on a value saved by a click (Hide or the Activity header) wins
+  and is never reset again. A header click on an already-expanded tray
+  changes nothing and writes nothing.
 
 ## Chat panes and rows (U-04, U-05, U-06)
 
@@ -124,13 +130,14 @@ PR: (this PR)
 ## Tests and CI
 
 - New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (seventeen
-  legs at 375x667, 390x844, 800x900, 1024x768, 1280x360, 1280x800 and
-  1440x900, one of them an axe check on a scrolling job list, one the
+  legs at 375x667, 390x844, 800x900, 1024x768, 1280x360, 1280x800, 1440x900
+  and 1920x1080, one of them an axe check on a scrolling job list, one the
   expanded tray against the documents table and its first row's actions with
-  a vault selected and with All Vaults),
+  a vault selected and with All Vaults; the 1024x768 / 1440x900 composer leg
+  measures both the expanded tray and the collapsed pill),
   appended to the CI "Run e2e smoke suite" list.
 - New Vitest specs `ActivityTray.mobileDefault.test.tsx`,
-  `DocumentTable.clearance.test.tsx` and
+  `DocumentTable.clearance.test.tsx`, `usePublishedClearance.test.tsx` and
   `useChatShellStore.railAutoCollapse.test.ts`; `ChatShell.test.tsx` pins the
   open-evidence-sheet flag.
 - The e2e stub gains additive fixtures: `POST /api/chat/sessions` honours a

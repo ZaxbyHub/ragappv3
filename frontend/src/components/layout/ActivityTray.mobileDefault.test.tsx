@@ -12,6 +12,9 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
 
 const { mockUseActivityJobs } = vi.hoisted(() => ({
   mockUseActivityJobs: vi.fn(),
@@ -58,6 +61,9 @@ import { ActivityTray } from "./ActivityTray";
 import { useChatShellStore } from "@/stores/useChatShellStore";
 
 const TRAY_KEY = "activity-tray-collapsed";
+// One-time legacy reset marker (#1256 F-001): a preference saved by this
+// build is exactly marker + key; a key without the marker is a legacy value.
+const PREF_VERSION_KEY = "activity-tray-pref-version";
 const originalInnerWidth = window.innerWidth;
 
 function setInnerWidth(width: number) {
@@ -171,17 +177,35 @@ describe("ActivityTray stays below the chat header (issue #1256)", () => {
     setInnerWidth(390);
     renderTray();
     const region = screen.getByRole("region", { name: "Activity" });
-    // Collapsed pill: 4rem header allowance + 2.5rem pill.
-    expect(region.className).toContain("min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-6.5rem)");
+    const tokens = (el: HTMLElement) => el.className.split(/\s+/);
+    const clearance =
+      "min(max(var(--composer-clearance,0px),var(--documents-clearance,0px))";
+    // Collapsed pill: 4rem header allowance + 2.5rem pill. The phone (base)
+    // token and the md: token are pinned separately (#1256 F-005a): a
+    // substring check would also match the md: variant alone.
+    expect(tokens(region)).toEqual(
+      expect.arrayContaining([
+        `bottom-[max(10rem,${clearance},100dvh-6.5rem))]`,
+        `md:bottom-[max(13.5rem,${clearance},100dvh-6.5rem))]`,
+      ]),
+    );
 
     await user.click(trayHeader());
     // Expanded: 4rem header allowance + 5rem header/Hide rows, for the anchor
     // and for the list's remaining height (the 4rem only where a composer
     // publishes a clearance). The anchor rides the larger of the composer
     // and documents-table clearances (only one is published per route).
-    expect(region.className).toContain("min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem)");
-    expect(screen.getByRole("list").className).toContain(
-      "max-h-[clamp(0px,calc(100dvh-max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)]",
+    expect(tokens(region)).toEqual(
+      expect.arrayContaining([
+        `bottom-[max(10rem,${clearance},100dvh-9rem))]`,
+        `md:bottom-[max(13.5rem,${clearance},100dvh-9rem))]`,
+      ]),
+    );
+    expect(tokens(screen.getByRole("list"))).toEqual(
+      expect.arrayContaining([
+        `max-h-[clamp(0px,calc(100dvh-max(10rem,${clearance},100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)]`,
+        `md:max-h-[clamp(0px,calc(100dvh-max(13.5rem,${clearance},100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)]`,
+      ]),
     );
   });
 });
@@ -217,6 +241,67 @@ describe("ActivityTray persists only explicit toggles (issue #1256 Decision B)",
         { name: /hide/i },
       ),
     );
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("true");
+  });
+
+  it("a header click on an already-expanded tray writes nothing (#1256 F-004)", async () => {
+    const user = userEvent.setup();
+    setInnerWidth(1024);
+    renderTray();
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+
+    await user.click(trayHeader());
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+  });
+});
+
+describe("ActivityTray one-time legacy preference reset (#1256 F-001)", () => {
+  it("discards a value stored by an earlier build and applies the phone default", () => {
+    setInnerWidth(390);
+    // Earlier builds wrote the key on every mount and had no marker.
+    window.localStorage.setItem(TRAY_KEY, "false");
+    expect(window.localStorage.getItem(PREF_VERSION_KEY)).toBeNull();
+
+    renderTray();
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("listitem")).toBeNull();
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+    // The marker is written, so the reset runs at most once per browser.
+    expect(window.localStorage.getItem(PREF_VERSION_KEY)).toBe("2");
+  });
+
+  it("keeps a preference the user set by a click after the reset across remounts", async () => {
+    const user = userEvent.setup();
+    setInnerWidth(390);
+    window.localStorage.setItem(TRAY_KEY, "true"); // legacy value
+    const first = renderTray();
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+
+    await user.click(trayHeader());
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
+    first.unmount();
+
+    renderTray();
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
+  });
+
+  it("a stored value with the marker wins over the viewport default", () => {
+    setInnerWidth(390);
+    // A preference saved by this build: marker + key.
+    window.localStorage.setItem(PREF_VERSION_KEY, "2");
+    window.localStorage.setItem(TRAY_KEY, "false");
+    const phone = renderTray();
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
+    phone.unmount();
+
+    setInnerWidth(1024);
+    window.localStorage.setItem(TRAY_KEY, "true");
+    renderTray();
     expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
     expect(window.localStorage.getItem(TRAY_KEY)).toBe("true");
   });
@@ -307,5 +392,67 @@ describe("ActivityTray job list focus (issue #1256)", () => {
     );
 
     expect(trayHeader()).toHaveFocus();
+  });
+
+  it("does not move focus to the header after the list was deliberately blurred to the body (#1256 F-002)", async () => {
+    setInnerWidth(1024);
+    const view = renderTray();
+    const list = screen.getByRole("list", { name: "Background jobs" });
+    act(() => list.focus());
+    expect(list).toHaveFocus();
+    // A deliberate blur to <body> (click on a non-focusable page area):
+    // null relatedTarget, list still connected.
+    act(() => list.blur());
+    expect(document.activeElement).toBe(document.body);
+    // Let the macrotask disambiguation run.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    mockUseActivityJobs.mockImplementation(() => ({
+      rows: [],
+      loading: false,
+      refresh: vi.fn(),
+    }));
+    view.rerender(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <ActivityTray />
+      </QueryClientProvider>,
+    );
+
+    expect(trayHeader()).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("ActivityTray behind-sheet cap matches the evidence sheet peek (#1256 F-008b)", () => {
+  it("uses the same vh value as ChatShell's SheetContent peek and <main> padding", () => {
+    const chatShell = readFileSync(
+      path.join(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../pages/ChatShell.tsx",
+      ),
+      "utf8",
+    );
+    const sheetPeek = chatShell.match(
+      /sheetExpanded \? "h-\[\d+vh\]" : "h-\[(\d+)vh\]"/,
+    )?.[1];
+    const mainPadding = chatShell.match(
+      /sheetExpanded \? "\d+vh" : "(\d+)vh"/,
+    )?.[1];
+    expect(sheetPeek, "ChatShell SheetContent peek height").toBeDefined();
+    expect(mainPadding, "ChatShell <main> peek padding").toBe(sheetPeek);
+
+    setInnerWidth(800);
+    renderTray();
+    act(() => useChatShellStore.getState().setEvidenceSheetOpen(true));
+    const capValues = [
+      ...screen.getByRole("list").className.matchAll(/calc\((\d+)vh-/g),
+    ].map((m) => m[1]);
+    // Base and md: caps.
+    expect(capValues).toHaveLength(2);
+    expect(capValues).toEqual([sheetPeek, sheetPeek]);
   });
 });
