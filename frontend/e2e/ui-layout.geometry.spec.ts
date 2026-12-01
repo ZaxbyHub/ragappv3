@@ -165,6 +165,25 @@ async function expectTrayClearsComposer(page: Page, region: Locator, tag: string
     .toEqual({ overlapsCard: false, overlapsSend: false, topOnScreen: true });
 }
 
+/** Ask a question, open its S1 citation in the below-lg evidence sheet and
+ * snap the sheet to its largest (85vh) point. Returns the sheet. */
+async function openFullEvidenceSheet(page: Page, viewportHeight: number): Promise<Locator> {
+  await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
+  await page.getByLabel("Message input").press("Enter");
+  const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
+  await expect(chip).toBeVisible({ timeout: 20_000 });
+  await chip.click();
+  const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
+  await expect(sheet).toBeVisible({ timeout: 10_000 });
+  // Largest snap point (85vh); the height and the chat column's padding
+  // animate.
+  await sheet.getByRole("button", { name: /expand|maximize|full/i }).click();
+  await page.waitForTimeout(1_000);
+  const sheetBox = await requireBox(sheet, "evidence sheet");
+  expect(sheetBox.height, "sheet at its largest snap").toBeGreaterThan(viewportHeight * 0.8);
+  return sheet;
+}
+
 test.describe("ui-layout geometry (issue #1256)", () => {
   test.beforeAll(async ({ request }) => {
     await ensureVault(request, TYPICAL_VAULT_NAME);
@@ -308,22 +327,49 @@ test.describe("ui-layout geometry (issue #1256)", () => {
     await expect(header).toHaveAttribute("aria-expanded", "true");
     await expect(region.getByRole("listitem").first()).toBeAttached({ timeout: 20_000 });
 
-    await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
-    await page.getByLabel("Message input").press("Enter");
-    const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
-    await expect(chip).toBeVisible({ timeout: 20_000 });
-    await chip.click();
-    const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
-    await expect(sheet).toBeVisible({ timeout: 10_000 });
-    // Largest snap point (85vh).
-    await sheet.getByRole("button", { name: /expand|maximize|full/i }).click();
-    await page.waitForTimeout(1_000);
-
-    const sheetBox = await requireBox(sheet, "evidence sheet");
-    expect(sheetBox.height, "sheet at its largest snap").toBeGreaterThan(900 * 0.8);
+    const sheet = await openFullEvidenceSheet(page, 900);
+    // Decision A: at the 85vh snap the tray renders its collapsed pill (the
+    // user's expanded preference is kept), on screen and clear of the
+    // composer card.
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await expectTrayClearsComposer(page, region, "800x900 sheet 85vh");
     const trayBox = await requireBox(region, "Activity region");
-    console.log(`[1256][tray+sheet 800x900] tray=${JSON.stringify(trayBox)} sheet=${JSON.stringify(sheetBox)}`);
+    console.log(`[1256][tray+sheet 800x900] tray=${JSON.stringify(trayBox)}`);
     expect(trayBox.y, "Activity region top edge").toBeGreaterThanOrEqual(0);
+
+    // Closing the sheet hands the tray back to the user's (expanded) state.
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden({ timeout: 10_000 });
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect(region.getByRole("listitem")).toHaveCount(5, { timeout: 20_000 });
+  });
+
+  test("activity tray pill stays on screen and clears the composer with the full-height evidence sheet at 390x844", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await login(page);
+    await resetJobs(page.request);
+    await seedFiveTrayJobs(page.request);
+    await openChatWithVault(page);
+
+    const region = await trayRegion(page);
+    const header = region.getByRole("button", { name: /^activity/i });
+    // Expand first so the leg proves the sheet (not the phone default)
+    // collapses the tray.
+    await header.click(); // expand-only
+    await expect(header).toHaveAttribute("aria-expanded", "true");
+    await expect(region.getByRole("listitem").first()).toBeAttached({ timeout: 20_000 });
+
+    const sheet = await openFullEvidenceSheet(page, 844);
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    await expectTrayClearsComposer(page, region, "390x844 sheet 85vh");
+    const trayBox = await requireBox(region, "Activity region");
+    console.log(`[1256][tray+sheet 390x844] tray=${JSON.stringify(trayBox)}`);
+    expect(trayBox.y, "Activity region top edge").toBeGreaterThanOrEqual(0);
+    expect(trayBox.y + trayBox.height, "Activity region bottom edge").toBeLessThanOrEqual(844);
+
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden({ timeout: 10_000 });
+    await expect(header).toHaveAttribute("aria-expanded", "true");
   });
 
   test("a leading header control never squeezes the title at 390x844", async ({ page }) => {

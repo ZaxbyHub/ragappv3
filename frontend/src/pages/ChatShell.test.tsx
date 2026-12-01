@@ -292,6 +292,35 @@ describe("ChatShell Mobile Layout", () => {
     });
   });
 
+  describe("test_evidence_sheet_full_flag (issue #1256 Decision A)", () => {
+    it("publishes evidenceSheetFull only while the below-lg sheet is at its 85vh snap, and clears it on collapse and unmount", () => {
+      const setEvidenceSheetFull = vi.fn();
+      (mockStoreState as unknown as Record<string, unknown>).setEvidenceSheetFull = setEvidenceSheetFull;
+      mockStoreState.rightPaneOpen = true;
+      mockStoreState.activeRightTab = "evidence";
+      matchMediaMatches = true; // below-lg
+
+      const { unmount } = render(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      // Peek (45vh): nothing published.
+      expect(setEvidenceSheetFull).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Expand evidence sheet" }));
+      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(true);
+
+      fireEvent.click(screen.getByRole("button", { name: "Collapse evidence sheet" }));
+      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(false);
+
+      fireEvent.click(screen.getByRole("button", { name: "Expand evidence sheet" }));
+      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(true);
+      unmount();
+      expect(setEvidenceSheetFull).toHaveBeenLastCalledWith(false);
+    });
+  });
+
   describe("test_right_pane_sheet_not_mounted_on_desktop", () => {
     it("right pane Sheet (side=bottom) is NOT mounted on desktop (lg+) so the Radix SheetPortal overlay does not dim the viewport", () => {
       mockStoreState.rightPaneOpen = true;

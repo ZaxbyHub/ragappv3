@@ -59,6 +59,7 @@ export default function ChatShell() {
     setActiveSessionId,
     closeRightPane,
     evidenceReturnFocusId,
+    setEvidenceSheetFull,
   } = useChatShellStore();
 
   const isMobile = useIsMobile();
@@ -107,6 +108,19 @@ export default function ChatShell() {
   useEffect(() => {
     setSheetExpanded(false);
   }, [rightPaneOpen, isBelowLg]);
+
+  // Issue #1256 (Decision A): while the below-lg sheet sits at its 85vh snap
+  // the composer rides near the top of the viewport, leaving no room for the
+  // Activity tray above it; publish that state so the tray shows its
+  // collapsed pill. Cleared when the sheet shrinks, closes, the viewport
+  // reaches lg, or ChatShell unmounts. Optional-chained for partial store
+  // mocks (repo convention).
+  const evidenceSheetFull = isBelowLg && rightPaneOpen && sheetExpanded;
+  useEffect(() => {
+    if (!evidenceSheetFull) return;
+    setEvidenceSheetFull?.(true);
+    return () => setEvidenceSheetFull?.(false);
+  }, [evidenceSheetFull, setEvidenceSheetFull]);
 
   // Drag gesture lifecycle (plan-critic R1+R3, review PRR-009/015): the
   // handle carries touch-action none so the browser never converts a handle

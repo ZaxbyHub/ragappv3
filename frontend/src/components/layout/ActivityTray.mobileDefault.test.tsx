@@ -9,7 +9,8 @@
 // factories, empty-stores zustand stand-in, backed localStorage sham).
 
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const { mockUseActivityJobs } = vi.hoisted(() => ({
@@ -54,6 +55,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { ActivityTray } from "./ActivityTray";
+import { useChatShellStore } from "@/stores/useChatShellStore";
 
 const TRAY_KEY = "activity-tray-collapsed";
 const originalInnerWidth = window.innerWidth;
@@ -106,6 +108,7 @@ function trayHeader(): HTMLElement {
 
 beforeEach(() => {
   installBackingLocalStorage();
+  useChatShellStore.setState({ evidenceSheetFull: false });
   mockUseActivityJobs.mockImplementation(() => ({
     rows: [
       {
@@ -159,5 +162,77 @@ describe("ActivityTray mobile default (issue #1256)", () => {
     setInnerWidth(768);
     renderTray();
     expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+  });
+});
+
+describe("ActivityTray persists only explicit toggles (issue #1256 Decision B)", () => {
+  it("mounting with no stored key leaves the key absent", () => {
+    for (const width of [390, 1024]) {
+      setInnerWidth(width);
+      const view = renderTray();
+      expect(trayHeader()).toHaveAttribute(
+        "aria-expanded",
+        width < 768 ? "false" : "true",
+      );
+      expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it("clicking the header writes the new value", async () => {
+    const user = userEvent.setup();
+    setInnerWidth(390);
+    renderTray();
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+
+    await user.click(trayHeader());
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
+
+    await user.click(
+      within(screen.getByRole("region", { name: "Activity" })).getByRole(
+        "button",
+        { name: /hide/i },
+      ),
+    );
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("true");
+  });
+});
+
+describe("ActivityTray under the full-height evidence sheet (issue #1256 Decision A)", () => {
+  it("renders collapsed without writing the key and restores the user's state when the flag clears", () => {
+    setInnerWidth(800);
+    renderTray();
+    // User state: expanded (absent key at >=768), one row listed.
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+
+    act(() => useChatShellStore.getState().setEvidenceSheetFull(true));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("listitem")).toBeNull();
+    expect(screen.queryByRole("button", { name: /hide/i })).toBeNull();
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+
+    act(() => useChatShellStore.getState().setEvidenceSheetFull(false));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(window.localStorage.getItem(TRAY_KEY)).toBeNull();
+  });
+
+  it("keeps a stored expanded preference untouched while forced collapsed", () => {
+    setInnerWidth(390);
+    window.localStorage.setItem(TRAY_KEY, "false");
+    renderTray();
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+
+    act(() => useChatShellStore.getState().setEvidenceSheetFull(true));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "false");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
+
+    act(() => useChatShellStore.getState().setEvidenceSheetFull(false));
+    expect(trayHeader()).toHaveAttribute("aria-expanded", "true");
+    expect(window.localStorage.getItem(TRAY_KEY)).toBe("false");
   });
 });

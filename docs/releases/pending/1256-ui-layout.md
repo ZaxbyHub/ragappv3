@@ -11,9 +11,14 @@ PR: (this PR)
   100dvh - 6rem))`, so it sits above the composer however tall it wraps,
   collapsed or expanded. The #1158 anchors (`bottom-40` / `md:bottom-54`)
   stay the floor: the tray only moves up, and routes without a composer keep
-  their anchor. The `100dvh - 6rem` cap stops a composer pushed high (the
-  below-lg evidence sheet at 85vh) from lifting the tray off screen; the tray
-  then sits over the sheet instead of above the composer.
+  their anchor. The `100dvh - 6rem` cap (`100dvh - 3rem` for the collapsed
+  pill) stops a composer pushed high from lifting the tray off screen.
+- Below 1024px, while the evidence sheet is at its full (85vh) height, the
+  composer rides near the top of the viewport and an expanded tray cannot fit
+  above it, so the tray shows its collapsed pill there, on screen and above
+  the composer card. This does not change or store the user's preference:
+  when the sheet shrinks back or closes, the tray returns to the user's
+  collapsed or expanded state.
 - The composer also re-publishes the clearance when it moves without
   resizing (the below-lg evidence sheet pads the chat column), and on every
   frame after mount until its position has held still (max 2s), so the
@@ -25,15 +30,14 @@ PR: (this PR)
   exceeds the height (below roughly 240px / 300px tall), the floor wins, as
   before this change.
 - Below 768px the tray starts collapsed when no preference is stored. A
-  stored `activity-tray-collapsed` value still wins.
-- **This default reaches only browsers that have never stored
-  `activity-tray-collapsed`.** The tray writes its current state to that key
-  on every mount (the unchanged #1158 persistence), so anyone who has already
-  opened the app keeps their stored value (usually `"false"`, expanded) on
-  their phone too. Conversely, a first visit below 768px stores `"true"`, so
-  later desktop visits in that browser also start collapsed until the user
-  expands the tray. Changing that persistence contract is a maintainer
-  decision and is not part of this change.
+  stored `activity-tray-collapsed` value (`"true"` / `"false"`) still wins.
+- The tray now writes `activity-tray-collapsed` only when the user collapses
+  it (Hide) or expands it (the Activity header), never on mount. Visiting the
+  app therefore no longer freezes the viewport default into storage: a phone
+  visit does not make later desktop visits start collapsed, and a browser
+  that has never toggled the tray gets the default for its current width.
+  Values stored by earlier versions (which wrote on every mount) are still
+  read and still win.
 
 ## Chat panes and rows (U-04, U-05, U-06)
 
@@ -67,11 +71,12 @@ PR: (this PR)
 
 ## Tests and CI
 
-- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (twelve
-  geometry legs at 390x844, 1024x768, 1280x800 and 1440x900), appended to the
-  CI "Run e2e smoke suite" list.
+- New Playwright spec `frontend/e2e/ui-layout.geometry.spec.ts` (thirteen
+  geometry legs at 390x844, 800x900, 1024x768, 1280x800 and 1440x900),
+  appended to the CI "Run e2e smoke suite" list.
 - New Vitest specs `ActivityTray.mobileDefault.test.tsx` and
-  `useChatShellStore.railAutoCollapse.test.ts`.
+  `useChatShellStore.railAutoCollapse.test.ts`; `ChatShell.test.tsx` pins the
+  full-height-sheet flag.
 - The e2e stub gains additive fixtures: `POST /api/chat/sessions` honours a
   string `title`, a `LONGSRC` marker streams a second long-filename source,
   and `POST /_e2e/reset-fixtures` drops the vaults and sessions a spec created

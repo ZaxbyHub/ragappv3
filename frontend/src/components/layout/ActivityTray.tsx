@@ -31,6 +31,7 @@ import {
   retryDraftJob,
 } from "@/lib/api/draftRoom";
 import { cancelWikiJob, retryWikiJob } from "@/lib/api/wiki";
+import { useChatShellStore } from "@/stores/useChatShellStore";
 import {
   Activity,
   ChevronDown,
@@ -68,8 +69,10 @@ function errorStatus(e: unknown): number | undefined {
 
 /** Persisted collapse preference (#1158 AC1): the tray remounts on every
  * route change (PageShell per-route), so the Hide choice must live outside
- * the component or every navigation re-expands it. Same lazy-initializer +
- * write-back shape as NavigationRail's sidebar-expanded preference. */
+ * the component or every navigation re-expands it. Read by a lazy
+ * initializer; written ONLY by an explicit user toggle (Hide / expand), never
+ * on mount (#1256 Decision B), so the viewport default below is not frozen
+ * into storage by a mere visit. */
 const COLLAPSED_STORAGE_KEY = "activity-tray-collapsed";
 
 /** Below md (768px) the tray starts collapsed when no preference is stored
@@ -91,13 +94,22 @@ export function ActivityTray() {
       window.innerWidth < MOBILE_DEFAULT_COLLAPSED_BELOW
     );
   });
-  useEffect(() => {
+  function setCollapsedByUser(next: boolean) {
+    setCollapsed(next);
     try {
-      localStorage.setItem(COLLAPSED_STORAGE_KEY, String(collapsed));
+      localStorage.setItem(COLLAPSED_STORAGE_KEY, String(next));
     } catch {
       // Quota/private-mode: the preference stays session-only.
     }
-  }, [collapsed]);
+  }
+  // #1256 Decision A: below lg, while the evidence sheet sits at its 85vh
+  // snap, the composer rides near the top of the viewport and an expanded
+  // tray cannot fit above it — render the collapsed pill instead. This is a
+  // render-only override: the user's `collapsed` state and the stored
+  // preference are untouched, so the tray returns to the user's state when
+  // the sheet shrinks or closes. `=== true` tolerates partial store mocks.
+  const sheetForcesCollapse = useChatShellStore((s) => s.evidenceSheetFull) === true;
+  const shownCollapsed = collapsed || sheetForcesCollapse;
   const activeCount = rows.filter((r) => !r.terminal).length;
   // Row-keyed in-flight marker: the clicked action's button is disabled
   // until its request settles, so a double-click cannot double-POST
@@ -312,13 +324,20 @@ export function ActivityTray() {
     // (below-lg evidence sheet at 85vh) cannot lift the tray off screen: the
     // expanded tray with an empty-height list measures 79px, so 6rem (96px)
     // keeps its top edge >= ~17px. The floor still wins over that cap.
+    // #1256 Decision A: the collapsed pill (~38px) uses a `100dvh - 3rem` cap
+    // instead, so with the sheet at 85vh (composer card top ~60-73px) the
+    // pill sits at ~[10,48] — on screen and above the composer card.
     // A labelled <section> carries the region landmark role implicitly —
     // AC1's `getByRole("region", { name: /activity/i })` resolves against
     // the implicit role (jsx-a11y forbids the explicit attribute).
     <section
       ref={sectionRef}
       aria-label="Activity"
-      className="fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))]"
+      className={
+        shownCollapsed
+          ? "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-3rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-3rem))]"
+          : "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(var(--composer-clearance,0px),100dvh-6rem))] md:bottom-[max(13.5rem,min(var(--composer-clearance,0px),100dvh-6rem))]"
+      }
       onBlurCapture={(e) => {
         // Deliberate external focus ONLY: a focusout whose relatedTarget is
         // a concrete node outside the tray means the user moved focus away
@@ -353,7 +372,7 @@ export function ActivityTray() {
       <div className="rounded-lg border bg-background/95 shadow-lg backdrop-blur">
         <button
           type="button"
-          aria-expanded={!collapsed}
+          aria-expanded={!shownCollapsed}
           onClick={() => {
             // Expand-only by design: an automated helper (or a user) can
             // click "Activity" while the first poll is still in flight, and
@@ -361,7 +380,7 @@ export function ActivityTray() {
             // moment later (observed live against the built app — the
             // decision-time-empty click raced the first fetch). Collapsing
             // is owned by the Hide button inside the expanded list.
-            setCollapsed(false);
+            setCollapsedByUser(false);
           }}
           className="flex w-full items-center gap-2 px-3 py-2 text-sm font-medium text-foreground"
         >
@@ -380,11 +399,11 @@ export function ActivityTray() {
             ? "No active background jobs"
             : `${activeCount} active background job${activeCount === 1 ? "" : "s"}`}
         </span>
-        {!collapsed && (
+        {!shownCollapsed && (
           <div className="flex items-center justify-end border-t px-3 py-1">
             <button
               type="button"
-              onClick={() => setCollapsed(true)}
+              onClick={() => setCollapsedByUser(true)}
               className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
             >
               <ChevronDown className="h-3 w-3" aria-hidden="true" />
@@ -392,7 +411,7 @@ export function ActivityTray() {
             </button>
           </div>
         )}
-        {!collapsed && rows.length > 0 && (
+        {!shownCollapsed && rows.length > 0 && (
           // #1256: the list keeps its 18rem cap but never grows past the
           // space above the anchor (the same expression the section's
           // `bottom` uses, per breakpoint) minus 5rem for the
