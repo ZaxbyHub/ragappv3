@@ -84,8 +84,10 @@ _PREFIX_HOLD_LIMIT = 4096
 class _ThinkStreamFilter:
     """Incremental content-channel reasoning filter for streamed answers.
 
-    Its output is a pure function of the concatenated content, independent
-    of how the provider split it into chunks (issue #1247). ``feed`` returns
+    Before any answer text is yielded, and for complete markers, its output
+    does not depend on how the provider split the content into chunks
+    (issue #1247). Once answer text has streamed, a ``<think>`` tag is
+    recognised only if it arrives whole within one feed (issue #227 rule). ``feed`` returns
     the text safe to yield now (possibly ``""``); ``finish`` returns the
     held non-reasoning text at stream end (``""`` inside a reasoning block,
     so an unterminated block never leaks).

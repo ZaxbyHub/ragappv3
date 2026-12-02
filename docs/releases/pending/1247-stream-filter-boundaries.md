@@ -1,15 +1,15 @@
-# Streamed answers no longer depend on chunk boundaries; truncated or endless streams fail honestly (#1247)
+# Streamed answer starts no longer depend on chunk boundaries; truncated or endless streams fail honestly (#1247)
 
 ## Summary
 
-The text `LLMClient.chat_completion_stream` yields is now the same however the provider
-splits the SSE content into chunks. A stream that ends without signalling completion,
+Before any answer text has streamed, the text `LLMClient.chat_completion_stream` yields is
+now the same however the provider splits the SSE content into chunks. A stream that ends without signalling completion,
 or runs past a total time budget, is now reported as a failure instead of a complete
 answer.
 
 ## Behavior changes
 
-- **The reasoning filter is chunk-independent.** The content-channel filter moved into a
+- **The reasoning filter is chunk-independent at the start of the response.** The content-channel filter moved into a
   small private `_ThinkStreamFilter` (`feed` per delta, `finish` at stream end):
   - An answer that follows `Thinking Process: ... </think>` in the same chunk is
     delivered. Before, the rest of that chunk and the whole answer were dropped.
