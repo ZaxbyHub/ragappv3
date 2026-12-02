@@ -50,6 +50,7 @@ import {
   FOCUS_SEARCH_DEFAULT_COMBO,
   isEditableTarget,
 } from "@/lib/shortcutBindings";
+import { useEffectiveShortcutBinding } from "@/hooks/useEffectiveShortcutBinding";
 import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { useVaultStore } from "@/stores/useVaultStore";
@@ -229,7 +230,9 @@ export function ChatSearchInput({
       if (combo === null || combo !== effectiveBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO)) return;
       // Printable bindings do not run from an editor. Modifier bindings such
       // as Ctrl+/ retain the chat search behavior from editable surfaces.
-      if (isEditableTarget(e.target) && !e.ctrlKey && !e.metaKey) return;
+      // The normalized combo decides (review F-002): an AltGr keypress
+      // carries ctrlKey on Windows but is a typed character, not a chord.
+      if (isEditableTarget(e.target) && !combo.startsWith("Ctrl+")) return;
       const input = inputRef.current;
       if (!input || !canFocusChatSearch(input)) return;
       // ChatShell keeps the desktop rail mounted while hidden. Do not claim
@@ -255,7 +258,9 @@ export function ChatSearchInput({
     inputRef.current?.focus();
   }, [onChange]);
   // Issue #1254: the hint shows the effective binding, not a literal combo.
-  const focusSearchCombo = effectiveBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO);
+  // Review F-002: subscribed, so a rebind or reset in the shortcuts dialog
+  // (a sibling subtree) updates it while mounted.
+  const focusSearchCombo = useEffectiveShortcutBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO);
 
   return (
     <div className={className}>

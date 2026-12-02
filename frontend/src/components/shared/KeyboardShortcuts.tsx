@@ -11,9 +11,9 @@ import { Keyboard, RotateCw } from "lucide-react";
 import {
   comboFromEvent,
   effectiveBinding,
-  FOCUS_SEARCH_DEFAULT_COMBO,
   isEditableTarget,
   PALETTE_TOGGLE_COMBOS,
+  REBINDABLE_SHORTCUT_DEFAULTS,
   saveShortcutBinding,
   clearShortcutBinding,
   clearShortcutBindings,
@@ -41,11 +41,9 @@ const shortcuts = [
 export type ShortcutId = (typeof shortcuts)[number]["id"];
 
 /** Canonical (comboFromEvent-normalized) forms of the rebindable defaults —
- * used for conflict comparison, since stored bindings are normalized. */
-const CANONICAL_DEFAULT: Partial<Record<ShortcutId, string>> = {
-  focusSearch: FOCUS_SEARCH_DEFAULT_COMBO,
-  showShortcuts: "?",
-};
+ * used for conflict comparison, since stored bindings are normalized. Shared
+ * with the read-time collision rule in loadShortcutBindings (review F-002). */
+const CANONICAL_DEFAULT: Partial<Record<ShortcutId, string>> = REBINDABLE_SHORTCUT_DEFAULTS;
 
 /** Default combo for a shortcut id (the shipped binding). */
 export function defaultBinding(id: ShortcutId): string {

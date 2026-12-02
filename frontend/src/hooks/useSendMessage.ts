@@ -25,7 +25,7 @@ import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useLlmHealthStore } from "@/stores/useLlmHealthStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { readFeedbackVote, writeFeedbackVote } from "@/lib/chatFeedbackStorage";
-import { computeEffectiveChatMode } from "@/lib/chatMode";
+import { computeEffectiveChatMode, isLlmHealthKnown, resolveChatModeInputs } from "@/lib/chatMode";
 import type { UsedMemory } from "@/lib/api";
 // Issue #1078: direct core-module import (not the barrel) so the status
 // read below is not hostage to barrel mocks in the test suites.
@@ -556,14 +556,17 @@ export function useSendMessage(
       // slice PageShell fills), never the Settings form, and a health state
       // that has never been probed (`lastCheckedAt === null`) is unknown, not
       // down, so it applies no fallback.
+      // Review F-009: the same resolveChatModeInputs the Composer uses.
       const health = useLlmHealthStore.getState();
-      const healthKnown = health.lastCheckedAt !== null;
-      const effectiveMode = computeEffectiveChatMode({
-        stored: useChatModeStore.getState().chatMode,
-        defaultMode: useSettingsStore.getState().settings?.default_chat_mode,
-        thinkingHealthy: healthKnown ? health.thinking : true,
-        instantHealthy: healthKnown ? health.instant : true,
-      });
+      const effectiveMode = computeEffectiveChatMode(
+        resolveChatModeInputs({
+          stored: useChatModeStore.getState().chatMode,
+          serverDefault: useSettingsStore.getState().settings?.default_chat_mode,
+          healthKnown: isLlmHealthKnown(health),
+          thinkingProbe: health.thinking,
+          instantProbe: health.instant,
+        })
+      );
 
       // Optimistically attribute the in-flight assistant message to the
       // requested mode so the badge shows immediately. The "mode" SSE event

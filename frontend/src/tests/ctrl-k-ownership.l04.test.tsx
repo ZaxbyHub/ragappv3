@@ -41,8 +41,11 @@ describe("#775 Ctrl-K ownership", () => {
 
     fireEvent.keyDown(document.body, { key: "k", code: "KeyK", ctrlKey: true });
 
-    // Wait through the document listeners and React commit before inspecting
-    // the final owner. A transient palette render must not satisfy the check.
+    // Wait for the React commit that opens the palette, then check the
+    // outcome. vi.waitFor retries until BOTH hold, so it settles on the first
+    // poll that sees the dialog: a synchronous second action (the search also
+    // claiming Ctrl+K) fails it, but an action delayed past that poll, or a
+    // palette that opens and later closes, would not.
     await vi.waitFor(() => {
       expect(searchFocusCount).toBe(0);
       expect(screen.queryByRole("dialog")).not.toBeNull();

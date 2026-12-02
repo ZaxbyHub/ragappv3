@@ -1,6 +1,8 @@
 // frontend/src/tests/ctrl-k-visible-owner.issue775.test.tsx
-// Issue #775 review PRR-101 (HIGH) + PRR-307 — the Ctrl+K owner must be the
-// VISIBLE ChatSearchInput instance.
+// Issue #775 review PRR-101 (HIGH) + PRR-307 — the focus-search owner must be
+// the VISIBLE ChatSearchInput instance. (Written when focus-search owned
+// Ctrl+K on /chat; since issue #1254 its default is Ctrl/Cmd+/ and Ctrl/Cmd+K
+// always opens the palette — see the AMEND note below.)
 //
 // ChatShell keeps the desktop rail MOUNTED while hidden (display:none below
 // md, or w-0/opacity-0 when collapsed) and it registers the document-level
@@ -16,8 +18,9 @@
 // guard through per-element checkVisibility overrides (own properties shadow
 // the prototype exactly as a real browser's implementation would bind).
 //
-// PRR-307 (which-owner): the flagship case also pins WHICH owner wins —
-// the visible search input focuses and the palette stays closed.
+// PRR-307 (which-owner): the flagship case also pins WHICH owner wins on the
+// focus-search combo — the visible search input focuses and the palette stays
+// closed.
 //
 // AMEND (issue #1254, Design 7): Ctrl/Cmd+K now has one meaning on every
 // route — the palette — so the visible search no longer claims it; the
@@ -70,7 +73,7 @@ function countFocus(el: HTMLElement): () => number {
   return () => n;
 }
 
-describe("issue #775 review PRR-101 — the visible ChatSearchInput owns Ctrl+K", () => {
+describe("issue #775 review PRR-101 — the visible ChatSearchInput owns the focus-search combo; Ctrl+K stays the palette's (issue #1254)", () => {
   afterEach(() => {
     cleanup();
     // Drop per-element checkVisibility overrides (elements are discarded by

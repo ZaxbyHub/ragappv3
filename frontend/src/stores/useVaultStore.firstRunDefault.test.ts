@@ -85,4 +85,65 @@ describe("useVaultStore first-run default (issue #1254)", () => {
     expect(reloaded.useVaultStore.getState().activeVaultId).toBeNull();
     expect(storage.get("kv_active_vault_id")).toBe("all");
   });
+
+  // Review F-006 / LT-05 (PR #1263): the remaining first-run branches.
+  it("first run falls back to the first vault when no vault has documents", async () => {
+    const { useVaultStore } = await import("./useVaultStore");
+    useVaultStore.setState({ vaults: [], activeVaultId: null, loading: false, error: null });
+    listAccessibleVaultsMock.mockResolvedValue({
+      vaults: [makeVault(7, 0), makeVault(8, 0), makeVault(9, 0)],
+    });
+
+    await useVaultStore.getState().fetchVaults();
+
+    expect(useVaultStore.getState().activeVaultId).toBe(7);
+    expect(storage.get("kv_active_vault_id")).toBe("7");
+  });
+
+  it("a throwing storage read at fetch time counts as a first run", async () => {
+    const { useVaultStore } = await import("./useVaultStore");
+    useVaultStore.setState({ vaults: [], activeVaultId: null, loading: false, error: null });
+    // A persisted "all" that cannot be read: the read throws, so the store
+    // must treat the choice as absent, not as present.
+    storage.set("kv_active_vault_id", "all");
+    vi.mocked(localStorage.getItem).mockImplementation(() => {
+      throw new Error("SecurityError: storage disabled");
+    });
+    listAccessibleVaultsMock.mockResolvedValue({
+      vaults: [makeVault(1, 0), makeVault(2, 3)],
+    });
+
+    await useVaultStore.getState().fetchVaults();
+
+    expect(useVaultStore.getState().activeVaultId).toBe(2);
+    expect(useVaultStore.getState().error).toBeNull();
+  });
+
+  it("an empty vault list removes a stale persisted selection instead of persisting \"all\"", async () => {
+    storage.set("kv_active_vault_id", "5");
+    const { useVaultStore } = await import("./useVaultStore");
+    expect(useVaultStore.getState().activeVaultId).toBe(5);
+    listAccessibleVaultsMock.mockResolvedValue({ vaults: [] });
+
+    await useVaultStore.getState().fetchVaults();
+
+    expect(useVaultStore.getState().activeVaultId).toBeNull();
+    expect(storage.has("kv_active_vault_id")).toBe(false);
+    expect(localStorage.removeItem).toHaveBeenCalledWith("kv_active_vault_id");
+  });
+
+  // Review F-004 (PR #1263): an explicit All Vaults choice must not throw
+  // when the storage write throws; the choice is committed first.
+  it("an explicit All Vaults choice commits even when the storage write throws", async () => {
+    const { useVaultStore } = await import("./useVaultStore");
+    useVaultStore.setState({ vaults: [makeVault(2, 3)], activeVaultId: 2, loading: false, error: null });
+    vi.mocked(localStorage.setItem).mockImplementation(() => {
+      throw new DOMException("quota", "QuotaExceededError");
+    });
+
+    expect(() => useVaultStore.getState().setActiveVault(null)).not.toThrow();
+    expect(useVaultStore.getState().activeVaultId).toBeNull();
+    expect(localStorage.setItem).toHaveBeenCalledWith("kv_active_vault_id", "all");
+  });
 });
+

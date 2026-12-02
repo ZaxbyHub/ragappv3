@@ -96,15 +96,26 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   setActiveVault: (id: number | null) => {
-    // Storage write happens BEFORE the state set, so a throwing caller gets
-    // NEITHER the persistence NOR the in-memory change. Callers that wrap
-    // this in a best-effort try/catch (fetchVaults/removeVault below,
+    if (id === null) {
+      // Issue #1254: an explicit "All Vaults" choice is persisted as "all" so
+      // it is distinguishable from a first run (key absent); getInitialVaultId
+      // parses "all" back to null. Review F-004: the choice is committed
+      // first and persisted best-effort (#780 pattern), so a throwing
+      // storage (quota, private mode) never makes the All Vaults click throw.
+      set({ activeVaultId: null });
+      try {
+        localStorage.setItem("kv_active_vault_id", "all");
+      } catch {
+        // localStorage unavailable: keep the in-memory All Vaults choice.
+      }
+      return;
+    }
+    // A concrete vault: the storage write happens BEFORE the state set, so a
+    // throwing caller gets NEITHER the persistence NOR the in-memory change.
+    // Callers that wrap this in a best-effort try/catch (fetchVaults below,
     // addVault) must therefore commit the corrected state slice FIRST — the
     // guard only contains the persistence failure, never the state change.
-    // Issue #1254: an explicit "All Vaults" choice (null) is persisted as
-    // "all" so it is distinguishable from a first run (key absent);
-    // getInitialVaultId parses "all" back to null.
-    localStorage.setItem("kv_active_vault_id", id != null ? String(id) : "all");
+    localStorage.setItem("kv_active_vault_id", String(id));
     set({ activeVaultId: id });
   },
 

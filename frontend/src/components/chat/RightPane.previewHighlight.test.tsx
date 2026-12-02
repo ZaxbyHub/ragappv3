@@ -238,4 +238,53 @@ describe("RightPane Preview highlight (issue #1254 AC10)", () => {
       expect(marks()).toEqual(["coolant", "interval", "Operators"]);
     });
   });
+
+  // Review F-001 (PR #1263): the cases below each place a query term INSIDE a
+  // longer word, so dropping the whole-word lookarounds in
+  // highlightQueryTerms marks the substring and fails the assertion.
+  it("never marks a query term inside a longer word", async () => {
+    const { marks } = await openPreview(
+      "interval",
+      "Intervals vary; the interval_x flag, interval9 and preinterval differ from the interval itself.",
+      "Older notes"
+    );
+    await waitFor(() => {
+      expect(marks()).toEqual(["interval"]);
+    });
+  });
+
+  it("treats Unicode letters as word characters on both sides of a match", async () => {
+    const { marks } = await openPreview(
+      // "stra" touches a following "ß" and "ber" a preceding "ü": an
+      // ASCII-only boundary class would mark both.
+      "café über stra ber",
+      "Le café et les cafés; Über alles, nicht übermäßig, ein Überblick an der Straße.",
+      "Older notes"
+    );
+    await waitFor(() => {
+      expect(marks()).toEqual(["café", "Über"]);
+    });
+  });
+
+  it("de-duplicates repeated query terms and still marks each whole-word occurrence once", async () => {
+    const { marks } = await openPreview(
+      "Coolant coolant COOLANT",
+      "Coolant first, coolants never, then coolant again.",
+      "Older notes"
+    );
+    await waitFor(() => {
+      expect(marks()).toEqual(["Coolant", "coolant"]);
+    });
+  });
+
+  it("keeps inner punctuation in a token and still requires whole-word edges", async () => {
+    const { marks } = await openPreview(
+      "config.json",
+      "Open config.json now, not myconfig.json, config.jsonl or configXjson.",
+      "Older notes"
+    );
+    await waitFor(() => {
+      expect(marks()).toEqual(["config.json"]);
+    });
+  });
 });

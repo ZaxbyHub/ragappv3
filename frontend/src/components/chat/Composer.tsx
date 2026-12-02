@@ -43,7 +43,7 @@ import { useVaultStore } from "@/stores/useVaultStore";
 import { useUploadStore } from "@/stores/useUploadStore";
 import type { UploadFile } from "@/stores/useUploadStore";
 import { useUploadMonitoring } from "@/hooks/useUploadMonitoring";
-import { computeEffectiveChatMode } from "@/lib/chatMode";
+import { computeEffectiveChatMode, isLlmHealthKnown, resolveChatModeInputs } from "@/lib/chatMode";
 import {
   MAX_INPUT_LENGTH,
   CHAT_INPUT_CAP_ADVISORY,
@@ -257,37 +257,47 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
   // Before the first probe completes the health is unknown, not down: no
   // health-based disable and no fallback (issue #1254). A failed probe keeps
   // the fail-closed disable but says the check failed.
-  const healthUnknown = useLlmHealthStore((s) => s.lastCheckedAt === null);
+  const healthKnown = useLlmHealthStore(isLlmHealthKnown);
   const healthCheckFailed = useLlmHealthStore((s) => s.checkFailed === true);
   const thinkingProbe = useLlmHealthStore((s) => s.thinking);
   const instantProbe = useLlmHealthStore((s) => s.instant);
-  const thinkingHealthy = healthUnknown || thinkingProbe;
-  const instantHealthy = healthUnknown || instantProbe;
   const refreshLlmHealth = useLlmHealthStore((s) => s.refresh);
-  // Reflects the mode that will actually be sent, including health fallback,
-  // so the toggle highlight cannot disagree with the request payload.
-  const effectiveChatMode = computeEffectiveChatMode({
+  // One shared resolution with useSendMessage (review F-009).
+  const chatModeInputs = resolveChatModeInputs({
     stored: storedChatMode,
-    defaultMode: defaultChatMode,
+    serverDefault: defaultChatMode,
+    healthKnown,
+    thinkingProbe,
+    instantProbe,
+  });
+  const {
     thinkingHealthy,
     instantHealthy,
-  });
-  const desiredChatMode: "instant" | "thinking" =
-    storedChatMode ?? defaultChatMode ?? "thinking";
+    desired: desiredChatMode,
+    serverDefaultMode,
+    serverDefaultKnown,
+  } = chatModeInputs;
+  // Reflects the mode that will actually be sent, including health fallback,
+  // so the toggle highlight cannot disagree with the request payload.
+  const effectiveChatMode = computeEffectiveChatMode(chatModeInputs);
   const isFallenBack = effectiveChatMode !== desiredChatMode;
-  const serverDefaultMode: "instant" | "thinking" = defaultChatMode ?? "thinking";
   // Clicking the server default releases the pin; any other mode pins it.
   const selectChatMode = (mode: "instant" | "thinking") => {
     // Until the server default is known, a click always pins: releasing a
     // pin against an assumed default could follow the opposite mode once
     // settings load.
-    if (defaultChatMode !== undefined && mode === serverDefaultMode) clearStoredChatMode();
+    if (serverDefaultKnown && mode === serverDefaultMode) clearStoredChatMode();
     else setStoredChatMode(mode);
   };
-  const pinnedSuffix = (mode: "instant" | "thinking") =>
-    storedChatMode === mode && mode !== serverDefaultMode
+  const pinnedSuffix = (mode: "instant" | "thinking") => {
+    if (storedChatMode !== mode) return "";
+    // Review F-005: before settings load the server default is unknown and a
+    // click always pins (above), so promise no release.
+    if (!serverDefaultKnown) return " (pinned)";
+    return mode !== serverDefaultMode
       ? ` (pinned - click ${serverDefaultMode === "instant" ? "Instant" : "Thinking"} to follow the server default)`
       : "";
+  };
 
   // Poll backend LLM health on mount and every 30s so the Instant toggle
   // can disable when LM Studio is unreachable.

@@ -150,4 +150,30 @@ describe("useSendMessage server default mode (issue #1254 AC2)", () => {
     expect(apiMocks.chatStream).toHaveBeenCalledTimes(1);
     expect(apiMocks.chatStream.mock.calls[0][3]).toBe("instant");
   });
+
+  // Review F-006 / L5-01 (PR #1263): once a probe has completed, a mode the
+  // probe reports down falls back on the send path (the payload matches the
+  // Composer highlight).
+  it("falls back to thinking when health is known and instant is down", async () => {
+    useLlmHealthStore.setState({
+      thinking: true,
+      instant: false,
+      lastCheckedAt: Date.now(),
+      checkFailed: false,
+    });
+    useSettingsStore.setState({
+      settings: { default_chat_mode: "instant" } as SettingsResponse,
+    });
+    useChatStore.setState({ input: "Which mode answers this?" });
+
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSendMessage(1, refresh));
+    await act(async () => {
+      await result.current.handleSend();
+    });
+
+    expect(apiMocks.chatStream).toHaveBeenCalledTimes(1);
+    expect(apiMocks.chatStream.mock.calls[0][3]).toBe("thinking");
+  });
 });
+

@@ -88,19 +88,29 @@ function stripLeadingOpener(text: string): string {
 // with its block markers removed, so a heading is never fused with the next
 // line and a list marker never reaches a chip.
 function firstContentLine(text: string): string {
-  let inFence = false;
+  // The open fence's character ("`" or "~"), or null outside a fence. Review
+  // F-003: a fence closes only on the SAME character it opened with, so a
+  // "~~~" line inside a "```" block is code, not a closer. An unclosed fence
+  // swallows the rest of the answer (no topic from code).
+  let openFence: string | null = null;
   for (const rawLine of text.split(/\r?\n/)) {
     // Skip fenced code blocks, thematic breaks and table rows: none of them
     // reads as a topic.
-    if (/^\s*(?:```|~~~)/.test(rawLine)) {
-      inFence = !inFence;
+    const fence = /^\s*(```|~~~)/.exec(rawLine);
+    if (fence) {
+      const fenceChar = fence[1][0];
+      if (openFence === null) openFence = fenceChar;
+      else if (openFence === fenceChar) openFence = null;
       continue;
     }
-    if (inFence) continue;
+    if (openFence !== null) continue;
     if (/^\s*(?:[-*_]\s*){3,}$/.test(rawLine)) continue;
     if (/^\s*\|/.test(rawLine)) continue;
+    // Review F-003: strip blockquote markers after trimming (an indented
+    // "  > quote" too) and every nesting level (">>", "> >").
     const line = rawLine
-      .replace(/^>\s*/, "")
+      .trim()
+      .replace(/^(?:>\s*)+/, "")
       .replace(/^#{1,6}\s+/, "")
       .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")
       .trim();

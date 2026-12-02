@@ -121,4 +121,28 @@ describe("Composer health-unknown mode radios (issue #1254 AC4/AC5)", () => {
       "Mode availability unknown (health check failed)"
     );
   });
+
+  // Review F-006 / L5-02 (PR #1263): a successful probe after a failed one
+  // resets checkFailed, so the radios re-enable and lose the failure title.
+  it("a successful probe after a failed one restores the normal titles", async () => {
+    getLlmModeHealthMock.mockRejectedValueOnce(new Error("network down"));
+    render(<Composer onSend={vi.fn()} onStop={vi.fn()} isStreaming={false} />);
+    const instant = screen.getByRole("radio", { name: "Instant" });
+    const thinking = screen.getByRole("radio", { name: "Thinking" });
+    await waitFor(() =>
+      expect(instant).toHaveAttribute("title", "Mode availability unknown (health check failed)")
+    );
+
+    getLlmModeHealthMock.mockResolvedValue({ thinking: true, instant: true });
+    await act(async () => {
+      await useLlmHealthStore.getState().refresh();
+    });
+
+    expect(useLlmHealthStore.getState().checkFailed).toBe(false);
+    expect(instant).not.toHaveAttribute("disabled");
+    expect(thinking).not.toHaveAttribute("disabled");
+    expect(instant).toHaveAttribute("title", "Instant — fast, lightweight model");
+    expect(thinking).toHaveAttribute("title", "Thinking — full-quality model");
+  });
 });
+

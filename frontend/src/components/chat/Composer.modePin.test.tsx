@@ -130,4 +130,56 @@ describe("Composer mode pin release (issue #1254 AC3)", () => {
     // The assumed "thinking" fallback must not count as the server default.
     expect(useChatModeStore.getState().chatMode).toBe("thinking");
   });
+
+  // Review F-006 / L5-12 (PR #1263): with an "instant" server default the
+  // release goes the other way, and the released titles carry no suffix.
+  it("releases the pin when the server default is instant, and the titles drop the suffix", async () => {
+    useSettingsStore.setState({
+      settings: { default_chat_mode: "instant" } as SettingsResponse,
+    });
+    useChatModeStore.setState({ chatMode: "thinking" });
+    render(<Composer onSend={vi.fn()} onStop={vi.fn()} isStreaming={false} />);
+    await waitFor(() => expect(getLlmModeHealthMock).toHaveBeenCalled());
+
+    const instant = screen.getByRole("radio", { name: "Instant" });
+    const thinking = screen.getByRole("radio", { name: "Thinking" });
+    expect(thinking).toHaveAttribute("aria-checked", "true");
+    expect(thinking).toHaveAttribute(
+      "title",
+      "Thinking — full-quality model (pinned - click Instant to follow the server default)"
+    );
+
+    act(() => {
+      fireEvent.click(instant);
+    });
+
+    expect(useChatModeStore.getState().chatMode).toBeNull();
+    expect(instant).toHaveAttribute("aria-checked", "true");
+    expect(instant).toHaveAttribute("title", "Instant — fast, lightweight model");
+    expect(thinking).toHaveAttribute("title", "Thinking — full-quality model");
+  });
+
+  // Review F-005 (PR #1263): before settings load a click always pins, so
+  // the pinned title must not promise that clicking the other mode releases.
+  it("before the server default loads, a pinned title promises no release", async () => {
+    useSettingsStore.setState({ settings: null });
+    useChatModeStore.setState({ chatMode: "instant" });
+    render(<Composer onSend={vi.fn()} onStop={vi.fn()} isStreaming={false} />);
+    await waitFor(() => expect(getLlmModeHealthMock).toHaveBeenCalled());
+
+    const instant = screen.getByRole("radio", { name: "Instant" });
+    expect(instant).toHaveAttribute("title", "Instant — fast, lightweight model (pinned)");
+    expect(instant.getAttribute("title")).not.toMatch(/follow the server default/);
+
+    // Once settings load, the release hint appears.
+    act(() => {
+      useSettingsStore.setState({
+        settings: { default_chat_mode: "thinking" } as SettingsResponse,
+      });
+    });
+    expect(instant.getAttribute("title")).toMatch(
+      / \(pinned - click Thinking to follow the server default\)$/
+    );
+  });
 });
+

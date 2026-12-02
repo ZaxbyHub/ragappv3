@@ -110,4 +110,20 @@ describe("Composer streaming chrome (issue #1254 AC11)", () => {
     expect(sizeTokens(stop).sort()).toEqual(sendTokens.sort());
     expect(stop.textContent?.trim()).toBe("");
   });
+
+  // Review F-006 / L5-10 (PR #1263): the icon-only Stop button names its
+  // keyboard equivalent in its tooltip (Design 9).
+  it("the Stop button's tooltip reads 'Stop (Esc)'", async () => {
+    render(<Composer onSend={vi.fn()} onStop={vi.fn()} isStreaming={true} />);
+    await waitFor(() => expect(getLlmModeHealthMock).toHaveBeenCalled());
+    const stop = screen.getByRole("button", { name: "Stop generating" });
+
+    act(() => {
+      stop.focus();
+    });
+
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("Stop (Esc)");
+  });
 });
+

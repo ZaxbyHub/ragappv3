@@ -39,4 +39,34 @@ describe("deriveFollowUps markdown structure (issue #1254)", () => {
       expect(first, answer).toBe("What are the key risks around Coolant service interval is 500 h?");
     }
   });
+
+  // Review F-003 (PR #1263): fence pairing, blockquote markers, unclosed fence.
+  const TOPIC = "What are the key risks around Coolant service interval is 500 h?";
+
+  it("a fence closes only on the character it opened with", () => {
+    for (const answer of [
+      "```\n~~~\nreal topic line\n```\nCoolant service interval is 500 h.",
+      "~~~\n```\nreal topic line\n~~~\nCoolant service interval is 500 h.",
+    ]) {
+      const [first] = deriveFollowUps(answer, []);
+      expect(first, answer).toBe(TOPIC);
+    }
+  });
+
+  it("blockquote markers are stripped after trimming and at every nesting level", () => {
+    for (const answer of [
+      "  > Coolant service interval is 500 h.",
+      ">> Coolant service interval is 500 h.",
+      "> > Coolant service interval is 500 h.",
+    ]) {
+      const suggestions = deriveFollowUps(answer, []);
+      expect(suggestions[0], answer).toBe(TOPIC);
+      for (const suggestion of suggestions) expect(suggestion, answer).not.toContain(">");
+    }
+  });
+
+  it("an unclosed fence yields no topic from its code (current behaviour, pinned)", () => {
+    expect(deriveFollowUps("```python\nCoolant service interval is 500 h.", [])).toEqual([]);
+  });
 });
+

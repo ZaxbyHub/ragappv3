@@ -11,6 +11,10 @@
 // real ChatSearchInput under a MemoryRouter + QueryClientProvider), keypresses
 // dispatched once on document.body so both the document- and window-level
 // listeners see them.
+//
+// localStorage (review F-006 / LT-01): an in-memory Map layer over the global
+// vi.fn stubs from src/test/setup.ts, so the legacy-binding leg really
+// persists `focusSearch: "Ctrl+K"` and fails if the read guard regresses.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -50,7 +54,17 @@ function renderPair() {
 }
 
 describe("issue #1254 — one meaning for Ctrl/Cmd+K", () => {
+  const storage = new Map<string, string>();
+
   beforeEach(() => {
+    storage.clear();
+    vi.mocked(localStorage.getItem).mockImplementation((key: string) => storage.get(key) ?? null);
+    vi.mocked(localStorage.setItem).mockImplementation((key: string, value: string) => {
+      storage.set(key, value);
+    });
+    vi.mocked(localStorage.removeItem).mockImplementation((key: string) => {
+      storage.delete(key);
+    });
     window.localStorage.removeItem(SHORTCUT_BINDINGS_STORAGE_KEY);
   });
 
@@ -93,6 +107,8 @@ describe("issue #1254 — one meaning for Ctrl/Cmd+K", () => {
       SHORTCUT_BINDINGS_STORAGE_KEY,
       JSON.stringify({ focusSearch: "Ctrl+K" })
     );
+    // Non-vacuous: the legacy value really is in storage.
+    expect(storage.get(SHORTCUT_BINDINGS_STORAGE_KEY)).toBe('{"focusSearch":"Ctrl+K"}');
     expect(loadShortcutBindings()).not.toHaveProperty("focusSearch");
     {
       const { container, search, focusCount } = renderPair();
