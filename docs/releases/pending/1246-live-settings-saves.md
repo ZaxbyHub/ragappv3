@@ -23,8 +23,9 @@ restart would. Four places where a live save behaved differently from a restart 
   rebuilds the pool and resets the breaker.
 - **A retired connection pool is always closed.** A key change saved through the sync
   settings handler, which runs in a threadpool, used to leave the old pool to the garbage
-  collector. The close is now handed to the event loop that owns the pool. If no loop has
-  run the client yet, the pool is closed on the client's next use or on shutdown.
+  collector. The close is now handed to the event loop that owns the pool. If the loop that
+  owns the pool is no longer running, the pool is closed on the client's next use or at
+  shutdown.
 - **Turning KMS on live starts the compile worker.** Saving `kms_enabled: true` on a
   process that booted with KMS off now starts the `KMSCompileProcessor` on the app's event
   loop. Before this, jobs were queued with no worker until a restart. Concurrent saves

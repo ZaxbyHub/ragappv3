@@ -372,7 +372,9 @@ class _FakeKMSProcessor:
     async def start(self):
         self.start_awaits += 1
         self.start_loop = asyncio.get_running_loop()
-        await asyncio.sleep(0)
+        # A real await, so two concurrent saves overlap inside start() and the
+        # idempotency check actually needs the start lock.
+        await asyncio.sleep(0.1)
 
 
 @pytest.fixture
