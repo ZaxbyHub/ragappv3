@@ -96,6 +96,8 @@ export function VaultSelector({ className }: VaultSelectorProps) {
     [setActiveVault]
   );
 
+  const badgeCount = activeVault ? activeVault.file_count : totalFiles;
+
   return (
     <DropdownMenu open={open && !!menuOpeningRef.current && !!menuGuardRef.current?.isCurrent()} onOpenChange={handleOpenChange}>
       <DropdownMenuTrigger asChild>
@@ -107,8 +109,14 @@ export function VaultSelector({ className }: VaultSelectorProps) {
           <span className="truncate max-w-[150px]">{activeVault?.name ?? "All Vaults"}</span>
           {/* Inline file-count badge so users can gauge corpus size at a glance
               without opening the dropdown. */}
-          <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-normal">
-            {activeVault ? activeVault.file_count : totalFiles}
+          {/* Issue #1254 (U-22): the badge names its unit (title for
+              pointer users, sr-only text in the accessible name). */}
+          <Badge
+            variant="secondary"
+            className="px-1.5 py-0 text-[10px] font-normal"
+            title={`${badgeCount} files`}
+          >
+            {badgeCount}{" "}<span className="sr-only">files</span>
           </Badge>
           <ChevronDown className="h-3 w-3 opacity-50" aria-hidden="true" />
           {/* WCAG 2.5.3 (#871, axe 4.14): the accessible name composes from

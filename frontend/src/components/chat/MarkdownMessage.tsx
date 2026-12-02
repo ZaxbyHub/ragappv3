@@ -537,6 +537,97 @@ interface MarkdownMessageProps {
 }
 
 /**
+ * Issue #1254 (U-14): render-only cleanup of a streaming partial. Removes an
+ * unmatched `**`, `__` or `*` on the LAST line (the one still being written),
+ * so a half-arrived emphasis never flashes as literal markers. Never applied
+ * to a completed message, never inside an open code fence, and never to a
+ * `* ` list marker.
+ *
+ * Review F-003 (PR #1263): markers inside a COMPLETED inline code span and
+ * backslash-escaped characters (`\*`) are not counted. An unmatched single
+ * backtick is closed (a backtick is appended to the rendered string) rather
+ * than removed, so the text after it stays code instead of re-parsing as
+ * prose (where a URL would autolink); a lone trailing backtick with nothing
+ * after it is removed. Deviation from Design 10(b), which says "removed",
+ * recorded in docs/releases/pending/1254-chat-ui.md. The stored message
+ * content is never modified.
+ */
+function stripDanglingInlineMarkers(content: string): string {
+  const lineStart = content.lastIndexOf("\n") + 1;
+  const head = content.slice(0, lineStart);
+  let last = content.slice(lineStart);
+  const fences = head.split("\n").filter((line) => /^\s*(```|~~~)/.test(line)).length;
+  if (fences % 2 === 1 || /^\s*(```|~~~)/.test(last)) return content;
+
+  // `masked` mirrors `last` index-for-index, with escapes and code spans
+  // blanked out ("x"), so marker counting never sees what they contain.
+  let masked = "";
+  let closeCodeSpan = false;
+  for (let i = 0; i < last.length; ) {
+    const ch = last[i];
+    if (ch === "\\" && i + 1 < last.length) {
+      masked += "xx";
+      i += 2;
+      continue;
+    }
+    if (ch !== "`") {
+      masked += ch;
+      i += 1;
+      continue;
+    }
+    let run = 1;
+    while (last[i + run] === "`") run += 1;
+    // A code span closes on the next backtick run of exactly the same length.
+    let closer = -1;
+    for (let j = i + run; j < last.length; ) {
+      if (last[j] !== "`") {
+        j += 1;
+        continue;
+      }
+      let len = 1;
+      while (last[j + len] === "`") len += 1;
+      if (len === run) {
+        closer = j;
+        break;
+      }
+      j += len;
+    }
+    if (closer !== -1) {
+      masked += "x".repeat(closer + run - i);
+      i = closer + run;
+      continue;
+    }
+    if (run === 1) {
+      if (i + 1 < last.length) {
+        // Unmatched opener with text after it: the rest of the line is code.
+        closeCodeSpan = true;
+        masked += "x".repeat(last.length - i);
+      } else {
+        // A lone trailing backtick: nothing to keep as code.
+        last = last.slice(0, i);
+      }
+      break;
+    }
+    masked += "x".repeat(run);
+    i += run;
+  }
+
+  const dropLastUnmatched = (pattern: RegExp, width: number) => {
+    const hits = [...masked.matchAll(pattern)];
+    if (hits.length % 2 === 1) {
+      const at = hits[hits.length - 1].index ?? 0;
+      last = last.slice(0, at) + last.slice(at + width);
+      masked = masked.slice(0, at) + masked.slice(at + width);
+    }
+  };
+  dropLastUnmatched(/\*\*/g, 2);
+  dropLastUnmatched(/__/g, 2);
+  // A single `*` that is not part of `**` and not a leading list marker.
+  dropLastUnmatched(/(?<!\*|^\s*)\*(?!\*)/g, 1);
+  return head + last + (closeCodeSpan ? "`" : "");
+}
+
+/**
  * Unified markdown + citation renderer used by both assistant and user messages.
  *
  * - Renders the full message through a single ReactMarkdown pass. A custom
@@ -718,8 +809,28 @@ export const MarkdownMessage = memo(function MarkdownMessage({
         </SourceSpanPopover>
       );
     }
+    if (isStreaming) {
+      // Issue #1254 (U-14): while streaming, a document citation whose source
+      // has not arrived yet renders as a non-interactive pending chip instead
+      // of raw bracket text; the completed message keeps the `[S1]` fallback.
+      return (
+        <span
+          role="img"
+          data-citation-pending={lookupName}
+          aria-label={`Citation ${lookupName} (loading)`}
+          className="inline-flex items-center justify-center align-middle mx-0.5 select-none min-w-[20px] h-[20px] px-1 rounded-sm text-[10px] font-semibold leading-none bg-primary/10 text-primary border border-primary/20 opacity-70"
+        >
+          {lookupName}
+        </span>
+      );
+    }
     return <span>[{lookupName}]</span>;
   };
+
+  const renderedContent = useMemo(
+    () => (isStreaming ? stripDanglingInlineMarkers(content) : content),
+    [content, isStreaming],
+  );
 
   return (
     <div className="prose prose-sm dark:prose-invert max-w-none prose-headings:font-semibold prose-headings:font-sans prose-headings:mt-4 prose-headings:mb-1 prose-strong:font-semibold prose-p:leading-relaxed prose-p:mb-3 prose-p:mt-0 prose-li:my-0.5 prose-ul:my-2 prose-ol:my-2 prose-blockquote:border-l-2 prose-blockquote:border-primary/40 prose-blockquote:pl-3 prose-blockquote:italic prose-code:font-mono prose-table:my-3 prose-th:px-3 prose-th:py-1.5 prose-td:px-3 prose-td:py-1.5 prose-th:bg-muted/50">
@@ -791,7 +902,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
           ),
         }}
       >
-        {content}
+        {renderedContent}
       </ReactMarkdown>
       {isStreaming && (
         <span

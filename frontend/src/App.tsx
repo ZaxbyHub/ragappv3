@@ -236,8 +236,8 @@ function MainAppShell({ children, testMode = false }: { children: React.ReactNod
   return (
     <TestModeProvider testMode={testMode}>
       {/* Global command palette (issue #258 / legacy-14; v2 per issue #775):
-          Ctrl/Cmd+K opens the palette from shell routes off /chat (the chat
-          rail owns the combo on /chat by design). Closed state renders
+          Ctrl/Cmd+K opens the palette on every shell route, /chat included
+          (issue #1254 — the chat session search moved to Ctrl/Cmd+/). Closed state renders
           nothing, so it is layout-inert. The keyboard-shortcuts
           surface ("?" + the dialog) is mounted HERE at the app shell since
           issue #775 — one mount on every shell route instead of
