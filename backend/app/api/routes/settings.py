@@ -2093,6 +2093,10 @@ def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
         processor = getattr(app.state, "kms_compile_processor", None)
         if processor is not None and processor.is_running:
             return
+        if processor is not None and processor.is_stopped:
+            # Lifespan shutdown stopped it; a save racing shutdown must not
+            # start a new poll task after stop().
+            return
         if processor is None and getattr(app.state, "db_pool", None) is None:
             logger.warning(
                 "KMS enabled but no database pool is available; "

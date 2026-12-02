@@ -64,6 +64,7 @@ class KMSCompileProcessor:
     def __init__(self, pool: "SQLiteConnectionPool") -> None:
         self._pool = pool
         self._running = False
+        self._stopped = False
         self._task: Optional[asyncio.Task] = None
         self._generation = 0
         self._startup_reset_task: Optional[asyncio.Task] = None
@@ -80,6 +81,11 @@ class KMSCompileProcessor:
     def is_running(self) -> bool:
         """True from a ``start()`` call until ``stop()`` or a failed start."""
         return self._running
+
+    @property
+    def is_stopped(self) -> bool:
+        """True once ``stop()`` has been called (shutdown); never restarted live."""
+        return self._stopped
 
     async def start(self) -> None:
         if self._running:
@@ -127,6 +133,7 @@ class KMSCompileProcessor:
         logger.info("KMSCompileProcessor started")
 
     async def stop(self) -> None:
+        self._stopped = True
         self._generation += 1
         self._running = False
         task = self._task

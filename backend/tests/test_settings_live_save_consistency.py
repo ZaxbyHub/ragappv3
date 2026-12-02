@@ -787,7 +787,12 @@ async def test_key_change_during_concurrent_streams_keeps_breaker_closed(
                 asyncio.create_task(_consume_stream(client, received, closes, seen))
                 for received, seen in runs
             ]
+            deadline = time.monotonic() + 3.0
             while any(not received for received, _ in runs):
+                assert time.monotonic() < deadline, "streams never started"
+                assert not any(t.done() for t in tasks), [
+                    t.result() for t in tasks if t.done()
+                ]
                 await asyncio.sleep(0.01)
 
             await asyncio.to_thread(client.reconfigure, api_key="k2")
@@ -883,11 +888,16 @@ class _FakeKMSProcessor:
         self.start_awaits = 0
         self.start_loop = None
         self._running = False
+        self._stopped = False
         type(self).instances.append(self)
 
     @property
     def is_running(self):
         return self._running
+
+    @property
+    def is_stopped(self):
+        return self._stopped
 
     async def start(self):
         self.start_awaits += 1
@@ -1011,6 +1021,34 @@ async def test_live_kms_enable_restarts_failed_boot_processor(
     assert fake_kms.instances == [boot]
     assert app.state.kms_compile_processor is boot
     assert boot.start_awaits == 1 and boot.is_running
+
+
+async def test_live_kms_enable_does_not_restart_stopped_processor(
+    settings_api, fake_kms, restore_settings, monkeypatch
+):
+    """A processor stopped by lifespan shutdown stays stopped when a save
+    enabling KMS races the shutdown."""
+    monkeypatch.setattr(settings, "kms_enabled", False)
+    app.state.db_pool = object()
+    stopped = fake_kms(app.state.db_pool)
+    stopped._stopped = True
+    app.state.kms_compile_processor = stopped
+
+    response = await settings_api({"kms_enabled": True})
+    assert response.status_code == 200, response.text
+
+    assert fake_kms.instances == [stopped]
+    assert app.state.kms_compile_processor is stopped
+    assert stopped.start_awaits == 0 and not stopped.is_running
+
+
+def test_kms_processor_stop_marks_it_stopped():
+    from app.services.kms_compile_processor import KMSCompileProcessor
+
+    processor = KMSCompileProcessor(pool=None)
+    assert not processor.is_stopped
+    asyncio.run(processor.stop())
+    assert processor.is_stopped and not processor.is_running
 
 
 @pytest.mark.parametrize("failure", ["raises", "times-out", "cancelled"])

@@ -1692,8 +1692,6 @@ class LLMClient:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
         finally:
-            if client is not None:
-                self._release_client(client)
             if _genai_stream_cm is not None:
                 _genai_stream_cm.__exit__(*sys.exc_info())
             if _holds_breaker_trial:
@@ -1754,6 +1752,9 @@ class LLMClient:
                         "status": "error",
                         "stream": True,
                     }
+            # Last, so a failure here cannot skip the breaker bookkeeping.
+            if client is not None:
+                self._release_client(client)
 
         # Log connection pool metrics after streaming completes
         self._log_pool_stats()
