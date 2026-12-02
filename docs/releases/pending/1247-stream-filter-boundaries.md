@@ -22,6 +22,8 @@ answer.
   - At the start of a response, leading whitespace and a `<think` tag split inside its
     attributes (`<think ` + `type="r">`) are held until the tag completes, so the block is
     filtered. Before, `"\n<thi"` + `"nk>..."` and the attribute split leaked the reasoning.
+    A held prefix longer than `_PREFIX_HOLD_LIMIT` (4096 characters) that has still not
+    completed a marker is released as answer text, which bounds the filter's per-chunk cost.
   - Leading whitespace before `Thinking Process:` or `_lhs` at the start of the response
     is kept and the block after it is filtered (a whitespace-prefixed `Thinking Process:`
     was previously passed through as answer text).
@@ -34,16 +36,17 @@ answer.
 - **One streamed generation has a total deadline.** `_STREAM_TOTAL_DEADLINE_SECONDS`
   (3600 s) bounds the whole SSE read loop; httpx's timeout only bounds each read. On
   expiry `LLMError` is raised, `last_metrics["status"]` is `"deadline_exceeded"`, the
-  breaker is not charged, and a held HALF_OPEN trial slot is released. The deadline
-  applies only while waiting on the provider, so it never cancels the caller's own work
-  between chunks. The post-`[DONE]` tail drain keeps its own 5 s bound outside it.
+  breaker is not charged, and a held HALF_OPEN trial slot is released. The deadline is
+  measured from the start of the stream and enforced only while waiting on the provider:
+  time the caller spends between chunks counts toward it, but that work is never
+  cancelled; the caller gets `LLMError` on its next read. The post-`[DONE]` tail drain keeps its own 5 s bound outside it.
 
 ## Not changed
 
 - The reasoning channel (`ReasoningDelta`, #554) and the non-streaming sanitizer.
 - Once answer text has streamed, bare `_lhs` / `Thinking Process:` are ordinary text
   (#227), and a `<think>` tag is recognised only when it arrives complete in one chunk.
-- The 1 MB thinking-buffer overflow guard.
+- The 1 MB thinking-buffer overflow guard (now pinned by tests).
 
 ## Migration
 

@@ -75,6 +75,11 @@ _THINKING_PROCESS_MARKER = "Thinking Process:"
 # 10 tok/s). Expiry is a budget, not an outage: it never charges the breaker.
 _STREAM_TOTAL_DEADLINE_SECONDS = 3600
 
+# Longest response prefix the stream filter holds while it might still be an
+# open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
+# the per-chunk rescan cost; a longer held prefix is released as answer text.
+_PREFIX_HOLD_LIMIT = 4096
+
 
 class _ThinkStreamFilter:
     """Incremental content-channel reasoning filter for streamed answers.
@@ -152,7 +157,7 @@ class _ThinkStreamFilter:
                     or _THINKING_PROCESS_MARKER.startswith(stripped)
                     or "_lhs".startswith(stripped)
                     or _THINK_PARTIAL_ATTR_RE.match(stripped)
-                ):
+                ) and len(self.buffer) <= _PREFIX_HOLD_LIMIT:
                     # A marker may still be streaming in: hold (leading
                     # whitespace included) until it completes or diverges.
                     break

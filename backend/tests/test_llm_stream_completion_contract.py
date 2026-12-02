@@ -156,3 +156,67 @@ async def test_trickling_stream_is_bounded_by_total_deadline(monkeypatch):
     assert breaker.current_state is CircuitBreakerState.HALF_OPEN
     assert breaker._half_open_trial is False
     assert await breaker.acquire_trial_or_raise() is True
+
+
+async def test_keepalive_only_stall_is_bounded_by_total_deadline(monkeypatch):
+    """A provider that sends only SSE keep-alive comments never yields an
+    event, so only the per-read ``asyncio.timeout_at`` (not the between-event
+    check) can end the stream at the deadline."""
+    monkeypatch.setattr(llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3)
+
+    async def source() -> AsyncIterator[str]:
+        for line in _event({"choices": [{"delta": {"content": "a"}}]}):
+            yield line
+        for _ in range(400):
+            await asyncio.sleep(0.025)
+            yield ": keep-alive"
+        yield "data: [DONE]"
+
+    client = _client(source)
+    received: List[str] = []
+    started = time.monotonic()
+    with pytest.raises(LLMError, match="total deadline"):
+        await asyncio.wait_for(_drain(client, received), 8)
+    assert time.monotonic() - started < 2.0
+    assert received == ["a"]
+    assert client.last_metrics["status"] == "deadline_exceeded"
+    assert client._circuit_breaker.fail_counter == 0
+
+
+async def test_slow_consumer_is_not_cancelled_by_deadline(monkeypatch):
+    """The deadline only bounds provider reads: a consumer busy past it
+    between chunks is not cancelled and sees ``LLMError`` on its next pull."""
+    monkeypatch.setattr(llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3)
+
+    async def source() -> AsyncIterator[str]:
+        for i in range(3):
+            for line in _event({"choices": [{"delta": {"content": str(i)}}]}):
+                yield line
+        yield "data: [DONE]"
+
+    client = _client(source)
+    stream = client.chat_completion_stream([{"role": "user", "content": "q"}])
+    received = [await stream.__anext__()]
+    await asyncio.sleep(0.5)  # consumer work outlasting the deadline
+    with pytest.raises(LLMError, match="total deadline"):
+        async for piece in stream:
+            received.append(piece)
+    assert received == ["0"]
+    assert client.last_metrics["status"] == "deadline_exceeded"
+
+
+async def test_aclose_mid_stream_releases_trial_and_lease():
+    async def source() -> AsyncIterator[str]:
+        for i in range(5):
+            for line in _event({"choices": [{"delta": {"content": str(i)}}]}):
+                yield line
+        yield "data: [DONE]"
+
+    client = _client(source)
+    breaker = client._circuit_breaker
+    breaker._transition_to_half_open()
+    stream = client.chat_completion_stream([{"role": "user", "content": "q"}])
+    assert await stream.__anext__() == "0"
+    await stream.aclose()
+    assert breaker._half_open_trial is False
+    assert client._inflight == {}

@@ -26,7 +26,8 @@ from unittest.mock import patch
 
 import pytest
 
-from app.services.llm_client import LLMClient, ReasoningDelta
+from app.services import llm_client as llm_client_module
+from app.services.llm_client import LLMClient, LLMError, ReasoningDelta
 
 
 @pytest.fixture(autouse=True)
@@ -246,3 +247,40 @@ def test_think_stream_filter_handles_several_blocks_and_mid_content_tag_in_one_c
     assert flt.feed("Answer ") == "Answer "
     assert flt.feed("<think>x</think>tail") == "tail"
     assert flt.finish() == ""
+
+
+def test_long_unclosed_prefix_hold_is_released_as_text():
+    """A held prefix that never completes a marker is released once it
+    exceeds ``_PREFIX_HOLD_LIMIT``, bounding the per-chunk rescan cost."""
+    from app.services.llm_client import _PREFIX_HOLD_LIMIT, _ThinkStreamFilter
+
+    f = _ThinkStreamFilter()
+    out = f.feed("<think ")
+    assert out == ""
+    pieces = [f.feed("ab ") for _ in range(_PREFIX_HOLD_LIMIT)]
+    released = "".join(pieces)
+    assert released.startswith("<think ab ab")
+    assert f.buffer == ""
+    # Once released, the response is content: later text streams through.
+    assert f.feed("more") == "more"
+
+
+def test_reasoning_block_buffer_is_trimmed_so_long_blocks_still_close():
+    """Reasoning longer than the 1 MB stream guard still closes cleanly:
+    the filter trims the held block, so the guard never trips."""
+    from app.services.llm_client import _MAX_THINKING_BUFFER, _ThinkStreamFilter
+
+    f = _ThinkStreamFilter()
+    assert f.feed("<think>") == ""
+    chunk = "r" * 10_000
+    for _ in range((_MAX_THINKING_BUFFER * 2) // len(chunk)):
+        assert f.feed(chunk) == ""
+        assert len(f.buffer) <= _MAX_THINKING_BUFFER // 2 + len(chunk)
+    assert f.feed("</think>Answer") == "Answer"
+
+
+async def test_oversized_reasoning_chunk_trips_buffer_guard():
+    client, fake = _client()
+    huge = "<think>" + "r" * (llm_client_module._MAX_THINKING_BUFFER + 1)
+    with pytest.raises(LLMError, match="buffer overflow"):
+        await _run(client, fake, [huge, "</think>Answer"])
