@@ -50,17 +50,21 @@ async function loginAndSelectVault(page: Page) {
   // AMEND (issue #1254, Design 12): idempotent — a first-run context now
   // auto-selects the first vault with documents (the stub's E2E Vault), so the
   // menu is only used when the header does not already name it.
-  const alreadyActive = await page
-    .getByRole("button", { name: /e2e vault.*active vault/is })
-    .waitFor({ state: "visible", timeout: 5_000 })
-    .then(() => true, () => false);
-  if (!alreadyActive) {
-    await page.getByRole("button", { name: /all vaults.*all vaults selected/is }).click();
+  // Review F-007 (PR #1263): wait for EITHER settled trigger state (a timeout
+  // or any other error fails setup loudly), and click whichever trigger is
+  // present at click time, so an auto-select landing mid-helper cannot strand
+  // the click on a vanished "All vaults" button. Re-selecting E2E Vault is
+  // harmless, so the helper stays idempotent.
+  const active = page.getByRole("button", { name: /e2e vault.*active vault/is }).first();
+  const allVaults = page
+    .getByRole("button", { name: /all vaults.*all vaults selected/is })
+    .first();
+  await active.or(allVaults).first().waitFor({ state: "visible", timeout: 20_000 });
+  if (!(await active.isVisible())) {
+    await active.or(allVaults).first().click();
     await page.getByRole("menuitem", { name: /e2e vault/i }).click();
   }
-  await expect(
-    page.getByRole("button", { name: /e2e vault.*active vault/is })
-  ).toBeVisible({ timeout: 10_000 });
+  await expect(active).toBeVisible({ timeout: 10_000 });
 }
 
 async function sendQuestion(page: Page, question: string) {

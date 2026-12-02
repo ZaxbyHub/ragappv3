@@ -2,13 +2,23 @@
 // 781-vaultgate-first-run-baseline, acceptance check C1 (AC1).
 //
 // Fresh-install walkthrough harness: ONE serial Playwright test in a fresh
-// context (kv_active_vault_id unset — no vault selection is ever persisted
-// before the Memory visit) that walks app load → setup (as far as the stub
-// allows) → login → /memory with no vault selected (dead-end state A) →
+// context (kv_active_vault_id unset at app load) that walks app load → setup
+// (as far as the stub allows) → login → /memory (dead-end state A probe) →
 // create a vault via /vaults → upload a document → /chat first send from the
 // "All Vaults" composer (dead-end state B) → recover by picking the vault,
 // send again, and reach the first cited answer. Every user interaction
 // increments actionCount ("setup-to-first-cited-answer action count" metric).
+//
+// AMEND (issue #1254, Design 11 first-run auto-select; review F-007 of PR
+// #1263): the original premise — "no vault selection is ever persisted
+// before the Memory visit", so /memory shows its null-vault branch — no
+// longer holds. The shell's first fetchVaults auto-selects the first vault
+// with documents (the stub's seeded E2E Vault, indexed_file_count 2) and
+// persists it, so dead-end state A cannot occur with seeded vaults. Step 4
+// now ASSERTS that: a concrete vault is active and persisted when /memory
+// loads, and a missing auto-select is recorded as a dead end instead of the
+// walkthrough silently taking the passive "null-branch copy not shown"
+// branch. The dead-end-A ladder stays below it as a regression guard.
 //
 // At the end the spec FIRST writes a machine-readable record to
 //   frontend/e2e/test-results/first-run-baseline-record.json
@@ -281,14 +291,45 @@ test.describe("first-run baseline (trace 781-vaultgate-first-run-baseline / C1)"
       }
     }
 
-    // ---- 4. Memory page FIRST, with NO vault selected ----------------------
-    // Nothing above ever touched the vault selector, so kv_active_vault_id is
-    // still unset (fresh context) and activeVaultId is null.
+    // ---- 4. Memory page FIRST, before any vault-selector interaction -------
+    // AMEND (issue #1254, Design 11): nothing above touched the vault
+    // selector, but the shell's first-run rule has already selected and
+    // persisted a concrete vault (see the header AMEND note), so the
+    // null-vault branch (dead end A) must NOT show. Assert the new behaviour
+    // first; a missing auto-select is a dead end.
     await page.goto("/memory", { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("networkidle").catch(() => {});
 
+    const autoSelectedTrigger = await visibleWithin(
+      page.getByRole("button", { name: /active vault/is }).first(),
+      20_000
+    );
+    const persistedVaultId = await page.evaluate(() =>
+      window.localStorage.getItem("kv_active_vault_id")
+    );
+    const autoSelected =
+      autoSelectedTrigger && persistedVaultId !== null && /^\d+$/.test(persistedVaultId);
+    if (autoSelected) {
+      completed.push(
+        `memory-first-run-vault-auto-selected (kv_active_vault_id=${persistedVaultId}; dead end A unreachable with seeded vaults)`
+      );
+    } else {
+      deadEnds.push({
+        site: "memory-first-run",
+        gate: "first-run-auto-select-missing",
+        detail:
+          `with the stub's seeded vault, /memory loaded without a concrete active vault ` +
+          `(active-vault trigger visible=${autoSelectedTrigger}, ` +
+          `kv_active_vault_id=${JSON.stringify(persistedVaultId)}); issue #1254 Design 11 ` +
+          `requires the first-run auto-select`,
+      });
+      completed.push("memory-first-run-auto-select-missing (dead end)");
+    }
+
+    // Regression guard for dead end A. With the auto-select confirmed the
+    // null branch cannot render, so its probe gets a short budget.
     const nullBranchCopy = page.getByText("Select a vault").first();
-    const nullBranchVisible = await visibleWithin(nullBranchCopy, 20_000);
+    const nullBranchVisible = await visibleWithin(nullBranchCopy, autoSelected ? 2_000 : 20_000);
     // Let any late-mount settle before counting triggers.
     await page.waitForTimeout(1_000);
     const triggerCount = await selectorTriggers(page).count();

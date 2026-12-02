@@ -29,7 +29,7 @@
 // vault-gated (VaultGate): the spec selects the stub's E2E Vault exactly
 // like chat-smoke.spec.ts:26-33 does.
 
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, errors, type Page } from "@playwright/test";
 
 const STUB_PORT = process.env.E2E_STUB_PORT || "9090";
 const STUB_ORIGIN = `http://localhost:${STUB_PORT}`;
@@ -48,7 +48,8 @@ async function seed(page: Page) {
 }
 
 // Memory/wiki/KMS surfaces render their "Select a vault" state until a
-// concrete vault is active (a fresh context defaults to "All vaults").
+// concrete vault is active. Since issue #1254 a fresh context auto-selects the
+// stub's E2E Vault; the helper below only switches when it did not.
 // Wiki/KMS render the shared VaultGate first (#782); its overlay button is
 // the one on top, while the header carries a second identical button —
 // prefer the gate-scoped control when present to avoid strict-mode hits.
@@ -56,27 +57,39 @@ async function selectE2eVault(page: Page) {
   // AMEND (issue #1254, Design 12): idempotent — a first-run context now
   // auto-selects the first vault with documents (the stub's E2E Vault), so the
   // menu is only used when the header does not already name it.
-  const alreadyActive = await page
-    .getByRole("button", { name: /e2e vault.*active vault/is })
-    .waitFor({ state: "visible", timeout: 5_000 })
-    .then(() => true, () => false);
-  if (alreadyActive) return;
+  // Review F-007 (PR #1263): wait for EITHER settled trigger state (a timeout
+  // or any other error fails setup loudly), and click whichever trigger is
+  // present at click time, so an auto-select landing mid-helper cannot strand
+  // the click on a vanished "All vaults" button. Re-selecting E2E Vault is
+  // harmless, so the helper stays idempotent.
+  const active = page.getByRole("button", { name: /e2e vault.*active vault/is }).first();
+  const headerAll = page
+    .getByRole("button", { name: /all vaults.*all vaults selected/is })
+    .first();
+  await active.or(headerAll).first().waitFor({ state: "visible", timeout: 20_000 });
+  if (await active.isVisible()) return;
   const gateBtn = page
     .getByTestId("vault-gate")
     .getByRole("button", { name: /all vaults.*all vaults selected/is });
-  // The gate mounts asynchronously after navigation; wait for it (or a short
-  // budget) before deciding which control to click, else both render and the
-  // unscoped locator strict-mode-fails.
-  const gated = await gateBtn.waitFor({ state: "visible", timeout: 5_000 }).then(() => true).catch(() => false);
-  if (gated) {
-    await gateBtn.click();
-  } else {
-    await page.getByRole("button", { name: /all vaults.*all vaults selected/is }).first().click();
-  }
+  // The gate mounts asynchronously after navigation; wait for it (or the
+  // auto-select) for a short budget before deciding which control to click,
+  // else both render and the unscoped locator strict-mode-fails. Only a
+  // timeout is tolerated here.
+  const gated = await gateBtn
+    .or(active)
+    .first()
+    .waitFor({ state: "visible", timeout: 5_000 })
+    .then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof errors.TimeoutError) return false;
+        throw error;
+      },
+    );
+  if (await active.isVisible()) return;
+  await (gated ? gateBtn : headerAll).or(active).first().click();
   await page.getByRole("menuitem", { name: /e2e vault/i }).click();
-  await expect(
-    page.getByRole("button", { name: /e2e vault.*active vault/is })
-  ).toBeVisible({ timeout: 10_000 });
+  await expect(active).toBeVisible({ timeout: 10_000 });
 }
 
 function searchResult(id: number, title: string) {
