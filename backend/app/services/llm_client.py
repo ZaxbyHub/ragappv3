@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
 import httpx
 
@@ -330,6 +330,13 @@ class LLMClient:
         # see _retire_client (issue #1246).
         self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
         self._retired_clients: List[httpx.AsyncClient] = []
+        # Requests in flight per pool (_acquire_client/_release_client): a
+        # retired pool is closed only once its last request ends, so a key
+        # change never aborts a running stream. Owner-loop-only state.
+        self._inflight: Dict[httpx.AsyncClient, int] = {}
+        self._pending_close: Set[httpx.AsyncClient] = set()
+        # Strong references so a close task is not garbage-collected mid-run.
+        self._close_tasks: Set[asyncio.Task] = set()
         # Configured pool limits; start() replaces these with the live
         # settings values. Kept in sync at construction so _log_pool_stats
         # can report configured caps even for directly injected clients
@@ -453,32 +460,79 @@ class LLMClient:
     def _retire_client(self, old_client: httpx.AsyncClient) -> None:
         """Close a pool dropped by :meth:`reconfigure` exactly once.
 
-        Async callers close it on their own loop (PR #644 review PRR-005).
-        The sync settings handlers run in a threadpool with no running loop
-        (issue #1246): the close is handed to the loop that owns the pool;
-        with no live owner loop the pool is stashed and closed by the next
-        :meth:`_ensure_started` or :meth:`close`.
+        The close decision runs on the loop that owns the pool, where every
+        request takes its lease (:meth:`_acquire_client`), so it cannot race
+        one: a pool with requests in flight is closed when the last one ends
+        (:meth:`_release_client`). Async callers decide on their own loop
+        (PR #644 review PRR-005). The sync settings handlers run in a
+        threadpool with no running loop (issue #1246): the decision is handed
+        to the owner loop. With no live owner loop the pool is stashed and
+        closed by the next :meth:`_ensure_started` or :meth:`close`.
         """
         try:
-            asyncio.get_running_loop().create_task(old_client.aclose())
-            return
+            asyncio.get_running_loop()
         except RuntimeError:
             pass
+        else:
+            self._finalize_retired(old_client)
+            return
         owner = self._owner_loop
         if owner is not None and owner.is_running():
-            close_coro = old_client.aclose()
             try:
-                owner.call_soon_threadsafe(owner.create_task, close_coro)
+                # A callable, not a coroutine: if the loop stops before
+                # running it, no un-awaited coroutine is left behind.
+                owner.call_soon_threadsafe(self._finalize_retired, old_client)
                 return
             except RuntimeError:
                 # The owner loop closed between the check and the handoff.
-                close_coro.close()
+                pass
         self._retired_clients.append(old_client)
 
+    def _finalize_retired(self, old_client: httpx.AsyncClient) -> None:
+        """Close a retired pool now, or when its last request ends (owner loop only)."""
+        if self._inflight.get(old_client):
+            self._pending_close.add(old_client)
+        else:
+            self._spawn_close(old_client)
+
+    def _spawn_close(self, old_client: httpx.AsyncClient) -> None:
+        task = asyncio.get_running_loop().create_task(old_client.aclose())
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+
+    async def _acquire_client(self) -> httpx.AsyncClient:
+        """Return the live pool with one request lease taken on it.
+
+        Pair every call with :meth:`_release_client` in a ``finally``. There
+        is no await between reading the pool and counting the lease, so a
+        retire decision (made on this loop) always sees it.
+        """
+        client = await self._ensure_started()
+        self._inflight[client] = self._inflight.get(client, 0) + 1
+        return client
+
+    def _release_client(self, client: httpx.AsyncClient) -> None:
+        """Drop a request lease; close the pool if it was retired meanwhile."""
+        remaining = self._inflight.get(client, 0) - 1
+        if remaining > 0:
+            self._inflight[client] = remaining
+            return
+        self._inflight.pop(client, None)
+        if client in self._pending_close:
+            self._pending_close.discard(client)
+            self._spawn_close(client)
+
     async def _drain_retired_clients(self) -> None:
-        """Close pools stashed by :meth:`_retire_client` (each popped once)."""
+        """Close pools stashed by :meth:`_retire_client` (each popped once).
+
+        A stashed pool that still has requests in flight is closed when the
+        last one ends instead.
+        """
         while self._retired_clients:
             old_client = self._retired_clients.pop()
+            if self._inflight.get(old_client):
+                self._pending_close.add(old_client)
+                continue
             try:
                 await old_client.aclose()
             except Exception as exc:  # noqa: BLE001 — best-effort pool close
@@ -539,7 +593,7 @@ class LLMClient:
         """
         if self.keep_alive is None and self.num_ctx is None and self.context_length is None:
             return False
-        client = await self._ensure_started()
+        client = await self._acquire_client()
         try:
             if self.context_length is not None:
                 # LM Studio native load via the v1 REST API. The pre-0.4.0
@@ -595,6 +649,8 @@ class LLMClient:
                 type(e).__name__ if isinstance(e, LLMError) else str(e),
             )
             return False
+        finally:
+            self._release_client(client)
 
     async def start(self):
         """Start the HTTP client. Must be called before using the client."""
@@ -755,7 +811,6 @@ class LLMClient:
             max_tokens = (
                 self.max_tokens if self.max_tokens is not None else _DEFAULT_MAX_TOKENS
             )
-        client = await self._ensure_started()
         url = f"{self.base_url}/v1/chat/completions"
 
         payload = {
@@ -803,6 +858,8 @@ class LLMClient:
             "model": self.model,
             "status": "started",
         }
+        # Leased for the whole call; released in the finally (issue #1246).
+        client = await self._acquire_client()
         try:
             # OPS-002 (issue #494): run the POST and the HTTP status check
             # as ONE breaker-wrapped operation so HTTPStatusError trips the
@@ -970,6 +1027,8 @@ class LLMClient:
         except json.JSONDecodeError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
+        finally:
+            self._release_client(client)
 
     async def chat_completion_stream(
         self,
@@ -1007,7 +1066,10 @@ class LLMClient:
             max_tokens = (
                 self.max_tokens if self.max_tokens is not None else _DEFAULT_MAX_TOKENS
             )
-        client = await self._ensure_started()
+        # Leased as the first step of the protected try below and released
+        # in its finally, which covers the whole generator including the
+        # post-[DONE] tail drain (issue #1246).
+        client: Optional[httpx.AsyncClient] = None
         url = f"{self.base_url}/v1/chat/completions"
 
         payload = {
@@ -1137,6 +1199,7 @@ class LLMClient:
         # wedge that trial permanently.
         _genai_stream_cm: Optional[Any] = None
         try:
+            client = await self._acquire_client()
             _genai_stream_cm = start_span(
                 "gen_ai chat stream",
                 attributes={
@@ -1629,6 +1692,8 @@ class LLMClient:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
         finally:
+            if client is not None:
+                self._release_client(client)
             if _genai_stream_cm is not None:
                 _genai_stream_cm.__exit__(*sys.exc_info())
             if _holds_breaker_trial:
@@ -1694,8 +1759,18 @@ class LLMClient:
         self._log_pool_stats()
 
     async def close(self):
-        """Close the HTTP client (idempotent — safe to call multiple times)."""
+        """Close the HTTP client (idempotent — safe to call multiple times).
+
+        Shutdown closes every retired pool, including ones still waiting for
+        in-flight requests to end.
+        """
         await self._drain_retired_clients()
+        while self._pending_close:
+            pending = self._pending_close.pop()
+            try:
+                await pending.aclose()
+            except Exception as exc:  # noqa: BLE001 — best-effort pool close
+                logger.debug("Retired LLM transport close failed: %s", exc)
         if self._client is not None:
             await self._client.aclose()
             self._client = None

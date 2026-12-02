@@ -76,6 +76,11 @@ class KMSCompileProcessor:
         # mid-flight (issue #276 E2-3, mirrors the wiki processor).
         self._bg_tasks: set[asyncio.Task] = set()
 
+    @property
+    def is_running(self) -> bool:
+        """True from a ``start()`` call until ``stop()`` or a failed start."""
+        return self._running
+
     async def start(self) -> None:
         if self._running:
             return

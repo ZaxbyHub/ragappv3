@@ -2065,6 +2065,8 @@ def _clear_embedding_startup_degrade(app, update: SettingsUpdate) -> None:
 # worker's check-and-construct so two racing saves cannot start two workers
 # competing for the same job leases (issue #1246).
 _KMS_WORKER_START_LOCK = threading.Lock()
+# Same bound lifespan uses for the boot start.
+_KMS_WORKER_START_TIMEOUT = 10
 
 
 def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
@@ -2074,32 +2076,49 @@ def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
     it on later reopened the KMS routes and ingest-time job creation with no
     worker to drain the queue until restart (issue #1246). The handlers are
     sync ``def`` routes in an anyio worker thread, so ``start()`` runs on the
-    app's event loop via ``anyio.from_thread.run``. A start failure is
-    logged and leaves the slot ``None`` (as lifespan does); it never fails
-    the save. Turning KMS off live does not stop a running worker: it drains
-    its queue and is stopped at shutdown.
+    app's event loop via ``anyio.from_thread.run``.
+
+    Like lifespan, a new processor is published to the slot before it is
+    started and stays there when the start fails or times out. A processor
+    in the slot that is not running (a failed boot or live start) is
+    started again on the same object; ``start()`` is retryable and reuses
+    an orphan reset that is still running. A start failure is logged and
+    never fails the save; the next enabling save retries. Turning KMS off
+    live does not stop a running worker: it drains its queue and is stopped
+    at shutdown.
     """
     if update.kms_enabled is not True:
         return
     with _KMS_WORKER_START_LOCK:
-        if getattr(app.state, "kms_compile_processor", None) is not None:
+        processor = getattr(app.state, "kms_compile_processor", None)
+        if processor is not None and processor.is_running:
+            return
+        if processor is None and getattr(app.state, "db_pool", None) is None:
+            logger.warning(
+                "KMS enabled but no database pool is available; "
+                "KMSCompileProcessor not started (starts at next restart)"
+            )
             return
         try:
-            processor = KMSCompileProcessor(pool=app.state.db_pool)
+            if processor is None:
+                processor = KMSCompileProcessor(pool=app.state.db_pool)
+                app.state.kms_compile_processor = processor
 
             async def _start() -> None:
-                await asyncio.wait_for(processor.start(), timeout=10)
+                await asyncio.wait_for(
+                    processor.start(), timeout=_KMS_WORKER_START_TIMEOUT
+                )
 
             anyio.from_thread.run(_start)
-        except Exception as exc:  # noqa: BLE001 — a save must not fail on this
+        # CancelledError is a BaseException: it reaches this thread when the
+        # loop cancels the start task (shutdown), and must not fail the save.
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
             logger.warning(
-                "KMSCompileProcessor live start failed (starts at next "
-                "restart): %s",
+                "KMSCompileProcessor live start failed (the next save that "
+                "enables KMS, or a restart, retries): %s",
                 exc,
             )
-            app.state.kms_compile_processor = None
             return
-        app.state.kms_compile_processor = processor
         logger.info("KMS enabled; KMSCompileProcessor started live (no restart needed)")
 
 
@@ -2170,13 +2189,17 @@ def post_settings(
         # failure must not leave the silent-mismatch window open (issue #695).
         _invalidate_vector_store_readiness(request.app, prior_embedding_config)
     _clear_embedding_startup_degrade(request.app, update)
+    # Before _hot_rebind_llm_clients for the same reason as the #695 hook
+    # above: that hook is not exception-tolerant, and a rebind failure after
+    # the persist must not leave KMS enabled with no worker (issue #1246).
+    # This step is exception-tolerant and reads no LLM state.
+    _start_kms_worker_if_enabled(request.app, update)
     _hot_rebind_llm_clients(request.app, update)
     if (
         update.auto_scan_enabled is not None
         or update.auto_scan_interval_minutes is not None
     ):
         _reconcile_file_watcher(request)
-    _start_kms_worker_if_enabled(request.app, update)
     # Re-derive effective_sources now that we've persisted.
     result = SettingsResponse.model_validate(
         {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
@@ -2207,13 +2230,17 @@ def put_settings(
         # failure must not leave the silent-mismatch window open (issue #695).
         _invalidate_vector_store_readiness(request.app, prior_embedding_config)
     _clear_embedding_startup_degrade(request.app, update)
+    # Before _hot_rebind_llm_clients for the same reason as the #695 hook
+    # above: that hook is not exception-tolerant, and a rebind failure after
+    # the persist must not leave KMS enabled with no worker (issue #1246).
+    # This step is exception-tolerant and reads no LLM state.
+    _start_kms_worker_if_enabled(request.app, update)
     _hot_rebind_llm_clients(request.app, update)
     if (
         update.auto_scan_enabled is not None
         or update.auto_scan_interval_minutes is not None
     ):
         _reconcile_file_watcher(request)
-    _start_kms_worker_if_enabled(request.app, update)
     result = SettingsResponse.model_validate(
         {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
     )
