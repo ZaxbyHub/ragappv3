@@ -178,14 +178,35 @@ async function expectTrayClearsComposer(page: Page, region: Locator, tag: string
  * its 45vh peek. The chip is activated from the keyboard: an expanded tray
  * can sit over the transcript before the sheet opens. Returns the sheet. */
 async function openEvidenceSheetPeek(page: Page, viewportHeight: number): Promise<Locator> {
+  const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
   await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
+  // The new answer's citation chip is remounted twice: when streaming ends,
+  // and when the saved turn re-keys its row from the temporary id to the
+  // server id. Focus taken on an earlier node drops to <body> (product bug,
+  // issue #1264). Wait for the save and take the chip from the saved row, so
+  // a single focus+Enter lands on a node that stays and a first activation
+  // that fails is not hidden by a retry.
+  const saved = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      /\/api\/chat\/sessions\/\d+\/messages\/batch$/.test(new URL(r.url()).pathname),
+    { timeout: 20_000 },
+  );
   await page.getByLabel("Message input").press("Enter");
-  const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
+  const { messages } = (await (await saved).json()) as {
+    messages: Array<{ id: number; role: string }>;
+  };
+  const answerId = messages.find((m) => m.role === "assistant")?.id;
+  expect(answerId, "the saved turn has an assistant row").toBeDefined();
+  const chip = page
+    .locator(`[data-message-id="${answerId}"]`)
+    .getByRole("button", { name: /Source S1: handbook\.pdf/i })
+    .first();
   await expect(chip).toBeVisible({ timeout: 20_000 });
   await chip.focus();
+  await expect(chip).toBeFocused();
   await page.keyboard.press("Enter");
-  const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
-  await expect(sheet).toBeVisible({ timeout: 10_000 });
+  await expect(sheet).toHaveAttribute("data-state", "open", { timeout: 10_000 });
   // The sheet height and the chat column's padding animate.
   await page.waitForTimeout(1_000);
   const sheetBox = await requireBox(sheet, "evidence sheet");

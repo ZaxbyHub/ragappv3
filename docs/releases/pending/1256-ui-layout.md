@@ -92,10 +92,10 @@ PR: (this PR)
   hold a value nobody chose. The tray therefore runs a one-time reset: the
   first time it mounts in a browser without the `activity-tray-pref-version`
   marker, it discards any stored `activity-tray-collapsed` value and writes
-  the marker (`"2"`). Returning users get the default for their width once;
-  from then on a value saved by a click (Hide or the Activity header) wins
-  and is never reset again. A header click on an already-expanded tray
-  changes nothing and writes nothing.
+  the marker (`"2"`). Returning users get the default for their width until
+  they toggle the tray; from then on a value saved by a click (Hide or the
+  Activity header) wins and is never reset again. A header click on an
+  already-expanded tray changes nothing and writes nothing.
 
 ## Chat panes and rows (U-04, U-05, U-06)
 
@@ -147,5 +147,12 @@ PR: (this PR)
 
 ## Rollback
 
-Revert this PR's squash-merge commit. The change is frontend layout plus test
-fixtures only: no API, migration or settings change.
+Revert the test-only follow-up #1262 first, then this PR's (#1261)
+squash-merge commit: #1262 edits this note and `ui-layout.geometry.spec.ts`,
+which #1261 adds, so reverting #1261 alone conflicts. The change is frontend
+layout plus test fixtures only: no API, migration or settings change. After a
+rollback the older build writes `activity-tray-collapsed` on every mount
+again, and the `activity-tray-pref-version` marker stays in storage, so
+re-applying this change does not repeat the one-time reset for those
+browsers. To run the reset again, bump `PREF_VERSION` in
+`frontend/src/components/layout/ActivityTray.tsx` (for example to `"3"`).
