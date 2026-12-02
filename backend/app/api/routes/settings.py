@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import sqlite3
@@ -5,6 +6,7 @@ import threading
 from typing import Optional
 from urllib.parse import urlparse
 
+import anyio.from_thread
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, field_validator, model_validator
@@ -23,6 +25,7 @@ from app.config import (
 )
 from app.limiter import limiter
 from app.security import CSRFManager, csrf_protect, issue_csrf_token
+from app.services.kms_compile_processor import KMSCompileProcessor
 from app.services.model_provider_policy import ProviderPolicyError, _parse_strict_origin
 from app.services.ssrf import URLBlocked, assert_url_safe
 from app.services.ssrf_transport import SSRFSafeTransport
@@ -2058,6 +2061,48 @@ def _clear_embedding_startup_degrade(app, update: SettingsUpdate) -> None:
         logger.info("Embedding endpoint saved; startup embedding-config degrade cleared")
 
 
+# post_settings/put_settings run in threadpool workers; serialize the KMS
+# worker's check-and-construct so two racing saves cannot start two workers
+# competing for the same job leases (issue #1246).
+_KMS_WORKER_START_LOCK = threading.Lock()
+
+
+def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
+    """Start the KMS compile worker when ``kms_enabled`` is saved true live.
+
+    Lifespan starts the worker only when KMS is enabled at boot, so turning
+    it on later reopened the KMS routes and ingest-time job creation with no
+    worker to drain the queue until restart (issue #1246). The handlers are
+    sync ``def`` routes in an anyio worker thread, so ``start()`` runs on the
+    app's event loop via ``anyio.from_thread.run``. A start failure is
+    logged and leaves the slot ``None`` (as lifespan does); it never fails
+    the save. Turning KMS off live does not stop a running worker: it drains
+    its queue and is stopped at shutdown.
+    """
+    if update.kms_enabled is not True:
+        return
+    with _KMS_WORKER_START_LOCK:
+        if getattr(app.state, "kms_compile_processor", None) is not None:
+            return
+        try:
+            processor = KMSCompileProcessor(pool=app.state.db_pool)
+
+            async def _start() -> None:
+                await asyncio.wait_for(processor.start(), timeout=10)
+
+            anyio.from_thread.run(_start)
+        except Exception as exc:  # noqa: BLE001 — a save must not fail on this
+            logger.warning(
+                "KMSCompileProcessor live start failed (starts at next "
+                "restart): %s",
+                exc,
+            )
+            app.state.kms_compile_processor = None
+            return
+        app.state.kms_compile_processor = processor
+        logger.info("KMS enabled; KMSCompileProcessor started live (no restart needed)")
+
+
 def _reconcile_file_watcher(request: Request) -> None:
     """Reconcile the running FileWatcher with the saved auto-scan settings.
 
@@ -2131,6 +2176,7 @@ def post_settings(
         or update.auto_scan_interval_minutes is not None
     ):
         _reconcile_file_watcher(request)
+    _start_kms_worker_if_enabled(request.app, update)
     # Re-derive effective_sources now that we've persisted.
     result = SettingsResponse.model_validate(
         {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
@@ -2167,6 +2213,7 @@ def put_settings(
         or update.auto_scan_interval_minutes is not None
     ):
         _reconcile_file_watcher(request)
+    _start_kms_worker_if_enabled(request.app, update)
     result = SettingsResponse.model_validate(
         {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
     )

@@ -325,6 +325,11 @@ class LLMClient:
         assert_url_safe(base_url or settings.ollama_chat_url)
         self._circuit_breaker = create_llm_circuit_breaker(name=cb_name)
         self._client: Optional[httpx.AsyncClient] = None
+        # Event loop that owns the transport (captured in start() /
+        # _ensure_started()) and pools retired when no loop was known yet;
+        # see _retire_client (issue #1246).
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._retired_clients: List[httpx.AsyncClient] = []
         # Configured pool limits; start() replaces these with the live
         # settings values. Kept in sync at construction so _log_pool_stats
         # can report configured caps even for directly injected clients
@@ -407,7 +412,10 @@ class LLMClient:
             changed = True
         if chat_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
             normalized = chat_template_kwargs or None
-            if normalized != self.chat_template_kwargs:
+            # The constructor stores ``{}`` for "no control" and reconfigure
+            # stores ``None``; both mean the same payload, so an unchanged
+            # rebind must not count as a change (issue #1246).
+            if normalized != (self.chat_template_kwargs or None):
                 self.chat_template_kwargs = normalized
                 changed = True
         if no_think_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
@@ -427,25 +435,54 @@ class LLMClient:
             if value is not _KEEP_REASONING and value != getattr(self, attr):
                 setattr(self, attr, value)
                 changed = True
-        if api_key is not None and api_key != self.api_key:
+        # ``None`` (factory) and ``""`` (settings rebind) both mean "no key";
+        # only a real key change retires the pool (issue #1246).
+        if api_key is not None and (api_key or None) != (self.api_key or None):
             self.api_key = api_key
             changed = True
             # The running AsyncClient baked the old (or absent) Authorization
             # header at construction; drop it so _ensure_started rebuilds
             # with the new header instead of mutating httpx header state.
-            # Best-effort close of the retired pool (PR #644 review PRR-005):
-            # sync settings handlers run in a threadpool with no running
-            # loop, where the dropped client falls back to GC; async callers
-            # close it promptly on the next loop tick.
             old_client = self._client
             self._client = None
             if old_client is not None:
-                try:
-                    asyncio.get_running_loop().create_task(old_client.aclose())
-                except RuntimeError:
-                    pass
+                self._retire_client(old_client)
         if changed:
             self._circuit_breaker.reset()
+
+    def _retire_client(self, old_client: httpx.AsyncClient) -> None:
+        """Close a pool dropped by :meth:`reconfigure` exactly once.
+
+        Async callers close it on their own loop (PR #644 review PRR-005).
+        The sync settings handlers run in a threadpool with no running loop
+        (issue #1246): the close is handed to the loop that owns the pool;
+        with no live owner loop the pool is stashed and closed by the next
+        :meth:`_ensure_started` or :meth:`close`.
+        """
+        try:
+            asyncio.get_running_loop().create_task(old_client.aclose())
+            return
+        except RuntimeError:
+            pass
+        owner = self._owner_loop
+        if owner is not None and owner.is_running():
+            close_coro = old_client.aclose()
+            try:
+                owner.call_soon_threadsafe(owner.create_task, close_coro)
+                return
+            except RuntimeError:
+                # The owner loop closed between the check and the handoff.
+                close_coro.close()
+        self._retired_clients.append(old_client)
+
+    async def _drain_retired_clients(self) -> None:
+        """Close pools stashed by :meth:`_retire_client` (each popped once)."""
+        while self._retired_clients:
+            old_client = self._retired_clients.pop()
+            try:
+                await old_client.aclose()
+            except Exception as exc:  # noqa: BLE001 — best-effort pool close
+                logger.debug("Retired LLM transport close failed: %s", exc)
 
     async def _drain_stream_tail(self, events: AsyncGenerator[str, None]) -> None:
         """Consume the SSE tail after ``[DONE]`` so httpx can pool the connection.
@@ -587,6 +624,7 @@ class LLMClient:
         # defaults.
         from app.services.ssrf_transport import SSRFSafeTransport
 
+        self._owner_loop = asyncio.get_running_loop()
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
             headers=headers,
@@ -613,6 +651,9 @@ class LLMClient:
         instead of raising, matching EmbeddingService's constructor-built
         client).
         """
+        self._owner_loop = asyncio.get_running_loop()
+        if self._retired_clients:
+            await self._drain_retired_clients()
         if self._client is None:
             await self.start()
         return self._client
@@ -1654,6 +1695,7 @@ class LLMClient:
 
     async def close(self):
         """Close the HTTP client (idempotent — safe to call multiple times)."""
+        await self._drain_retired_clients()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
