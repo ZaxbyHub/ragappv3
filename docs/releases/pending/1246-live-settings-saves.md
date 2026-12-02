@@ -13,7 +13,8 @@ restart would. Four places where a live save behaved differently from a restart 
   retrieval evaluator) and as an answer fallback. The engine now reads the lane's
   configuration live. A parked client is never used for aux calls or tried as a fallback.
   With the Instant lane cleared, the aux calls use the Thinking client. With no
-  configured lane left, they fail with `LLMError("no configured chat lane")`.
+  configured lane left, they raise `LLMError("no configured chat lane")` and the auxiliary
+  step is skipped with a warning; the request continues.
 - **Unchanged rebinds keep the connection pool and circuit breaker.** A save that touches
   any lane field re-applies that lane's settings to the running client. A client built
   with no API key or no template control registered that re-apply as a change, because
