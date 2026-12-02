@@ -178,19 +178,35 @@ async function expectTrayClearsComposer(page: Page, region: Locator, tag: string
  * its 45vh peek. The chip is activated from the keyboard: an expanded tray
  * can sit over the transcript before the sheet opens. Returns the sheet. */
 async function openEvidenceSheetPeek(page: Page, viewportHeight: number): Promise<Locator> {
-  await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
-  await page.getByLabel("Message input").press("Enter");
-  const chip = page.getByRole("button", { name: /Source S1: handbook\.pdf/i }).first();
-  await expect(chip).toBeVisible({ timeout: 20_000 });
-  // The chip can be replaced by a re-render right after it first appears, so
-  // a focus taken on the old node lands on <body> and Enter does nothing.
-  // Retry focus+Enter until the sheet opens (opening it is idempotent).
   const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
-  await expect(async () => {
-    await chip.focus();
-    await page.keyboard.press("Enter");
-    await expect(sheet).toBeVisible({ timeout: 1_000 });
-  }).toPass({ timeout: 15_000 });
+  await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
+  // The new answer's citation chip is remounted twice: when streaming ends,
+  // and when the saved turn re-keys its row from the temporary id to the
+  // server id. Focus taken on an earlier node drops to <body> (product bug,
+  // issue #1264). Wait for the save and take the chip from the saved row, so
+  // a single focus+Enter lands on a node that stays and a first activation
+  // that fails is not hidden by a retry.
+  const saved = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      /\/api\/chat\/sessions\/\d+\/messages\/batch$/.test(new URL(r.url()).pathname),
+    { timeout: 20_000 },
+  );
+  await page.getByLabel("Message input").press("Enter");
+  const { messages } = (await (await saved).json()) as {
+    messages: Array<{ id: number; role: string }>;
+  };
+  const answerId = messages.find((m) => m.role === "assistant")?.id;
+  expect(answerId, "the saved turn has an assistant row").toBeDefined();
+  const chip = page
+    .locator(`[data-message-id="${answerId}"]`)
+    .getByRole("button", { name: /Source S1: handbook\.pdf/i })
+    .first();
+  await expect(chip).toBeVisible({ timeout: 20_000 });
+  await chip.focus();
+  await expect(chip).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(sheet).toHaveAttribute("data-state", "open", { timeout: 10_000 });
   // The sheet height and the chat column's padding animate.
   await page.waitForTimeout(1_000);
   const sheetBox = await requireBox(sheet, "evidence sheet");
