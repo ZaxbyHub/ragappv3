@@ -38,8 +38,8 @@ answer.
   Draft Room retries as transient up to `draft_transient_retry_limit` before failing the
   stage as provider-unavailable. `/metrics` provider-call telemetry counts both
   `incomplete` and `deadline_exceeded` as `partial` (previously such streams were `ok`).
-- **One streamed generation has a total deadline.** `_STREAM_TOTAL_DEADLINE_SECONDS`
-  (3600 s) bounds the whole SSE read loop; httpx's timeout only bounds each read. On
+- **One streamed generation has a total deadline.** The `stream_total_deadline_seconds`
+  setting (`STREAM_TOTAL_DEADLINE_SECONDS`, default 3600 s) bounds the whole SSE read loop; httpx's timeout only bounds each read. On
   expiry `LLMError` is raised, `last_metrics["status"]` is `"deadline_exceeded"`, the
   breaker is not charged, and a held HALF_OPEN trial slot is released. The deadline is
   measured from the start of the stream and enforced only while waiting on the provider:
