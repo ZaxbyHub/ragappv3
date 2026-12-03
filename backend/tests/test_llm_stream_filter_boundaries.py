@@ -168,6 +168,9 @@ _CORPUS = [
     ("<think>the var x_rhs holds SECRET</think>Answer.", "Answer."),
     ("\n<think>secret</think>Answer", "\nAnswer"),
     ('<think type="r">secret</think>Answer', "Answer"),
+    # A second block after a closed one, before any answer text: its
+    # ``<think`` must be held when split across chunks.
+    ("<think>a</think><think>SECRET</think>Ans", "Ans"),
     ("_lhshidden_rhsvisible", "visible"),
     ("\n_lhshidden_rhsvisible", "\nvisible"),
     (

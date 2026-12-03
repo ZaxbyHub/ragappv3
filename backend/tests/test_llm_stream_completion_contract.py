@@ -220,3 +220,87 @@ async def test_aclose_mid_stream_releases_trial_and_lease():
     await stream.aclose()
     assert breaker._half_open_trial is False
     assert client._inflight == {}
+
+
+async def test_incomplete_stream_yields_held_text_before_raising():
+    """Text held as a possible marker prefix is still delivered before the
+    incomplete-stream error (AC3 + AC6 ordering)."""
+    lines = _event({"choices": [{"delta": {"content": "Th"}}]})
+    client = _client(_static_lines(lines))
+
+    received: List[str] = []
+    with pytest.raises(LLMError, match="ended before completion"):
+        await _drain(client, received)
+
+    assert received == ["Th"]
+    assert client.last_metrics["status"] == "incomplete"
+
+
+async def test_held_text_flushed_at_done_counts_toward_completion_estimate():
+    lines = _event({"choices": [{"delta": {"content": "Th"}}]})
+    lines += ["data: [DONE]"]
+    client = _client(_static_lines(lines))
+
+    received: List[str] = []
+    await _drain(client, received)
+
+    assert received == ["Th"]
+    assert client.last_metrics["status"] == "ok"
+    assert client.last_metrics["completion_tokens_estimate"] == 1
+
+
+def _done_then_open_tail(content: str):
+    async def source() -> AsyncIterator[str]:
+        for line in _event({"choices": [{"delta": {"content": content}}]}):
+            yield line
+        yield "data: [DONE]"
+        yield ""  # end of the [DONE] event
+        await asyncio.sleep(30)  # provider holds the connection open
+
+    return source
+
+
+async def test_held_text_is_delivered_before_the_tail_drain(monkeypatch):
+    monkeypatch.setattr(llm_client_module, "_STREAM_TAIL_DRAIN_TIMEOUT", 1.0)
+    client = _client(_done_then_open_tail("Th"))
+    stream = client.chat_completion_stream([{"role": "user", "content": "q"}])
+
+    started = time.monotonic()
+    first = await asyncio.wait_for(stream.__anext__(), 5)
+    assert first == "Th"
+    assert time.monotonic() - started < 0.5
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(stream.__anext__(), 5)
+    assert client.last_metrics["status"] == "ok"
+
+
+async def test_tail_drain_after_done_is_outside_total_deadline(monkeypatch):
+    """A delivered answer stays a success even when the post-[DONE] tail
+    drain outlasts the total deadline (the drain has its own bound)."""
+    monkeypatch.setattr(llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3)
+    monkeypatch.setattr(llm_client_module, "_STREAM_TAIL_DRAIN_TIMEOUT", 1.0)
+    client = _client(_done_then_open_tail("answer"))
+
+    received: List[str] = []
+    await asyncio.wait_for(_drain(client, received), 5)
+
+    assert received == ["answer"]
+    assert client.last_metrics["status"] == "ok"
+
+
+async def test_non_deadline_timeout_error_is_not_reported_as_deadline():
+    """Only the total deadline maps to ``deadline_exceeded``; any other
+    ``TimeoutError`` from the event source propagates unchanged."""
+
+    async def source() -> AsyncIterator[str]:
+        for line in _event({"choices": [{"delta": {"content": "a"}}]}):
+            yield line
+        raise TimeoutError("socket stalled")
+
+    client = _client(source)
+    received: List[str] = []
+    with pytest.raises(TimeoutError, match="socket stalled"):
+        await _drain(client, received)
+
+    assert received == ["a"]
+    assert client.last_metrics.get("status") != "deadline_exceeded"

@@ -105,6 +105,8 @@ class _ThinkStreamFilter:
         self.buffer = ""
         self._mode = "prefix"
         self._opener: Optional[str] = None
+        # Set once non-whitespace answer text has been returned.
+        self._shown = False
 
     def _open(self, opener: str, end: int) -> None:
         self._mode = "thinking"
@@ -129,7 +131,10 @@ class _ThinkStreamFilter:
                     if len(self.buffer) > _MAX_THINKING_BUFFER // 2:
                         self.buffer = self.buffer[-256:]
                     break
-                self._mode = "content"
+                # No answer text yet: stay in the prefix region so a second
+                # block whose ``<think`` is split across chunks is still held.
+                shown = self._shown or any(s.strip() for s in out)
+                self._mode = "content" if shown else "prefix"
                 self._opener = None
                 self.buffer = self.buffer[close_end:]
             elif self._mode == "prefix":
@@ -176,7 +181,10 @@ class _ThinkStreamFilter:
                 )
                 out.append(self.buffer[: open_match.start()])
                 self._open("think", open_match.end())
-        return "".join(out)
+        result = "".join(out)
+        if result.strip():
+            self._shown = True
+        return result
 
     def finish(self) -> str:
         held = "" if self._mode == "thinking" else self.buffer
@@ -1462,6 +1470,12 @@ class LLMClient:
                         # Check for stream end marker
                         if data_str == "[DONE]":
                             done_seen = True
+                            # Deliver held text now, not after the tail drain.
+                            visible = _think_filter.finish()
+                            if visible:
+                                completion_chars += len(visible)
+                                yield visible
+                                _content_emitted = True
                             # The generation is complete; the remaining tail
                             # exists only so httpx can pool the connection.
                             # Outside the total deadline: it has its own bound.

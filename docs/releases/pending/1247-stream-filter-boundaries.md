@@ -16,14 +16,16 @@ answer.
   - `_rhs` closes only a block opened by `_lhs`; `</think>` closes `<think ...>` and
     `Thinking Process:` blocks. An identifier such as `expr_rhs` inside a `<think>`
     block no longer ends it and leaks the remaining reasoning plus a literal `</think>`.
-  - Text held as a possible marker prefix (`<`, `Th`, leading whitespace) is flushed when
-    the stream ends. Before, it was silently dropped. An unterminated reasoning block is
+  - Text held as a possible marker prefix (`<`, `Th`, leading whitespace) is flushed at
+    `[DONE]` (before the tail drain) or when the stream ends. Before, it was silently dropped. An unterminated reasoning block is
     still never shown.
   - At the start of a response, leading whitespace and a `<think` tag split inside its
     attributes (`<think ` + `type="r">`) are held until the tag completes, so the block is
     filtered. Before, `"\n<thi"` + `"nk>..."` and the attribute split leaked the reasoning.
     A held prefix longer than `_PREFIX_HOLD_LIMIT` (4096 characters) that has still not
     completed a marker is released as answer text, which bounds the filter's per-chunk cost.
+  - A reasoning block that closes before any answer text keeps the filter at the start of
+    the response, so a second `<think>` block split across chunks is still filtered.
   - Leading whitespace before `Thinking Process:` or `_lhs` at the start of the response
     is kept and the block after it is filtered (a whitespace-prefixed `Thinking Process:`
     was previously passed through as answer text).
@@ -32,14 +34,17 @@ answer.
   `"incomplete"`. The circuit breaker is neither credited nor charged. A stream that
   omits `[DONE]` but reported a `finish_reason` is still a complete answer. The chat
   stream surfaces the error as an `LLM_ERROR` event after the partial answer, and the Draft
-  Room compile call raises `LLMError` instead of returning the truncated text.
+  Room compile call raises `LLMError` instead of returning the truncated text, which the
+  Draft Room retries as transient up to `draft_transient_retry_limit` before failing the
+  stage as provider-unavailable. `/metrics` provider-call telemetry counts both
+  `incomplete` and `deadline_exceeded` as `partial` (previously such streams were `ok`).
 - **One streamed generation has a total deadline.** `_STREAM_TOTAL_DEADLINE_SECONDS`
   (3600 s) bounds the whole SSE read loop; httpx's timeout only bounds each read. On
   expiry `LLMError` is raised, `last_metrics["status"]` is `"deadline_exceeded"`, the
   breaker is not charged, and a held HALF_OPEN trial slot is released. The deadline is
   measured from the start of the stream and enforced only while waiting on the provider:
   time the caller spends between chunks counts toward it, but that work is never
-  cancelled; the caller gets `LLMError` on its next read. The post-`[DONE]` tail drain keeps its own 5 s bound outside it.
+  cancelled; the caller gets `LLMError` on its next read. The post-`[DONE]` tail drain stays outside it, bounded by its own 5 s per-read idle timeout.
 
 ## Not changed
 
