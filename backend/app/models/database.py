@@ -2781,8 +2781,10 @@ def migrate_sanitize_existing_chat_messages(sqlite_path: str) -> None:
     """Migration: scrub model thinking/reasoning blocks from previously
     persisted assistant chat_messages rows.
 
-    Ungated: every call re-applies the current sanitizer. Idempotent: rows
-    whose content is unchanged after sanitization are skipped. Uses the same
+    Ungated: every call re-applies the current sanitizer. Rows whose content
+    is unchanged after sanitization are skipped, so a repeat call is a no-op
+    for ordinary text (see :func:`sanitize_assistant_content` for the
+    contrived inputs a second pass can still change). Uses the same
     canonical sanitizer as the runtime persistence path. Boot runs the
     journal-gated :func:`migrate_sanitize_existing_chat_messages_once`
     instead (issue #1248); this entry point remains for direct callers.

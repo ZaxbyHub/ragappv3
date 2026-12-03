@@ -254,3 +254,33 @@ def test_thinking_process_block_consumes_whitespace_after_its_closer():
         == "Intro. Answer."
     )
     assert sanitize_assistant_content("A<think>x</think>B") == "AB"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # A closing run must not reopen a span: reasoning between inline
+        # code spans of the same length is removed.
+        ("Use `x` then <think>r</think>and `y`.", "Use `x` then and `y`."),
+        ("Call `a` or `b`. <think>plan</think>Then `c`.", "Call `a` or `b`. Then `c`."),
+        # Backticks inside a fence do not pair with a stray run before it.
+        ("Stray ` x <think>r</think>Ans\n```\nfoo ` \n```", "Stray ` x Ans\n```\nfoo ` \n```"),
+        ("Note ` here <think>r</think>Ok\n```\n` code\n```", "Note ` here Ok\n```\n` code\n```"),
+    ],
+)
+def test_reasoning_between_inline_spans_and_fences_is_removed(text, expected):
+    assert sanitize_assistant_content(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # Backtick runs either side of a removed block do not fuse into code
+        # that protects a later unterminated block ...
+        ("See ``<think>a</think>`<think>SECRET ```", "See ```"),
+        # ... nor stop protecting a code-quoted <think> in the answer.
+        ("`<think>`<think>SECRET</think>``x``", "`<think>```x``"),
+    ],
+)
+def test_runs_around_a_removed_block_do_not_change_code_for_a_later_one(text, expected):
+    assert sanitize_assistant_content(text) == expected

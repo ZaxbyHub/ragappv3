@@ -30,11 +30,6 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 # Module-level constants — each is a literal regex pattern.
 # Use ``re.DOTALL`` so ``.`` spans newlines.
-_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
-# Match unterminated <think> from a stripped close tag (e.g. partial chunk leak)
-_UNTERMINATED_THINK_TAIL_RE = re.compile(
-    r"<think\b[^>]*>.*\Z", re.DOTALL | re.IGNORECASE
-)
 # Defensive: orphan "Thinking Process:" prefix at start with no close tag —
 # strip the leading line up to a blank line if present.
 _THINKING_PROCESS_PREFIX_RE = re.compile(r"^Thinking Process:[^\n]*\n", re.IGNORECASE)
@@ -414,17 +409,18 @@ class _BlockIndex:
             self._tp_memo[state] = result
         return result
 
-    def unterminated_tail(self, pos: int) -> Optional[int]:
-        """Everything from an unterminated ``<think>`` opener to the end."""
-        return None if _UNTERMINATED_THINK_TAIL_RE.match(self.text, pos) is None else len(self.text)
+    def think_or_tail(self, pos: int) -> int:
+        """End of the ``<think>`` block at ``pos``; an unterminated one runs to
+        the end of the text (a half-streamed block persisted after the fact)."""
+        end = self.think(pos)
+        return len(self.text) if end is None else end
 
 
 _COMPLETE_BLOCK_KINDS = (
-    (_THINK_OPEN_RE, _BlockIndex.think, False),
+    (_THINK_OPEN_RE, _BlockIndex.think_or_tail, False),
     (_LHS_OPEN_RE, _BlockIndex.lhs, True),
     (_THINKING_PROCESS_OPEN_RE, _BlockIndex.thinking_process, False),
 )
-_TAIL_KINDS = ((_THINK_OPEN_RE, _BlockIndex.unterminated_tail, False),)
 
 
 def _at_word_boundary(text: str, pos: int, seg: int) -> bool:
@@ -446,16 +442,22 @@ def _strip_outside_code(
     and ``word_boundary`` requires a non-word character (or a removal point)
     before the opener in the kept text.
 
-    Scans left to right and tracks fenced and inline code on the text being
-    KEPT: a block is removed when its opener is outside code, and the
-    backticks and fences inside a removed block never pair with later text, so
-    one reasoning block cannot protect another. A protected opener is skipped
-    and the scan continues, so a greedy tail pattern cannot start inside
-    quoted code and swallow a later, real opener. A block whose opener is
-    outside code is removed whole even when it contains code. An inline span
-    opens only when its closing run exists, and no removal can start inside an
-    open span, so the closer always survives; a fence is re-detected on a line
-    that a removal joins.
+    Scans left to right in one pass. A block is removed when its opener is
+    outside code; the code-quoted openers are skipped and the scan continues,
+    so an unterminated-tail cut cannot start inside quoted code and swallow a
+    later, real opener. A block whose opener is outside code is removed whole
+    even when it contains code, and the scan resumes after it, so fences and
+    backtick runs inside a removed block never open code in the kept text.
+
+    Fences are tracked line by line on the kept text and re-detected on a line
+    that a removal joins (a container prefix longer than
+    ``_CONTAINER_PREFIX_MAX`` is not tracked across a cut). Inline spans pair
+    backtick runs of the original text (CommonMark: a run closed by the next
+    run of the same length in the paragraph, outside original-text fences),
+    and an inline span opens only when its closer exists. Limitations: a
+    closing run whose opener lay inside a removed block is unpaired in the
+    kept text and can pair with a later run, and an unclosed fence protects
+    everything after it, including later reasoning.
     """
     found = sorted(
         (m.start(), kind)
@@ -563,11 +565,13 @@ def sanitize_assistant_content(content: str) -> str:
     - Unterminated trailing ``<think>...`` tail (defensive)
 
     A match whose opening marker lies inside a fenced code block or an inline
-    code span of the kept text is kept verbatim (issue #1248); code inside a
-    removed block never protects later text. Remaining limitation: a stray,
-    unbalanced backtick run (including a backslash-escaped one, which is not
-    special-cased) before a real reasoning block can pair with a later run in
-    the same paragraph and protect that block.
+    code span is kept verbatim (issue #1248); a fence or backtick run inside a
+    removed block does not open code in the kept text. Remaining limitations:
+    a stray, unbalanced backtick run (including a backslash-escaped one, which
+    is not special-cased, and a closing run whose opener lay inside a removed
+    block) before a real reasoning block can pair with a later run in the same
+    paragraph and protect that block; an unclosed fence protects everything
+    after it, including later reasoning.
 
     Args:
         content: Raw assistant text that may contain thinking traces.
@@ -585,22 +589,19 @@ def sanitize_assistant_content(content: str) -> str:
     leading = content[: len(content) - len(body)]
     out = body
 
-    # Order matters: handle complete blocks first, then unterminated trailers.
     # Every reasoning pass skips a match whose opening marker sits inside
     # fenced or inline code of the kept text (issue #1248): an answer that
     # quotes ``<think>`` keeps its text.
-    # 1-3. Complete blocks, in one left-to-right scan so that code inside a
-    #      block of one kind cannot protect a block of another: <think>
-    #      blocks; ``_lhs ... _rhs`` blocks whose ``_lhs`` is not the tail of
-    #      an identifier; "Thinking Process: ... </think>" blocks. A block
-    #      skips complete blocks of the earlier kinds nested in it, keeping
-    #      the precedence of the former one-kind-per-pass order.
+    # 1-4. Reasoning blocks, in one left-to-right scan so that code inside a
+    #      block of one kind cannot protect a block of another, and code is
+    #      decided once (a second scan over the kept text would see backtick
+    #      runs fused across a removal): <think> blocks, an unterminated one
+    #      running to the end of the text (a half-streamed block persisted
+    #      after the fact); ``_lhs ... _rhs`` blocks whose ``_lhs`` is not the
+    #      tail of an identifier; "Thinking Process: ... </think>" blocks. A
+    #      block skips complete blocks of the earlier kinds nested in it,
+    #      keeping the precedence of the former one-kind-per-pass order.
     out = _strip_outside_code(out, _COMPLETE_BLOCK_KINDS)
-    # 4. Trailing unterminated <think>... — strip everything from the first
-    #    unquoted open tag onward. This guards against persistence of a
-    #    half-streamed thinking block when sanitization is applied
-    #    after-the-fact.
-    out = _strip_outside_code(out, _TAIL_KINDS)
     out = leading + out
     # 5. Leading "Thinking Process:" line without a close — defensive last pass
     out = _THINKING_PROCESS_PREFIX_RE.sub("", out)
@@ -624,7 +625,8 @@ def sanitize_chat_messages_content(content: str) -> str:
 
 
 def cleanup_existing_chat_messages_rows(rows: Iterable[tuple]) -> List[tuple]:
-    """Idempotent cleanup helper for already-persisted rows.
+    """Cleanup helper for already-persisted rows (idempotent for ordinary
+    text; see :func:`sanitize_assistant_content` for the exceptions).
 
     Accepts an iterable of ``(id, content)`` tuples and returns a list of
     ``(id, sanitized_content)`` tuples for rows whose content actually
