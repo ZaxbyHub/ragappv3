@@ -50,6 +50,7 @@ from app.services.multimodal_prompts import (
     build_query_user_text,
 )
 from app.services.security_audit import record_security_event
+from app.utils.assistant_sanitizer import sanitize_assistant_content
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +149,21 @@ def _pixel_dims(data: bytes) -> Optional[tuple[int, int]]:
         return None
 
 
+# Raw VLM output is cut to this many characters before the (synchronous,
+# event-loop) sanitizer runs, bounding its cost; generous enough that any
+# reasoning block followed by a usable observation still fits.
+MAX_OBSERVATION_INPUT_CHARS = MAX_OBSERVATION_CHARS * 64
+
+
 def _validate_observation(raw: str) -> Optional[str]:
     """Bound/validate an untrusted model observation. Returns None if unusable."""
     if not isinstance(raw, str):
         return None
-    text = " ".join(raw.split())  # collapse control/newlines/whitespace
+    # Issue #1249: the VLM's <think> reasoning is not evidence; strip it before
+    # it can reach the <visual_observation> prompt block. Reasoning-only output
+    # then collapses to empty and maps to VISION_EMPTY_RESPONSE.
+    raw = raw[:MAX_OBSERVATION_INPUT_CHARS]
+    text = " ".join(sanitize_assistant_content(raw).split())  # collapse control/newlines/whitespace
     if not text:
         return None
     return text[:MAX_OBSERVATION_CHARS]
