@@ -2,7 +2,15 @@
 
 import sqlite3
 
-from app.models.database import init_db, run_migrations
+import pytest
+
+from app.models import database
+from app.models.database import (
+    init_db,
+    migrate_sanitize_existing_chat_messages_once,
+    run_migrations,
+)
+from app.models.migration_journal import MIGRATION_JOURNAL_DDL
 
 _JOURNAL_NAME = "migrate_sanitize_existing_chat_messages"
 
@@ -62,3 +70,52 @@ def test_pre_ledger_history_scrub_keeps_fenced_code(tmp_path):
 
     assert _content(path, row_id) == "Here:\n" + code
     assert _ok_rows(path) == 1
+
+
+def _journal(path: str) -> list:
+    with sqlite3.connect(path) as conn:
+        return conn.execute(
+            "SELECT phase, outcome, detail FROM migration_journal"
+            " WHERE migration_name = ? ORDER BY id",
+            (_JOURNAL_NAME,),
+        ).fetchall()
+
+
+def test_failed_scrub_rolls_back_journals_error_and_retries(tmp_path, monkeypatch):
+    path = str(tmp_path / "failed.db")
+    init_db(path)
+    run_migrations(path)
+    row_id = _insert_assistant(path, "<think>x</think>kept")
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "DELETE FROM migration_journal WHERE migration_name = ?", (_JOURNAL_NAME,)
+        )
+        conn.commit()
+
+    def boom(conn):
+        conn.execute("UPDATE chat_messages SET content = 'half-written'")
+        raise RuntimeError("scrub failed")
+
+    monkeypatch.setattr(database, "_scrub_assistant_chat_rows", boom)
+    with pytest.raises(RuntimeError, match="scrub failed"):
+        migrate_sanitize_existing_chat_messages_once(path)
+
+    assert _content(path, row_id) == "<think>x</think>kept"
+    assert _journal(path) == [("failed", "error", "RuntimeError: scrub failed")]
+
+    monkeypatch.undo()
+    migrate_sanitize_existing_chat_messages_once(path)
+    assert _content(path, row_id) == "kept"
+    assert _journal(path)[-1] == ("succeeded", "ok", "assistant rows rewritten: 1")
+    assert _ok_rows(path) == 1
+
+
+def test_missing_chat_messages_table_journals_ok(tmp_path):
+    path = str(tmp_path / "bare.db")
+    with sqlite3.connect(path) as conn:
+        conn.execute(MIGRATION_JOURNAL_DDL)
+        conn.commit()
+
+    migrate_sanitize_existing_chat_messages_once(path)
+
+    assert _journal(path) == [("succeeded", "ok", "assistant rows rewritten: 0")]

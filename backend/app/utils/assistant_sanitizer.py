@@ -23,7 +23,7 @@ sanitization which lives in ``LLMClient.chat_completion_stream`` and uses
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Tuple
+from typing import Dict, Iterable, List, Tuple
 
 # Module-level constants — each is a literal regex pattern.
 # Use ``re.DOTALL`` so ``.`` spans newlines.
@@ -41,7 +41,9 @@ _THINKING_PROCESS_BLOCK_RE = re.compile(
 )
 # Defensive: orphan "Thinking Process:" prefix at start with no close tag —
 # strip the leading line up to a blank line if present.
-_THINKING_PROCESS_PREFIX_RE = re.compile(r"^Thinking Process:[^\n]*\n", re.IGNORECASE)
+# Leading whitespace is skipped: the result is trimmed anyway, so a second call
+# would otherwise strip the line the first call kept (idempotency, #1248).
+_THINKING_PROCESS_PREFIX_RE = re.compile(r"^\s*Thinking Process:[^\n]*\n", re.IGNORECASE)
 # Opening markers of each reasoning pass. A pass removes a match only when its
 # opening marker lies outside every protected code span (issue #1248 A1-05).
 _THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.IGNORECASE)
@@ -223,7 +225,7 @@ def _inline_code_spans(text: str, start: int, end: int) -> List[Tuple[int, int]]
         ]
         # next_same[i]: index of the next run with the same length as run i.
         next_same: List[int] = [-1] * len(runs)
-        last_seen: dict = {}
+        last_seen: Dict[int, int] = {}
         for i in range(len(runs) - 1, -1, -1):
             length = runs[i][1] - runs[i][0]
             next_same[i] = last_seen.get(length, -1)
@@ -298,8 +300,9 @@ def sanitize_assistant_content(content: str) -> str:
 
     A match whose opening marker lies inside a fenced code block or an inline
     code span is kept verbatim (issue #1248). Remaining limitation: a stray,
-    unbalanced backtick run before a real reasoning block can pair with a
-    later run in the same paragraph and protect that block.
+    unbalanced backtick run (including a backslash-escaped one, which is not
+    special-cased) before a real reasoning block can pair with a later run in
+    the same paragraph and protect that block.
 
     Args:
         content: Raw assistant text that may contain thinking traces.
@@ -309,6 +312,32 @@ def sanitize_assistant_content(content: str) -> str:
     """
     if not content:
         return ""
+    # A removal in one pass can expose a match to an earlier pass (a removed
+    # block held the backtick or fence that protected another block), so the
+    # pipeline runs to a fixpoint. Bounded: each round costs one pass over the
+    # text. A round that only trimmed edge whitespace ends the loop, so clean
+    # text pays for one round, unless the trim removed first-line indentation
+    # deep enough to matter (a fence indented four or more columns is not an
+    # opener until trimmed; ``_find_code_fence_spans`` allows up to three).
+    out = content
+    for _ in range(_MAX_PIPELINE_ROUNDS):
+        cleaned = _sanitize_round(out)
+        if cleaned == out:
+            return cleaned
+        if cleaned == out.strip():
+            leading = out[: len(out) - len(out.lstrip())]
+            if len(leading.rsplit("\n", 1)[-1]) <= 3:
+                return cleaned
+        out = cleaned
+    return out
+
+
+# Bound on whole-pipeline rounds in :func:`sanitize_assistant_content`.
+_MAX_PIPELINE_ROUNDS = 4
+
+
+def _sanitize_round(content: str) -> str:
+    """Run every sanitizer pass once over ``content``."""
     out = content
 
     # Order matters: handle complete blocks first, then unterminated trailers.
@@ -316,12 +345,25 @@ def sanitize_assistant_content(content: str) -> str:
     # fenced or inline code (issue #1248): an answer that quotes ``<think>``
     # keeps its text. Spans are recomputed per pass because each pass shifts
     # offsets.
-    # 1. Standard <think>...</think>
-    out = _strip_outside_code(out, _THINK_OPEN_RE, _THINK_BLOCK_RE)
-    # 2. _lhs ... _rhs (not after a word character: identifiers survive)
-    out = _strip_outside_code(out, _LHS_OPEN_RE, _LHS_RHS_RE)
-    # 3. "Thinking Process: ... </think>"
-    out = _strip_outside_code(out, _THINKING_PROCESS_OPEN_RE, _THINKING_PROCESS_BLOCK_RE)
+    # Passes 1-3 remove complete blocks and repeat until none applies. A
+    # removed block's backtick or fence can have protected a later block
+    # (spans are computed on the text before the removal); left alone, the
+    # greedy tail pass 4 would cut that block together with the answer after
+    # it.
+    for _ in range(_MAX_PIPELINE_ROUNDS):
+        before = out
+        # 1. Standard <think>...</think>
+        out = _strip_outside_code(out, _THINK_OPEN_RE, _THINK_BLOCK_RE)
+        # 2. _lhs ... _rhs (not after a word character: identifiers survive)
+        out = _strip_outside_code(out, _LHS_OPEN_RE, _LHS_RHS_RE)
+        # 3. "Thinking Process: ... </think>"
+        out = _strip_outside_code(
+            out, _THINKING_PROCESS_OPEN_RE, _THINKING_PROCESS_BLOCK_RE
+        )
+        # Without code markers no span protected anything, so nothing new can
+        # match and the pre-existing regex cost (#1215) is paid once.
+        if out == before or not ("`" in before or "~" in before):
+            break
     # 4. Trailing unterminated <think>... — strip everything from the first
     #    unquoted open tag onward. This guards against persistence of a
     #    half-streamed thinking block when sanitization is applied
