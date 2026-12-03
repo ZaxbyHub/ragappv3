@@ -220,6 +220,8 @@ _CHAIN = 10_000
             "Thinking Process: " * _CHAIN + "<think>a</think>" * _CHAIN,
             ("Thinking Process: " * _CHAIN).strip(),
         ),
+        # One long line of list markers, parsed as a container prefix.
+        ("<think>\n" + "- " * 250_000, ""),
     ],
     ids=[
         "lhs-nested-think",
@@ -230,6 +232,7 @@ _CHAIN = 10_000
         "lhs-shared-chain",
         "tp-shared-lhs-candidates",
         "tp-shared-think-chain",
+        "list-marker-run",
     ],
 )
 def test_block_matching_is_linear_on_many_openers(text, expected):

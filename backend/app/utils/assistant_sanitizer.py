@@ -40,7 +40,7 @@ _UNTERMINATED_THINK_TAIL_RE = re.compile(
 _THINKING_PROCESS_PREFIX_RE = re.compile(r"^Thinking Process:[^\n]*\n", re.IGNORECASE)
 # Opening markers of the reasoning blocks. A block is removed only when its
 # opening marker lies outside fenced and inline code (issue #1248 A1-05); the
-# block ends are found by the ``_match_*`` helpers: ``_lhs ... _rhs`` (legacy
+# block ends are found by the ``_BlockIndex`` methods: ``_lhs ... _rhs`` (legacy
 # Qwen; the ``_lhs`` must not be the tail of an identifier such as
 # ``expr_lhs``, issue #1248 A1-04) and ``Thinking Process: ... </think>``
 # plus trailing whitespace (qwen3.5-122b style).
@@ -74,6 +74,12 @@ _LIST_PREFIX_RE = re.compile(r"(?:[-*+]|\d{1,9}[.)])[ \t]+")
 _WRAPPER_PREFIX_RE = re.compile(r"(?:<answer\b[^>]*>|</answer\s*>)+", re.IGNORECASE)
 
 
+def _skip_blanks(text: str, pos: int, n: int) -> int:
+    while pos < n and text[pos] in " \t":
+        pos += 1
+    return pos
+
+
 def _container_line(core: str):
     """Parse one line into `(rest, quoted, listed, bare_indent, prefix_len, marked)`.
 
@@ -84,29 +90,32 @@ def _container_line(core: str):
     inside `core`, which lets the span start at the marker when a wrapper tag
     shares the opener line.
     """
-    stripped = core.lstrip(" \t")
-    bare_indent = len(core) - len(stripped)
+    # Advance an index rather than re-slicing: a long run of markers on one
+    # line (``- - - ...``) would otherwise be quadratic.
+    n = len(core)
+    pos = _skip_blanks(core, 0, n)
+    bare_indent = pos
     quoted = listed = marked = False
     while True:
-        match = _WRAPPER_PREFIX_RE.match(stripped)
+        match = _WRAPPER_PREFIX_RE.match(core, pos)
         if match:
             # A wrapper tag may be separated from the container/fence marker
             # by spaces or tabs (e.g. `<answer> ``` `); consume them too.
-            stripped = stripped[match.end() :].lstrip(" \t")
+            pos = _skip_blanks(core, match.end(), n)
             marked = True
             continue
-        match = _QUOTE_PREFIX_RE.match(stripped)
+        match = _QUOTE_PREFIX_RE.match(core, pos)
         if match:
-            stripped = stripped[match.end() :].lstrip(" \t")
+            pos = _skip_blanks(core, match.end(), n)
             quoted = marked = True
             continue
-        match = _LIST_PREFIX_RE.match(stripped)
+        match = _LIST_PREFIX_RE.match(core, pos)
         if match:
-            stripped = stripped[match.end() :].lstrip(" \t")
+            pos = _skip_blanks(core, match.end(), n)
             listed = marked = True
             continue
         break
-    return stripped, quoted, listed, bare_indent, len(core) - len(stripped), marked
+    return core[pos:], quoted, listed, bare_indent, pos, marked
 
 
 class _Fence(NamedTuple):

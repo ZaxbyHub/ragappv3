@@ -28,7 +28,8 @@ boot-time chat-history scrub no longer rewrites stored history on every start.
   bisect over them, memoized per loop state. Inputs with many openers sharing one distant closer, which
   took tens of seconds per megabyte, now take well under a second; this also covers shapes that were
   already quadratic before (many unclosed `<think>` openers, many `Thinking Process:` markers without a
-  closer).
+  closer). Container-prefix parsing (quote and list markers, wrapper tags before a fence) is linear in
+  the line length too, so a long line of list markers no longer costs seconds.
 - **Idempotency.** Calling the sanitizer twice on ordinary assistant text returns the same result as
   calling it once. As before, contrived mixes of overlapping markers and code can still change on a second
   call, and so can a `Thinking Process:` first line preceded by leading whitespace (the first call removes
