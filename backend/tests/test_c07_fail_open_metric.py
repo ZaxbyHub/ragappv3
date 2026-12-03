@@ -186,50 +186,67 @@ def test_record_evaluator_fail_open_validates_reason():
         raise AssertionError("unknown reason must raise ValueError")
 
 
-def test_recorders_hold_the_lock_for_their_critical_section(tmp_path):
-    """PRR-006 / C34: the concurrency guard must be FALSIFIABLE. The 8-thread
-    stress below proves the flush never raises, but it stayed green with the
-    lock replaced by a no-op — because under the GIL the counters rarely lose
-    an update. This test asserts the invariant directly: while a recorder is
-    mid-flush, another thread must NOT be able to acquire the lock. A no-op
-    lock makes this fail, so removing the guard cannot pass silently.
+def test_shard_io_releases_state_lock_and_flushes_concurrent_mutation(tmp_path):
+    """Registry I/O must not hold the state lock, and updates arriving during
+    that I/O must be included in the writer's next snapshot.
+
+    This checks the current writer-coalescing contract: the first write is
+    paused after snapshot capture, a second recorder updates state and marks a
+    flush pending, then the writer persists that update in its follow-up pass.
     """
     tel = Telemetry(enabled=True, registry_dir=tmp_path)
-    entered = threading.Event()
-    release = threading.Event()
+    write_entered = threading.Event()
+    release_write = threading.Event()
+    original_write_text = type(tmp_path).write_text
+    blocked_once = []
 
-    def _blocking_flush():
-        entered.set()
-        release.wait(timeout=5)
+    class _LockCheckedCount(int):
+        def __add__(self, other):
+            assert tel._lock._is_owned(), (
+                "embedding cache counter mutation must occur under "
+                "Telemetry._lock"
+            )
+            return _LockCheckedCount(super().__add__(other))
 
-    with patch.object(tel, "_flush_shard", side_effect=_blocking_flush):
-        worker = threading.Thread(target=tel.record_embedding_cache, args=(True,))
+    # Make the mutation itself observe lock ownership. This deterministically
+    # fails if the recorder's critical section is changed to a no-op lock.
+    tel._embedding_cache_hits = _LockCheckedCount(0)
+
+    def _block_first_write(path, *args, **kwargs):
+        if path.name == tel._shard_name + ".tmp" and not blocked_once:
+            blocked_once.append(True)
+            write_entered.set()
+            if not release_write.wait(timeout=5):
+                raise TimeoutError("test did not release the blocked shard write")
+        return original_write_text(path, *args, **kwargs)
+
+    worker = threading.Thread(target=tel.record_embedding_cache, args=(True,))
+    with patch.object(type(tmp_path), "write_text", _block_first_write):
         worker.start()
         try:
-            assert entered.wait(timeout=5), "the recorder never reached the flush"
-            acquired = []
-            probe_error = []
+            assert write_entered.wait(timeout=5), "the writer never reached shard I/O"
 
-            def _probe():
-                try:
-                    if tel._lock.acquire(blocking=False):
-                        acquired.append(True)
-                        tel._lock.release()
-                except Exception as exc:  # noqa: BLE001 - surfaced below
-                    probe_error.append(repr(exc))
+            # The writer has captured its first snapshot and is blocked in
+            # filesystem I/O. The state lock must remain available to readers
+            # and recorders during this interval.
+            assert tel._lock.acquire(blocking=False), (
+                "shard filesystem I/O must not hold Telemetry._lock"
+            )
+            tel._lock.release()
 
-            prober = threading.Thread(target=_probe)
-            prober.start()
-            prober.join(timeout=5)
-            assert probe_error == [], (
-                f"the lock probe itself failed, so this test would pass "
-                f"vacuously: {probe_error}"
-            )
-            assert acquired == [], (
-                "a recorder must hold Telemetry._lock across its critical "
-                "section; another thread acquired it mid-flush, so the lock is "
-                "not doing the work the concurrency guard claims"
-            )
+            # This update cannot enter the snapshot already being written. It
+            # must mark another pass pending so it is persisted after release.
+            tel.record_embedding_cache(True)
         finally:
-            release.set()
+            release_write.set()
             worker.join(timeout=5)
+
+    assert not worker.is_alive(), "the shard writer did not finish after release"
+    import json
+
+    shard = tmp_path / tel._shard_name
+    persisted = json.loads(shard.read_text(encoding="utf-8"))
+    assert persisted["embedding_cache_hits"] == 2, (
+        "the mutation recorded during shard I/O was not persisted by the "
+        "writer's follow-up snapshot"
+    )
