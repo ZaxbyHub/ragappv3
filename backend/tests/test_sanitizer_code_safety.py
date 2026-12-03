@@ -2,6 +2,8 @@
 answer text — ``_lhs``/``_rhs`` identifiers and code-quoted ``<think>`` survive.
 """
 
+import time
+
 import pytest
 
 from app.utils.assistant_sanitizer import sanitize_assistant_content
@@ -184,3 +186,68 @@ def test_fence_on_a_line_joined_by_a_removal_protects_code():
 def test_fence_info_string_is_code():
     text = "```<think>\nbody\n```\nAnswer"
     assert sanitize_assistant_content(text) == text
+
+
+_SCALE = 50_000
+_CHAIN = 10_000
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # One distant _rhs after many nested <think> blocks.
+        ("Answer. _lhs" + "<think>x</think>" * _SCALE + "_rhs", "Answer."),
+        # Many nested _lhs candidates inside one Thinking Process block.
+        (
+            "Thinking Process: " + " _lhs <think>" * _SCALE + "</think>",
+            "Thinking Process:  _lhs",
+        ),
+        (
+            "Thinking Process: " + " _lhs<think>a</think>" * _SCALE + "</think> _rhs",
+            "Thinking Process:",
+        ),
+        # Many _lhs openers whose only _rhs lies inside a later <think> block.
+        ("_lhs " * _SCALE + "<think>_rhs</think>", ("_lhs " * _SCALE).strip()),
+        # Many unclosed <think> openers.
+        ("Answer." + "<think>" * _SCALE, "Answer."),
+        # Many openers that each fail after walking one shared nested chain.
+        ("_lhs<think>_rhs</think>" * _CHAIN, "_lhs" * _CHAIN),
+        (
+            "Thinking Process: " * _CHAIN + " _lhs" * _CHAIN + "<think>a</think>",
+            ("Thinking Process: " * _CHAIN + " _lhs" * _CHAIN).strip(),
+        ),
+        (
+            "Thinking Process: " * _CHAIN + "<think>a</think>" * _CHAIN,
+            ("Thinking Process: " * _CHAIN).strip(),
+        ),
+    ],
+    ids=[
+        "lhs-nested-think",
+        "tp-lhs-think",
+        "tp-lhs-think-rhs",
+        "lhs-far-rhs",
+        "think-unclosed",
+        "lhs-shared-chain",
+        "tp-shared-lhs-candidates",
+        "tp-shared-think-chain",
+    ],
+)
+def test_block_matching_is_linear_on_many_openers(text, expected):
+    """Each opener's block end is a bisect over marker positions found once;
+    searching forward from every opener took tens of seconds on these."""
+    start = time.perf_counter()
+    result = sanitize_assistant_content(text)
+    duration = time.perf_counter() - start
+    assert result == expected
+    assert duration < 2.0, (
+        "sanitize_assistant_content took %.1fs on a %d-char input; block "
+        "matching must not rescan the text from every opener" % (duration, len(text))
+    )
+
+
+def test_thinking_process_block_consumes_whitespace_after_its_closer():
+    assert (
+        sanitize_assistant_content("Intro. Thinking Process: plan</think>\n\nAnswer.")
+        == "Intro. Answer."
+    )
+    assert sanitize_assistant_content("A<think>x</think>B") == "AB"

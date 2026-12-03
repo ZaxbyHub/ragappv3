@@ -13,8 +13,9 @@ persisted in chat history. It handles four distinct patterns:
    text is the answer; issue #1153 AC1).
 
 Calling a function twice on ordinary assistant text returns the same result
-as calling it once; contrived mixes of overlapping markers and code can still
-change on a second call.
+as calling it once; contrived mixes of overlapping markers and code, and a
+``Thinking Process:`` first line after leading whitespace, can still change on
+a second call.
 
 The streaming code path additionally needs incremental, chunk-aware
 sanitization which lives in ``LLMClient.chat_completion_stream`` and uses
@@ -24,6 +25,7 @@ sanitization which lives in ``LLMClient.chat_completion_stream`` and uses
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 # Module-level constants — each is a literal regex pattern.
@@ -261,73 +263,159 @@ _WORD_CHAR_RE = re.compile(r"\w")
 
 
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+_THINK_OPEN_HEAD_RE = re.compile(r"<think\b", re.IGNORECASE)
 _NESTED_LHS_RE = re.compile(r"(?<!\w)_lhs")
+_RHS_RE = re.compile(r"_rhs")
+_TAG_END_RE = re.compile(r">")
 _TRAILING_WS_RE = re.compile(r"\s*")
 
 
-def _match_think(text: str, pos: int) -> Optional[int]:
-    """End of the ``<think>...</think>`` block opening at ``pos``, if any."""
-    block = _THINK_BLOCK_RE.match(text, pos)
-    return None if block is None else block.end()
+def _starts(pattern: re.Pattern, text: str) -> List[int]:
+    return [m.start() for m in pattern.finditer(text)]
 
 
-def _match_lhs(text: str, pos: int) -> Optional[int]:
-    """End of the ``_lhs ... _rhs`` block opening at ``pos``, if any.
+class _BlockIndex:
+    """Marker positions of one text, so each block lookup is a bisect.
 
-    A complete ``<think>`` block inside it is skipped (as content), matching
-    the precedence of removing every ``<think>`` block first.
+    Searching forward from every candidate opener is quadratic when many
+    openers share one distant closer. Every marker below is found once;
+    ``<think`` openers may overlap (``<think<think>``), so each one's tag end
+    (the first ``>`` after it) is resolved by bisect instead of a regex scan.
+    Results are memoized per loop state, so chains of nested blocks that
+    several openers share are walked once.
     """
-    i = pos + len("_lhs")
-    while True:
-        close = text.find("_rhs", i)
-        if close < 0:
-            return None
-        nested = _THINK_OPEN_RE.search(text, i, close)
-        nested_end = None if nested is None else _match_think(text, nested.start())
-        if nested_end is None:
-            return close + len("_rhs")
-        i = nested_end
 
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.closers = _starts(_THINK_CLOSE_RE, text)
+        self.rhs = _starts(_RHS_RE, text)
+        self.nested_lhs = _starts(_NESTED_LHS_RE, text)
+        tag_ends = _starts(_TAG_END_RE, text)
+        self.open_starts: List[int] = []
+        self.open_ends: List[int] = []
+        for m in _THINK_OPEN_HEAD_RE.finditer(text):
+            k = bisect_left(tag_ends, m.end())
+            if k == len(tag_ends):
+                break
+            self.open_starts.append(m.start())
+            self.open_ends.append(tag_ends[k] + 1)
+        self._lhs_memo: Dict[int, Optional[int]] = {}
+        self._tp_memo: Dict[int, Optional[int]] = {}
+        self._lhs_next_ok: Dict[int, int] = {}
 
-def _match_thinking_process(text: str, pos: int) -> Optional[int]:
-    """End of the ``Thinking Process: ... </think>`` block at ``pos``, if any.
+    @staticmethod
+    def _next(positions: List[int], i: int) -> int:
+        k = bisect_left(positions, i)
+        return positions[k] if k < len(positions) else -1
 
-    Complete ``<think>`` and ``_lhs`` blocks inside it are skipped (as
-    content), matching the precedence of removing those kinds first; trailing
-    whitespace after the closer is consumed.
-    """
-    i = pos + len("Thinking Process:")
-    while True:
-        close = _THINK_CLOSE_RE.search(text, i)
-        if close is None:
-            return None
-        nested_end = None
-        for nested_re, matcher in (
-            (_THINK_OPEN_RE, _match_think),
-            (_NESTED_LHS_RE, _match_lhs),
-        ):
-            for nested in nested_re.finditer(text, i, close.start()):
-                end = matcher(text, nested.start())
-                if end is not None:
-                    if nested_end is None or nested.start() < nested_end[0]:
-                        nested_end = (nested.start(), end)
-                    break
-        if nested_end is None:
-            return _TRAILING_WS_RE.match(text, close.end()).end()
-        i = nested_end[1]
+    def _think_end_from_tag(self, tag_end: int) -> Optional[int]:
+        close = self._next(self.closers, tag_end)
+        return None if close < 0 else close + len("</think>")
 
+    def think(self, pos: int) -> Optional[int]:
+        """End of the ``<think>...</think>`` block opening at ``pos``, if any."""
+        # Every scanner opener is an indexed ``<think`` start.
+        return self._think_end_from_tag(self.open_ends[bisect_left(self.open_starts, pos)])
 
-def _match_unterminated_tail(text: str, pos: int) -> Optional[int]:
-    """Everything from an unterminated ``<think>`` opener to the end."""
-    return None if _UNTERMINATED_THINK_TAIL_RE.match(text, pos) is None else len(text)
+    def _first_opener(self, i: int, endpos: int) -> int:
+        """Start of the first ``<think>`` tag at or after ``i`` that ends by
+        ``endpos``, or -1 (tag ends grow with starts, so the first decides)."""
+        k = bisect_left(self.open_starts, i)
+        if k < len(self.open_starts) and self.open_ends[k] <= endpos:
+            return k
+        return -1
+
+    def lhs(self, pos: int) -> Optional[int]:
+        """End of the ``_lhs ... _rhs`` block opening at ``pos``, if any.
+
+        A complete ``<think>`` block inside it is skipped (as content),
+        matching the precedence of removing every ``<think>`` block first.
+        """
+        i = pos + len("_lhs")
+        path: List[int] = []
+        while True:
+            if i in self._lhs_memo:
+                result = self._lhs_memo[i]
+                break
+            path.append(i)
+            close = self._next(self.rhs, i)
+            if close < 0:
+                result = None
+                break
+            k = self._first_opener(i, close)
+            nested_end = None if k < 0 else self._think_end_from_tag(self.open_ends[k])
+            if nested_end is None:
+                result = close + len("_rhs")
+                break
+            i = nested_end
+        for state in path:
+            self._lhs_memo[state] = result
+        return result
+
+    def _first_complete_lhs(self, i: int, limit: int) -> int:
+        """Index in ``nested_lhs`` of the first candidate in ``[i, limit)``
+        that opens a complete block, or -1."""
+        k = bisect_left(self.nested_lhs, i)
+        path: List[int] = []
+        while k < len(self.nested_lhs):
+            if k in self._lhs_next_ok:
+                k = self._lhs_next_ok[k]
+                break
+            path.append(k)
+            if self.lhs(self.nested_lhs[k]) is not None:
+                break
+            k += 1
+        for state in path:
+            self._lhs_next_ok[state] = k
+        if k < len(self.nested_lhs) and self.nested_lhs[k] < limit:
+            return k
+        return -1
+
+    def thinking_process(self, pos: int) -> Optional[int]:
+        """End of the ``Thinking Process: ... </think>`` block at ``pos``, if any.
+
+        Complete ``<think>`` and ``_lhs`` blocks inside it are skipped (as
+        content), matching the precedence of removing those kinds first;
+        trailing whitespace after the closer is consumed.
+        """
+        i = pos + len("Thinking Process:")
+        path: List[int] = []
+        while True:
+            if i in self._tp_memo:
+                result = self._tp_memo[i]
+                break
+            path.append(i)
+            close = self._next(self.closers, i)
+            if close < 0:
+                result = None
+                break
+            k = self._first_opener(i, close)
+            # A nested <think> tag that ends by ``close`` is always complete;
+            # an ``_lhs`` cannot overlap ``close``, so ``close`` bounds it.
+            limit = close if k < 0 else self.open_starts[k]
+            j = self._first_complete_lhs(i, limit)
+            if j >= 0:
+                i = self.lhs(self.nested_lhs[j])
+            elif k >= 0:
+                i = self._think_end_from_tag(self.open_ends[k])
+            else:
+                result = _TRAILING_WS_RE.match(self.text, close + len("</think>")).end()
+                break
+        for state in path:
+            self._tp_memo[state] = result
+        return result
+
+    def unterminated_tail(self, pos: int) -> Optional[int]:
+        """Everything from an unterminated ``<think>`` opener to the end."""
+        return None if _UNTERMINATED_THINK_TAIL_RE.match(self.text, pos) is None else len(self.text)
 
 
 _COMPLETE_BLOCK_KINDS = (
-    (_THINK_OPEN_RE, _match_think, False),
-    (_LHS_OPEN_RE, _match_lhs, True),
-    (_THINKING_PROCESS_OPEN_RE, _match_thinking_process, False),
+    (_THINK_OPEN_RE, _BlockIndex.think, False),
+    (_LHS_OPEN_RE, _BlockIndex.lhs, True),
+    (_THINKING_PROCESS_OPEN_RE, _BlockIndex.thinking_process, False),
 )
-_TAIL_KINDS = ((_THINK_OPEN_RE, _match_unterminated_tail, False),)
+_TAIL_KINDS = ((_THINK_OPEN_RE, _BlockIndex.unterminated_tail, False),)
 
 
 def _at_word_boundary(text: str, pos: int, seg: int) -> bool:
@@ -339,12 +427,13 @@ def _at_word_boundary(text: str, pos: int, seg: int) -> bool:
 
 
 def _strip_outside_code(
-    text: str, kinds: Tuple[Tuple[re.Pattern, Callable[[str, int], Optional[int]], bool], ...]
+    text: str,
+    kinds: Tuple[Tuple[re.Pattern, Callable[[_BlockIndex, int], Optional[int]], bool], ...],
 ) -> str:
     """Remove reasoning blocks whose opener is outside code; one pass.
 
     ``kinds`` lists ``(open_re, matcher, word_boundary)``: ``open_re`` finds
-    candidate openers, ``matcher(text, pos)`` returns the block's end or None,
+    candidate openers, ``matcher(index, pos)`` returns the block's end or None,
     and ``word_boundary`` requires a non-word character (or a removal point)
     before the opener in the kept text.
 
@@ -369,6 +458,7 @@ def _strip_outside_code(
     openers = [pos for pos, _kind in found]
     opener_kinds = [kind for _pos, kind in found]
     runs, closers = _inline_run_closers(text)
+    index = _BlockIndex(text)
     n = len(text)
     out: List[str] = []
     removed = False
@@ -421,7 +511,7 @@ def _strip_outside_code(
                     continue  # opener quoted inside code
                 if word_boundary and not _at_word_boundary(text, pos, seg):
                     continue
-                block_end = matcher(text, pos)
+                block_end = matcher(index, pos)
                 if block_end is None:
                     continue
                 if prefix is not None:
