@@ -122,11 +122,7 @@ async def test_stream_with_finish_reason_but_no_done_is_complete():
 
 
 async def test_trickling_stream_is_bounded_by_total_deadline(monkeypatch):
-    # raising=False: at base the constant does not exist, so the stream must
-    # fail on behaviour (it runs unbounded) rather than on the patch itself.
-    monkeypatch.setattr(
-        llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3, raising=False
-    )
+    monkeypatch.setattr(llm_client_module.settings, "stream_total_deadline_seconds", 0.3)
 
     async def _trickle() -> AsyncIterator[str]:
         # One content chunk every 0.05 s for 10 s: every read is fast, so a
@@ -162,7 +158,7 @@ async def test_keepalive_only_stall_is_bounded_by_total_deadline(monkeypatch):
     """A provider that sends only SSE keep-alive comments never yields an
     event, so only the per-read ``asyncio.timeout_at`` (not the between-event
     check) can end the stream at the deadline."""
-    monkeypatch.setattr(llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3)
+    monkeypatch.setattr(llm_client_module.settings, "stream_total_deadline_seconds", 0.3)
 
     async def source() -> AsyncIterator[str]:
         for line in _event({"choices": [{"delta": {"content": "a"}}]}):
@@ -186,7 +182,7 @@ async def test_keepalive_only_stall_is_bounded_by_total_deadline(monkeypatch):
 async def test_slow_consumer_is_not_cancelled_by_deadline(monkeypatch):
     """The deadline only bounds provider reads: a consumer busy past it
     between chunks is not cancelled and sees ``LLMError`` on its next pull."""
-    monkeypatch.setattr(llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3)
+    monkeypatch.setattr(llm_client_module.settings, "stream_total_deadline_seconds", 0.3)
 
     async def source() -> AsyncIterator[str]:
         for i in range(3):
@@ -277,7 +273,7 @@ async def test_held_text_is_delivered_before_the_tail_drain(monkeypatch):
 async def test_tail_drain_after_done_is_outside_total_deadline(monkeypatch):
     """A delivered answer stays a success even when the post-[DONE] tail
     drain outlasts the total deadline (the drain has its own bound)."""
-    monkeypatch.setattr(llm_client_module, "_STREAM_TOTAL_DEADLINE_SECONDS", 0.3)
+    monkeypatch.setattr(llm_client_module.settings, "stream_total_deadline_seconds", 0.3)
     monkeypatch.setattr(llm_client_module, "_STREAM_TAIL_DRAIN_TIMEOUT", 1.0)
     client = _client(_done_then_open_tail("answer"))
 
@@ -304,3 +300,17 @@ async def test_non_deadline_timeout_error_is_not_reported_as_deadline():
 
     assert received == ["a"]
     assert client.last_metrics.get("status") != "deadline_exceeded"
+
+
+def test_stream_total_deadline_is_an_env_configurable_setting(monkeypatch):
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    assert Settings(_env_file=None).stream_total_deadline_seconds == 3600.0
+    monkeypatch.setenv("STREAM_TOTAL_DEADLINE_SECONDS", "7200")
+    assert Settings(_env_file=None).stream_total_deadline_seconds == 7200.0
+    monkeypatch.delenv("STREAM_TOTAL_DEADLINE_SECONDS")
+    for bad in (0, -1, 86401):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, stream_total_deadline_seconds=bad)

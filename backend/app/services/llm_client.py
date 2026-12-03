@@ -68,13 +68,6 @@ _THINK_PARTIAL_ATTR_RE = re.compile(r"<think\s[^>]*\Z", re.IGNORECASE)
 # mid-content occurrence (e.g. quoted from a RAG document).
 _THINKING_PROCESS_MARKER = "Thinking Process:"
 
-# Total wall-clock budget for one streamed generation (issue #1247). httpx's
-# timeout is per read, so a provider trickling one chunk per read window
-# could otherwise hold the request (and a HALF_OPEN trial slot) forever.
-# Sized above the longest legitimate generation (32768 tokens at roughly
-# 10 tok/s). Expiry is a budget, not an outage: it never charges the breaker.
-_STREAM_TOTAL_DEADLINE_SECONDS = 3600
-
 # Longest response prefix the stream filter holds while it might still be an
 # open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
 # the per-chunk rescan cost; a longer held prefix is released as answer text.
@@ -1445,7 +1438,8 @@ class LLMClient:
                     # wherever it is awaiting between chunks. The explicit
                     # check covers events that arrive without suspending.
                     _loop = asyncio.get_running_loop()
-                    _deadline = _loop.time() + _STREAM_TOTAL_DEADLINE_SECONDS
+                    _budget = settings.stream_total_deadline_seconds
+                    _deadline = _loop.time() + _budget
                     while True:
                         _deadline_cm = asyncio.timeout_at(_deadline)
                         try:
@@ -1464,7 +1458,7 @@ class LLMClient:
                                 }
                                 raise LLMError(
                                     "Streaming response exceeded the total deadline "
-                                    f"of {_STREAM_TOTAL_DEADLINE_SECONDS}s"
+                                    f"of {_budget}s"
                                 ) from None
                             raise
                         # Check for stream end marker
