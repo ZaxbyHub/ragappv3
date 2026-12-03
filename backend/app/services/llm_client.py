@@ -59,13 +59,137 @@ _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 _THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE)
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
-# Matches any partial opening sequence — used to decide whether to hold the buffer.
-# Covers: <, <t, <th, <thi, <thin, <think (any case)
-_THINK_PARTIAL_OPEN_RE = re.compile(r"^<[tT]?[hH]?[iI]?[nN]?[kK]?$")
+# Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
+# (e.g. ``<think type="r`` split mid-attribute) — the prefix-region filter
+# holds such a buffer instead of yielding it (issue #1247).
+_THINK_PARTIAL_ATTR_RE = re.compile(r"<think\s[^>]*\Z", re.IGNORECASE)
 # Full "Thinking Process:" literal used for the anchored startswith check
 # that distinguishes a real qwen3.5-122b prefix marker from a benign
 # mid-content occurrence (e.g. quoted from a RAG document).
 _THINKING_PROCESS_MARKER = "Thinking Process:"
+
+# Total wall-clock budget for one streamed generation (issue #1247). httpx's
+# timeout is per read, so a provider trickling one chunk per read window
+# could otherwise hold the request (and a HALF_OPEN trial slot) forever.
+# Sized above the longest legitimate generation (32768 tokens at roughly
+# 10 tok/s). Expiry is a budget, not an outage: it never charges the breaker.
+_STREAM_TOTAL_DEADLINE_SECONDS = 3600
+
+# Longest response prefix the stream filter holds while it might still be an
+# open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
+# the per-chunk rescan cost; a longer held prefix is released as answer text.
+_PREFIX_HOLD_LIMIT = 4096
+
+
+class _ThinkStreamFilter:
+    """Incremental content-channel reasoning filter for streamed answers.
+
+    Before any answer text is yielded, and for complete markers, its output
+    does not depend on how the provider split the content into chunks
+    (issue #1247). Once answer text has streamed, a ``<think>`` tag is
+    recognised only if it arrives whole within one feed (issue #227 rule). ``feed`` returns
+    the text safe to yield now (possibly ``""``); ``finish`` returns the
+    held non-reasoning text at stream end (``""`` inside a reasoning block,
+    so an unterminated block never leaks).
+
+    Modes: ``prefix`` (nothing yielded yet), ``content`` and ``thinking``.
+    Open markers: ``<think ...>`` anywhere (``think``); ``Thinking Process:``
+    and ``_lhs`` only at the start of the response, after optional
+    whitespace (``process`` / ``lhs``) — once answer text has streamed those
+    bare substrings are ordinary content (issue #227). Close markers:
+    ``</think>`` (any case) closes ``think`` and ``process``; ``_rhs``
+    closes only ``lhs``.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self._mode = "prefix"
+        self._opener: Optional[str] = None
+        # Set once non-whitespace answer text has been returned.
+        self._shown = False
+
+    def _open(self, opener: str, end: int) -> None:
+        self._mode = "thinking"
+        self._opener = opener
+        self.buffer = self.buffer[end:]
+
+    def feed(self, text: str) -> str:
+        self.buffer += text
+        out: List[str] = []
+        while self.buffer:
+            if self._mode == "thinking":
+                if self._opener == "lhs":
+                    idx = self.buffer.find("_rhs")
+                    close_end = idx + len("_rhs") if idx >= 0 else -1
+                else:
+                    close_match = _THINK_CLOSE_RE.search(self.buffer)
+                    close_end = close_match.end() if close_match else -1
+                if close_end < 0:
+                    # Still inside the block: drop accumulated reasoning
+                    # periodically so the buffer cap protects against
+                    # runaway thinking blocks.
+                    if len(self.buffer) > _MAX_THINKING_BUFFER // 2:
+                        self.buffer = self.buffer[-256:]
+                    break
+                # No answer text yet: stay in the prefix region so a second
+                # block whose ``<think`` is split across chunks is still held.
+                shown = self._shown or any(s.strip() for s in out)
+                self._mode = "content" if shown else "prefix"
+                self._opener = None
+                self.buffer = self.buffer[close_end:]
+            elif self._mode == "prefix":
+                stripped = self.buffer.lstrip()
+                ws = len(self.buffer) - len(stripped)
+                open_match = _THINK_OPEN_RE.match(stripped)
+                if stripped.startswith("_lhs"):
+                    logger.debug(
+                        "Filtering thinking content from model response (_lhs/_rhs pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("lhs", ws + len("_lhs"))
+                elif stripped.startswith(_THINKING_PROCESS_MARKER):
+                    logger.debug(
+                        "Filtering thinking content from model response (Thinking Process pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("process", ws + len(_THINKING_PROCESS_MARKER))
+                elif open_match:
+                    logger.debug(
+                        "Filtering thinking content from model response (<think> pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("think", ws + open_match.end())
+                elif (
+                    "<think".startswith(stripped.lower())
+                    or _THINKING_PROCESS_MARKER.startswith(stripped)
+                    or "_lhs".startswith(stripped)
+                    or _THINK_PARTIAL_ATTR_RE.match(stripped)
+                ) and len(self.buffer) <= _PREFIX_HOLD_LIMIT:
+                    # A marker may still be streaming in: hold (leading
+                    # whitespace included) until it completes or diverges.
+                    break
+                else:
+                    self._mode = "content"
+            else:
+                open_match = _THINK_OPEN_RE.search(self.buffer)
+                if open_match is None:
+                    out.append(self.buffer)
+                    self.buffer = ""
+                    break
+                logger.debug(
+                    "Filtering thinking content from model response (<think> pattern)"
+                )
+                out.append(self.buffer[: open_match.start()])
+                self._open("think", open_match.end())
+        result = "".join(out)
+        if result.strip():
+            self._shown = True
+        return result
+
+    def finish(self) -> str:
+        held = "" if self._mode == "thinking" else self.buffer
+        self.buffer = ""
+        return held
 
 # Legacy hardcoded generation budget; still the signature default of
 # chat_completion/chat_completion_stream (a pinned contract test asserts
@@ -1136,21 +1260,18 @@ class LLMClient:
         # ``reasoning_content`` deltas are *never* streamed to users; they are
         # treated like any other thinking content and suppressed at the source.
         #
-        # The ``_in_prefix_region`` flag is True until we yield any
-        # user-visible content. It gates the two bare-substring legacy markers
-        # (``_lhs`` and ``"Thinking Process:"``): these
-        # markers are only valid as a *prefix* of the model response
-        # (Qwen-style models always emit their reasoning up front, before
-        # the actual answer). Once any answer text has been streamed, a
-        # bare ``_lhs`` or ``"Thinking Process:"`` substring appearing in a
+        # The bare-substring legacy markers (``_lhs`` and
+        # ``"Thinking Process:"``) are only valid as a *prefix* of the model
+        # response (Qwen-style models always emit their reasoning up front,
+        # before the actual answer). Once any answer text has been streamed,
+        # a bare ``_lhs`` or ``"Thinking Process:"`` substring appearing in a
         # later delta is no longer a thinking-block open marker — it is
         # almost certainly legitimate content (e.g. an identifier like
         # ``expr_lhs`` or a section title quoted from a RAG document), and
         # treating it as an open would silently truncate the answer. See
-        # issue #227.
-        _thinking_active = False
-        _in_prefix_region = True
-        _buffer = ""
+        # issue #227. The rules live in :class:`_ThinkStreamFilter`, whose
+        # output does not depend on chunk boundaries (issue #1247).
+        _think_filter = _ThinkStreamFilter()
         # The bare legacy reasoning markers ("_lhs", "Thinking Process:") are only
         # ever emitted as a prefix to the whole response. Once any real content has
         # been streamed to the user, a later occurrence of those substrings is
@@ -1318,12 +1439,46 @@ class LLMClient:
 
                 try:
                     _events = _sse_events()
-                    async for data_str in _events:
+                    # Total wall-clock deadline (issue #1247). It bounds only
+                    # the awaits on the provider: an asyncio.timeout spanning
+                    # this generator's yields would cancel the CONSUMER's task
+                    # wherever it is awaiting between chunks. The explicit
+                    # check covers events that arrive without suspending.
+                    _loop = asyncio.get_running_loop()
+                    _deadline = _loop.time() + _STREAM_TOTAL_DEADLINE_SECONDS
+                    while True:
+                        _deadline_cm = asyncio.timeout_at(_deadline)
+                        try:
+                            if _loop.time() >= _deadline:
+                                raise TimeoutError
+                            async with _deadline_cm:
+                                data_str = await _events.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError:
+                            if _deadline_cm.expired() or _loop.time() >= _deadline:
+                                self.last_metrics = {
+                                    "provider_url": self.base_url,
+                                    "model": self.model,
+                                    "status": "deadline_exceeded",
+                                }
+                                raise LLMError(
+                                    "Streaming response exceeded the total deadline "
+                                    f"of {_STREAM_TOTAL_DEADLINE_SECONDS}s"
+                                ) from None
+                            raise
                         # Check for stream end marker
                         if data_str == "[DONE]":
                             done_seen = True
+                            # Deliver held text now, not after the tail drain.
+                            visible = _think_filter.finish()
+                            if visible:
+                                completion_chars += len(visible)
+                                yield visible
+                                _content_emitted = True
                             # The generation is complete; the remaining tail
                             # exists only so httpx can pool the connection.
+                            # Outside the total deadline: it has its own bound.
                             await self._drain_stream_tail(_events)
                             break
 
@@ -1450,9 +1605,10 @@ class LLMClient:
                             # yielded on its own channel above).
                             continue
 
-                        _buffer += content
-
-                        if len(_buffer) > _MAX_THINKING_BUFFER:
+                        if (
+                            len(_think_filter.buffer) + len(content)
+                            > _MAX_THINKING_BUFFER
+                        ):
                             logger.error(
                                 "Thinking content buffer exceeded %d bytes, possible malformed response",
                                 _MAX_THINKING_BUFFER,
@@ -1461,145 +1617,32 @@ class LLMClient:
                                 "Thinking content buffer overflow - model response may be malformed"
                             )
 
-                        if not _thinking_active:
-                            # Not currently in a thinking block.  Look for
-                            # complete open markers first; if none found,
-                            # check whether the buffer is a partial prefix
-                            # of a known marker (hold it) or safe to yield.
-                            think_open_match = _THINK_OPEN_RE.search(_buffer)
-                            _stripped = _buffer.lstrip()
-                            if think_open_match:
-                                logger.debug(
-                                    "Filtering thinking content from model response (<think> pattern)"
-                                )
-                                pre_think = _buffer[: think_open_match.start()]
-                                if pre_think:
-                                    completion_chars += len(pre_think)
-                                    yield pre_think
-                                    _content_emitted = True
-                                _thinking_active = True
-                                _in_prefix_region = False
-                                _buffer = _buffer[think_open_match.end() :]
-                                # Handle inline close in the same buffer
-                                close_match = _THINK_CLOSE_RE.search(_buffer)
-                                if close_match:
-                                    _thinking_active = False
-                                    _buffer = _buffer[close_match.end() :]
-                            elif _in_prefix_region and _buffer.lstrip().startswith("_lhs"):
-                                # Legacy Qwen-style marker. Only valid as a
-                                # prefix of the model response: once we
-                                # have streamed any non-thinking answer
-                                # text, a bare ``_lhs`` substring (e.g.
-                                # ``expr_lhs``, ``node_lhs``) is just
-                                # legitimate content and must not be
-                                # treated as a thinking-block open.
-                                logger.debug(
-                                    "Filtering thinking content from model response (_lhs/_rhs pattern)"
-                                )
-                                pre_think, _, remainder = _buffer.partition("_lhs")
-                                if pre_think:
-                                    # Counted like the <think> sibling above
-                                    # (issue #717): text yielded before the
-                                    # marker is visible output and must be
-                                    # billed into the token estimate.
-                                    completion_chars += len(pre_think)
-                                    yield pre_think
-                                    _content_emitted = True
-                                _thinking_active = True
-                                _in_prefix_region = False
-                                _buffer = remainder
-                                if "_rhs" in _buffer:
-                                    _, _, after_think = _buffer.partition("_rhs")
-                                    _thinking_active = False
-                                    _buffer = after_think
-                            elif _in_prefix_region and (
-                                _THINKING_PROCESS_MARKER.startswith(_buffer)
-                                or _buffer.startswith(_THINKING_PROCESS_MARKER)
-                                or _THINK_PARTIAL_OPEN_RE.match(_buffer)
-                            ):
-                                # Two related hold-buffer cases, both
-                                # anchored to the start of the buffer:
-                                #
-                                # 1. qwen3.5-122b "Thinking Process:"
-                                #    prefix — the marker must appear at
-                                #    the start of the buffer (either as
-                                #    a full marker or as a partial
-                                #    prefix still streaming in). A bare
-                                #    substring match later in the
-                                #    buffer is treated as legitimate
-                                #    content. See issue #227.
-                                #
-                                # 2. ``<think`` partial prefix — we
-                                #    hold the buffer while the angle-
-                                #    bracketed open tag streams in.
-                                if _THINKING_PROCESS_MARKER in _buffer:
-                                    logger.debug(
-                                        "Filtering thinking content from model response (Thinking Process pattern)"
-                                    )
-                                    pre_marker, _, _ = _buffer.partition(
-                                        _THINKING_PROCESS_MARKER
-                                    )
-                                    if pre_marker:
-                                        completion_chars += len(pre_marker)
-                                        yield pre_marker
-                                        _content_emitted = True
-                                    _thinking_active = True
-                                    _in_prefix_region = False
-                                    _buffer = ""
-                                # else: still accumulating a partial
-                                # open marker — hold buffer until full
-                                # marker arrives or it diverges from
-                                # any prefix.
-                            elif _buffer:
-                                # No opening pattern and no partial-open
-                                # prefix — safe to yield.
-                                completion_chars += len(_buffer)
-                                yield _buffer
-                                _in_prefix_region = False
-                                _buffer = ""
-                        else:
-                            # Currently inside a thinking block — look for any
-                            # of the known closing markers (case-insensitive).
-                            close_match = _THINK_CLOSE_RE.search(_buffer)
-                            if close_match:
-                                _thinking_active = False
-                                _buffer = _buffer[close_match.end() :]
-                            elif "_rhs" in _buffer:
-                                _, _, after_think = _buffer.partition("_rhs")
-                                _thinking_active = False
-                                _buffer = after_think
-                            # Else: still inside thinking; drop accumulated
-                            # thinking content periodically so the buffer
-                            # cap protects against runaway thinking blocks.
-                            if (
-                                _thinking_active
-                                and len(_buffer) > _MAX_THINKING_BUFFER // 2
-                            ):
-                                _buffer = _buffer[-256:]
-                        # Yield any buffered content when not in thinking
-                        # mode and not holding a partial open marker.
-                        # The partial-prefix-holding checks (e.g. for
-                        # ``<think`` or ``Thinking Process:``) only
-                        # apply while we are still in the prefix region
-                        # of the model response; once any non-thinking
-                        # answer text has been streamed, partial
-                        # substrings of those markers are just ordinary
-                        # content and must be yielded. See issue #227.
-                        if (
-                            not _thinking_active
-                            and _buffer
-                            and not (
-                                _in_prefix_region
-                                and (
-                                    "Thinking Process:".startswith(_buffer)
-                                    or _THINK_PARTIAL_OPEN_RE.match(_buffer)
-                                )
-                            )
-                        ):
-                            completion_chars += len(_buffer)
-                            yield _buffer
-                            _in_prefix_region = False
-                            _buffer = ""
+                        visible = _think_filter.feed(content)
+                        if visible:
+                            completion_chars += len(visible)
+                            yield visible
+                            _content_emitted = True
+                    # Stream end: flush text held as a possible marker prefix
+                    # (an unterminated reasoning block stays suppressed).
+                    visible = _think_filter.finish()
+                    if visible:
+                        completion_chars += len(visible)
+                        yield visible
+                        _content_emitted = True
+                    # Completion contract (issue #1247): an EOF with neither
+                    # [DONE] nor a finish_reason is a truncated generation,
+                    # not a success. Not charged to the breaker — an EOF after
+                    # well-formed events is not outage evidence.
+                    if not done_seen and _finish_reason is None:
+                        self.last_metrics = {
+                            "provider_url": self.base_url,
+                            "model": self.model,
+                            "status": "incomplete",
+                        }
+                        raise LLMError(
+                            "Streaming response ended before completion "
+                            "(no [DONE] and no finish_reason)"
+                        )
                     stream_succeeded = True
                 except GeneratorExit:
                     # Generator was closed by consumer - clean exit

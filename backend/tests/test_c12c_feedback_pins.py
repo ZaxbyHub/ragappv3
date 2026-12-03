@@ -369,3 +369,11 @@ class TestUrlBlockedTelemetryOutcome(unittest.TestCase):
 
         self.assertEqual(_status_to_outcome("url_blocked"), "unavailable")
         self.assertEqual(_status_to_outcome("invalid_response"), "unavailable")
+
+    def test_stream_incomplete_and_deadline_map_to_partial(self):
+        """Issue #1247: a truncated or deadline-cut stream is a partial
+        generation, not an outage and not a success."""
+        from app.services.telemetry import _status_to_outcome
+
+        self.assertEqual(_status_to_outcome("incomplete"), "partial")
+        self.assertEqual(_status_to_outcome("deadline_exceeded"), "partial")
