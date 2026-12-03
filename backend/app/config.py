@@ -222,6 +222,15 @@ class Settings(BaseSettings):
     """Same contract as ``thinking_request_timeout_seconds`` for the editorial
     desk stages (copy/standards/fact), defaulting to the pre-#652 hardcoded
     ``create_editorial_client`` constant."""
+    stream_total_deadline_seconds: float = 3600.0
+    """Total wall-clock budget for one streamed chat generation (seconds,
+    issue #1247). The request timeouts above apply per read, so a provider
+    trickling one chunk per read window could otherwise hold the request (and
+    a circuit-breaker trial slot) indefinitely; this caps the whole stream.
+    The default allows a 32768-token generation at roughly 10 tok/s; raise it
+    for slower deployments. Expiry is reported as ``deadline_exceeded`` and
+    never charges the breaker. Read at the start of each stream, so a change
+    applies to the next request."""
 
     # No-think control for the editorial lane (issue #712): editorial desk
     # stages need short, machine-shaped answers; a reasoning-on template
@@ -1465,6 +1474,7 @@ class Settings(BaseSettings):
         "thinking_request_timeout_seconds",
         "editorial_request_timeout_seconds",
         "instant_request_timeout_seconds",
+        "stream_total_deadline_seconds",
     )
     @classmethod
     def validate_request_timeout_bounds(cls, v):
