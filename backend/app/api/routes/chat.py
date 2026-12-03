@@ -1580,8 +1580,6 @@ def stream_chat_response(
         # correlation binding for the whole turn (once per TURN — reconnect
         # readers never re-record it).
         set_current_turn(durable_turn_id or "")
-        get_telemetry().record_chat_turn(durable_turn_id or "")
-        _queue_wait_started = time.monotonic()
         seq = 0
         last_terminal = False
 
@@ -1598,6 +1596,8 @@ def stream_chat_response(
                 reader_wake.set()
 
         try:
+            await asyncio.to_thread(get_telemetry().record_chat_turn, durable_turn_id or "")
+            _queue_wait_started = time.monotonic()
             async with AsyncExitStack() as admission_stack:
                 # E3 admission (issue #518): the CHAT gate now spans the
                 # producer's lifetime (the real generation), not a single
@@ -1850,7 +1850,7 @@ def stream_chat_response(
         # queue wait.
         turn_id = request_id_var.get() or f"turn-{uuid.uuid4().hex}"
         set_current_turn(turn_id)
-        get_telemetry().record_chat_turn(turn_id)
+        await asyncio.to_thread(get_telemetry().record_chat_turn, turn_id)
         _queue_wait_started = time.monotonic()
         # E3 admission (issue #518): route-level CHAT gate, held for the whole
         # stream. The engine's generation-phase gate is skipped under this
@@ -2241,7 +2241,7 @@ async def chat(
     # path (the stream generator binds its own).
     _turn_id = request_id_var.get() or f"turn-{uuid.uuid4().hex}"
     set_current_turn(_turn_id)
-    get_telemetry().record_chat_turn(_turn_id)
+    await asyncio.to_thread(get_telemetry().record_chat_turn, _turn_id)
     # E3 admission (issue #518): route-level CHAT gate for the non-stream
     # path. mark_chat_gate() makes the engine's generation-phase gate
     # skip its own acquire (explicit no-nesting contract — see

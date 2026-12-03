@@ -304,30 +304,42 @@ def _backdate(path: Path) -> None:
     os.utime(path, (old, old))
 
 
-def test_prune_deletes_dead_own_host_shard_only(tmp_path):
+def test_prune_retires_dead_own_host_shard_only(tmp_path, monkeypatch):
+    process_domain = "0123456789abcdef"
+    monkeypatch.setattr(telemetry_module, "_PROCESS_DOMAIN", process_domain)
     tel = Telemetry(enabled=True, registry_dir=tmp_path)
     tag = telemetry_module._HOST_TAG
     # dead own-host: a pid that cannot exist -> confirmed dead.
-    dead = tmp_path / f"telemetry-{tag}-4194303-deadbee.json"
-    dead.write_text(json.dumps({"chat_turns": 1}), encoding="utf-8")
+    dead = tmp_path / f"telemetry-{tag}-{process_domain}-4194303-deadbeefdeadbeef.json"
+    dead.write_text(json.dumps({"chat_turns": 7}), encoding="utf-8")
     _backdate(dead)
     # foreign host tag: never pruned by this host.
-    foreign = tmp_path / "telemetry-ffffffff-4194303-foreign1.json"
+    foreign = tmp_path / (
+        f"telemetry-ffffffff-{process_domain}-4194303-"
+        "f0e1ab0000000001.json"
+    )
     foreign.write_text(json.dumps({"chat_turns": 1}), encoding="utf-8")
     _backdate(foreign)
-    # legacy format (no host tag): retained (unknown ownership).
-    legacy = tmp_path / "telemetry-4194303-legacybe.json"
+    # Legacy own-host format has no process domain and is retained.
+    legacy = tmp_path / f"telemetry-{tag}-4194303-legacybeef.json"
     legacy.write_text(json.dumps({"chat_turns": 1}), encoding="utf-8")
     _backdate(legacy)
     # unparsable name: retained.
     weird = tmp_path / "telemetry-nonsense.json"
     weird.write_text(json.dumps({"chat_turns": 1}), encoding="utf-8")
     _backdate(weird)
-    tel.metrics_text()
-    assert not dead.exists(), "confirmed-dead own-host shard must be pruned"
+    first_scrape = tel.metrics_text()
+    retired = tmp_path / f"retired-{dead.name}"
+    assert not dead.exists(), "confirmed-dead own-host shard must be retired"
+    assert retired.exists(), "retired incarnation file must preserve its shard"
     assert foreign.exists(), "foreign-host shard must be retained"
-    assert legacy.exists(), "legacy-format shard must be retained"
+    assert legacy.exists(), "legacy own-host shard without a domain must be retained"
     assert weird.exists(), "unparsable shard name must be retained"
+    assert _sample(first_scrape, telemetry_module.METRIC_CHAT_TURNS) == 10
+
+    second_scrape = tel.metrics_text()
+    assert retired.exists(), "retired shard must survive later scrapes"
+    assert _sample(second_scrape, telemetry_module.METRIC_CHAT_TURNS) == 10
 
 
 def test_pid_alive_real_child_process():
@@ -407,8 +419,12 @@ def test_queue_depths_capped_on_write_and_merge(tmp_path):
     payload = json.loads(
         (tmp_path / tel._shard_name).read_text(encoding="utf-8")
     )
-    assert len(payload["queue_waits"]["cls"]) <= QUEUE_HISTORY_CAP
-    assert len(payload["queue_depths"]["cls"]) <= QUEUE_HISTORY_CAP
+    summary = payload["queue_summaries"]["cls"]
+    assert summary["count"] == QUEUE_HISTORY_CAP
+    assert summary["sum"] == pytest.approx(QUEUE_HISTORY_CAP * 0.1)
+    assert summary["depth"] == QUEUE_HISTORY_CAP + 49
+    assert "queue_waits" not in payload
+    assert "queue_depths" not in payload
     # merge-side (final-critic finding 1): each SHARD's list is capped at
     # merge-ENTRY, but the CROSS-SHARD aggregate keeps every shard's
     # retained window — a merged-list trim would let the last-sorting shard
@@ -1374,14 +1390,20 @@ def test_prune_never_probes_oversized_pid(tmp_path, monkeypatch):
     platform: with the _MAX_PID gate removed, the probe spy records the
     oversized pid and the assertion fails.
     """
+    process_domain = "0123456789abcdef"
+    monkeypatch.setattr(telemetry_module, "_PROCESS_DOMAIN", process_domain)
     hostile_pid = 2**40
     hostile = tmp_path / (
-        f"telemetry-{telemetry_module._HOST_TAG}-{hostile_pid}-0ff00001.json"
+        f"telemetry-{telemetry_module._HOST_TAG}-{process_domain}-"
+        f"{hostile_pid}-0ff000010ff00001.json"
     )
     # Empty contents: retention and merge are independent — this shard is
     # valid-but-empty, so the count assertion below isolates the good shard.
     hostile.write_text(json.dumps({}), encoding="utf-8")
-    good = tmp_path / "telemetry-00000000-1-good0002.json"
+    good = tmp_path / (
+        f"telemetry-{telemetry_module._HOST_TAG}-{process_domain}-1-"
+        "good0002good0002.json"
+    )
     good.write_text(json.dumps({"chat_turns": 9}), encoding="utf-8")
     os.utime(hostile, (time.time() - 7200, time.time() - 7200))
 
