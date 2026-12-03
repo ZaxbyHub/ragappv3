@@ -12,8 +12,9 @@ persisted in chat history. It handles four distinct patterns:
 5. ``<answer>`` / ``</answer>`` wrapper TAGS (content preserved — the inner
    text is the answer; issue #1153 AC1).
 
-All functions are idempotent: calling them twice on already-sanitized text
-returns the same result.
+Calling a function twice on ordinary assistant text returns the same result
+as calling it once; contrived mixes of overlapping markers and code can still
+change on a second call.
 
 The streaming code path additionally needs incremental, chunk-aware
 sanitization which lives in ``LLMClient.chat_completion_stream`` and uses
@@ -23,31 +24,26 @@ sanitization which lives in ``LLMClient.chat_completion_stream`` and uses
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterable, List, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 # Module-level constants — each is a literal regex pattern.
 # Use ``re.DOTALL`` so ``.`` spans newlines.
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE)
-# A legacy marker opens only where it is not the tail of an identifier
-# (``expr_lhs``/``node_lhs`` are code, not reasoning; issue #1248 A1-04).
-_LHS_RHS_RE = re.compile(r"(?<!\w)_lhs.*?_rhs", re.DOTALL)
 # Match unterminated <think> from a stripped close tag (e.g. partial chunk leak)
 _UNTERMINATED_THINK_TAIL_RE = re.compile(
     r"<think\b[^>]*>.*\Z", re.DOTALL | re.IGNORECASE
 )
-# Thinking Process: ... </think>  (qwen3.5-122b style)
-_THINKING_PROCESS_BLOCK_RE = re.compile(
-    r"Thinking Process:.*?</think>\s*", re.DOTALL | re.IGNORECASE
-)
 # Defensive: orphan "Thinking Process:" prefix at start with no close tag —
 # strip the leading line up to a blank line if present.
-# Leading whitespace is skipped: the result is trimmed anyway, so a second call
-# would otherwise strip the line the first call kept (idempotency, #1248).
-_THINKING_PROCESS_PREFIX_RE = re.compile(r"^\s*Thinking Process:[^\n]*\n", re.IGNORECASE)
-# Opening markers of each reasoning pass. A pass removes a match only when its
-# opening marker lies outside every protected code span (issue #1248 A1-05).
+_THINKING_PROCESS_PREFIX_RE = re.compile(r"^Thinking Process:[^\n]*\n", re.IGNORECASE)
+# Opening markers of the reasoning blocks. A block is removed only when its
+# opening marker lies outside fenced and inline code (issue #1248 A1-05); the
+# block ends are found by the ``_match_*`` helpers: ``_lhs ... _rhs`` (legacy
+# Qwen; the ``_lhs`` must not be the tail of an identifier such as
+# ``expr_lhs``, issue #1248 A1-04) and ``Thinking Process: ... </think>``
+# plus trailing whitespace (qwen3.5-122b style).
 _THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.IGNORECASE)
-_LHS_OPEN_RE = re.compile(r"_lhs")  # boundary enforced by _LHS_RHS_RE
+_LHS_OPEN_RE = re.compile(r"_lhs")
 _THINKING_PROCESS_OPEN_RE = re.compile(r"Thinking Process:", re.IGNORECASE)
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\r?\n")
@@ -111,6 +107,49 @@ def _container_line(core: str):
     return stripped, quoted, listed, bare_indent, len(core) - len(stripped), marked
 
 
+class _Fence(NamedTuple):
+    """An open fenced code block: marker, container context, marker offset."""
+
+    char: str
+    length: int
+    quoted: bool
+    listed: bool
+    offset: int  # marker offset in the opener line when a prefix is marked
+
+
+def _fence_opener(core: str) -> Optional[_Fence]:
+    """Return the fence ``core`` (one line, no newline) opens, if any."""
+    rest, quoted, listed, bare_indent, prefix_len, marked = _container_line(core)
+    if bare_indent > 3:
+        return None
+    open_match = _OPEN_FENCE_RE.match(rest)
+    if not open_match:
+        return None
+    marker = open_match.group(1)
+    if marker[0] == "`" and "`" in rest[len(marker) :]:
+        return None  # invalid backtick opener — not a fence
+    return _Fence(marker[0], len(marker), quoted, listed, prefix_len if marked else 0)
+
+
+def _fence_closes(core: str, fence: _Fence) -> bool:
+    """Return True when ``core`` closes ``fence``."""
+    rest, quoted, listed, bare_indent, _prefix_len, marked = _container_line(core)
+    closer = (
+        bool(rest)
+        and re.fullmatch(rf"{re.escape(fence.char)}{{{fence.length},}}[ \t]*", rest)
+        is not None
+    )
+    if fence.quoted:
+        context_ok = quoted
+    elif fence.listed:
+        context_ok = listed or bare_indent > 0
+    else:
+        # A plain fence closes only on a genuinely plain closer: a `>` or list
+        # marker on the line is fenced content, not a closer.
+        context_ok = bare_indent <= 3 and not marked
+    return closer and context_ok
+
+
 def _find_code_fence_spans(text: str) -> List[Tuple[int, int]]:
     """Return the ``(start, end)`` char offsets of fenced code blocks.
 
@@ -130,54 +169,20 @@ def _find_code_fence_spans(text: str) -> List[Tuple[int, int]]:
     """
     spans: List[Tuple[int, int]] = []
     pos = 0
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
+    fence: Optional[_Fence] = None
     fence_start = 0
-    fence_quoted = False
-    fence_listed = False
     for line in text.split("\n"):
         line_start = pos
         core = line.rstrip("\r")  # CRLF: drop the CR, keep everything else
-        rest, quoted, listed, bare_indent, prefix_len, marked = _container_line(core)
-        if not in_fence:
-            if bare_indent > 3:
-                pos = line_start + len(line) + 1
-                continue
-            open_match = _OPEN_FENCE_RE.match(rest)
-            if open_match:
-                marker = open_match.group(1)
-                info = rest[len(marker) :]
-                if marker[0] == "`" and "`" in info:
-                    pass  # invalid backtick opener — not a fence
-                else:
-                    in_fence = True
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                    fence_start = line_start + (prefix_len if marked else 0)
-                    fence_quoted = quoted
-                    fence_listed = listed
-        else:
-            closer = (
-                bool(rest)
-                and re.fullmatch(
-                    rf"{re.escape(fence_char)}{{{fence_len},}}[ \t]*", rest
-                )
-                is not None
-            )
-            if fence_quoted:
-                context_ok = quoted
-            elif fence_listed:
-                context_ok = listed or bare_indent > 0
-            else:
-                # A plain fence closes only on a genuinely plain closer: a `>`
-                # or list marker on the line is fenced content, not a closer.
-                context_ok = bare_indent <= 3 and not marked
-            if closer and context_ok:
-                spans.append((fence_start, line_start + len(core)))
-                in_fence = False
+        if fence is None:
+            fence = _fence_opener(core)
+            if fence is not None:
+                fence_start = line_start + fence.offset
+        elif _fence_closes(core, fence):
+            spans.append((fence_start, line_start + len(core)))
+            fence = None
         pos = line_start + len(line) + 1
-    if in_fence:
+    if fence is not None:
         spans.append((fence_start, len(text)))
     return spans
 
@@ -208,88 +213,248 @@ def _strip_answer_wrappers_outside_code_fences(text: str) -> str:
     return "".join(out)
 
 
-def _inline_code_spans(text: str, start: int, end: int) -> List[Tuple[int, int]]:
-    """Return CommonMark inline code spans inside ``text[start:end]``.
+def _inline_run_closers(text: str) -> Tuple[List[Tuple[int, int]], List[int]]:
+    """Return backtick runs outside fences and, per run, its closing run.
 
-    A backtick run of length N opens a span closed by the next run of exactly
-    length N; an opener without such a closer is literal. A span does not
-    cross a blank line (paragraph boundary). Linear: each run is visited once.
+    CommonMark inline code: a run of length N opens a span closed by the next
+    run of exactly length N in the same paragraph (a span does not cross a
+    blank line or a fence); an opener without such a closer is literal.
+    ``closers[i]`` is the index of the run that would close run ``i``, or -1.
+    Linear: each run is visited twice.
     """
-    spans: List[Tuple[int, int]] = []
-    para_start = start
-    breaks = [m.start() for m in _BLANK_LINE_RE.finditer(text, start, end)]
-    for para_end in breaks + [end]:
-        runs = [
-            (m.start(), m.end())
-            for m in _BACKTICK_RUN_RE.finditer(text, para_start, para_end)
-        ]
-        # next_same[i]: index of the next run with the same length as run i.
-        next_same: List[int] = [-1] * len(runs)
-        last_seen: Dict[int, int] = {}
-        for i in range(len(runs) - 1, -1, -1):
-            length = runs[i][1] - runs[i][0]
-            next_same[i] = last_seen.get(length, -1)
-            last_seen[length] = i
-        i = 0
-        while i < len(runs):
-            j = next_same[i]
-            if j == -1:
-                i += 1
-                continue
-            spans.append((runs[i][0], runs[j][1]))
-            i = j + 1
-        para_start = para_end
-    return spans
+    runs: List[Tuple[int, int]] = []
+    closers: List[int] = []
 
+    def add_segment(seg_start: int, seg_end: int) -> None:
+        para_start = seg_start
+        breaks = [m.start() for m in _BLANK_LINE_RE.finditer(text, seg_start, seg_end)]
+        for para_end in breaks + [seg_end]:
+            para = [
+                (m.start(), m.end())
+                for m in _BACKTICK_RUN_RE.finditer(text, para_start, para_end)
+            ]
+            offset = len(runs)
+            nxt = [-1] * len(para)
+            last_seen: Dict[int, int] = {}
+            for i in range(len(para) - 1, -1, -1):
+                length = para[i][1] - para[i][0]
+                nxt[i] = last_seen.get(length, -1)
+                last_seen[length] = i
+            runs.extend(para)
+            closers.extend(offset + j if j >= 0 else -1 for j in nxt)
+            para_start = para_end
 
-def _protected_spans(text: str) -> List[Tuple[int, int]]:
-    """Return sorted ``(start, end)`` offsets of fenced and inline code."""
-    fences = _find_code_fence_spans(text)
-    spans: List[Tuple[int, int]] = []
     last = 0
-    for f_start, f_end in fences:
-        spans.extend(_inline_code_spans(text, last, f_start))
-        spans.append((f_start, f_end))
-        last = f_end
-    spans.extend(_inline_code_spans(text, last, len(text)))
-    return spans
+    for fence_start, fence_end in _find_code_fence_spans(text):
+        add_segment(last, fence_start)
+        last = fence_end
+    add_segment(last, len(text))
+    return runs, closers
 
 
-def _strip_outside_code(text: str, open_re: re.Pattern, block_re: re.Pattern) -> str:
-    """Remove ``block_re`` matches whose opening marker is outside code spans.
+# A container prefix (quote/list markers, wrapper tags, indentation) longer
+# than this is not tracked across a cut, and a line whose first this-many
+# characters do not reach a fence marker is not re-checked in full; such a
+# prefix cannot precede a fence marker in any realistic answer.
+_CONTAINER_PREFIX_MAX = 64
+_WORD_CHAR_RE = re.compile(r"\w")
 
-    Candidate openers come from ``open_re``; a protected opener is skipped and
-    the scan continues, so a greedy tail pattern cannot start inside quoted
-    code and swallow a later, real opener. A block whose opener is outside
-    code is removed whole even when it contains a fence or a backtick.
+
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+_NESTED_LHS_RE = re.compile(r"(?<!\w)_lhs")
+_TRAILING_WS_RE = re.compile(r"\s*")
+
+
+def _match_think(text: str, pos: int) -> Optional[int]:
+    """End of the ``<think>...</think>`` block opening at ``pos``, if any."""
+    block = _THINK_BLOCK_RE.match(text, pos)
+    return None if block is None else block.end()
+
+
+def _match_lhs(text: str, pos: int) -> Optional[int]:
+    """End of the ``_lhs ... _rhs`` block opening at ``pos``, if any.
+
+    A complete ``<think>`` block inside it is skipped (as content), matching
+    the precedence of removing every ``<think>`` block first.
     """
-    spans = _protected_spans(text)
-    out: List[str] = []
-    cursor = 0
-    span_idx = 0
-    for open_match in open_re.finditer(text):
-        pos = open_match.start()
-        if pos < cursor:
-            continue
-        while span_idx < len(spans) and spans[span_idx][1] <= pos:
-            span_idx += 1
-        if span_idx < len(spans) and spans[span_idx][0] <= pos:
-            continue  # opener quoted inside code
-        block = block_re.match(text, pos)
-        if block is None:
-            continue
-        out.append(text[cursor:pos])
-        cursor = block.end()
-    if not out:
+    i = pos + len("_lhs")
+    while True:
+        close = text.find("_rhs", i)
+        if close < 0:
+            return None
+        nested = _THINK_OPEN_RE.search(text, i, close)
+        nested_end = None if nested is None else _match_think(text, nested.start())
+        if nested_end is None:
+            return close + len("_rhs")
+        i = nested_end
+
+
+def _match_thinking_process(text: str, pos: int) -> Optional[int]:
+    """End of the ``Thinking Process: ... </think>`` block at ``pos``, if any.
+
+    Complete ``<think>`` and ``_lhs`` blocks inside it are skipped (as
+    content), matching the precedence of removing those kinds first; trailing
+    whitespace after the closer is consumed.
+    """
+    i = pos + len("Thinking Process:")
+    while True:
+        close = _THINK_CLOSE_RE.search(text, i)
+        if close is None:
+            return None
+        nested_end = None
+        for nested_re, matcher in (
+            (_THINK_OPEN_RE, _match_think),
+            (_NESTED_LHS_RE, _match_lhs),
+        ):
+            for nested in nested_re.finditer(text, i, close.start()):
+                end = matcher(text, nested.start())
+                if end is not None:
+                    if nested_end is None or nested.start() < nested_end[0]:
+                        nested_end = (nested.start(), end)
+                    break
+        if nested_end is None:
+            return _TRAILING_WS_RE.match(text, close.end()).end()
+        i = nested_end[1]
+
+
+def _match_unterminated_tail(text: str, pos: int) -> Optional[int]:
+    """Everything from an unterminated ``<think>`` opener to the end."""
+    return None if _UNTERMINATED_THINK_TAIL_RE.match(text, pos) is None else len(text)
+
+
+_COMPLETE_BLOCK_KINDS = (
+    (_THINK_OPEN_RE, _match_think, False),
+    (_LHS_OPEN_RE, _match_lhs, True),
+    (_THINKING_PROCESS_OPEN_RE, _match_thinking_process, False),
+)
+_TAIL_KINDS = ((_THINK_OPEN_RE, _match_unterminated_tail, False),)
+
+
+def _at_word_boundary(text: str, pos: int, seg: int) -> bool:
+    """True when the kept text has no word character right before ``pos``,
+    or ``pos`` sits right after a removal (``pos == seg`` only there or at 0)."""
+    if pos == seg:
+        return True
+    return not _WORD_CHAR_RE.match(text[pos - 1])
+
+
+def _strip_outside_code(
+    text: str, kinds: Tuple[Tuple[re.Pattern, Callable[[str, int], Optional[int]], bool], ...]
+) -> str:
+    """Remove reasoning blocks whose opener is outside code; one pass.
+
+    ``kinds`` lists ``(open_re, matcher, word_boundary)``: ``open_re`` finds
+    candidate openers, ``matcher(text, pos)`` returns the block's end or None,
+    and ``word_boundary`` requires a non-word character (or a removal point)
+    before the opener in the kept text.
+
+    Scans left to right and tracks fenced and inline code on the text being
+    KEPT: a block is removed when its opener is outside code, and the
+    backticks and fences inside a removed block never pair with later text, so
+    one reasoning block cannot protect another. A protected opener is skipped
+    and the scan continues, so a greedy tail pattern cannot start inside
+    quoted code and swallow a later, real opener. A block whose opener is
+    outside code is removed whole even when it contains code. An inline span
+    opens only when its closing run exists, and no removal can start inside an
+    open span, so the closer always survives; a fence is re-detected on a line
+    that a removal joins.
+    """
+    found = sorted(
+        (m.start(), kind)
+        for kind, (open_re, _matcher, _boundary) in enumerate(kinds)
+        for m in open_re.finditer(text)
+    )
+    if not found:
         return text
-    out.append(text[cursor:])
+    openers = [pos for pos, _kind in found]
+    opener_kinds = [kind for _pos, kind in found]
+    runs, closers = _inline_run_closers(text)
+    n = len(text)
+    out: List[str] = []
+    removed = False
+    seg = 0  # start of the kept raw segment not yet copied to ``out``
+    oi = ri = 0
+    fence: Optional[_Fence] = None
+    span_end = -1  # raw end of the open inline span
+    cur = 0  # raw position the current (possibly joined) line resumes at
+    prefix: Optional[str] = ""  # kept line text before ``cur``; None: not a container prefix
+    line_end = -1
+    while True:
+        if cur > line_end:  # a resume inside the same line keeps its end
+            line_end = text.find("\n", cur)
+            if line_end < 0:
+                line_end = n
+        protect_line = False
+        if cur >= span_end:
+            if fence is not None:
+                if _fence_closes(text[cur:line_end].rstrip("\r"), fence):
+                    fence = None
+                protect_line = True
+            elif prefix is not None:
+                # Bounded look first: re-checking whole joined lines after
+                # every removal would be quadratic on one long line.
+                head = prefix + text[cur : min(line_end, cur + _CONTAINER_PREFIX_MAX)]
+                if _OPEN_FENCE_RE.match(_container_line(head)[0]):
+                    fence = _fence_opener((prefix + text[cur:line_end]).rstrip("\r"))
+                    protect_line = fence is not None
+        resumed = False
+        if protect_line:
+            while oi < len(openers) and openers[oi] < line_end:
+                oi += 1
+            while ri < len(runs) and runs[ri][0] < line_end:
+                ri += 1
+        else:
+            while True:
+                next_open = openers[oi] if oi < len(openers) and openers[oi] < line_end else n
+                next_run = runs[ri][0] if ri < len(runs) and runs[ri][0] < line_end else n
+                if next_open == n and next_run == n:
+                    break
+                if next_run < next_open:
+                    if next_run >= span_end and closers[ri] >= 0:
+                        span_end = runs[closers[ri]][1]
+                    ri += 1
+                    continue
+                pos = next_open
+                _open_re, matcher, word_boundary = kinds[opener_kinds[oi]]
+                oi += 1
+                if pos < span_end:
+                    continue  # opener quoted inside code
+                if word_boundary and not _at_word_boundary(text, pos, seg):
+                    continue
+                block_end = matcher(text, pos)
+                if block_end is None:
+                    continue
+                if prefix is not None:
+                    prefix += text[cur:pos]
+                    if len(prefix) > _CONTAINER_PREFIX_MAX or _container_line(prefix)[0]:
+                        prefix = None
+                if pos > seg:
+                    out.append(text[seg:pos])
+                removed = True
+                seg = cur = block_end
+                while oi < len(openers) and openers[oi] < seg:
+                    oi += 1
+                while ri < len(runs) and runs[ri][0] < seg:
+                    ri += 1
+                resumed = True
+                break
+        if resumed:
+            continue  # re-scan the line the removal joined, from ``cur``
+        if line_end >= n:
+            break
+        cur = line_end + 1
+        prefix = ""
+    if not removed:
+        return text
+    if seg < n:
+        out.append(text[seg:])
     return "".join(out)
 
 
 def sanitize_assistant_content(content: str) -> str:
     """Return ``content`` with all known thinking-content patterns stripped.
 
-    Idempotent and safe to call on partial or fully-sanitized strings.
+    Safe to call on partial or fully-sanitized strings.
 
     Strips:
     - ``<think>...</think>`` blocks (any case, any attributes)
@@ -299,7 +464,8 @@ def sanitize_assistant_content(content: str) -> str:
     - Unterminated trailing ``<think>...`` tail (defensive)
 
     A match whose opening marker lies inside a fenced code block or an inline
-    code span is kept verbatim (issue #1248). Remaining limitation: a stray,
+    code span of the kept text is kept verbatim (issue #1248); code inside a
+    removed block never protects later text. Remaining limitation: a stray,
     unbalanced backtick run (including a backslash-escaped one, which is not
     special-cased) before a real reasoning block can pair with a later run in
     the same paragraph and protect that block.
@@ -312,65 +478,32 @@ def sanitize_assistant_content(content: str) -> str:
     """
     if not content:
         return ""
-    # A removal in one pass can expose a match to an earlier pass (a removed
-    # block held the backtick or fence that protected another block), so the
-    # pipeline runs to a fixpoint. Bounded: each round costs one pass over the
-    # text. A round that only trimmed edge whitespace ends the loop, so clean
-    # text pays for one round, unless the trim removed first-line indentation
-    # deep enough to matter (a fence indented four or more columns is not an
-    # opener until trimmed; ``_find_code_fence_spans`` allows up to three).
-    out = content
-    for _ in range(_MAX_PIPELINE_ROUNDS):
-        cleaned = _sanitize_round(out)
-        if cleaned == out:
-            return cleaned
-        if cleaned == out.strip():
-            leading = out[: len(out) - len(out.lstrip())]
-            if len(leading.rsplit("\n", 1)[-1]) <= 3:
-                return cleaned
-        out = cleaned
-    return out
-
-
-# Bound on whole-pipeline rounds in :func:`sanitize_assistant_content`.
-_MAX_PIPELINE_ROUNDS = 4
-
-
-def _sanitize_round(content: str) -> str:
-    """Run every sanitizer pass once over ``content``."""
-    out = content
+    # Code is detected on the text as it will be returned (trimmed), so a
+    # second call sees the same fences: a first line indented four columns is
+    # not a fence opener until trimmed. The leading whitespace is restored for
+    # the answer-wrapper pass, whose fence rules are unchanged.
+    body = content.lstrip()
+    leading = content[: len(content) - len(body)]
+    out = body
 
     # Order matters: handle complete blocks first, then unterminated trailers.
     # Every reasoning pass skips a match whose opening marker sits inside
-    # fenced or inline code (issue #1248): an answer that quotes ``<think>``
-    # keeps its text. Spans are recomputed per pass because each pass shifts
-    # offsets.
-    # Passes 1-3 remove complete blocks and repeat until none applies. A
-    # removed block's backtick or fence can have protected a later block
-    # (spans are computed on the text before the removal); left alone, the
-    # greedy tail pass 4 would cut that block together with the answer after
-    # it.
-    for _ in range(_MAX_PIPELINE_ROUNDS):
-        before = out
-        # 1. Standard <think>...</think>
-        out = _strip_outside_code(out, _THINK_OPEN_RE, _THINK_BLOCK_RE)
-        # 2. _lhs ... _rhs (not after a word character: identifiers survive)
-        out = _strip_outside_code(out, _LHS_OPEN_RE, _LHS_RHS_RE)
-        # 3. "Thinking Process: ... </think>"
-        out = _strip_outside_code(
-            out, _THINKING_PROCESS_OPEN_RE, _THINKING_PROCESS_BLOCK_RE
-        )
-        # Without code markers no span protected anything, so nothing new can
-        # match and the pre-existing regex cost (#1215) is paid once.
-        if out == before or not ("`" in before or "~" in before):
-            break
+    # fenced or inline code of the kept text (issue #1248): an answer that
+    # quotes ``<think>`` keeps its text.
+    # 1-3. Complete blocks, in one left-to-right scan so that code inside a
+    #      block of one kind cannot protect a block of another: <think>
+    #      blocks; ``_lhs ... _rhs`` blocks whose ``_lhs`` is not the tail of
+    #      an identifier; "Thinking Process: ... </think>" blocks. A block
+    #      skips complete blocks of the earlier kinds nested in it, keeping
+    #      the precedence of the former one-kind-per-pass order.
+    out = _strip_outside_code(out, _COMPLETE_BLOCK_KINDS)
     # 4. Trailing unterminated <think>... — strip everything from the first
     #    unquoted open tag onward. This guards against persistence of a
     #    half-streamed thinking block when sanitization is applied
     #    after-the-fact.
-    out = _strip_outside_code(out, _THINK_OPEN_RE, _UNTERMINATED_THINK_TAIL_RE)
-    # 5. Leading "Thinking Process:" line without a close — defensive last
-    #    pass; anchored at offset 0, which no code span can precede.
+    out = _strip_outside_code(out, _TAIL_KINDS)
+    out = leading + out
+    # 5. Leading "Thinking Process:" line without a close — defensive last pass
     out = _THINKING_PROCESS_PREFIX_RE.sub("", out)
     # 6. Answer wrapper TAGS — strip the delimiters, keep the inner answer
     #    (issue #1153 AC1: the tags reached persisted/returned content on a

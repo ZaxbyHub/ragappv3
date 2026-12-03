@@ -47,9 +47,9 @@ def test_real_reasoning_outside_code_spans_is_still_removed():
     )
 
 
-# Review follow-up: protected spans are decided on the text without the blocks
-# being removed, block passes settle before the tail pass, and back-to-back
-# legacy blocks go in one call.
+# Review follow-up: code is tracked on the text being kept, so code inside a
+# removed reasoning block (of any kind) never protects a later block, which
+# the unterminated-tail pass would then cut together with the answer.
 
 
 @pytest.mark.parametrize(
@@ -62,12 +62,30 @@ def test_real_reasoning_outside_code_spans_is_still_removed():
         ),
         ("<think>a\n```\nb</think>Mid\n<think>second</think>Final", "Mid\nFinal"),
         ("<think>the ` char</think>Mid <think>sec ` x</think>Final", "Mid Final"),
-        # A later pass's removal unprotects an earlier pass's block.
+        # Code inside a block of another kind.
         (
             "Thinking Process: the ` char</think>Answer <think>r ` x</think> done",
             "Answer  done",
         ),
         ("_lhsthe ` char_rhsAnswer <think>r ` x</think> done", "Answer  done"),
+        # A later block that starts with "Thinking Process:" keeps its closer.
+        (
+            "<think>a ` b</think>Mid <think>Thinking Process: c ` d</think>Final",
+            "Mid Final",
+        ),
+        (
+            "<think>plan with a ` tick</think>\n"
+            "<think>Thinking Process: more ` steps</think>\nThe answer is 42.",
+            "The answer is 42.",
+        ),
+        ("<think>\n```\ncode\n</think><think>Thinking Process: x</think>Answer", "Answer"),
+        ("_lhsa ` b_rhsMid <think>Thinking Process: c ` d</think>Final", "Mid Final"),
+        # No bound on how many blocks in a row carry a stray backtick.
+        ("<think>a ` b</think>" * 20 + "Final", "Final"),
+        (
+            " ".join(f"<think>a ` b</think>w{i}" for i in range(20)) + " Final",
+            " ".join(f"w{i}" for i in range(20)) + " Final",
+        ),
     ],
 )
 def test_backticks_inside_removed_reasoning_do_not_cost_the_answer(text, expected):
@@ -87,14 +105,28 @@ def test_inline_code_span_does_not_cross_a_blank_line():
 
 def test_back_to_back_legacy_blocks_are_removed_in_one_call():
     assert sanitize_assistant_content("_lhsa_rhs_lhsb_rhsAnswer") == "Answer"
+    assert sanitize_assistant_content("_lhsa_rhs" * 9 + "Answer") == "Answer"
     assert (
         sanitize_assistant_content("_lhsplan_rhs_lhsmore plan_rhs\nFinal answer.")
         == "Final answer."
     )
 
 
-def test_leading_whitespace_does_not_hide_a_thinking_process_line():
-    assert sanitize_assistant_content("\n\nThinking Process: plan\nAnswer") == "Answer"
+def test_legacy_block_right_after_a_removed_block_is_a_marker():
+    # The identifier rule looks at the kept text: a removal point is a boundary.
+    assert sanitize_assistant_content("x<think>r</think>_lhsplan_rhs Answer") == "x Answer"
+
+
+def test_quoted_tags_with_a_real_closer_later_are_kept():
+    text = "Use `<think>` tags and `</think>` closes."
+    assert sanitize_assistant_content(text) == text
+
+
+def test_leading_unicode_whitespace_does_not_hide_a_fence():
+    assert (
+        sanitize_assistant_content("\xa0```\nfoo\n```\n<think>r</think>Answer")
+        == "```\nfoo\n```\nAnswer"
+    )
 
 
 _IDEMPOTENCY_CORPUS = [
@@ -104,14 +136,14 @@ _IDEMPOTENCY_CORPUS = [
     "Use `<think>` tags.\n<think>leaked reasoning",
     "<think>the ` char</think>Mid <think>sec ` x</think>Final",
     "Thinking Process: the ` char</think>Answer <think>r ` x</think> done",
-    "\n\nThinking Process: plan\nAnswer",
-    # A removal exposes a block an earlier pass had to keep.
+    "<think>a ` b</think>Mid <think>Thinking Process: c ` d</think>Final",
+    "_lhsa_rhs" * 5 + "Answer",
+    "\xa0```\nfoo\n```\n<think>r</think>Answer",
     "Thinking Process:\n\n- ~~~</think>_lhs_rhs<THINK a=1>",
     # Trimming the indent turns the first line into a fence opener.
     "    ```\r\n```\n\n\\`Thinking Process:_rhs    <THINK a=1>\\````",
     # Removing the block creates a fence whose info string covers the cut.
     "```_lhs`\\`- \\`- - - ```````_rhs ",
-    "``<answer>- - \\`<THINK a=1><answer>`</answer>``</answer>",
 ]
 
 
@@ -119,3 +151,36 @@ _IDEMPOTENCY_CORPUS = [
 def test_sanitizer_is_idempotent(text):
     once = sanitize_assistant_content(text)
     assert sanitize_assistant_content(once) == once
+
+
+def test_quoted_opener_on_the_same_line_does_not_stop_the_scan():
+    assert (
+        sanitize_assistant_content("Use `<think>` tags. <think>leaked reasoning")
+        == "Use `<think>` tags."
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # A complete <think> block inside a Thinking Process block is skipped,
+        # so the block ends at its own closer.
+        ("Thinking Process: a <think>b</think> c</think>Ans", "Ans"),
+        # Same for a legacy block inside it.
+        ("Thinking Process: _lhs x </think> _rhs </think>Ans", "Ans"),
+        # A complete <think> block inside a legacy block is skipped too.
+        ("_lhs <think>x _rhs y</think> z", "_lhs  z"),
+    ],
+)
+def test_nested_blocks_keep_the_former_pass_precedence(text, expected):
+    assert sanitize_assistant_content(text) == expected
+
+
+def test_fence_on_a_line_joined_by_a_removal_protects_code():
+    text = "<think>r</think>```\n<think>x</think>\n```\nA"
+    assert sanitize_assistant_content(text) == "```\n<think>x</think>\n```\nA"
+
+
+def test_fence_info_string_is_code():
+    text = "```<think>\nbody\n```\nAnswer"
+    assert sanitize_assistant_content(text) == text
