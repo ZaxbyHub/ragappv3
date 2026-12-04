@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import conftest as _gates
+
 
 @pytest.mark.asyncio
 async def test_background_processor_start_assigns_write_semaphore_before_workers():
@@ -111,6 +113,13 @@ async def test_start_publication_failure_rolls_back_and_can_retry():
         rollback_starting.append(processor._starting)
         return original_gather(*args, **kwargs)
 
+    # Flush foreign garbage BEFORE the capture window (issue #1226): earlier
+    # tests on the same xdist worker can leave un-awaited coroutines in
+    # reference cycles, and the gc.collect() inside the block below would
+    # attribute their warnings to this test. The collect is deliberately NOT
+    # inside a catch_warnings block, so a real (non-mock) leaked coroutine
+    # finalized here still reaches the #565 session gate in conftest.py.
+    gc.collect()
     with warnings.catch_warnings(record=True) as publication_warnings:
         warnings.simplefilter("always", RuntimeWarning)
         with patch.object(
@@ -127,11 +136,15 @@ async def test_start_publication_failure_rolls_back_and_can_retry():
         del rejected
         gc.collect()
 
-    assert not any(
-        issubclass(warning.category, RuntimeWarning)
-        and "was never awaited" in str(warning.message)
-        for warning in publication_warnings
-    )
+    # Deny-list (issue #1226): every never-awaited coroutine counts EXCEPT
+    # ``AsyncMockMixin._execute_mock_call`` mock garbage, the same exemption
+    # the #565 session gate applies (conftest.never_awaited_warning_match).
+    hits = [
+        w
+        for w in publication_warnings
+        if _gates.never_awaited_warning_match(w.category, w.message)
+    ]
+    assert not hits, [str(w.message) for w in hits]
 
     assert rollback_starting == [True]
     assert not processor._starting

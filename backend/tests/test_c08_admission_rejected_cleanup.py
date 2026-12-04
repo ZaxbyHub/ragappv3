@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 import pytest
 
+import conftest as _gates
 from app.config import settings
 from app.services.admission import AdmissionClass, AdmissionRejected
 from app.services.rag_engine import RAGEngine
@@ -210,10 +211,10 @@ async def test_rejection_cancels_overlap_tasks():
 async def test_rejection_leaves_no_unawaited_embed_coroutines():
     """AC13 (issue #713, T1-32-S2-03): with query transformation disabled (one
     'original' variant), an AdmissionRejected streaming turn must leave zero
-    un-awaited of the engine's OWN ``_embed_one`` coroutines after the
-    generator ends and ``gc.collect()`` runs — foreign mock garbage from
-    other tests' AsyncMock leftovers is flushed before the capture window
-    and filtered out of the count (issue #1226). RED at the base commit
+    never-awaited coroutines after the generator ends and ``gc.collect()``
+    runs. Pre-existing garbage is flushed by a bare ``gc.collect()`` before
+    the capture window, and only ``AsyncMockMixin._execute_mock_call`` mock
+    garbage is excluded from the count (issue #1226). RED at the base commit
     (the variant's ``_embed_one`` coroutine is dropped), GREEN after the
     fix."""
     release = threading.Event()
@@ -229,14 +230,14 @@ async def test_rejection_leaves_no_unawaited_embed_coroutines():
         patch.object(settings, "query_transformation_enabled", False),
     ):
         agen = engine.query("test query", [], stream=True)
-        # Flush foreign garbage OUTSIDE the capture window (issue #1226):
+        # Flush foreign garbage BEFORE the capture window (issue #1226):
         # earlier tests on the same xdist worker can leave un-awaited
-        # AsyncMock coroutines in reference cycles, and finalizing them
-        # inside the block below would attribute their warnings to this
-        # test. Recorded and discarded — they are not this test's signal.
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
-            gc.collect()
+        # coroutines in reference cycles, and finalizing them inside the
+        # block below would attribute their warnings to this test. The
+        # collect is deliberately NOT inside a catch_warnings block, so a
+        # real (non-mock) leaked coroutine finalized here still reaches the
+        # #565 session gate in conftest.py instead of being swallowed.
+        gc.collect()
         with warnings.catch_warnings(record=True) as recorded:
             warnings.simplefilter("always")
             try:
@@ -246,17 +247,15 @@ async def test_rejection_leaves_no_unawaited_embed_coroutines():
             finally:
                 await _release_overlap_tasks(release)
             gc.collect()
+            # Deny-list, not allow-list (issue #1226): every never-awaited
+            # coroutine counts EXCEPT ``AsyncMockMixin._execute_mock_call``
+            # mock garbage, the same exemption the #565 session gate applies
+            # (conftest.never_awaited_warning_match). The #713 RED signal
+            # (rag_engine's dropped ``_embed_one``) still matches.
             never_awaited = [
                 w
                 for w in recorded
-                if issubclass(w.category, RuntimeWarning)
-                and "never awaited" in str(w.message)
-                # Only the engine's own embed coroutine counts (issue
-                # #1226): the dropped coroutine this check pins is
-                # rag_engine's nested ``_embed_one``; foreign mock garbage
-                # names ``AsyncMockMixin._execute_mock_call`` and must not
-                # fail this test.
-                and "_embed_one" in str(w.message)
+                if _gates.never_awaited_warning_match(w.category, w.message)
             ]
 
     assert len(never_awaited) == 0, (

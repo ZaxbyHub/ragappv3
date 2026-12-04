@@ -1,55 +1,88 @@
-# Never-awaited warning checks scoped to their own coroutines (#1226)
+# Never-awaited warning checks no longer count other tests' AsyncMock garbage (#1226)
 
 ## What changed
 
+Four tests that call `gc.collect()` INSIDE a
+`warnings.catch_warnings(record=True)` block and then fail on any
+"never awaited" RuntimeWarning now:
+
+1. run a bare `gc.collect()` BEFORE the capture window (not inside any
+   `catch_warnings` block), so garbage left by earlier tests is finalized
+   outside this test's window, and
+2. count every never-awaited coroutine in the window EXCEPT
+   `AsyncMockMixin._execute_mock_call`, using
+   `conftest.never_awaited_warning_match` — the same predicate and the same
+   single exemption the #565 session gate in `backend/tests/conftest.py`
+   applies.
+
+The four tests:
+
 - `backend/tests/test_c08_admission_rejected_cleanup.py::test_rejection_leaves_no_unawaited_embed_coroutines`
-  now runs one `gc.collect()` inside a discard-only
-  `warnings.catch_warnings(record=True)` block BEFORE entering the real
-  capture window, and the assertion only counts "never awaited"
-  RuntimeWarnings whose message names the engine's own embed coroutine
-  (`_embed_one`, the #713 signal) instead of any "never awaited" warning.
 - `backend/tests/test_issue558_c13_stub_query_chain.py::test_stub_query_chain_runs_on_builder_without_never_awaited_warning`
-  and
-  `backend/tests/test_issue558_c13_real_table_primary_query.py::test_real_table_primary_query_finds_sentinel_beyond_fallback_window`
-  got the identical pre-flush, and their assertions now only count
-  coroutines from their own chain: the stub test's doubles
-  (`_StubTable.*` / `_RecordingBuilder.*`) and, for the real lancedb table,
-  the qualnames the code under test can create on the CI-pinned lancedb
-  0.41.0 (`AsyncTable.search`, `AsyncTable.head`,
-  `AsyncQueryBase.to_list`).
-- The "admission-cleanup load sensitivity" row of the #1101 flake
-  signature table in `.agents/skills/ci-compatibility-audit/SKILL.md` now
-  records the diagnosed mechanism (the GC-window attribution above, seen
-  on PR #1139, PR #1172 and PR #1218) in place of "Mechanism undiagnosed";
-  its signature and discriminator markers are unchanged, so the
-  `backend/tests/test_1101_flake_signature_table.py` content pin still
-  passes.
+- `backend/tests/test_issue558_c13_real_table_primary_query.py::test_real_table_primary_query_finds_sentinel_beyond_fallback_window`
+- `backend/tests/test_safe_concurrent_ingestion.py::test_start_publication_failure_rolls_back_and_can_retry`
+  (its assertion also now reports the offending warning messages instead
+  of a bare `any(...)` failure).
+
+The "admission-cleanup load sensitivity" row of the #1101 flake signature
+table in `.agents/skills/ci-compatibility-audit/SKILL.md` now records the
+diagnosed mechanism and the runs that showed it, in place of "Mechanism
+undiagnosed". Its signature and discriminator markers are unchanged, so the
+`backend/tests/test_1101_flake_signature_table.py` content pin still passes.
 
 ## Why
 
-These three tests call `gc.collect()` INSIDE their
-`warnings.catch_warnings(record=True)` block and then fail on ANY
-"never awaited" RuntimeWarning. None of them uses `AsyncMock`, so the
+None of these tests creates an `AsyncMock` inside its capture window. The
 `coroutine 'AsyncMockMixin._execute_mock_call' was never awaited` warnings
-seen in CI (Backend jobs of PR #1139, PR #1172, PR #1218 — all with
-diffs that touch no application code) are un-awaited mock coroutines leaked
-by EARLIER tests on the same xdist worker, held alive in reference cycles
-and finalized by the victim test's in-window `gc.collect()`. That is
-order-dependent cross-test pollution misattributed to a green-diff PR.
-Reproduced deterministically with a seed test that plants four such cycles
-(four `AsyncMockMixin._execute_mock_call` warnings, the exact CI failure
-count) before each victim; all three go green with the fix while the
-pollution is still present.
+seen in CI are un-awaited mock coroutines leaked by EARLIER tests on the
+same xdist worker, held alive in reference cycles, and finalized by the
+victim test's in-window `gc.collect()`. That is order-dependent cross-test
+pollution misattributed to unrelated PRs. Observed failures:
 
-The discriminating power of all three tests is preserved: at the #713 base
-commit 465f76d2 the c08 test still fails on
-`coroutine 'RAGEngine.query.<locals>._embed_one' was never awaited`, and at
-the #558 base commit 2a7732a1 both #558 tests still fail (`assert False is
-True` via the fallback, with the base chain's abandoned `search()`
-coroutine still matching the new filters). The session-wide #565
-never-awaited gate in `backend/tests/conftest.py` is unchanged: the
-pre-flush runs inside a recording block, so no warning escapes to pytest's
-recorder, and real (non-mock) dropped coroutines still fail the suite.
+- c08 test: PR #1139 (run 43727991627, four `_execute_mock_call`
+  warnings — the run issue #1226 cites).
+- #558 stub-chain test: PR #1172 (run 46003734704 attempt 1, two
+  `_execute_mock_call` warnings).
+- #558 real-table test: PR #1218 (run 46069326250 attempt 1, two
+  `_execute_mock_call` warnings).
+- `test_safe_concurrent_ingestion.py` publication-rollback test: this PR's
+  own Backend run at bb2e3577 (run 46154287019, failed at
+  `tests/test_safe_concurrent_ingestion.py:130`). Its bare `any(...)`
+  assertion printed no warning text, so the log does not name the
+  coroutine; the same failure reproduces locally when cyclic `AsyncMock`
+  coroutines are left for its in-window `gc.collect()` (see Verification).
+
+Issue #1226 names only the c08 test; the other three carry the identical
+in-window shape and are fixed in the same change.
+
+Deny-list instead of an own-qualname allow-list: an allow-list (for
+example lancedb's `AsyncTable.search` qualname) silently stops counting
+anything if the library renames its coroutines, and misses a regression
+that drops a differently-named coroutine. The deny-list keeps every
+never-awaited coroutine in scope except the one mock-internal name the
+session gate already exempts.
+
+## Verification
+
+Executed on Python 3.11 with a one-process ordered run
+(`-p no:randomly -p no:xdist`), seeding garbage with automatic GC disabled
+so the victim's explicit collect is the one that finalizes it:
+
+- Seed of four cyclic `AsyncMock()()` coroutines, then each of the four
+  tests: all pass (before this change the
+  `test_safe_concurrent_ingestion.py` test failed at line 130 exactly as in
+  CI).
+- Seed of one cyclic REAL (non-mock) never-awaited coroutine, then each of
+  the four tests: the test passes and the #565 session gate fails the run
+  (`issue #565 gate: 1 never-awaited coroutine warning(s) recorded`,
+  exit 4). Before this change the three earlier-edited tests swallowed it
+  (2 passed, exit 0).
+- Base-RED behaviour is preserved: with the #713 defect re-introduced the
+  c08 test fails on
+  `coroutine 'RAGEngine.query.<locals>._embed_one' was never awaited`;
+  with the #558 base chain re-introduced both #558 tests fail
+  (`assert False is True`), and their deny-list counts the abandoned
+  `_StubTable.search` / `AsyncTable.search` coroutine on its own.
 
 ## Migration steps
 
@@ -58,14 +91,9 @@ surface is touched.
 
 ## Known caveats
 
-- `backend/tests/test_safe_concurrent_ingestion.py::test_start_publication_failure_rolls_back_and_can_retry`
-  has the same in-window `gc.collect()` + any-"never awaited" shape (it has
-  not failed in CI: the coroutine it checks is one it creates itself). It
-  is deliberately out of this change's scope per issue #1226 (which names
-  the three failing tests); if it ever flakes the same way, apply the same
-  pre-flush + own-qualname filter there.
-- The real-table filter's qualnames are pinned to lancedb 0.41.0
-  (`backend/requirements-lock-ci.txt`); a future lancedb bump that renames
-  those coroutines would make that test's warning assertion vacuously
-  green, while its primary discrimination (`assert result is True` via the
-  primary query path) is unaffected.
+- `backend/tests/test_c08_residual_seams.py` (lines 620-673) uses the same
+  unscoped any-"never awaited" filter inside its own capture block but
+  makes no explicit `gc.collect()` call, so foreign garbage reaches it only
+  if automatic GC happens to run inside that window. It is unchanged here
+  and recorded in the PR body's "Considered, not filed" table; re-evaluate
+  if it appears in a CI failure.
