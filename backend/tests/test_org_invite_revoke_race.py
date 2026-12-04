@@ -59,6 +59,7 @@ from fastapi import HTTPException  # noqa: E402
 from app.api.routes.organizations import (  # noqa: E402
     OrgInviteAcceptRequest,
     accept_org_invite,
+    resend_org_invite,
     revoke_org_invite,
 )
 from app.models.database import SQLiteConnectionPool, _pool_cache, init_db  # noqa: E402
@@ -265,6 +266,9 @@ def _drive_revoke_before_begin(env: _RaceEnv, interleave) -> tuple[dict, dict]: 
             outcome["error"] = f"{type(exc).__name__}: {exc}"
         finally:
             asyncio.to_thread = real_to_thread
+            # Observed BEFORE the facade releases (and rolls back) the
+            # connection: a refusal must have closed the transaction itself.
+            outcome["in_transaction"] = conn.in_transaction
             env.facade.release_connection(conn)
 
     asyncio.run(drive())
@@ -332,6 +336,10 @@ def test_revoke_committed_inside_accept_window_mints_no_membership(
         assert outcome["refused_status"] == 400, (
             "the refusal must be the 400 'Invalid or expired invite' "
             "class, not " f"{outcome['refused_status']}"
+        )
+        assert outcome["in_transaction"] is False, (
+            "the refused accept must roll back its own BEGIN IMMEDIATE "
+            "before raising, not leave it to the pool release"
         )
         assert env.member_row() is None, (
             "RACE REPRODUCED: a REVOKED invite produced a membership row"
@@ -414,3 +422,128 @@ def test_control_revoke_committed_first_refuses_accept(tmp_path: Path) -> None:
         assert revoked_at is not None and accepted_at is None
     finally:
         env.close()
+
+
+def _accept_as_invitee(env: _RaceEnv, token: str | None = None):  # noqa: ANN202
+    async def run() -> dict:
+        conn = await env.facade.get_connection_async()
+        try:
+            result = await accept_org_invite(
+                OrgInviteAcceptRequest(token=token or env.raw_token),
+                user=INVITEE,
+                _csrf_token="t",
+                db=conn,
+            )
+            return {"ok": str(result)}
+        except HTTPException as exc:
+            return {"refused_status": exc.status_code}
+        finally:
+            env.facade.release_connection(conn)
+
+    return run()
+
+
+def test_competing_accept_committed_inside_window_is_refused_400(
+    tmp_path: Path,
+) -> None:
+    """Issue #1219: an accept (accepted_at set, membership minted) committing
+    inside the window must make the in-transaction re-read refuse 400 — not
+    fall through to the UNIQUE branch (409) or double-mint. Pins the
+    ``accepted_at`` arm of the re-read."""
+    env = _RaceEnv(tmp_path)
+    try:
+        competing: dict = {}
+
+        async def interleave() -> None:
+            competing.update(await _accept_as_invitee(env))
+
+        outcome, state = _drive_revoke_before_begin(env, interleave)
+
+        assert state["fired"], "the competing accept must run inside the window"
+        assert "ok" in competing, f"non-vacuity: competing accept: {competing}"
+        assert outcome.get("refused_status") == 400, outcome
+        assert outcome["in_transaction"] is False
+        conn = sqlite3.connect(env.db_path)
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM org_members WHERE org_id = ? AND user_id = ?",
+                (ORG_ID, INVITEE_ID),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 1, "exactly one membership row may exist"
+        revoked_at, accepted_at, accepted_by = env.invite_state()
+        assert revoked_at is None and accepted_at is not None
+        assert accepted_by == INVITEE_ID
+    finally:
+        env.close()
+
+
+def test_invite_deleted_inside_window_is_refused_400(tmp_path: Path) -> None:
+    """Issue #1219: an invite row vanishing inside the window is refused with
+    the generic 400 (pins the ``not row`` arm) and mints nothing."""
+    env = _RaceEnv(tmp_path)
+    try:
+
+        async def interleave() -> None:
+            conn = await env.facade.get_connection_async()
+            try:
+                conn.execute("DELETE FROM org_invites WHERE id = ?", (env.invite_id,))
+                conn.commit()
+            finally:
+                env.facade.release_connection(conn)
+
+        outcome, state = _drive_revoke_before_begin(env, interleave)
+
+        assert state["fired"]
+        assert env.invite_state() is None, "non-vacuity: invite must be deleted"
+        assert outcome.get("refused_status") == 400, outcome
+        assert outcome["in_transaction"] is False
+        assert env.member_row() is None
+    finally:
+        env.close()
+
+
+def test_resend_inside_window_invalidates_old_token(tmp_path: Path) -> None:
+    """Issue #1219 hardening: a resend re-minting the token inside the window
+    must invalidate the old token — the accept holding it is refused 400 and
+    mints no membership (the in-transaction re-read matches token_hash)."""
+    env = _RaceEnv(tmp_path)
+    try:
+        resend: dict = {}
+
+        async def interleave() -> None:
+            conn = await env.facade.get_connection_async()
+            try:
+                result = await resend_org_invite(
+                    ORG_ID, env.invite_id, user=OWNER, _csrf_token="t", db=conn
+                )
+                resend.update(ok=True, token=result["token"])
+            finally:
+                env.facade.release_connection(conn)
+
+        outcome, state = _drive_revoke_before_begin(env, interleave)
+
+        assert state["fired"]
+        assert resend.get("ok"), "non-vacuity: the resend must have succeeded"
+        assert resend["token"] != env.raw_token
+        assert outcome.get("refused_status") == 400, outcome
+        assert outcome["in_transaction"] is False
+        assert env.member_row() is None
+        assert env.invite_state()[1] is None, "invite must not be marked accepted"
+    finally:
+        env.close()
+
+
+def test_accept_revoke_check_runs_inside_transaction() -> None:
+    """Issue #1219 AC2 structural pin: in ``accept_org_invite`` the in-transaction
+    ``revoked_at`` re-read must sit between ``BEGIN IMMEDIATE`` and
+    ``conn.commit`` (and before the membership INSERT)."""
+    import inspect
+
+    src = inspect.getsource(accept_org_invite)
+    begin = src.index('"BEGIN IMMEDIATE"')
+    reread = src.index("SELECT revoked_at, accepted_at FROM org_invites", begin)
+    insert = src.index("INSERT INTO org_members", begin)
+    commit = src.index("conn.commit", begin)
+    assert begin < reread < insert < commit

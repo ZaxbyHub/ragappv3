@@ -34,9 +34,13 @@ pre-transaction check already returned `400 Invalid or expired invite`).
 
 ## Known caveats
 - The re-read also refuses when the invite was accepted by another connection in
-  the same window; the pre-transaction path already refused that case, so no
-  observable contract changed, but the in-transaction check is now the
-  authoritative one.
+  the same window, and (hardening) when a resend re-minted the invite's token in
+  that window (the re-read matches the pre-read `token_hash`). One observable
+  change: a concurrent accept by the SAME user that passes the pre-check used to
+  reach the UNIQUE-constraint branch and return `409 You are already a member of
+  this organization`; it now gets the generic `400 Invalid or expired invite`
+  from the in-transaction re-read. A concurrent accept that fails the
+  pre-transaction membership check still returns 409.
 - The revoke handler's own logic is untouched (issue scope): a revoke that runs
   after an accept has committed still succeeds in setting `revoked_at` on an
   already-accepted invite, exactly as before.
@@ -44,6 +48,7 @@ pre-transaction check already returned `400 Invalid or expired invite`).
   connection's own `BEGIN IMMEDIATE` dispatch (gated on the connection identity
   because `transaction_context` also issues a raw `BEGIN IMMEDIATE`); any future
   refactor that opens the accept transaction through `transaction_context` will
-  need the trigger updated, and the AC2 source check
-  (`revoked_at` present between `BEGIN IMMEDIATE` and `conn.commit()` in
-  `accept_org_invite`) will flag it.
+  need the trigger updated, and the structural test
+  `test_accept_revoke_check_runs_inside_transaction` (the `revoked_at` re-read
+  must sit between `BEGIN IMMEDIATE` and `conn.commit` in `accept_org_invite`)
+  will flag it.

@@ -1143,7 +1143,8 @@ async def accept_org_invite(
 
         # Atomic: membership INSERT + invite accepted_at UPDATE must be committed
         # together so a concurrent double-accept cannot leave the invite unmarked.
-        # BEGIN IMMEDIATE acquires an exclusive write lock before the pre-check.
+        # BEGIN IMMEDIATE takes the write lock; the invite's token/revoked/
+        # accepted state is then re-read under it (issue #1219) before the INSERT.
         try:
             await asyncio.to_thread(conn.execute, "BEGIN IMMEDIATE")
             try:
@@ -1153,11 +1154,14 @@ async def accept_org_invite(
                 # invisible here. Re-read the invite's state under this write
                 # lock and refuse BEFORE minting the membership row. Same
                 # generic message as the pre-transaction checks, so invite
-                # state cannot be enumerated.
+                # state cannot be enumerated. Matching token_hash also makes a
+                # resend that re-minted the token in the window invalidate
+                # this (old) token.
                 current = await asyncio.to_thread(
                     conn.execute,
-                    "SELECT revoked_at, accepted_at FROM org_invites WHERE id = ?",
-                    (invite_id,),
+                    "SELECT revoked_at, accepted_at FROM org_invites "
+                    "WHERE id = ? AND token_hash = ?",
+                    (invite_id, token_hash),
                 )
                 row = await asyncio.to_thread(current.fetchone)
                 if not row or row[0] or row[1]:
