@@ -15,9 +15,21 @@
  * growth, fresh `citedSources` array identities as AssistantMessage produces
  * per frame), so the mermaid / code / citation-chip subtrees update IN PLACE
  * and their DOM nodes and local state survive.
+ *
+ * Discrimination note: the React Compiler is enabled for this frontend, and
+ * on the pre-fix tree it memoized the inline `pre` override on `canvas`
+ * alone, so a re-render that keeps `canvas` stable never remounted a code
+ * block or diagram there. Every pre-subtree test below therefore re-renders
+ * with a FRESH `canvas` object (`makeCanvas()`), which is what made the
+ * pre-fix `pre` override change identity; without it those tests pass on
+ * the pre-fix tree and guard nothing.
+ *
+ * The "changed inputs" block pins the other side of the context design: a
+ * changed per-message input (sources, callbacks, canvas, isStreaming) must
+ * reach the in-place consumers, i.e. the context value is never stale.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import type { Source } from "@/lib/api";
@@ -63,6 +75,14 @@ const SOURCES: Source[] = [
   { id: "s1", filename: "a.pdf", source_label: "S1" },
 ];
 
+// A fresh canvas object per call — the identity change that remounted the
+// pre-fix `pre` subtree (see the discrimination note above).
+const makeCanvas = (onOpen: (code: string, language: string) => void = () => {}) => ({
+  sessionId: "session-1",
+  messageId: "msg-1",
+  onOpen,
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
   clipboardWriteText.mockClear();
@@ -77,7 +97,10 @@ beforeEach(() => {
 // =============================================================================
 
 describe("issue #1223: react-markdown component identities stay stable across MarkdownMessage re-renders", () => {
-  it("mermaid block keeps one mount across a streamed content re-render", async () => {
+  // Explicit budget: this is the first test in the file, so it pays the cold
+  // MarkdownMessage + mocked-mermaid dynamic imports; the 5s default is tight
+  // on a loaded host.
+  it("mermaid block keeps one mount across a streamed content re-render", { timeout: 30_000 }, async () => {
     const { MarkdownMessage } = await import("@/components/chat/MarkdownMessage");
     const mermaidBlock = "```mermaid\ngraph TD\n  A[Start] --> B[End]\n```";
 
@@ -88,6 +111,7 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
         memories={[]}
         wikiRefs={[]}
         kmsRefs={[]}
+        canvas={makeCanvas()}
       />
     );
 
@@ -96,7 +120,8 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
     expect(mockMermaid.render).toHaveBeenCalledTimes(1);
     expect(mockMermaid.initialize).toHaveBeenCalledTimes(1);
 
-    // Streaming frame: prose appended AFTER the unchanged fenced block.
+    // Streaming frame: prose appended AFTER the unchanged fenced block, with
+    // a fresh canvas object (AssistantMessage builds it inline).
     rerender(
       <MarkdownMessage
         content={mermaidBlock + "\n\nWhile streaming, more prose arrives."}
@@ -104,6 +129,7 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
         memories={[]}
         wikiRefs={[]}
         kmsRefs={[]}
+        canvas={makeCanvas()}
       />
     );
 
@@ -129,6 +155,7 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
         wikiRefs={[]}
         kmsRefs={[]}
         citedSources={[SOURCES[0]]}
+        canvas={makeCanvas()}
       />
     );
 
@@ -143,6 +170,7 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
         wikiRefs={[]}
         kmsRefs={[]}
         citedSources={[SOURCES[0]]}
+        canvas={makeCanvas()}
       />
     );
 
@@ -202,6 +230,7 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
         memories={[]}
         wikiRefs={[]}
         kmsRefs={[]}
+        canvas={makeCanvas()}
       />
     );
 
@@ -213,7 +242,8 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
       expect(copyButton).toHaveAttribute("aria-label", "Copied to clipboard");
     });
 
-    // Streaming frame: prose appended after the unchanged fenced block.
+    // Streaming frame: prose appended after the unchanged fenced block, with
+    // a fresh canvas object.
     rerender(
       <MarkdownMessage
         content={codeBlock + "\n\nStreaming continues."}
@@ -221,6 +251,7 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
         memories={[]}
         wikiRefs={[]}
         kmsRefs={[]}
+        canvas={makeCanvas()}
       />
     );
 
@@ -236,11 +267,6 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
   it("mermaid block keeps one mount when the canvas prop identity changes", async () => {
     const { MarkdownMessage } = await import("@/components/chat/MarkdownMessage");
     const mermaidBlock = "```mermaid\ngraph TD\n  A[Start] --> B[End]\n```";
-    const makeCanvas = () => ({
-      sessionId: "session-1",
-      messageId: "msg-1",
-      onOpen: () => {},
-    });
 
     // The canvas prop is an inline object in AssistantMessage; its identity
     // legitimately changes (e.g. the canvas capability appears mid-stream
@@ -263,5 +289,95 @@ describe("issue #1223: react-markdown component identities stay stable across Ma
     const diagramAfter = await screen.findByTestId("mermaid-diagram");
     expect(diagramAfter).toBe(firstDiagram);
     expect(mockMermaid.render).toHaveBeenCalledTimes(1);
+  });
+});
+
+// =============================================================================
+// TESTS — changed per-message inputs reach the in-place consumers (stale-
+// closure guard for MarkdownRendererContext): the renderers never remount, so
+// a stale context value would leave them rendering / calling OLD inputs.
+// =============================================================================
+
+describe("issue #1223: changed MarkdownMessage inputs reach the stable renderers", () => {
+  it("a source arriving with a new onCitationClick renders the chip and calls the NEW callback", async () => {
+    const { MarkdownMessage } = await import("@/components/chat/MarkdownMessage");
+    const oldOnCitationClick = vi.fn();
+    const newOnCitationClick = vi.fn();
+
+    const { rerender } = render(
+      <MarkdownMessage
+        content="Per [S1], revenue grew."
+        sources={[]}
+        onCitationClick={oldOnCitationClick}
+      />
+    );
+
+    // No source yet (completed-message fallback): literal bracket text.
+    expect(screen.queryByRole("button", { name: "Source S1: a.pdf" })).toBeNull();
+    expect(document.body).toHaveTextContent("[S1]");
+
+    rerender(
+      <MarkdownMessage
+        content="Per [S1], revenue grew."
+        sources={SOURCES}
+        onCitationClick={newOnCitationClick}
+      />
+    );
+
+    const chip = await screen.findByRole("button", { name: "Source S1: a.pdf" });
+    expect(document.body).not.toHaveTextContent("[S1]");
+    fireEvent.click(chip);
+    expect(newOnCitationClick).toHaveBeenCalledTimes(1);
+    expect(newOnCitationClick).toHaveBeenCalledWith(SOURCES[0]);
+    expect(oldOnCitationClick).not.toHaveBeenCalled();
+  });
+
+  it("canvas appearing (and then changing) renders Open in canvas and calls the CURRENT onOpen", async () => {
+    const { MarkdownMessage } = await import("@/components/chat/MarkdownMessage");
+    const codeBlock = "```ts\nconst answer = 42;\n```";
+    const firstOnOpen = vi.fn();
+    const secondOnOpen = vi.fn();
+
+    const { rerender } = render(<MarkdownMessage content={codeBlock} />);
+
+    await screen.findByRole("button", { name: "Copy code to clipboard" });
+    expect(screen.queryByTestId("codeblock-open-in-canvas")).toBeNull();
+
+    // Canvas capability appears mid-stream.
+    rerender(<MarkdownMessage content={codeBlock} canvas={makeCanvas(firstOnOpen)} />);
+
+    fireEvent.click(await screen.findByTestId("codeblock-open-in-canvas"));
+    expect(firstOnOpen).toHaveBeenCalledTimes(1);
+    // Canvas receives the raw fenced text (trailing newline kept) and language.
+    expect(firstOnOpen).toHaveBeenCalledWith("const answer = 42;\n", "ts");
+
+    // A new canvas object with a different handler replaces it.
+    rerender(<MarkdownMessage content={codeBlock} canvas={makeCanvas(secondOnOpen)} />);
+
+    fireEvent.click(screen.getByTestId("codeblock-open-in-canvas"));
+    expect(secondOnOpen).toHaveBeenCalledTimes(1);
+    expect(secondOnOpen).toHaveBeenCalledWith("const answer = 42;\n", "ts");
+    expect(firstOnOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("isStreaming true -> false turns the pending citation chip into the [S1] fallback", async () => {
+    const { MarkdownMessage } = await import("@/components/chat/MarkdownMessage");
+
+    const { container, rerender } = render(
+      <MarkdownMessage content="Per [S1], revenue grew." sources={[]} isStreaming />
+    );
+
+    const pending = container.querySelector('[data-citation-pending="S1"]');
+    expect(pending).not.toBeNull();
+    expect(pending).toHaveAttribute("aria-label", "Citation S1 (loading)");
+    expect(container).not.toHaveTextContent("[S1]");
+
+    // Stream completes with the source still unresolved.
+    rerender(
+      <MarkdownMessage content="Per [S1], revenue grew." sources={[]} isStreaming={false} />
+    );
+
+    expect(container.querySelector("[data-citation-pending]")).toBeNull();
+    expect(container).toHaveTextContent("Per [S1], revenue grew.");
   });
 });
