@@ -1,0 +1,7 @@
+# Backup integrity and encryption
+
+## What changed
+
+AES key values accept the documented 64-character hexadecimal and 32-byte base64 encodings while preserving raw UTF-8 keys. Backup readers select the key version recorded by the manifest or legacy filename. Backups made with only `AES_KEY` are labelled `fallback=aes-key`, and legacy backup filenames include that label (for example, `_kfallback=aes-key.enc`). After rotating `AES_KEY`, restore its old value to recover backups made with it. SQLite snapshots larger than 64 MiB use the authenticated chunked container. Backup sets record tagged vector-to-file reference evidence, reconcile detected ingest and delete interleavings, and restore recomputes that evidence and checks it against any recorded evidence before the destination swap. Restore refuses orphan or unverifiable vector references by default, including orphans in legacy sets. `--allow-unverified-vectors` can override orphan and unverifiable-reference refusals whether or not the set includes a SQLite artifact. Separately, it can permit a recorded/recomputed reference-evidence mismatch only for a SQLite-less set, and that mismatch is reported as unverified (`verified: false`); a mismatch remains fatal when the set includes a SQLite artifact. The option does not bypass refusal of an untagged staged LanceDB table.
+
+The cross-store guarantee does not cover an embedding reindex or embedding-migration swap in progress. Do not run a backup during one; discard any set that may have overlapped it and take a fresh backup after the operation completes.

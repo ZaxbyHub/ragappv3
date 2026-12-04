@@ -368,7 +368,9 @@ def _provider_model_name(logical_mode: str) -> str:
             or "unconfigured"
         )
     if logical_mode == "instant":
-        return settings.instant_chat_model or "unconfigured"
+        from app.services.llm_client import instant_endpoint
+
+        return instant_endpoint(settings)[1] or settings.chat_model or "unconfigured"
     return settings.chat_model or "unconfigured"
 
 
@@ -381,7 +383,9 @@ def _provider_base_url(logical_mode: str) -> str:
     if logical_mode == "editorial":
         return (settings.editorial_chat_url or settings.ollama_chat_url or "").strip()
     if logical_mode == "instant":
-        return (settings.instant_chat_url or settings.ollama_chat_url or "").strip()
+        from app.services.llm_client import instant_endpoint
+
+        return (instant_endpoint(settings)[0] or settings.ollama_chat_url or "").strip()
     return (settings.ollama_chat_url or "").strip()
 
 
@@ -473,6 +477,7 @@ async def _default_complete(
         create_editorial_client,
         create_instant_client,
         create_thinking_client,
+        instant_endpoint_configured,
     )
 
     # Construction lives INSIDE the try (#799 AC1 class): a factory failure
@@ -482,10 +487,13 @@ async def _default_complete(
     try:
         if logical_mode == "editorial":
             client = create_editorial_client()
+        elif logical_mode == "instant" and instant_endpoint_configured(settings):
+            client = create_instant_client()
         else:
-            client = (
-                create_instant_client() if logical_mode == "instant" else create_thinking_client()
-            )
+            # SPEC §14.2: single-model deployments must work — an unconfigured
+            # instant endpoint degrades to the thinking one, matching
+            # _provider_model_name / _provider_base_url above.
+            client = create_thinking_client()
         await client.start()
         _assert_redirects_disabled(client)
         # SPEC §9.2: record provider kind/model, never keys or endpoints.

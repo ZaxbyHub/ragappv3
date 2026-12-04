@@ -463,8 +463,13 @@ class ContextDistiller:
                 {"role": "system", "content": _SYNTHESIS_PROMPT_SYSTEM},
                 {"role": "user", "content": user_msg},
             ]
+            from app.services.llm_client import no_think_call_kwargs
+
             result = await self._llm_client.chat_completion(
-                messages, max_tokens=300, temperature=0.1
+                messages,
+                max_tokens=300,
+                temperature=0.1,
+                **no_think_call_kwargs(self._llm_client),
             )
             result = result.strip()
         except Exception as exc:

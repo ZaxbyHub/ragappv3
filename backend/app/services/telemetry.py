@@ -1,10 +1,10 @@
 """Turn correlation and measured telemetry (issue #518, Workstream E3).
 
-Per-turn correlation ids, measured stage durations, queue waits/depth,
-first-useful-content latency, provider call outcomes (ok / partial /
-unavailable / empty), and embedding cache hits — exposed as a Prometheus
-text exposition at ``GET /metrics`` and propagated outbound as W3C
-``traceparent`` + ``X-Request-ID`` headers on provider HTTP calls.
+Per-turn correlation ids, stage durations, and first-useful-content latency
+are retained for local snapshots. Queue measurements, provider outcomes,
+embedding cache hits, and HTTP request metrics are exposed as Prometheus text
+at ``GET /metrics``. Provider HTTP calls carry W3C ``traceparent`` and
+``X-Request-ID`` headers.
 
 Multiprocess-safe aggregation: every ``Telemetry`` instance owning a
 ``registry_dir`` flushes its counters to a per-process JSON shard in that
@@ -38,6 +38,7 @@ import time
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Dict, Optional
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,10 @@ METRIC_PROVIDER_CALLS = "ragapp_provider_calls_total"
 METRIC_EVALUATOR_FAIL_OPEN = "ragapp_retrieval_evaluator_fail_open_total"
 METRIC_EMBEDDING_CACHE_HITS = "ragapp_embedding_cache_hits_total"
 METRIC_SHARD_FLUSH_FAILURES = "ragapp_telemetry_shard_flush_failures_total"
+METRIC_HTTP_REQUESTS = "ragapp_http_requests_total"
+METRIC_HTTP_DURATION = "ragapp_http_request_duration_seconds"
+HTTP_DURATION_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+TURN_HISTORY_CAP = 10000
 
 # Per-class cap on retained queue-wait/queue-depth history (issue #936 AC6):
 # the lists are re-serialized in full on every write-through flush, so an
@@ -73,9 +78,7 @@ _FLUSH_WARN_INTERVAL = 60.0
 # shard may warn again once — the harmless direction).
 _WARN_STATE_MAX = 1024
 
-# Retention window (seconds): a shard not written for over an hour is a
-# prune CANDIDATE — but only new-format, same-host shards whose owning pid
-# is confirmed dead are ever deleted (issue #936 AC5).
+# Retention window (seconds) before a same-domain dead shard can be retired.
 _SHARD_STALE_SECONDS = 3600.0
 
 # Magnitude ceiling for a single queue-list sample (a wait in seconds or a
@@ -84,6 +87,9 @@ _SHARD_STALE_SECONDS = 3600.0
 # would 500 the unauthenticated /metrics scrape — the exact contract
 # violation this validation exists to prevent).
 _MAX_QUEUE_SAMPLE = 1e9
+# HTTP counters and cumulative duration can legitimately exceed the queue
+# sample ceiling on busy, long-lived workers.
+_MAX_HTTP_AGGREGATE = 2**53
 # POSIX pid_t is a signed int32; os.kill() converts the pid through
 # _Py_PARSE_PID and raises OverflowError (an ArithmeticError, NOT an
 # OSError) above INT_MAX — the r2 swarm review (F-001, critic-confirmed)
@@ -123,6 +129,19 @@ def _host_tag() -> str:
 
 
 _HOST_TAG = _host_tag()
+
+
+def _process_domain() -> Optional[str]:
+    """Identify the Linux boot and PID namespace in which PIDs are meaningful."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        namespace = os.readlink("/proc/self/ns/pid")
+    except (OSError, UnicodeError):
+        return None
+    return hashlib.sha256(f"{boot}:{namespace}".encode()).hexdigest()[:16]
+
+
+_PROCESS_DOMAIN = _process_domain()
 
 
 def _is_windows() -> bool:
@@ -195,7 +214,7 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _coerce_counter(value) -> "int | None":
+def _coerce_counter(value, ceiling=_MAX_QUEUE_SAMPLE) -> "int | None":
     """Counter-field coercion for shard validation: int >= 0, bool rejected.
 
     Returns None when the value is not a valid counter (issue #936 AC3 —
@@ -212,7 +231,7 @@ def _coerce_counter(value) -> "int | None":
     # ValueError inside the f-string render. Same ceiling class the queue
     # samples got in ca200349; a real counter above 1e9 per process is not
     # a real measurement.
-    if value > _MAX_QUEUE_SAMPLE:
+    if value > ceiling:
         return None
     return value
 
@@ -234,9 +253,8 @@ def _safe_label_str(value) -> bool:
     return True
 
 
-def _valid_sample(value) -> bool:
-    """Queue-list element check: finite int|float in [0, _MAX_QUEUE_SAMPLE],
-    bool rejected."""
+def _valid_sample(value, ceiling=_MAX_QUEUE_SAMPLE) -> bool:
+    """Check a finite nonnegative sample within its field's ceiling."""
     if isinstance(value, bool):
         return False
     if not isinstance(value, (int, float)) or value < 0:
@@ -246,9 +264,8 @@ def _valid_sample(value) -> bool:
     # float fine and would pass isfinite) is rejected here — otherwise two
     # such samples in the merged list overflow sum(waits) into
     # OverflowError at the average, re-opening the /metrics 500 the
-    # contract forbids (final-critic delta finding 1, executed). A wait in
-    # seconds or a queue depth above 1e9 is not a real measurement.
-    if value > _MAX_QUEUE_SAMPLE:
+    # contract forbids (final-critic delta finding 1, executed).
+    if value > ceiling:
         return False
     try:
         return math.isfinite(value)
@@ -270,6 +287,28 @@ def _valid_shard(obj) -> "tuple[bool, str]":
     """
     if not isinstance(obj, dict):
         return False, "shard is not a JSON object"
+    requests = obj.get("http_requests", {})
+    if not isinstance(requests, dict):
+        return False, "http_requests is not an object"
+    for status, count in requests.items():
+        if (not isinstance(status, str) or len(status) != 3
+                or not status.isascii() or not status.isdigit()
+                or not 100 <= int(status) <= 599
+                or _coerce_counter(count, _MAX_HTTP_AGGREGATE) is None):
+            return False, "invalid HTTP request counter"
+    duration = obj.get("http_duration", {})
+    if not isinstance(duration, dict):
+        return False, "http_duration is not an object"
+    buckets = duration.get("buckets", [0] * len(HTTP_DURATION_BUCKETS))
+    count = duration.get("count", 0)
+    duration_sum = duration.get("sum", 0)
+    if (not isinstance(buckets, list) or len(buckets) != len(HTTP_DURATION_BUCKETS)
+            or any(_coerce_counter(value, _MAX_HTTP_AGGREGATE) is None for value in buckets)
+            or _coerce_counter(count, _MAX_HTTP_AGGREGATE) is None
+            or not _valid_sample(duration_sum, _MAX_HTTP_AGGREGATE)
+            or any(a > b for a, b in zip(buckets, buckets[1:]))
+            or any(value > count for value in buckets)):
+        return False, "invalid HTTP duration histogram"
     for key in ("chat_turns", "embedding_cache_hits", "shard_flush_failures"):
         if key in obj and _coerce_counter(obj[key]) is None:
             return False, f"{key} is not a non-negative int"
@@ -302,6 +341,26 @@ def _valid_shard(obj) -> "tuple[bool, str]":
                     return False, f"{list_key}[{cls!r}] has an invalid sample"
                 if not _valid_sample(sample):
                     return False, f"{list_key}[{cls!r}] has an invalid sample"
+    summaries = obj.get("queue_summaries", {})
+    if not isinstance(summaries, dict):
+        return False, "queue_summaries is not an object"
+    for cls, summary in summaries.items():
+        if not _safe_label_str(cls) or not isinstance(summary, dict):
+            return False, "invalid queue summary"
+        if cls in obj.get("queue_waits", {}) or cls in obj.get("queue_depths", {}):
+            return False, "duplicate queue summary"
+        count = summary.get("count")
+        total = summary.get("sum")
+        depth = summary.get("depth")
+        if (
+            _coerce_counter(count, QUEUE_HISTORY_CAP) is None
+            or count == 0
+            or not _valid_sample(total, QUEUE_HISTORY_CAP * _MAX_QUEUE_SAMPLE)
+            or total > count * _MAX_QUEUE_SAMPLE
+            or not isinstance(depth, int)
+            or not _valid_sample(depth)
+        ):
+            return False, f"invalid queue summary for {cls!r}"
     calls = obj.get("provider_calls", {})
     if not isinstance(calls, dict):
         return False, "provider_calls is not an object"
@@ -377,6 +436,10 @@ class Telemetry:
         self._stage_totals: Dict[str, float] = {}
         self._embedding_cache_hits = 0
         self._evaluator_fail_opens: Dict[str, int] = {}
+        self._http_requests: Dict[str, int] = {}
+        self._http_duration_buckets = [0] * len(HTTP_DURATION_BUCKETS)
+        self._http_duration_count = 0
+        self._http_duration_sum = 0.0
         # Issue #936 AC1: operator-visible flush-failure accounting plus the
         # rate-limit state for the WARNING (None = the next failure ALWAYS
         # warns; a fresh process whose monotonic clock is below the interval
@@ -385,11 +448,11 @@ class Telemetry:
         self._last_flush_warning: Optional[float] = None
         # Per-key rate-limit timestamps for skipped-shard/warning suppression.
         self._warn_state: Dict[str, float] = {}
-        # Issue #936 AC5: the host tag makes shard ownership explicit so the
-        # retention prune never pid-probes a shard it cannot meaningfully
-        # judge (a live worker on another host looks dead to this host).
+        # Include boot and PID namespace identity before probing a peer PID.
+        domain = _PROCESS_DOMAIN or "unknown"
         self._shard_name = (
-            f"telemetry-{_HOST_TAG}-{os.getpid()}-{secrets.token_hex(4)}.json"
+            f"telemetry-{_HOST_TAG}-{domain}-{os.getpid()}-"
+            f"{secrets.token_hex(8)}.json"
         )
         self._otel_observers: list = []
         # Guards every counter/dict mutation and the shard serialization so a
@@ -400,6 +463,8 @@ class Telemetry:
         # hold for any future worker-thread caller. Reentrant: _flush_shard /
         # metrics_text / the OTel observer re-enter guarded paths.
         self._lock = threading.RLock()
+        self._shard_writer = threading.Lock()
+        self._flush_pending = False
 
     # ----------------------------------------------------------- recorders
 
@@ -408,9 +473,7 @@ class Telemetry:
             return
         with self._lock:
             self._chat_turns += 1
-            # Write-through: the shard is the cross-process aggregation surface,
-            # so counters land on disk as they are recorded (not only on scrape).
-            self._flush_shard()
+        self._flush_shard()
         # Observers are foreign code — never inside the critical section.
         self._notify_otel_observers()
 
@@ -418,6 +481,9 @@ class Telemetry:
         if not self.enabled or not turn_id:
             return
         with self._lock:
+            if turn_id not in self._stage_durations:
+                if len(self._stage_durations) >= TURN_HISTORY_CAP:
+                    self._stage_durations.pop(next(iter(self._stage_durations)))
             self._stage_durations.setdefault(turn_id, {})[stage] = float(
                 duration_seconds
             )
@@ -452,7 +518,28 @@ class Telemetry:
         if not self.enabled or not turn_id:
             return
         with self._lock:
+            if turn_id not in self._first_useful:
+                if len(self._first_useful) >= TURN_HISTORY_CAP:
+                    self._first_useful.pop(next(iter(self._first_useful)))
             self._first_useful[turn_id] = float(seconds)
+
+    def record_http_request(self, status_code: int, duration_seconds: float) -> None:
+        """Record a completed HTTP response with bounded status labels."""
+        if not self.enabled:
+            return
+        status = str(status_code) if 100 <= status_code <= 599 else "500"
+        duration = float(duration_seconds)
+        if not math.isfinite(duration):
+            return
+        duration = max(0.0, duration)
+        with self._lock:
+            self._http_requests[status] = self._http_requests.get(status, 0) + 1
+            self._http_duration_count += 1
+            self._http_duration_sum += duration
+            for index, boundary in enumerate(HTTP_DURATION_BUCKETS):
+                if duration <= boundary:
+                    self._http_duration_buckets[index] += 1
+        self._flush_shard()
 
     def record_provider_call(self, provider: str, outcome: str) -> None:
         if outcome not in PROVIDER_OUTCOMES:
@@ -465,7 +552,7 @@ class Telemetry:
         with self._lock:
             per_provider = self._provider_calls.setdefault(str(provider), {})
             per_provider[outcome] = per_provider.get(outcome, 0) + 1
-            self._flush_shard()
+        self._flush_shard()
 
     def record_embedding_cache(self, hit: bool) -> None:
         if not self.enabled:
@@ -473,7 +560,7 @@ class Telemetry:
         with self._lock:
             if hit:
                 self._embedding_cache_hits += 1
-            self._flush_shard()
+        self._flush_shard()
 
     def record_evaluator_fail_open(self, reason: str) -> None:
         """Count one RetrievalEvaluator fail-open by cause (issue #712).
@@ -496,7 +583,7 @@ class Telemetry:
             self._evaluator_fail_opens[reason] = (
                 self._evaluator_fail_opens.get(reason, 0) + 1
             )
-            self._flush_shard()
+        self._flush_shard()
 
     # ------------------------------------------------------------- reading
 
@@ -540,7 +627,8 @@ class Telemetry:
             return dict(self._stage_totals)
 
     def reset(self) -> None:
-        with self._lock:
+        with self._shard_writer, self._lock:
+            self._flush_pending = False
             self._chat_turns = 0
             self._stage_durations = {}
             self._stage_totals = {}
@@ -550,6 +638,10 @@ class Telemetry:
             self._provider_calls = {}
             self._embedding_cache_hits = 0
             self._evaluator_fail_opens = {}
+            self._http_requests = {}
+            self._http_duration_buckets = [0] * len(HTTP_DURATION_BUCKETS)
+            self._http_duration_count = 0
+            self._http_duration_sum = 0.0
             self._shard_flush_failures = 0
             self._last_flush_warning = None
             self._warn_state = {}
@@ -559,57 +651,79 @@ class Telemetry:
                     shard.unlink(missing_ok=True)
                 except OSError:  # pragma: no cover — best effort
                     pass
+        with self._lock:
+            pending = self._flush_pending
+        if pending:
+            self._flush_shard()
 
     # ------------------------------------------------------ multiprocess
 
     def _flush_shard(self) -> None:
         if self.registry_dir is None:
             return
-        # Serialize the LIVE dicts under the lock: without it, a recorder on
-        # another thread mutating self._queue_waits et al. during json.dumps
-        # raises RuntimeError (dictionary changed size during iteration)
-        # straight out of the recorder call (issue #712, P01-SK2-12). The
-        # guard is Exception, not OSError, for exactly that reason.
+        # Let the active writer carry concurrent updates into its next
+        # snapshot. Recorders never wait on a lock held across registry I/O.
         with self._lock:
-            try:
-                self.registry_dir.mkdir(parents=True, exist_ok=True)
-                counts = {
-                    "chat_turns": self._chat_turns,
-                    "queue_waits": self._queue_waits,
-                    "queue_depths": self._queue_depths,
-                    "provider_calls": self._provider_calls,
-                    "embedding_cache_hits": self._embedding_cache_hits,
-                    "evaluator_fail_opens": self._evaluator_fail_opens,
-                    "shard_flush_failures": self._shard_flush_failures,
+            self._flush_pending = True
+            if not self._shard_writer.acquire(blocking=False):
+                return
+        released = False
+        try:
+            while True:
+                wrote = self._write_shard_snapshot(self.registry_dir)
+                with self._lock:
+                    if not wrote or not self._flush_pending:
+                        self._shard_writer.release()
+                        released = True
+                        return
+        finally:
+            if not released:
+                with self._lock:
+                    self._shard_writer.release()
+
+    def _write_shard_snapshot(self, registry_dir: Path) -> bool:
+        try:
+            with self._lock:
+                self._flush_pending = False
+                counts = self._local_counts()
+                # Keep each process's rolling-window weight and latest depth
+                # without serializing every observation on each flush.
+                counts.pop("queue_waits")
+                counts.pop("queue_depths")
+                counts["queue_summaries"] = {
+                    key: {
+                        "count": len(waits),
+                        "sum": sum(waits),
+                        "depth": self._queue_depths[key][-1],
+                    }
+                    for key, waits in self._queue_waits.items()
+                    if waits
                 }
-                # Issue #936 AC2: write to a temp sibling then os.replace so a
-                # crash mid-write (or a scrape racing the write) never
-                # observes a torn shard — the previous flush stays intact
-                # and the swap is atomic. The ".tmp" suffix never matches the
-                # readers'/prune's "telemetry-*.json" glob.
-                tmp_path = self.registry_dir / (self._shard_name + ".tmp")
-                tmp_path.write_text(_dumps(counts), encoding="utf-8")
-                os.replace(tmp_path, self.registry_dir / self._shard_name)
-            except Exception:  # noqa: BLE001 — telemetry must never raise
-                # Issue #936 AC1: a persistent flush failure must be
-                # operator-visible — count it ALWAYS, warn at most once per
-                # _FLUSH_WARN_INTERVAL (None state means the first failure
-                # warns unconditionally). The DEBUG record keeps the full
-                # traceback.
+                payload = _dumps(counts)
+            registry_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = registry_dir / (self._shard_name + ".tmp")
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, registry_dir / self._shard_name)
+        except Exception:  # noqa: BLE001 — telemetry must never raise
+            with self._lock:
                 self._shard_flush_failures += 1
                 now = time.monotonic()
-                if (
+                warn = (
                     self._last_flush_warning is None
                     or now - self._last_flush_warning >= _FLUSH_WARN_INTERVAL
-                ):
+                )
+                if warn:
                     self._last_flush_warning = now
-                    logger.warning(
-                        "Telemetry shard flush failed (shard=%s); counters "
-                        "are not persisting to the registry directory — "
-                        "see ragapp_telemetry_shard_flush_failures_total",
-                        self._shard_name,
-                    )
-                logger.debug("telemetry shard flush failed", exc_info=True)
+            if warn:
+                logger.warning(
+                    "Telemetry shard flush failed (shard=%s); counters "
+                    "are not persisting to the registry directory — "
+                    "see ragapp_telemetry_shard_flush_failures_total",
+                    self._shard_name,
+                )
+            logger.debug("telemetry shard flush failed", exc_info=True)
+            return False
+        return True
 
     def _forget_shard_warnings(self, shard_name: str) -> None:
         """Drop the warning-ledger keys of a pruned shard (r2 review RP-2).
@@ -651,112 +765,81 @@ class Telemetry:
             "chat_turns": 0,
             "queue_waits": {},
             "queue_depths": {},
+            "queue_summaries": {},
             "provider_calls": {},
             "embedding_cache_hits": 0,
             "evaluator_fail_opens": {},
             "shard_flush_failures": 0,
+            "http_requests": {},
+            "http_duration": {
+                "buckets": [0] * len(HTTP_DURATION_BUCKETS),
+                "count": 0,
+                "sum": 0.0,
+            },
         }
-        shards: list = []
-        own_disk_failures = 0
+        shards_by_name: dict = {}
         if self.registry_dir is not None and self.registry_dir.exists():
             now = time.time()
-            for entry in sorted(self.registry_dir.glob("telemetry-*.json")):
-                # Retention (issue #936 AC5, swarm review PRR-018 before it):
-                # a shard stale for over an hour is a prune CANDIDATE, but it
-                # is deleted ONLY when ownership is established as local
-                # (new-format name carrying THIS host's tag) AND the pid is
-                # confirmed dead. Foreign-host shards (a cross-host pid probe
-                # is meaningless — a live remote worker would look dead
-                # here), legacy-format shards, and unparsable names are all
-                # RETAINED: unknown ownership is never conflated with
-                # confirmed death. Retention HONESTY (final-critic finding
-                # 3): each retained shard's SIZE is bounded (its histories
-                # are capped), but the shard COUNT is not — under
-                # per-incarnation hostnames (Docker container ids, K8s pod
-                # names) every past incarnation's shard is retained forever
-                # until an operator removes it, because this host cannot
-                # safely judge those pids. A host-independent liveness
-                # signal (or a long foreign-stale window) is the
-                # maintainer-level follow-up. ASSUMPTION (swarm review
-                # L2R-3): the host tag treats a hostname as a unique host
-                # identity — two simultaneously-live hosts sharing one
-                # hostname over a shared registry dir (cloned VMs,
-                # StatefulSet pod-name reuse) can mis-judge each other's
-                # pids; the victim's next write-through flush recreates its
-                # shard, so the loss is transient.
-                try:
-                    if entry.name != self._shard_name and (
-                        now - entry.stat().st_mtime > _SHARD_STALE_SECONDS
-                    ):
-                        stem = entry.name[: -len(".json")]
-                        parts = stem.split("-")
-                        if (
-                            len(parts) == 4
-                            and parts[0] == "telemetry"
-                            and parts[1] == _HOST_TAG
-                            and parts[2].isascii()
-                            and parts[2].isdigit()
-                            # _MAX_PID gate (r2 review F-001): int() is
-                            # arbitrary precision, so a 20+ digit pid part
-                            # passes the digit checks but os.kill would
-                            # raise OverflowError on POSIX — an exception
-                            # class the guard below does not catch. Such a
-                            # shard is retained (unknown ownership), never
-                            # probed.
-                            and int(parts[2]) <= _MAX_PID
-                            and not _pid_alive(int(parts[2]))
-                        ):
-                            entry.unlink(missing_ok=True)
-                            self._forget_shard_warnings(entry.name)
-                            continue
-                except OSError:  # pragma: no cover — racing unlink/stat
-                    continue
-                # Issue #936 AC3: unreadable shards (OSError) and malformed
-                # or hostile payloads (shape/allowlist violations) are
-                # skipped with a rate-limited WARNING — never a 500 on
-                # /metrics and never merged into the exposition.
-                # UnicodeDecodeError (a ValueError subclass — binary-corrupt
-                # or non-UTF-8 bytes) is caught HERE at the read leg, not by
-                # the json.loads ValueError arm below (implementation-review
-                # F1: base caught (OSError, ValueError) around both).
-                try:
-                    raw = entry.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    self._rate_limited_warning(
-                        f"read:{entry.name}",
-                        "Telemetry shard unreadable (path=%s); skipping it "
-                        "in /metrics aggregation",
-                        entry,
-                    )
-                    continue
-                try:
-                    parsed = json.loads(raw)
-                # RecursionError (RuntimeError subclass) rides the same leg:
-                # deeply nested hostile JSON blew the 500 contract before
-                # this widening (swarm review L2R-1, executed at HEAD+base).
-                except (ValueError, RecursionError):
-                    self._rate_limited_warning(
-                        f"parse:{entry.name}",
-                        "Telemetry shard is not valid JSON (path=%s); "
-                        "skipping it in /metrics aggregation",
-                        entry,
-                    )
-                    continue
-                valid, reason = _valid_shard(parsed)
-                if not valid:
-                    self._rate_limited_warning(
-                        f"shape:{entry.name}",
-                        "Telemetry shard failed validation (path=%s, %s); "
-                        "skipping it in /metrics aggregation",
-                        entry,
-                        reason,
-                    )
-                    continue
-                if entry.name == self._shard_name:
-                    own_disk_failures = int(
-                        parsed.get("shard_flush_failures", 0)
-                    )
-                shards.append(parsed)
+            # Read live files before listing retired files. A concurrent rename
+            # is then visible in at least one listing. Deduplicate by the
+            # original incarnation name if a file is seen in both places.
+            for pattern in ("telemetry-*.json", "retired-telemetry-*.json"):
+                for entry in sorted(self.registry_dir.glob(pattern)):
+                    retired = entry.name.startswith("retired-")
+                    name = entry.name[8:] if retired else entry.name
+                    if name == self._shard_name:
+                        continue
+                    try:
+                        stat = entry.stat()
+                        modified = stat.st_mtime_ns
+                        raw = entry.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        self._rate_limited_warning(
+                            f"read:{name}",
+                            "Telemetry shard unreadable (path=%s); "
+                            "skipping it in /metrics aggregation", entry,
+                        )
+                        continue
+                    try:
+                        parsed = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        self._rate_limited_warning(
+                            f"parse:{name}",
+                            "Telemetry shard is not valid JSON (path=%s); "
+                            "skipping it in /metrics aggregation", entry,
+                        )
+                        continue
+                    valid, reason = _valid_shard(parsed)
+                    if not valid:
+                        self._rate_limited_warning(
+                            f"shape:{name}",
+                            "Telemetry shard failed validation (path=%s, %s); "
+                            "skipping it in /metrics aggregation", entry, reason,
+                        )
+                        continue
+                    parts = name[:-5].split("-")
+                    destination = entry.with_name("retired-" + name)
+                    if (not retired and now - stat.st_mtime > _SHARD_STALE_SECONDS
+                            and len(parts) == 5 and parts[0] == "telemetry"
+                            and parts[1] == _HOST_TAG and _PROCESS_DOMAIN
+                            and parts[2] == _PROCESS_DOMAIN
+                            and parts[3].isascii() and parts[3].isdigit()
+                            and len(parts[3]) <= 10 and int(parts[3]) <= _MAX_PID
+                            and len(parts[4]) == 16
+                            and all(char in "0123456789abcdef" for char in parts[4])
+                            and not destination.exists()
+                            and not _pid_alive(int(parts[3]))):
+                        try:
+                            os.replace(entry, destination)
+                            retired = True
+                            self._forget_shard_warnings(name)
+                        except OSError:
+                            # Another scraper may have retired it. The validated
+                            # snapshot remains useful until the retired scan.
+                            pass
+                    previous = shards_by_name.get(name)
+                    if previous is None or modified >= previous[0]:
+                        shards_by_name[name] = (modified, parsed, retired)
             # Crash-leftover temp siblings (issue #936 AC2): an interrupted
             # atomic write strands a ".tmp" file; reclaim stale ones. An
             # in-flight temp write has a fresh mtime and is naturally spared.
@@ -768,18 +851,18 @@ class Telemetry:
                         entry.unlink(missing_ok=True)
                 except OSError:  # pragma: no cover — racing unlink/stat
                     continue
-        else:
-            shards.append(self._local_counts())
-            # The fallback "shard" IS the local counts dict: its
-            # shard_flush_failures value equals the in-memory counter, so
-            # subtracting it back out keeps the replace-with-local rule
-            # exact in this branch too.
-            own_disk_failures = self._shard_flush_failures
         # Merge under the lock: the local shard references LIVE dicts, so an
         # unlocked .items() iteration races concurrent recorders (the same
         # RuntimeError class _flush_shard guards against).
         with self._lock:
-            for shard in shards:
+            shards_by_name[self._shard_name] = (0, self._local_counts(), False)
+            shards = [
+                (shard, retired)
+                for _, shard, retired in (
+                    shards_by_name[name] for name in sorted(shards_by_name)
+                )
+            ]
+            for shard, retired in shards:
                 totals["chat_turns"] += int(shard.get("chat_turns", 0))
                 totals["embedding_cache_hits"] += int(
                     shard.get("embedding_cache_hits", 0)
@@ -787,7 +870,7 @@ class Telemetry:
                 for reason, count in shard.get("evaluator_fail_opens", {}).items():
                     merged_eval = totals["evaluator_fail_opens"]
                     merged_eval[reason] = merged_eval.get(reason, 0) + int(count)
-                for cls, waits in shard.get("queue_waits", {}).items():
+                for cls, waits in ({} if retired else shard.get("queue_waits", {})).items():
                     # Per-SHARD cap only (final-critic finding 1): the cap
                     # bounds what each process retains and serializes; the
                     # CROSS-SHARD aggregate sums every shard's retained
@@ -798,27 +881,32 @@ class Telemetry:
                     # whichever shard sorts last wins).
                     merged_waits = totals["queue_waits"].setdefault(cls, [])
                     merged_waits.extend(waits[-QUEUE_HISTORY_CAP:])
-                for cls, depths in shard.get("queue_depths", {}).items():
+                for cls, depths in ({} if retired else shard.get("queue_depths", {})).items():
                     merged_depths = totals["queue_depths"].setdefault(cls, [])
                     merged_depths.extend(depths[-QUEUE_HISTORY_CAP:])
+                for cls, summary in ({} if retired else shard.get("queue_summaries", {})).items():
+                    combined = totals["queue_summaries"].setdefault(
+                        cls, {"count": 0, "sum": 0.0}
+                    )
+                    combined["count"] += summary["count"]
+                    combined["sum"] += summary["sum"]
+                    totals["queue_depths"].setdefault(cls, []).append(summary["depth"])
                 for provider, outcomes in shard.get("provider_calls", {}).items():
                     merged = totals["provider_calls"].setdefault(provider, {})
                     for outcome, count in outcomes.items():
                         merged[outcome] = merged.get(outcome, 0) + int(count)
-            # Flush-failure accounting (issue #936 AC1): every shard's
-            # persisted counter sums, EXCEPT this process's own disk copy,
-            # whose contribution is REPLACED by the live in-memory count —
-            # a failing writer cannot persist its own counter, and a
-            # transient failure followed by a successful flush must read 1,
-            # not 2. In the registry-absent fallback the only "shard" is the
-            # local counts dict (own_disk_failures == the in-memory number),
-            # so the same arithmetic is correct there too.
-            persisted_total = 0
-            for shard in shards:
-                persisted_total += int(shard.get("shard_flush_failures", 0))
-            totals["shard_flush_failures"] = (
-                persisted_total - own_disk_failures + self._shard_flush_failures
-            )
+                for status, count in shard.get("http_requests", {}).items():
+                    http_counts = totals["http_requests"]
+                    http_counts[status] = http_counts.get(status, 0) + count
+                duration = shard.get("http_duration", {})
+                histogram = totals["http_duration"]
+                histogram["count"] += duration.get("count", 0)
+                histogram["sum"] += duration.get("sum", 0.0)
+                for index, value in enumerate(duration.get("buckets", [])):
+                    histogram["buckets"][index] += value
+                totals["shard_flush_failures"] += int(
+                    shard.get("shard_flush_failures", 0)
+                )
         return totals
 
     def _local_counts(self) -> dict:
@@ -830,6 +918,12 @@ class Telemetry:
             "embedding_cache_hits": self._embedding_cache_hits,
             "evaluator_fail_opens": self._evaluator_fail_opens,
             "shard_flush_failures": self._shard_flush_failures,
+            "http_requests": self._http_requests,
+            "http_duration": {
+                "buckets": self._http_duration_buckets,
+                "count": self._http_duration_count,
+                "sum": self._http_duration_sum,
+            },
         }
 
     def metrics_text(self) -> str:
@@ -852,9 +946,12 @@ class Telemetry:
                 f'{METRIC_QUEUE_DEPTH}{{admission_class="{_escape_label(cls)}"}} '
                 f"{depths[-1] if depths else 0}"
             )
-        for cls in sorted(totals["queue_waits"]):
-            waits = totals["queue_waits"][cls]
-            avg = (sum(waits) / len(waits)) if waits else 0.0
+        queue_classes = totals["queue_waits"].keys() | totals["queue_summaries"].keys()
+        for cls in sorted(queue_classes):
+            waits = totals["queue_waits"].get(cls, [])
+            summary = totals["queue_summaries"].get(cls, {"count": 0, "sum": 0.0})
+            count = len(waits) + summary["count"]
+            avg = (sum(waits) + summary["sum"]) / count if count else 0.0
             lines.append(
                 f'{METRIC_QUEUE_WAIT}{{admission_class="{_escape_label(cls)}"}} '
                 f"{avg:.6f}"
@@ -893,6 +990,18 @@ class Telemetry:
         lines.append(
             f"{METRIC_SHARD_FLUSH_FAILURES} {totals['shard_flush_failures']}"
         )
+        lines.append(f"# HELP {METRIC_HTTP_REQUESTS} HTTP responses by status.")
+        lines.append(f"# TYPE {METRIC_HTTP_REQUESTS} counter")
+        for status, count in sorted(totals["http_requests"].items()):
+            lines.append(f'{METRIC_HTTP_REQUESTS}{{status="{status}"}} {count}')
+        lines.append(f"# HELP {METRIC_HTTP_DURATION} HTTP response duration in seconds.")
+        lines.append(f"# TYPE {METRIC_HTTP_DURATION} histogram")
+        histogram = totals["http_duration"]
+        for boundary, count in zip(HTTP_DURATION_BUCKETS, histogram["buckets"]):
+            lines.append(f'{METRIC_HTTP_DURATION}_bucket{{le="{boundary}"}} {count}')
+        lines.append(f'{METRIC_HTTP_DURATION}_bucket{{le="+Inf"}} {histogram["count"]}')
+        lines.append(f'{METRIC_HTTP_DURATION}_sum {histogram["sum"]}')
+        lines.append(f'{METRIC_HTTP_DURATION}_count {histogram["count"]}')
         return "\n".join(lines) + "\n"
 
 
@@ -1120,17 +1229,23 @@ def correlation_headers() -> Dict[str, str]:
 def register_metrics_route(app) -> None:
     """Attach GET /metrics (text/plain Prometheus exposition)."""
     from fastapi.responses import PlainTextResponse
+    from starlette.concurrency import run_in_threadpool
 
     @app.get("/metrics", include_in_schema=False)
     async def metrics_endpoint() -> PlainTextResponse:
-        return PlainTextResponse(
-            get_telemetry().metrics_text(), media_type="text/plain"
+        telemetry = get_telemetry()
+        exposition = (
+            await run_in_threadpool(telemetry.metrics_text)
+            if telemetry.registry_dir is not None
+            else telemetry.metrics_text()
         )
+        return PlainTextResponse(exposition, media_type="text/plain")
 
 
 # Pinned alongside backend/requirements-otel.txt (the optional extra).
 _OTLP_EXPORT_ENV = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _otel_export_started = False
+_otel_attach = None
 
 
 def maybe_init_otel_export() -> bool:
@@ -1144,8 +1259,10 @@ def maybe_init_otel_export() -> bool:
     """
     import os
 
-    global _otel_export_started
+    global _otel_export_started, _otel_attach
     if _otel_export_started:
+        if _otel_attach is not None:
+            _otel_attach(get_telemetry())
         return True
     endpoint = os.environ.get(_OTLP_EXPORT_ENV, "").strip()
     if not endpoint:
@@ -1159,6 +1276,7 @@ def maybe_init_otel_export() -> bool:
         from opentelemetry.sdk.metrics.export import (
             PeriodicExportingMetricReader,
         )
+        from opentelemetry.sdk.resources import Resource
     except ImportError:
         logger.info(
             "OTEL_EXPORTER_OTLP_ENDPOINT is set but the optional OTel extra "
@@ -1171,7 +1289,10 @@ def maybe_init_otel_export() -> bool:
     reader = PeriodicExportingMetricReader(
         OTLPMetricExporter(endpoint=endpoint)
     )
-    provider = MeterProvider(metric_readers=[reader])
+    # Each worker is the sole writer of its cumulative OTLP series. An
+    # opaque identifier distinguishes workers without exposing their PID.
+    resource = Resource.create({"service.instance.id": str(uuid4())})
+    provider = MeterProvider(metric_readers=[reader], resource=resource)
     meter = provider.get_meter("ragapp.telemetry")
     counter = meter.create_counter("ragapp_chat_turns_total")
     # E3 closure (#518 amendment, "emit gen_ai.* spans and metrics"): a
@@ -1182,31 +1303,38 @@ def maybe_init_otel_export() -> bool:
     # operation names here are this app's stage names (planning /
     # searching / reading / generation), not GenAI client operations.
     genai_counter = meter.create_counter("gen_ai.client.operation.duration")
-    # Publish the aggregate on each export interval by reading the same
-    # snapshot /metrics serves — the shard aggregate, so replicas sum.
-    observed = {"last": 0, "stages": {}}
+    observer_lock = threading.Lock()
+    observed = {"instance": None, "last": 0, "stages": {}}
 
-    def _observe(_options):
-        # Fired on each chat-turn/stage record; the OTel reader exports the
-        # accumulated counters on its own cadence. O(1) per record: reads
-        # the running accumulator, never the per-turn history (F-002).
-        totals = telemetry._aggregate_counts()
-        delta = totals["chat_turns"] - observed["last"]
-        observed["last"] = totals["chat_turns"]
-        if delta > 0:
-            counter.add(delta)
-        stage_totals = telemetry.stage_totals()
-        for stage, total in stage_totals.items():
-            stage_delta = total - observed["stages"].get(stage, 0.0)
-            if stage_delta > 0:
-                genai_counter.add(
-                    stage_delta,
-                    attributes={"gen_ai.operation.name": stage},
-                )
-        observed["stages"] = stage_totals
+    def _attach(instance):
+        def _observe(_options):
+            # Serialize snapshots and baselines so concurrent callbacks do
+            # not export the same local increment more than once.
+            with observer_lock:
+                if instance is not _singleton:
+                    return
+                if observed["instance"] is not instance:
+                    observed.update(instance=instance, last=0, stages={})
+                with instance._lock:
+                    turns = instance._chat_turns
+                    stage_totals = dict(instance._stage_totals)
+                delta = turns - observed["last"]
+                observed["last"] = turns
+                if delta > 0:
+                    counter.add(delta)
+                for stage, total in stage_totals.items():
+                    stage_delta = total - observed["stages"].get(stage, 0.0)
+                    if stage_delta > 0:
+                        genai_counter.add(
+                            stage_delta,
+                            attributes={"gen_ai.operation.name": stage},
+                        )
+                observed["stages"] = stage_totals
+        instance.attach_otel_observer(_observe)
 
     otel_metrics.set_meter_provider(provider)
-    telemetry.attach_otel_observer(_observe)
+    _otel_attach = _attach
+    _attach(telemetry)
     _otel_export_started = True
     logger.info("OTLP metric export started (endpoint configured)")
     return True

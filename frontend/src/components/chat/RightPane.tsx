@@ -46,6 +46,15 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Issue #1254 (U-03): English stopwords never highlight in Preview.
+const HIGHLIGHT_STOPWORDS: ReadonlySet<string> = new Set([
+  "the", "a", "an", "and", "or", "but", "is", "are", "was", "were", "be",
+  "been", "of", "to", "in", "on", "at", "for", "by", "with", "from", "as",
+  "it", "its", "this", "that", "these", "those", "what", "which", "who",
+  "how", "why", "when", "where", "does", "do", "did", "can", "could",
+  "should", "would", "will", "about", "into", "than", "then", "there",
+]);
+
 /**
  * Highlight query terms in text by wrapping matches in <mark> elements
  */
@@ -54,9 +63,21 @@ function highlightQueryTerms(text: string, query: string): React.ReactNode[] {
     return [text];
   }
 
+  // Issue #1254 (U-03): trim edge punctuation (internal punctuation such as
+  // "C++" or "config.json" is kept), drop short tokens without a digit and
+  // stopwords, and de-duplicate case-insensitively.
+  const seen = new Set<string>();
   const rawTerms = query
     .split(/\s+/)
-    .filter((term) => term.length > 0);
+    .map((term) => term.replace(/^["'([]+/, "").replace(/[?!.,;:"')\]]+$/, ""))
+    .filter((term) => term.length >= 3 || /\d/.test(term))
+    .filter((term) => term.length > 0 && !HIGHLIGHT_STOPWORDS.has(term.toLowerCase()))
+    .filter((term) => {
+      const key = term.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   // Only the RegExp needs escaped terms; the split-part equality test must
   // compare against the RAW terms, or punctuation-bearing matches ("C++",
   // "config.json") render as plain text instead of marks.
@@ -66,7 +87,11 @@ function highlightQueryTerms(text: string, query: string): React.ReactNode[] {
     return [text];
   }
 
-  const pattern = new RegExp(`(${terms.join("|")})`, "gi");
+  // Whole-word matches only: no letter, digit or underscore may touch a match.
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_])(${terms.join("|")})(?![\\p{L}\\p{N}_])`,
+    "giu",
+  );
   const parts = text.split(pattern);
 
   return parts.map((part, index) => {
@@ -257,7 +282,7 @@ function SourceListItem({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
             <FileText className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-            <span className="text-sm font-medium truncate">
+            <span className="text-sm font-medium truncate" title={source.filename}>
               {source.filename}
             </span>
           </div>
@@ -984,7 +1009,14 @@ export function RightPane() {
                     </div>
                   </div>
                 ) : (
-                  <ScrollArea className="h-full min-w-[320px]">
+                  // Issue #1256 (U-04): a plain scroller like the virtualized
+                  // branch's. Radix ScrollArea's `display: table` viewport
+                  // child grew to the widest filename, so `truncate` never
+                  // engaged and cards overflowed the pane. Every list item is
+                  // a native button, so the scroller needs no tabIndex for
+                  // axe scrollable-region-focusable (same as the virtualized
+                  // branch).
+                  <div className="h-full w-full min-w-0 overflow-y-auto">
                     {/* #868: explicit list semantics on the non-virtualized
                         Sources variant — each SourceListItem (a native
                         button) sits in a listitem wrapper. */}
@@ -1001,7 +1033,7 @@ export function RightPane() {
                         </div>
                       ))}
                     </div>
-                  </ScrollArea>
+                  </div>
                 )}
               </div>
               {hasCandidates && (

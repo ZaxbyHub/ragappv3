@@ -18,6 +18,7 @@ import pathlib
 import time
 from unittest.mock import patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -210,7 +211,10 @@ def test_queue_history_is_bounded_in_the_flushed_shard(tmp_path):
     payload = json.loads(
         (tmp_path / tel._shard_name).read_text(encoding="utf-8")
     )
-    assert len(payload["queue_waits"]["chat"]) <= 200
+    summary = payload["queue_summaries"]["chat"]
+    assert summary["count"] == 200
+    assert summary["sum"] == pytest.approx(10.0)
+    assert summary["depth"] == 1
 
 
 def test_help_and_type_lines_come_from_the_metric_constants():

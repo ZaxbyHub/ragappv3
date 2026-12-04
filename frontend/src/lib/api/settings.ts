@@ -1,5 +1,9 @@
 import { apiClient } from "./core";
 
+export type LlmTopology = "split" | "unified";
+export type ReasoningControl = "auto" | "enable_thinking" | "reasoning" | "none";
+export type ThinkingReasoningEffort = "" | "none" | "low" | "medium" | "high" | "max";
+
 export interface SettingsResponse {
   // Server config
   port: number;
@@ -38,6 +42,30 @@ export interface SettingsResponse {
   instant_max_tokens?: number;
   thinking_max_tokens?: number;
   instant_enable_thinking?: boolean;
+
+  // Chat-model topology: "unified" serves Thinking AND Instant from the
+  // Thinking pair (ollama_chat_url / chat_model / chat_api_key); the
+  // instant_* endpoint fields are then ignored by the backend.
+  llm_topology?: LlmTopology;
+  // How the chat template switches reasoning off (chat_template_kwargs).
+  thinking_reasoning_control?: ReasoningControl;
+  instant_reasoning_control?: ReasoningControl;
+  editorial_reasoning_control?: ReasoningControl;
+  // "" omits reasoning_effort from Thinking requests.
+  thinking_reasoning_effort?: ThinkingReasoningEffort;
+
+  // Editorial desk lane (Draft Room). Empty URL/model fall back to the
+  // Thinking pair; redacted to "" below admin.
+  editorial_chat_url?: string;
+  editorial_chat_model?: string;
+  editorial_enable_thinking?: boolean;
+
+  // Provider residency / context contracts. lm_studio_ttl applies live;
+  // the others apply at the next restart (startup priming).
+  ollama_keep_alive?: string;
+  ollama_num_ctx?: number;
+  lm_studio_ttl?: number;
+  lm_studio_context_length?: number;
 
   // Document processing (character-based)
   chunk_size_chars: number;
@@ -175,6 +203,21 @@ export interface UpdateSettingsRequest {
   instant_max_tokens?: number;
   thinking_max_tokens?: number;
   instant_enable_thinking?: boolean;
+  // Chat-model topology + reasoning controls
+  llm_topology?: LlmTopology;
+  thinking_reasoning_control?: ReasoningControl;
+  instant_reasoning_control?: ReasoningControl;
+  editorial_reasoning_control?: ReasoningControl;
+  thinking_reasoning_effort?: ThinkingReasoningEffort;
+  // Editorial desk lane
+  editorial_chat_url?: string;
+  editorial_chat_model?: string;
+  editorial_enable_thinking?: boolean;
+  // Provider residency / context contracts
+  ollama_keep_alive?: string;
+  ollama_num_ctx?: number;
+  lm_studio_ttl?: number;
+  lm_studio_context_length?: number;
   // Wiki / Knowledge Compiler config
   wiki_enabled?: boolean;
   wiki_compile_on_ingest?: boolean;

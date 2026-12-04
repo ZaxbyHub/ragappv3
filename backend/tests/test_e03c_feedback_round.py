@@ -168,7 +168,9 @@ def test_reserved_tree_item_name_refused(tmp_path, monkeypatch, reserved):
 # ---------------------------------------------------------------------------
 
 
-def test_sqliteless_manifest_with_generation_restores(tmp_path, monkeypatch):
+def test_sqliteless_manifest_with_generation_requires_unverified_override(
+    tmp_path, monkeypatch
+):
     # Seed the source db with an index-generation journal row so the
     # producer emits a lancedb generation binding (the reviewer's A7
     # probe shape: binding present + sqlite item absent).
@@ -198,11 +200,26 @@ def test_sqliteless_manifest_with_generation_restores(tmp_path, monkeypatch):
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     dest = tmp_path / "dest"
-    report = restore_backup_set(out, dest, key_provider=_key_provider)
-    assert report["verified"] is True, (
-        "PRR-011: a sqlite-less manifest with a lancedb generation binding "
-        "must restore (the binding check compares the restored database, "
-        "which does not exist in this set shape)"
+    dest.mkdir()
+    preserved_db = dest / "app.db"
+    _seed_db(preserved_db)
+    pre_hash = _sha256_tree(dest)
+    with pytest.raises(RestoreError, match="not bound to the set"):
+        restore_backup_set(out, dest, key_provider=_key_provider)
+    assert _sha256_tree(dest) == pre_hash, (
+        "PRR-011: the refused SQLite-less restore changed the preserved "
+        "destination"
+    )
+
+    report = restore_backup_set(
+        out,
+        dest,
+        key_provider=_key_provider,
+        allow_unverified_vectors=True,
+    )
+    assert report["verified"] is False, (
+        "PRR-011: a SQLite-less set restored over a preserved destination DB "
+        "must report its vector references as unverified"
     )
 
 

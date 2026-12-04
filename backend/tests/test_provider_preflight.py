@@ -113,11 +113,15 @@ async def test_preflight_passes_when_all_providers_reachable(monkeypatch):
 async def test_check_editorial_not_configured():
     import app.config as config
 
-    orig = config.settings.editorial_chat_url
+    # The editorial lane falls back to the Thinking endpoint (as
+    # create_editorial_client does), so it is unconfigured only when both
+    # are empty.
+    orig = (config.settings.editorial_chat_url, config.settings.ollama_chat_url)
     config.settings.editorial_chat_url = ""
+    config.settings.ollama_chat_url = ""
     try:
         result = await llm_health.LLMHealthChecker(timeout=2.0).check_editorial()
     finally:
-        config.settings.editorial_chat_url = orig
+        config.settings.editorial_chat_url, config.settings.ollama_chat_url = orig
     assert result["ok"] is False
     assert result["status"] == "not_configured"

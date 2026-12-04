@@ -227,11 +227,41 @@ roles, not capacity claims.
 
 ## Scheduled backups
 
-- One-shot consistent set (safe while the app runs — WAL-safe SQLite
-  snapshot via the sqlite3 backup API, LanceDB tables version-tagged
-  `backup-*` BEFORE the copy, manifest with sha256 digests binding app.db +
-  lancedb + vaults + draft-room):
+- One-shot consistent set (the SQLite snapshot is WAL-safe while the app
+  runs, and LanceDB tables are version-tagged `backup-*` BEFORE the copy;
+  cross-store checks address ingest and delete interleavings, but do not cover
+  an embedding reindex or embedding-migration swap in progress — see the limit
+  below. The manifest binds app.db + lancedb + vaults + draft-room):
   `python scripts/backup_set.py --output backups/set-$(date +%Y%m%d-%H%M%S)`
+- Before publishing, the producer scans each tagged table's `file_id` values.
+  A raced ingest causes a fresh SQLite snapshot; a post-tag vector deletion or
+  detected generation change restarts the attempt, and the producer refuses
+  when retries cannot converge. A source store with orphan vectors, rows with
+  no usable file reference, or a snapshot without a `files` table produces
+  evidence and a warning. Restore refuses orphan or unverifiable vector
+  references by default, including orphans in legacy sets;
+  `--allow-unverified-vectors` can override those refusals. A recorded/recomputed
+  reference-evidence mismatch remains fatal when the set includes SQLite; only
+  a SQLite-less set may explicitly override it, and that result is reported as
+  unverified (`verified: false`). The option never bypasses refusal of an
+  untagged staged LanceDB table. The full `file_id` column is read at backup and
+  restore, so scan cost grows with vector count.
+- The additional live SQLite checks use a read-only URI connection with a
+  30-second busy timeout. They do not modify the logical main database or WAL
+  contents and do not checkpoint the database. SQLite may create or update the
+  `-shm` index file and may create an empty `-wal` beside a WAL-mode database
+  that no other process has open. The snapshot itself still opens the database
+  through its existing sqlite backup API. If the live database cannot be read
+  (for example, it is locked, unreadable, or not a database), backup fails
+  instead of treating the store as a fresh install.
+- Artifacts larger than 64 MiB use the chunked encrypted container. Readers
+  predating this format cannot open such artifacts; a downgrade requires this
+  version's reader or a fresh backup.
+- The consistency guarantee does NOT cover an embedding reindex or
+  embedding-migration swap in progress: the application replaces the vector
+  table before it records the change. Do not run a backup while a reindex or
+  embedding migration is running. If a set may have overlapped one, discard it
+  and take a fresh backup after the operation completes.
 - **Encryption scope, stated plainly (swarm review F-009): only `app.db` is
   encrypted** (AES-GCM, key from the `AES_KEY`/`AES_KEY_V1` environment
   variable via SecretManager — set it before backup AND restore, or the
@@ -323,7 +353,8 @@ cleared automatically).
   and durations only — no user content, no secrets. **It is unauthenticated
   and served on the SAME port as the rest of the API** — "no extra port
   published" is a deployment fact, not an access control; restrict scraping
-  at your ingress. Metric families: `ragapp_chat_turns_total`,
+  at your ingress. Metric families: `ragapp_http_requests_total`,
+  `ragapp_http_request_duration_seconds`, `ragapp_chat_turns_total`,
   `ragapp_queue_depth`, `ragapp_queue_wait_seconds`,
   `ragapp_provider_calls_total`, `ragapp_embedding_cache_hits_total`,
   `ragapp_retrieval_evaluator_fail_open_total` (labelled by `reason=`;
@@ -335,23 +366,47 @@ cleared automatically).
   failing now; a count RISING between scrapes means flushes are currently
   failing. Check the directory's writability and the rate-limited WARNING
   logs).
-  Multiprocess aggregation: set `TELEMETRY_REGISTRY_DIR` to one shared
-  writable directory (all workers/replicas) and the counter/gauge families
-  above are summed across shards; empty = single-process counters.
-  Retention: shard files whose owning process is confirmed dead (same
-  host, new-format names) are pruned automatically (on the next /metrics
-  scrape — pruning is scrape-driven, not a background sweep); foreign-host
-  and
-  legacy-format shards are retained (size-bounded, count-unbounded under
-  per-incarnation hostnames — see issue #1121) and may be deleted by hand
-  once every worker runs the new format. Note:
-  the chat route records queue depth snapshots only where the engine's
-  admission API exposes them; the queue-wait gauge is the primary
-  saturation signal. **Stage durations and first-useful-content latencies
-  are per-process** (kept in the instance snapshot via
-  `Telemetry.snapshot()`); a multi-replica deployment reads stage latency
-  from each replica's own telemetry instance, not the shared `/metrics`
-  sum.
+   Multiprocess aggregation: set `TELEMETRY_REGISTRY_DIR` to one shared
+   writable directory for all workers and scrapers. Stop scrapes and all
+   workers, upgrade every writer and reader together, then resume them. A
+   mixed-version cutover can look like a counter reset because older readers
+   cannot see retired files or compact
+   queue summaries. Upgraded readers can still read legacy queue arrays.
+   Retired worker state is tracked by incarnation identity, not PID age.
+   Each retired incarnation has one retirement file. Scrapes inspect these
+   files, so scrape work grows with the number of retained incarnations.
+   Monitor registry file count and scrape latency. Both retired incarnations
+   and legacy shards are retained.
+   For planned cleanup or a clean counter epoch, stop every worker and
+   scraper first, archive or remove the registry contents only after
+   confirming no live worker can still contribute there, then start all
+   workers and scrapers against the empty registry together. This resets
+   retained totals; never remove a shard while its worker may be live or
+   delete individual state without accounting for its contribution.
+   The chat route records queue-depth snapshots only where the
+   engine's admission API exposes them; queue-wait remains the primary
+   saturation signal.
+   A failed shard write leaves that worker's local counter target stable;
+   peer scrapers continue to see its last fully published state. An
+   increment not published before a worker crashes can be lost. During a
+   network partition, peers cannot observe unpublished updates, so do not
+   assume a fleet-wide monotonic view.
+   **Stage durations and first-useful-content latencies are retained locally
+   with bounded history and are not exported by `/metrics`**; inspect each
+   replica's own telemetry snapshot when those measurements are needed.
+- Automatic peer retirement requires Linux boot and PID namespace evidence.
+  Other hosts retain shards when they cannot establish an equivalent process
+  identity.
+- Request metrics count the final ASGI status observed by the application.
+  An unhandled application failure before response start counts as 500.
+  An observed client disconnect has no status sample if the app never
+  successfully sends a status. A stream that fails after response start
+  keeps the status it already sent. When a registry is
+  configured, HTTP recording runs off the event loop. One writer per
+  worker publishes an atomic snapshot without keeping the recorder lock
+  during I/O. Observations collected during that write are published by
+  the active writer in a later snapshot. Request cleanup waits up to one
+  second for registry recording; an in-progress write may finish later.
 - Correlation: every chat turn carries a `turn_id` (the inbound
   `X-Request-ID` when present, or the client-generated `turn_id` from the
   `POST /chat/stream` body when the client opts into server-side durable
@@ -360,7 +415,8 @@ cleared automatically).
   calls carry W3C `traceparent` + the same `X-Request-ID`. Log lines carry
   the request id via the RequestIdFilter registered in the logging setup
   (app/lifespan.py).
-- Optional OTel export: the OpenTelemetry packages are NOT base
+- Optional OTel export: each worker has a distinct opaque
+  `service.instance.id` and exports its own observations. The OpenTelemetry packages are NOT base
   dependencies — air-gapped installs are unaffected. To enable OTLP export
   of the ragapp_* counters, install the PINNED optional extra
   (`pip install -r requirements.txt -r requirements-otel.txt` inside

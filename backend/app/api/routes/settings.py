@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import sqlite3
@@ -5,6 +6,7 @@ import threading
 from typing import Optional
 from urllib.parse import urlparse
 
+import anyio.from_thread
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, field_validator, model_validator
@@ -13,11 +15,17 @@ from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsE
 from app.api.deps import get_csrf_manager, get_current_active_user, get_db, require_role
 from app.config import (
     EMBEDDING_MAX_TEXT_CHARS,
+    LLM_TOPOLOGIES,
+    REASONING_CONTROLS,
+    REASONING_EFFORTS,
+    VECTOR_METRICS,
     apply_legacy_settings_conversion,
+    canonicalize_vector_metric,
     settings,
 )
 from app.limiter import limiter
 from app.security import CSRFManager, csrf_protect, issue_csrf_token
+from app.services.kms_compile_processor import KMSCompileProcessor
 from app.services.model_provider_policy import ProviderPolicyError, _parse_strict_origin
 from app.services.ssrf import URLBlocked, assert_url_safe
 from app.services.ssrf_transport import SSRFSafeTransport
@@ -26,6 +34,20 @@ from app.services.vector_store import readiness_guard
 router = APIRouter()
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_model_url_shape(v):
+    """Shared shape check for the model endpoint URLs on ``SettingsUpdate``."""
+    if v is None:
+        return v
+    if not isinstance(v, str) or len(v) > 2048:
+        raise ValueError("URL must be a string up to 2048 characters")
+    v = v.strip()
+    if v and not v.startswith(("http://", "https://")):
+        raise ValueError("URL must start with http:// or https://")
+    if "@" in v:
+        raise ValueError("URL must not contain credentials (@)")
+    return v
 
 
 class SettingsUpdate(BaseModel):
@@ -109,6 +131,26 @@ class SettingsUpdate(BaseModel):
     thinking_request_timeout_seconds: Optional[float] = None
     editorial_request_timeout_seconds: Optional[float] = None
     instant_request_timeout_seconds: Optional[float] = None
+
+    # Chat-model topology + reasoning controls (unified hybrid model support)
+    llm_topology: Optional[str] = None
+    thinking_reasoning_control: Optional[str] = None
+    instant_reasoning_control: Optional[str] = None
+    thinking_reasoning_effort: Optional[str] = None
+
+    # Editorial desk lane (Draft Room copy/standards/fact). Empty URL/model
+    # fall back to the Thinking pair.
+    editorial_chat_url: Optional[str] = None
+    editorial_chat_model: Optional[str] = None
+    editorial_enable_thinking: Optional[bool] = None
+    editorial_reasoning_control: Optional[str] = None
+
+    # Provider residency / context contracts (issue #571). ttl applies live;
+    # keep_alive / num_ctx / context_length apply at the next startup priming.
+    ollama_keep_alive: Optional[str] = None
+    ollama_num_ctx: Optional[int] = None
+    lm_studio_ttl: Optional[int] = None
+    lm_studio_context_length: Optional[int] = None
 
     # Instant-mode latency skips (trade quality for speed in Instant mode only)
     instant_skip_query_transformation: Optional[bool] = None
@@ -257,6 +299,72 @@ class SettingsUpdate(BaseModel):
             raise ValueError(
                 "must be a positive number of seconds (<= 86400)"
             )
+        return v
+
+    @field_validator("llm_topology")
+    @classmethod
+    def validate_llm_topology(cls, v):
+        if v is not None and v not in LLM_TOPOLOGIES:
+            raise ValueError("llm_topology must be 'split' or 'unified'")
+        return v
+
+    @field_validator(
+        "thinking_reasoning_control",
+        "instant_reasoning_control",
+        "editorial_reasoning_control",
+    )
+    @classmethod
+    def validate_reasoning_control(cls, v):
+        if v is not None and v not in REASONING_CONTROLS:
+            raise ValueError(
+                "reasoning control must be one of: " + ", ".join(REASONING_CONTROLS)
+            )
+        return v
+
+    @field_validator("thinking_reasoning_effort")
+    @classmethod
+    def validate_thinking_reasoning_effort(cls, v):
+        if v is not None and v not in REASONING_EFFORTS:
+            raise ValueError(
+                "thinking_reasoning_effort must be one of: "
+                + ", ".join(repr(e) for e in REASONING_EFFORTS)
+            )
+        return v
+
+    @field_validator("ollama_num_ctx", "lm_studio_ttl", "lm_studio_context_length")
+    @classmethod
+    def validate_provider_contract_positive_ints(cls, v):
+        if v is not None and v < 1:
+            raise ValueError("must be a positive integer")
+        return v
+
+    @field_validator("ollama_keep_alive")
+    @classmethod
+    def validate_ollama_keep_alive(cls, v):
+        if v is not None and not v.strip():
+            raise ValueError(
+                "ollama_keep_alive must be a non-empty Ollama duration expression"
+            )
+        return v
+
+    @field_validator("editorial_chat_model", mode="before")
+    @classmethod
+    def validate_editorial_chat_model(cls, v):
+        # Empty is meaningful: fall back to the Thinking model.
+        if v is None:
+            return v
+        if not isinstance(v, str) or len(v) > 256:
+            raise ValueError("Model name must be a string up to 256 characters")
+        v = v.strip()
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError("Model name must not contain control characters")
+        return v
+
+    @field_validator("editorial_enable_thinking")
+    @classmethod
+    def validate_editorial_enable_thinking(cls, v):
+        if v is None:
+            raise ValueError("editorial_enable_thinking must be true or false")
         return v
 
     @field_validator("instant_enable_thinking")
@@ -440,21 +548,49 @@ class SettingsUpdate(BaseModel):
             raise ValueError("hybrid_alpha must be between 0 and 1")
         return v
 
-    @field_validator("ollama_embedding_url", "ollama_chat_url", "instant_chat_url", "reranker_url", mode="before")
+    @field_validator(
+        "ollama_chat_url",
+        "instant_chat_url",
+        "editorial_chat_url",
+        "reranker_url",
+        mode="before",
+    )
     @classmethod
     def validate_ollama_url(cls, v):
-        if v is None:
-            return v
-        if not isinstance(v, str) or len(v) > 2048:
-            raise ValueError("URL must be a string up to 2048 characters")
-        v = v.strip()
-        if v and not v.startswith(("http://", "https://")):
-            raise ValueError("URL must start with http:// or https://")
-        if "@" in v:
-            raise ValueError("URL must not contain credentials (@)")
+        # "" stays valid here: it is the "unconfigured" state of these lanes.
+        return _validate_model_url_shape(v)
+
+    @field_validator("ollama_embedding_url", mode="before")
+    @classmethod
+    def validate_ollama_embedding_url(cls, v):
+        """Embedding has no "unconfigured" mode: an empty URL would be
+        persisted and make EmbeddingService() fail at startup (issue #1245)."""
+        v = _validate_model_url_shape(v)
+        if v is not None and not v:
+            raise ValueError("Embedding URL must not be empty")
         return v
 
-    @field_validator("embedding_model", "chat_model", "instant_chat_model", mode="before")
+    @field_validator("vector_metric")
+    @classmethod
+    def validate_vector_metric(cls, v):
+        """Canonicalize the legacy aliases, then accept only LanceDB metrics
+        (same rule as ``Settings.validate_vector_metric``, issue #1245)."""
+        if v is None:
+            return v
+        v = canonicalize_vector_metric(v)
+        if v not in VECTOR_METRICS:
+            raise ValueError(
+                "vector_metric must be one of: " + ", ".join(sorted(VECTOR_METRICS))
+            )
+        return v
+
+    @field_validator(
+        "embedding_model",
+        "chat_model",
+        "instant_chat_model",
+        "reranker_model",
+        mode="before",
+    )
     @classmethod
     def validate_model_name(cls, v):
         if v is None:
@@ -607,6 +743,34 @@ class SettingsUpdate(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _enforce_embedding_probe_budget(self):
+        """Reject an update breaking the embedding probe-shape budget (#1245).
+
+        Mirrors ``Settings.validate_embedding_probe_shape_budget`` against the
+        effective (body-value-else-current) ``embedding_batch_max_chars`` and
+        the live probe shape (env-only fields). setattr persistence bypasses
+        the Settings model validators, so without this the save is accepted
+        live and silently reverted by the startup replay (same rationale as
+        ``_enforce_jobs_stall_coherence``)."""
+        from app.config import settings as _settings
+
+        max_chars = (
+            self.embedding_batch_max_chars
+            if self.embedding_batch_max_chars is not None
+            else _settings.embedding_batch_max_chars
+        )
+        if (
+            _settings.embedding_probe_batch_count
+            * _settings.embedding_probe_batch_chars
+            > max_chars
+        ):
+            raise ValueError(
+                "embedding_probe_batch_count * embedding_probe_batch_chars must "
+                "be <= embedding_batch_max_chars"
+            )
+        return self
+
     # ── Curator validators ────────────────────────────────────────────────
     @field_validator("wiki_llm_curator_temperature")
     @classmethod
@@ -750,6 +914,21 @@ ALLOWED_FIELDS = [
     "thinking_request_timeout_seconds",
     "editorial_request_timeout_seconds",
     "instant_request_timeout_seconds",
+    # Chat-model topology + reasoning controls (unified hybrid model support)
+    "llm_topology",
+    "thinking_reasoning_control",
+    "instant_reasoning_control",
+    "thinking_reasoning_effort",
+    # Editorial desk lane
+    "editorial_chat_url",
+    "editorial_chat_model",
+    "editorial_enable_thinking",
+    "editorial_reasoning_control",
+    # Provider residency / context contracts (issue #571)
+    "ollama_keep_alive",
+    "ollama_num_ctx",
+    "lm_studio_ttl",
+    "lm_studio_context_length",
     "instant_skip_query_transformation",
     "instant_skip_retrieval_evaluation",
     "instant_skip_distillation_synthesis",
@@ -826,6 +1005,7 @@ _URL_FIELDS_TO_VALIDATE = {
     "ollama_embedding_url": "embedding URL",
     "ollama_chat_url": "chat URL",
     "instant_chat_url": "instant chat URL",
+    "editorial_chat_url": "editorial chat URL",
     "reranker_url": "reranker URL",
 }
 
@@ -1038,6 +1218,18 @@ class SettingsResponse(BaseModel):
     thinking_request_timeout_seconds: float = 300.0
     editorial_request_timeout_seconds: float = 300.0
     instant_request_timeout_seconds: float = 120.0
+    llm_topology: str = "split"
+    thinking_reasoning_control: str = "auto"
+    instant_reasoning_control: str = "auto"
+    thinking_reasoning_effort: str = "high"
+    editorial_chat_url: str = ""
+    editorial_chat_model: str = ""
+    editorial_enable_thinking: bool = False
+    editorial_reasoning_control: str = "enable_thinking"
+    ollama_keep_alive: str = "-1"
+    ollama_num_ctx: int = 4096
+    lm_studio_ttl: int = 86400
+    lm_studio_context_length: int = 4096
     instant_skip_query_transformation: bool = True
     instant_skip_retrieval_evaluation: bool = True
     instant_skip_distillation_synthesis: bool = True
@@ -1170,6 +1362,12 @@ class SettingsResponse(BaseModel):
         return str(v)
 
 
+def _instant_endpoint_configured() -> bool:
+    from app.services.llm_client import instant_endpoint_configured
+
+    return instant_endpoint_configured(settings)
+
+
 def _build_settings_dict() -> dict:
     """Build the public settings dict from the live ``settings`` singleton.
 
@@ -1198,7 +1396,8 @@ def _build_settings_dict() -> dict:
         # Role-safe configured signals (server-computed from the unredacted
         # pairs; the first-login banner consumes these, gap G5).
         "chat_configured": bool(settings.ollama_chat_url and settings.chat_model),
-        "instant_configured": bool(settings.instant_chat_url and settings.instant_chat_model),
+        # Topology-aware: unified serves Instant from the Thinking pair.
+        "instant_configured": _instant_endpoint_configured(),
         "default_chat_mode": settings.default_chat_mode,
         "ingestion_llm_mode": settings.ingestion_llm_mode,
         "instant_initial_retrieval_top_k": settings.instant_initial_retrieval_top_k,
@@ -1211,6 +1410,18 @@ def _build_settings_dict() -> dict:
         "thinking_request_timeout_seconds": settings.thinking_request_timeout_seconds,
         "editorial_request_timeout_seconds": settings.editorial_request_timeout_seconds,
         "instant_request_timeout_seconds": settings.instant_request_timeout_seconds,
+        "llm_topology": settings.llm_topology,
+        "thinking_reasoning_control": settings.thinking_reasoning_control,
+        "instant_reasoning_control": settings.instant_reasoning_control,
+        "thinking_reasoning_effort": settings.thinking_reasoning_effort,
+        "editorial_chat_url": settings.editorial_chat_url,
+        "editorial_chat_model": settings.editorial_chat_model,
+        "editorial_enable_thinking": settings.editorial_enable_thinking,
+        "editorial_reasoning_control": settings.editorial_reasoning_control,
+        "ollama_keep_alive": settings.ollama_keep_alive,
+        "ollama_num_ctx": settings.ollama_num_ctx,
+        "lm_studio_ttl": settings.lm_studio_ttl,
+        "lm_studio_context_length": settings.lm_studio_context_length,
         "instant_skip_query_transformation": settings.instant_skip_query_transformation,
         "instant_skip_retrieval_evaluation": settings.instant_skip_retrieval_evaluation,
         "instant_skip_distillation_synthesis": settings.instant_skip_distillation_synthesis,
@@ -1322,11 +1533,13 @@ INFRA_REDACTED_FIELDS: tuple[str, ...] = (
     "ollama_embedding_url",
     "ollama_chat_url",
     "instant_chat_url",
+    "editorial_chat_url",
     "reranker_url",
     "wiki_llm_curator_url",
     "embedding_model",
     "chat_model",
     "instant_chat_model",
+    "editorial_chat_model",
     "reranker_model",
     "wiki_llm_curator_model",
     "multimodal_chat_url",
@@ -1466,11 +1679,15 @@ def _compute_effective_sources(conn: Optional[sqlite3.Connection]) -> dict[str, 
         # EnvSettingsSource has higher precedence than DotEnvSettingsSource.
         # Keep the existing UI convention that an explicit empty source value
         # receives the default badge, even though selected settings use empty
-        # strings as meaningful runtime values.
-        if field in env_values:
-            return "env" if env_values[field] != "" else "default"
-        if field in dotenv_values:
-            return "env" if dotenv_values[field] != "" else "default"
+        # strings as meaningful runtime values. Aliased fields (e.g.
+        # editorial_chat_url <- DRAFT_EDITORIAL_CHAT_URL) are keyed by their
+        # alias in the source maps.
+        field_info = settings_cls.model_fields.get(field)
+        alias = getattr(field_info, "alias", None)
+        for values in (env_values, dotenv_values):
+            for key in (field, alias):
+                if key and key in values:
+                    return "env" if values[key] != "" else "default"
         return "default"
 
     out: dict[str, str] = {}
@@ -1497,15 +1714,70 @@ def _hot_rebind_llm_clients(app, update: SettingsUpdate) -> None:
         _hot_rebind_llm_clients_locked(app, update)
 
 
+# Settings whose change must reach the running Thinking client.
+_THINKING_CLIENT_FIELDS = (
+    "ollama_chat_url",
+    "chat_model",
+    "thinking_max_tokens",
+    "chat_api_key",
+    "thinking_reasoning_control",
+    "thinking_reasoning_effort",
+    "ollama_keep_alive",
+    "ollama_num_ctx",
+)
+# Settings whose change must reach the running Instant client in either
+# topology (llm_topology itself swaps the Instant endpoint).
+_INSTANT_CLIENT_FIELDS = (
+    "llm_topology",
+    "instant_chat_url",
+    "instant_chat_model",
+    "instant_max_tokens",
+    "instant_enable_thinking",
+    "instant_api_key",
+    "instant_reasoning_control",
+    "chat_api_key",
+    "lm_studio_ttl",
+    "lm_studio_context_length",
+)
+# In unified topology the Instant lane runs on the Thinking pair and control.
+_UNIFIED_INSTANT_CLIENT_FIELDS = (
+    "ollama_chat_url",
+    "chat_model",
+    "thinking_reasoning_control",
+)
+
+
+def _update_touches(update: SettingsUpdate, fields: tuple[str, ...]) -> bool:
+    return any(getattr(update, field, None) is not None for field in fields)
+
+
+def _reconfigure_kwargs(client_settings: dict) -> dict:
+    """Map factory kwargs to ``LLMClient.reconfigure`` semantics.
+
+    ``reconfigure`` treats ``api_key=None`` as "leave unchanged"; the factory
+    uses ``None`` for "no key", so a cleared key must travel as ``""``.
+    """
+    kwargs = dict(client_settings)
+    kwargs["api_key"] = kwargs.get("api_key") or ""
+    return kwargs
+
+
 def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
-    """Apply live URL/model updates to the running LLMClient instances.
+    """Apply live endpoint/policy updates to the running LLMClient instances.
 
     The ``settings`` singleton has already been mutated by
     ``_apply_settings_update`` before this is called, so we read the new
     values from settings directly. We do NOT recreate the httpx pools —
-    ``LLMClient.reconfigure`` mutates ``base_url``/``model`` in place,
+    ``LLMClient.reconfigure`` mutates the request policy in place,
     preserving every external reference (LLMHealthChecker,
-    background_processor, keepalive task, RAGEngine).
+    background_processor, keepalive task, RAGEngine). The policy comes from
+    the same ``thinking_client_settings`` / ``instant_client_settings``
+    helpers the factories use, so a live save and a restart produce the same
+    client. ``reconfigure``'s own per-field diff check skips no-op updates.
+
+    Topology (``llm_topology``): in unified topology the Instant client is
+    re-pointed at the Thinking pair (and follows its later changes); switching
+    back to split re-points it at the INSTANT_CHAT_* pair.
 
     Late activation (issue #570): when the app booted unconfigured (client
     is None) and this update completes the endpoint pair, the missing
@@ -1513,28 +1785,31 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
     RAGEngine overrides. Construction is synchronous on purpose —
     ``LLMClient._ensure_started`` lazily starts the transport on the first
     request's own event loop, so the sync settings handlers need no loop
-    and no cross-loop handoff happens. Keep-alive tasks for late-activated
-    clients resume on the next restart.
+    and no cross-loop handoff happens. Residency priming (keep_alive /
+    num_ctx / LM Studio context_length) for late-activated or reconfigured
+    clients resumes on the next restart.
     """
     from app.services.llm_client import (
         ModelNotConfiguredError,
         create_instant_client,
         create_thinking_client,
+        instant_client_settings,
+        instant_endpoint_configured,
+        is_unified_topology,
+        thinking_client_settings,
+        thinking_endpoint_configured,
     )
 
     thinking_client = getattr(app.state, "thinking_llm_client", None)
     instant_client = getattr(app.state, "instant_llm_client", None)
-    # Review F5 (PR #576): max_tokens and the instant thinking kwarg are read
-    # at client construction; always pass the current settings values here —
-    # reconfigure's own per-field diff check skips no-op updates — so a saved
-    # change takes effect without a restart.
-    if thinking_client is not None and (
-        update.ollama_chat_url is not None
-        or update.chat_model is not None
-        or update.thinking_max_tokens is not None
-        or update.chat_api_key is not None
-    ):
-        if not (settings.ollama_chat_url and settings.chat_model):
+    thinking_touched = _update_touches(update, _THINKING_CLIENT_FIELDS)
+    instant_touched = _update_touches(update, _INSTANT_CLIENT_FIELDS) or (
+        is_unified_topology(settings)
+        and _update_touches(update, _UNIFIED_INSTANT_CLIENT_FIELDS)
+    )
+
+    if thinking_client is not None and thinking_touched:
+        if not thinking_endpoint_configured(settings):
             # The update cleared the pair: de-activate rather than
             # reconfigure — reconfigure would run assert_url_safe("") on the
             # now-empty URL and 500. Requests are 409-guarded from here on.
@@ -1543,20 +1818,13 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
                 "(chat returns 409 until reconfigured)"
             )
         else:
-            thinking_client.reconfigure(
-                base_url=settings.ollama_chat_url,
-                model=settings.chat_model,
-                max_tokens=settings.thinking_max_tokens,
-                # Issue #622: always pass the current key so a saved key
-                # change (set or cleared) reaches the live client; ""
-                # clears. reconfigure's own diff check skips no-ops.
-                api_key=settings.chat_api_key or "",
-            )
+            # Issue #622: always pass the current key so a saved key change
+            # (set or cleared) reaches the live client; "" clears.
+            thinking_client.reconfigure(**_reconfigure_kwargs(thinking_client_settings(settings)))
     elif (
         thinking_client is None
         and (update.ollama_chat_url is not None or update.chat_model is not None)
-        and settings.ollama_chat_url
-        and settings.chat_model
+        and thinking_endpoint_configured(settings)
     ):
         # Late activation: the pair just became complete on a previously
         # unconfigured boot. Construct and wire the client (see docstring).
@@ -1590,55 +1858,20 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
             logger.info(
                 "Thinking chat model configured; client activated live (no restart needed)"
             )
-    if instant_client is not None and (
-        update.instant_chat_url is not None
-        or update.instant_chat_model is not None
-        or update.instant_max_tokens is not None
-        or update.instant_enable_thinking is not None
-        or update.instant_api_key is not None
-        or update.chat_api_key is not None
-    ):
-        if not (settings.instant_chat_url and settings.instant_chat_model):
+    if instant_client is not None and instant_touched:
+        if not instant_endpoint_configured(settings):
             # Cleared pair: de-activate (see the thinking branch above).
             logger.info(
                 "Instant chat endpoints cleared; existing client parked "
                 "(instant mode returns 409 until reconfigured)"
             )
         else:
-            # Issue #554: the no-think control is family-selected from the
-            # (possibly just-swapped) instant_chat_model rather than
-            # hard-coded — so a runtime model swap installs OR removes the
-            # control per family, failing open (no control) for
-            # unrecognized families.
-            from app.services.llm_client import (
-                select_no_think_chat_template_kwargs,
-            )
-
-            instant_client.reconfigure(
-                base_url=settings.instant_chat_url,
-                model=settings.instant_chat_model,
-                max_tokens=settings.instant_max_tokens,
-                chat_template_kwargs=(
-                    None
-                    if settings.instant_enable_thinking
-                    else select_no_think_chat_template_kwargs(
-                        settings.instant_chat_model
-                    )
-                ),
-                # Issue #622: instant key override with thinking-key
-                # fallback, mirroring create_instant_client's resolution.
-                api_key=settings.instant_api_key or settings.chat_api_key or "",
-            )
-    elif (
-        instant_client is None
-        and (
-            update.instant_chat_url is not None
-            or update.instant_chat_model is not None
-            or update.instant_enable_thinking is not None
-        )
-        and settings.instant_chat_url
-        and settings.instant_chat_model
-    ):
+            # Issue #554: the no-think control is re-selected from the
+            # (possibly just-swapped) model and reasoning-control setting, so
+            # a runtime model or topology swap installs OR removes the
+            # control, failing open (no control) for unrecognized families.
+            instant_client.reconfigure(**_reconfigure_kwargs(instant_client_settings(settings)))
+    elif instant_client is None and instant_touched and instant_endpoint_configured(settings):
         # Late activation: see the thinking branch above.
         try:
             instant_client = create_instant_client()
@@ -1668,11 +1901,11 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
         # from the background processor, or contextual chunking keeps
         # sending to the endpoint the operator removed).
         if settings.ingestion_llm_mode == "instant":
-            if not (settings.instant_chat_url and settings.instant_chat_model):
+            if not instant_endpoint_configured(settings):
                 return None
             return instant_client
         if settings.ingestion_llm_mode == "thinking":
-            if not (settings.ollama_chat_url and settings.chat_model):
+            if not thinking_endpoint_configured(settings):
                 return None
             return thinking_client
         return None
@@ -1680,13 +1913,7 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
     background_processor = getattr(app.state, "background_processor", None)
     if background_processor is not None and (
         update.ingestion_llm_mode is not None
-        or (
-            settings.ingestion_llm_mode == "instant"
-            and (
-                update.instant_chat_url is not None
-                or update.instant_chat_model is not None
-            )
-        )
+        or (settings.ingestion_llm_mode == "instant" and instant_touched)
         or (
             settings.ingestion_llm_mode == "thinking"
             and (
@@ -1818,6 +2045,87 @@ def _apply_settings_update(update: SettingsUpdate) -> SettingsResponse:
     return _apply_validated_settings(values)
 
 
+def _clear_embedding_startup_degrade(app, update: SettingsUpdate) -> None:
+    """Lift the startup embedding-config degrade after a saved embedding URL.
+
+    The lifespan sets ``app.state.embedding_config_ok = False`` when the boot
+    URL failed the startup check (issue #1245). A committed save of
+    ``ollama_embedding_url`` has passed the same shape + SSRF checks, and the
+    live service reads the URL per request, so readiness recovers without a
+    restart. An absent attribute (lifespan not run) stays absent.
+    """
+    if update.ollama_embedding_url is None:
+        return
+    if getattr(app.state, "embedding_config_ok", None) is False:
+        app.state.embedding_config_ok = True
+        logger.info("Embedding endpoint saved; startup embedding-config degrade cleared")
+
+
+# post_settings/put_settings run in threadpool workers; serialize the KMS
+# worker's check-and-construct so two racing saves cannot start two workers
+# competing for the same job leases (issue #1246).
+_KMS_WORKER_START_LOCK = threading.Lock()
+# Same bound lifespan uses for the boot start.
+_KMS_WORKER_START_TIMEOUT = 10
+
+
+def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
+    """Start the KMS compile worker when ``kms_enabled`` is saved true live.
+
+    Lifespan starts the worker only when KMS is enabled at boot, so turning
+    it on later reopened the KMS routes and ingest-time job creation with no
+    worker to drain the queue until restart (issue #1246). The handlers are
+    sync ``def`` routes in an anyio worker thread, so ``start()`` runs on the
+    app's event loop via ``anyio.from_thread.run``.
+
+    Like lifespan, a new processor is published to the slot before it is
+    started and stays there when the start fails or times out. A processor
+    in the slot that is not running (a failed boot or live start) is
+    started again on the same object; ``start()`` is retryable and reuses
+    an orphan reset that is still running. A start failure is logged and
+    never fails the save; the next enabling save retries. Turning KMS off
+    live does not stop a running worker: it drains its queue and is stopped
+    at shutdown.
+    """
+    if update.kms_enabled is not True:
+        return
+    with _KMS_WORKER_START_LOCK:
+        processor = getattr(app.state, "kms_compile_processor", None)
+        if processor is not None and processor.is_running:
+            return
+        if processor is not None and processor.is_stopped:
+            # Lifespan shutdown stopped it; a save racing shutdown must not
+            # start a new poll task after stop().
+            return
+        if processor is None and getattr(app.state, "db_pool", None) is None:
+            logger.warning(
+                "KMS enabled but no database pool is available; "
+                "KMSCompileProcessor not started (starts at next restart)"
+            )
+            return
+        try:
+            if processor is None:
+                processor = KMSCompileProcessor(pool=app.state.db_pool)
+                app.state.kms_compile_processor = processor
+
+            async def _start() -> None:
+                await asyncio.wait_for(
+                    processor.start(), timeout=_KMS_WORKER_START_TIMEOUT
+                )
+
+            anyio.from_thread.run(_start)
+        # CancelledError is a BaseException: it reaches this thread when the
+        # loop cancels the start task (shutdown), and must not fail the save.
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
+            logger.warning(
+                "KMSCompileProcessor live start failed (the next save that "
+                "enables KMS, or a restart, retries): %s",
+                exc,
+            )
+            return
+        logger.info("KMS enabled; KMSCompileProcessor started live (no restart needed)")
+
+
 def _reconcile_file_watcher(request: Request) -> None:
     """Reconcile the running FileWatcher with the saved auto-scan settings.
 
@@ -1884,6 +2192,12 @@ def post_settings(
         # committed and that hook is not exception-tolerant, so a rebind
         # failure must not leave the silent-mismatch window open (issue #695).
         _invalidate_vector_store_readiness(request.app, prior_embedding_config)
+    _clear_embedding_startup_degrade(request.app, update)
+    # Before _hot_rebind_llm_clients for the same reason as the #695 hook
+    # above: that hook is not exception-tolerant, and a rebind failure after
+    # the persist must not leave KMS enabled with no worker (issue #1246).
+    # This step is exception-tolerant and reads no LLM state.
+    _start_kms_worker_if_enabled(request.app, update)
     _hot_rebind_llm_clients(request.app, update)
     if (
         update.auto_scan_enabled is not None
@@ -1919,6 +2233,12 @@ def put_settings(
         # committed and that hook is not exception-tolerant, so a rebind
         # failure must not leave the silent-mismatch window open (issue #695).
         _invalidate_vector_store_readiness(request.app, prior_embedding_config)
+    _clear_embedding_startup_degrade(request.app, update)
+    # Before _hot_rebind_llm_clients for the same reason as the #695 hook
+    # above: that hook is not exception-tolerant, and a rebind failure after
+    # the persist must not leave KMS enabled with no worker (issue #1246).
+    # This step is exception-tolerant and reads no LLM state.
+    _start_kms_worker_if_enabled(request.app, update)
     _hot_rebind_llm_clients(request.app, update)
     if (
         update.auto_scan_enabled is not None
@@ -2282,6 +2602,11 @@ async def test_curator_connection(
         "max_tokens": 16,
         "stream": False,
     }
+    from app.services.llm_client import family_no_think_template_kwargs
+
+    _probe_no_think = family_no_think_template_kwargs(model)
+    if _probe_no_think:
+        payload["chat_template_kwargs"] = _probe_no_think
     timeout = float(settings.wiki_llm_curator_timeout_sec or 10.0)
     timeout = min(max(timeout, 1.0), 30.0)  # cap test calls at 30s
 

@@ -29,6 +29,11 @@ export async function parseSSEStream(
   const decoder = new TextDecoder();
   let buffer = "";
   let completed = false;
+  // Issue #1254: one pending SSE event (WHATWG framing), dispatched on its
+  // terminating blank line.
+  let pendingData: string[] = [];
+  let pendingId: string | null = null;
+  let hasPendingId = false;
 
   const completeOnce = () => {
     if (completed) return;
@@ -98,6 +103,229 @@ export async function parseSSEStream(
       break;
     }
     const { done, value } = readResult;
+    let lines: string[];
+    if (done) {
+      // Issue #1254 (Design 4): a clean close dispatches a pending event that
+      // has data (a final frame without its terminating blank line); the
+      // abort, error and stall paths above never reach here, so a frame cut
+      // by a dropped connection is never dispatched.
+      lines = pendingData.length > 0 ? [""] : [];
+    } else {
+      buffer += decoder.decode(value, { stream: true });
+      lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+    }
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      // Heartbeat comments (`:` prefix) carry no id and are ignored.
+      if (trimmed.startsWith(":")) continue;
+      // Issue #555: track the SSE event id (WHATWG: `id:` field, optional
+      // space; an empty value resets the last event id). Issue #1254: the id
+      // is only PENDING until the frame's blank line, because the backend
+      // (fastapi.sse.format_sse_event) writes `data:` BEFORE `id:`.
+      if (trimmed.startsWith("id:")) {
+        pendingId = trimmed.slice(3).trim() || null;
+        hasPendingId = true;
+        continue;
+      }
+      if (trimmed.startsWith("data: ")) {
+        pendingData.push(trimmed.slice(6));
+        continue;
+      }
+      if (trimmed !== "") continue;
+      // Blank line: dispatch the frame. Commit its id FIRST so the resume
+      // position never lags content the caller has already rendered.
+      if (resumeState && hasPendingId) {
+        resumeState.lastEventId = pendingId;
+      }
+      const payloads = pendingData;
+      pendingData = [];
+      pendingId = null;
+      hasPendingId = false;
+      // Each `data:` line keeps its own per-payload handling (the backend's
+      // frames carry exactly one single-line JSON `data:` line each).
+      for (const data of payloads) {
+          if (data === "[DONE]") {
+            completeOnce();
+            return;
+          }
+          try {
+            const parsed = JSON.parse(data);
+            if (parsed.type === 'error') {
+              completed = true; // onError is terminal; never fire it twice
+              // Issue #684: carry the server's rejection code (e.g.
+              // ADMISSION_REJECTED vs ADMISSION_REJECTED_PREWRITTEN) so
+              // terminal handlers can distinguish "nothing was written for
+              // this turn" from "the durable user row already exists".
+              const streamError = new Error(parsed.message || 'Chat stream error');
+              if (typeof parsed.code === 'string' && parsed.code) {
+                (streamError as Error & { code?: string }).code = parsed.code;
+              }
+              callbacks.onError?.(streamError);
+              return;
+            }
+            if (parsed.type === 'mode' && (parsed.mode === 'instant' || parsed.mode === 'thinking')) {
+              callbacks.onMode?.(parsed.mode);
+              continue;
+            }
+            if (parsed.type === 'stage' && typeof parsed.stage === 'string') {
+              callbacks.onStage?.(parsed.stage);
+              continue;
+            }
+            // Versioned candidate evidence (issue #508): only version 1 is
+            // understood. Unknown versions, an absent version, or malformed
+            // candidates are ignored silently — old backends never emit this
+            // event and newer-shape mismatches must degrade without crashing.
+            if (parsed.type === 'evidence') {
+              if (parsed.version === 1 && Array.isArray(parsed.candidates)) {
+                callbacks.onEvidenceCandidates?.(parsed.candidates as Source[]);
+              }
+              continue;
+            }
+            // Provider reasoning on its own additive event type (issue #554).
+            // Deliberately threaded here rather than falling through: the
+            // REASONING_TYPES drop-set below keeps guarding the legacy
+            // reasoning/reasoning_content/thinking/thinking_content names,
+            // and this handler only accepts well-formed string text.
+            if (parsed.type === 'reasoning_delta') {
+              if (typeof parsed.text === 'string') {
+                callbacks.onReasoning?.(parsed.text);
+              }
+              continue;
+            }
+            // Defense in depth: drop any reasoning/thinking event regardless of
+            // whether it appears as ``type`` or as a content field.
+            const eventType = typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
+            if (REASONING_TYPES.has(eventType)) {
+              continue;
+            }
+            // Only forward content from explicit "content" events to avoid
+            // accidentally streaming a reasoning blob that happened to contain
+            // a ``content`` field.
+            if (parsed.content && (eventType === "content" || eventType === "" || eventType === "fallback")) {
+              // Strip any reasoning-named keys before forwarding (paranoid).
+              callbacks.onMessage(parsed.content);
+            }
+            if (Array.isArray(parsed.sources) && parsed.sources.length > 0) {
+              const scoreType = ((parsed as { score_type?: Source["score_type"] }).score_type
+                ?? "distance") as Source["score_type"];
+              // Issue #1070: a source may carry its OWN score_type (currently
+              // only "fts", the per-source kind for a real BM25 `_score`) that
+              // diverges from the payload's global typing. The source's own
+              // kind wins; sources without one keep the global default so the
+              // historical behavior is unchanged for dense/rerank rows.
+              const enrichedSources = parsed.sources.map((s: Source) => ({
+                ...s,
+                score_type: s.score_type ?? scoreType,
+              }));
+              callbacks.onSources?.(enrichedSources);
+            }
+            if (Array.isArray(parsed.memories_used) && parsed.memories_used.length > 0) {
+              // Backend may emit either bare strings (legacy) or structured
+              // UsedMemory dicts. Normalize to structured shape; if a string is
+              // received, synthesize a minimal record so the UI still renders.
+              const normalized: UsedMemory[] = parsed.memories_used.map(
+                (m: unknown, idx: number): UsedMemory => {
+                  if (typeof m === "string") {
+                    return {
+                      id: `M${idx + 1}`,
+                      memory_label: `M${idx + 1}`,
+                      content: m,
+                    };
+                  }
+                  const obj = m as Partial<UsedMemory> & { id?: unknown };
+                  const fallbackLabel = `M${idx + 1}`;
+                  return {
+                    id: String(obj.id ?? fallbackLabel),
+                    memory_label: obj.memory_label ?? fallbackLabel,
+                    content: typeof obj.content === "string" ? obj.content : "",
+                    category: obj.category ?? null,
+                    tags: obj.tags ?? null,
+                    source: obj.source ?? null,
+                    vault_id: obj.vault_id ?? null,
+                    score: obj.score ?? null,
+                    score_type: obj.score_type ?? null,
+                    created_at: obj.created_at ?? null,
+                    updated_at: obj.updated_at ?? null,
+                  };
+                }
+              );
+              callbacks.onMemories?.(normalized);
+            }
+            if (Array.isArray(parsed.wiki_used) && parsed.wiki_used.length > 0) {
+              callbacks.onWiki?.(parsed.wiki_used as WikiReference[]);
+            }
+            if (Array.isArray(parsed.kms_used) && parsed.kms_used.length > 0) {
+              callbacks.onKMS?.(parsed.kms_used as KMSReference[]);
+            }
+            if (parsed.citation_validation && typeof parsed.citation_validation === "object") {
+              callbacks.onCitationValidation?.(parsed.citation_validation as CitationValidationDebug);
+            }
+            if (typeof parsed.repaired_content === "string") {
+              // Reconcile the message to the citation-clean content before
+              // onComplete persists it (fired only when citations were stripped).
+              callbacks.onFinalContent?.(parsed.repaired_content);
+            }
+            // FR-004: extract citation confidence and unverifiable claims from done payload.
+            if (typeof parsed.citation_confidence === "object" && parsed.citation_confidence !== null) {
+              callbacks.onCitationConfidence?.(parsed.citation_confidence as Record<string, number>);
+            }
+            if (Array.isArray(parsed.unverifiable_claims)) {
+              callbacks.onUnverifiableClaims?.(parsed.unverifiable_claims as string[]);
+            }
+            // Issue #510 (AC-17 / UI-004): currency warnings and the citation
+            // enforcement outcome ride on the done payload; both are optional.
+            if (Array.isArray(parsed.currency_warnings)) {
+              callbacks.onCurrencyWarnings?.(parsed.currency_warnings as string[]);
+            }
+            if (parsed.citation_enforcement && typeof parsed.citation_enforcement === "object") {
+              callbacks.onCitationEnforcement?.(parsed.citation_enforcement as CitationEnforcement);
+            }
+            if (eventType === "done") {
+              // Issue #554: reasoning accounting rides the done event inside
+              // llm_metrics (optional — older backends omit the keys).
+              const metrics = (
+                parsed as {
+                  llm_metrics?: {
+                    reasoning_duration_ms?: unknown;
+                    reasoning_tokens_estimate?: unknown;
+                    finish_reason?: unknown;
+                  };
+                }
+              ).llm_metrics;
+              // Issue #573 (AC2): surface why generation stopped — "length"
+              // marks a max_tokens truncation and drives the Continue action.
+              // Fired before onComplete so the message is stamped before the
+              // turn-final persistence reads it.
+              if (
+                metrics &&
+                typeof metrics.finish_reason === "string" &&
+                metrics.finish_reason.length > 0
+              ) {
+                callbacks.onFinishReason?.(metrics.finish_reason);
+              }
+              if (metrics && typeof metrics === "object") {
+                const durationMs = metrics.reasoning_duration_ms;
+                const tokensEstimate = metrics.reasoning_tokens_estimate;
+                callbacks.onReasoningMetrics?.({
+                  durationMs: typeof durationMs === "number" ? durationMs : undefined,
+                  tokensEstimate:
+                    typeof tokensEstimate === "number" ? tokensEstimate : undefined,
+                });
+              }
+              completeOnce();
+              return;
+            }
+          } catch {
+            // JSON.parse failed — the server sent a malformed SSE chunk.
+            // Do NOT forward raw data to onMessage: it could contain thinking
+            // content (reasoning_content, <think>, _lhs) that must never be
+            // shown to the user.  Drop the chunk and continue streaming.
+          }
+      }
+    }
+
     if (done) {
       // CHAT-004: transport EOF without the protocol completion marker is an
       // interrupted stream, not a successful completion. Surface it once so
@@ -112,201 +340,6 @@ export async function parseSSEStream(
         callbacks.onError?.(interrupted);
       }
       break;
-    }
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      // Issue #555: track the SSE event id (WHATWG: `id:` field, optional
-      // space; an empty value resets the last event id). Heartbeat comments
-      // (`:` prefix) carry no id and are ignored.
-      if (resumeState && trimmed.startsWith("id:")) {
-        resumeState.lastEventId = trimmed.slice(3).trim() || null;
-        continue;
-      }
-      if (trimmed.startsWith("data: ")) {
-        const data = trimmed.slice(6);
-        if (data === "[DONE]") {
-          completeOnce();
-          return;
-        }
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed.type === 'error') {
-            completed = true; // onError is terminal; never fire it twice
-            // Issue #684: carry the server's rejection code (e.g.
-            // ADMISSION_REJECTED vs ADMISSION_REJECTED_PREWRITTEN) so
-            // terminal handlers can distinguish "nothing was written for
-            // this turn" from "the durable user row already exists".
-            const streamError = new Error(parsed.message || 'Chat stream error');
-            if (typeof parsed.code === 'string' && parsed.code) {
-              (streamError as Error & { code?: string }).code = parsed.code;
-            }
-            callbacks.onError?.(streamError);
-            return;
-          }
-          if (parsed.type === 'mode' && (parsed.mode === 'instant' || parsed.mode === 'thinking')) {
-            callbacks.onMode?.(parsed.mode);
-            continue;
-          }
-          if (parsed.type === 'stage' && typeof parsed.stage === 'string') {
-            callbacks.onStage?.(parsed.stage);
-            continue;
-          }
-          // Versioned candidate evidence (issue #508): only version 1 is
-          // understood. Unknown versions, an absent version, or malformed
-          // candidates are ignored silently — old backends never emit this
-          // event and newer-shape mismatches must degrade without crashing.
-          if (parsed.type === 'evidence') {
-            if (parsed.version === 1 && Array.isArray(parsed.candidates)) {
-              callbacks.onEvidenceCandidates?.(parsed.candidates as Source[]);
-            }
-            continue;
-          }
-          // Provider reasoning on its own additive event type (issue #554).
-          // Deliberately threaded here rather than falling through: the
-          // REASONING_TYPES drop-set below keeps guarding the legacy
-          // reasoning/reasoning_content/thinking/thinking_content names,
-          // and this handler only accepts well-formed string text.
-          if (parsed.type === 'reasoning_delta') {
-            if (typeof parsed.text === 'string') {
-              callbacks.onReasoning?.(parsed.text);
-            }
-            continue;
-          }
-          // Defense in depth: drop any reasoning/thinking event regardless of
-          // whether it appears as ``type`` or as a content field.
-          const eventType = typeof parsed.type === "string" ? parsed.type.toLowerCase() : "";
-          if (REASONING_TYPES.has(eventType)) {
-            continue;
-          }
-          // Only forward content from explicit "content" events to avoid
-          // accidentally streaming a reasoning blob that happened to contain
-          // a ``content`` field.
-          if (parsed.content && (eventType === "content" || eventType === "" || eventType === "fallback")) {
-            // Strip any reasoning-named keys before forwarding (paranoid).
-            callbacks.onMessage(parsed.content);
-          }
-          if (Array.isArray(parsed.sources) && parsed.sources.length > 0) {
-            const scoreType = ((parsed as { score_type?: Source["score_type"] }).score_type
-              ?? "distance") as Source["score_type"];
-            // Issue #1070: a source may carry its OWN score_type (currently
-            // only "fts", the per-source kind for a real BM25 `_score`) that
-            // diverges from the payload's global typing. The source's own
-            // kind wins; sources without one keep the global default so the
-            // historical behavior is unchanged for dense/rerank rows.
-            const enrichedSources = parsed.sources.map((s: Source) => ({
-              ...s,
-              score_type: s.score_type ?? scoreType,
-            }));
-            callbacks.onSources?.(enrichedSources);
-          }
-          if (Array.isArray(parsed.memories_used) && parsed.memories_used.length > 0) {
-            // Backend may emit either bare strings (legacy) or structured
-            // UsedMemory dicts. Normalize to structured shape; if a string is
-            // received, synthesize a minimal record so the UI still renders.
-            const normalized: UsedMemory[] = parsed.memories_used.map(
-              (m: unknown, idx: number): UsedMemory => {
-                if (typeof m === "string") {
-                  return {
-                    id: `M${idx + 1}`,
-                    memory_label: `M${idx + 1}`,
-                    content: m,
-                  };
-                }
-                const obj = m as Partial<UsedMemory> & { id?: unknown };
-                const fallbackLabel = `M${idx + 1}`;
-                return {
-                  id: String(obj.id ?? fallbackLabel),
-                  memory_label: obj.memory_label ?? fallbackLabel,
-                  content: typeof obj.content === "string" ? obj.content : "",
-                  category: obj.category ?? null,
-                  tags: obj.tags ?? null,
-                  source: obj.source ?? null,
-                  vault_id: obj.vault_id ?? null,
-                  score: obj.score ?? null,
-                  score_type: obj.score_type ?? null,
-                  created_at: obj.created_at ?? null,
-                  updated_at: obj.updated_at ?? null,
-                };
-              }
-            );
-            callbacks.onMemories?.(normalized);
-          }
-          if (Array.isArray(parsed.wiki_used) && parsed.wiki_used.length > 0) {
-            callbacks.onWiki?.(parsed.wiki_used as WikiReference[]);
-          }
-          if (Array.isArray(parsed.kms_used) && parsed.kms_used.length > 0) {
-            callbacks.onKMS?.(parsed.kms_used as KMSReference[]);
-          }
-          if (parsed.citation_validation && typeof parsed.citation_validation === "object") {
-            callbacks.onCitationValidation?.(parsed.citation_validation as CitationValidationDebug);
-          }
-          if (typeof parsed.repaired_content === "string") {
-            // Reconcile the message to the citation-clean content before
-            // onComplete persists it (fired only when citations were stripped).
-            callbacks.onFinalContent?.(parsed.repaired_content);
-          }
-          // FR-004: extract citation confidence and unverifiable claims from done payload.
-          if (typeof parsed.citation_confidence === "object" && parsed.citation_confidence !== null) {
-            callbacks.onCitationConfidence?.(parsed.citation_confidence as Record<string, number>);
-          }
-          if (Array.isArray(parsed.unverifiable_claims)) {
-            callbacks.onUnverifiableClaims?.(parsed.unverifiable_claims as string[]);
-          }
-          // Issue #510 (AC-17 / UI-004): currency warnings and the citation
-          // enforcement outcome ride on the done payload; both are optional.
-          if (Array.isArray(parsed.currency_warnings)) {
-            callbacks.onCurrencyWarnings?.(parsed.currency_warnings as string[]);
-          }
-          if (parsed.citation_enforcement && typeof parsed.citation_enforcement === "object") {
-            callbacks.onCitationEnforcement?.(parsed.citation_enforcement as CitationEnforcement);
-          }
-          if (eventType === "done") {
-            // Issue #554: reasoning accounting rides the done event inside
-            // llm_metrics (optional — older backends omit the keys).
-            const metrics = (
-              parsed as {
-                llm_metrics?: {
-                  reasoning_duration_ms?: unknown;
-                  reasoning_tokens_estimate?: unknown;
-                  finish_reason?: unknown;
-                };
-              }
-            ).llm_metrics;
-            // Issue #573 (AC2): surface why generation stopped — "length"
-            // marks a max_tokens truncation and drives the Continue action.
-            // Fired before onComplete so the message is stamped before the
-            // turn-final persistence reads it.
-            if (
-              metrics &&
-              typeof metrics.finish_reason === "string" &&
-              metrics.finish_reason.length > 0
-            ) {
-              callbacks.onFinishReason?.(metrics.finish_reason);
-            }
-            if (metrics && typeof metrics === "object") {
-              const durationMs = metrics.reasoning_duration_ms;
-              const tokensEstimate = metrics.reasoning_tokens_estimate;
-              callbacks.onReasoningMetrics?.({
-                durationMs: typeof durationMs === "number" ? durationMs : undefined,
-                tokensEstimate:
-                  typeof tokensEstimate === "number" ? tokensEstimate : undefined,
-              });
-            }
-            completeOnce();
-            return;
-          }
-        } catch {
-          // JSON.parse failed — the server sent a malformed SSE chunk.
-          // Do NOT forward raw data to onMessage: it could contain thinking
-          // content (reasoning_content, <think>, _lhs) that must never be
-          // shown to the user.  Drop the chunk and continue streaming.
-        }
-      }
     }
   }
 }

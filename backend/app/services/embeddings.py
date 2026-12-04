@@ -251,7 +251,22 @@ class EmbeddingService:
     _global_batch_semaphore_limit: int | None = None
     _global_batch_semaphore_loop: asyncio.AbstractEventLoop | None = None
 
-    def __init__(self):
+    @staticmethod
+    def validate_base_url(base_url: Optional[str]) -> None:
+        """Run the startup checks on an embedding base URL.
+
+        Raises ``EmbeddingError`` for an empty or non-http(s) URL and
+        ``URLBlocked`` when the SSRF guard rejects it (malformed, unresolvable
+        or private host). Shared by the constructor and the /api/healthz
+        re-evaluation of a startup-degraded endpoint (issue #1245).
+        """
+        if not base_url:
+            raise EmbeddingError("Embedding service is not configured")
+        if not base_url.startswith(("http://", "https://")):
+            raise EmbeddingError("Invalid embedding URL configuration")
+        assert_url_safe(base_url)
+
+    def __init__(self, *, validate_url: bool = True):
         """Initialize the embedding service with HTTP client and provider detection.
 
         URL, model name, and prefixes are read live from ``settings`` on each
@@ -259,16 +274,15 @@ class EmbeddingService:
         The initial URL is validated here to fail fast at startup when the
         service is unconfigured; subsequent reads tolerate an empty URL (the
         operation will fail at request time with a clear error).
+
+        ``validate_url=False`` skips that startup check. Only the lifespan's
+        degrade path uses it (issue #1245): the service is still built so the
+        app can boot, and every request re-validates the live URL in
+        ``_resolved_url_and_mode`` / ``SSRFSafeTransport``.
         """
-        base_url = settings.ollama_embedding_url
-
         # Validate base_url at startup so misconfiguration is loud
-        if not base_url:
-            raise EmbeddingError("Embedding service is not configured")
-        if not base_url.startswith(("http://", "https://")):
-            raise EmbeddingError("Invalid embedding URL configuration")
-
-        assert_url_safe(base_url)
+        if validate_url:
+            self.validate_base_url(settings.ollama_embedding_url)
 
         self.timeout = 60.0
 

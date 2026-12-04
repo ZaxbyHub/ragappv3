@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/select";
 import { Loader2, ShieldAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
+import type { ReasoningControl, ThinkingReasoningEffort } from "@/lib/api";
 import {
   REINDEX_REQUIRED_FIELDS,
   type SettingsErrors,
@@ -392,6 +393,167 @@ function DefaultModeField({
   );
 }
 
+function TopologyField({
+  formData,
+  onChange,
+  source,
+}: {
+  formData: SettingsFormData;
+  onChange: ModelsTabProps["onChange"];
+  source?: "kv" | "env" | "default";
+}) {
+  const current = formData.llm_topology === "unified" ? "unified" : "split";
+  const options: Array<{
+    value: "split" | "unified";
+    label: string;
+    description: string;
+  }> = [
+    {
+      value: "split",
+      label: "Separate Thinking + Instant models",
+      description:
+        "A larger Thinking model and a smaller, faster Instant model on their own endpoints.",
+    },
+    {
+      value: "unified",
+      label: "One hybrid model for both modes",
+      description:
+        "The Thinking model serves both modes; Instant requests switch its reasoning off.",
+    },
+  ];
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <Label id="llm_topology_label" className="text-sm font-medium">
+          Chat setup
+        </Label>
+        <SourceBadge source={source} />
+      </div>
+      <div
+        id="llm_topology"
+        role="radiogroup"
+        aria-labelledby="llm_topology_label"
+        aria-describedby="llm_topology-desc"
+        className="grid gap-1 rounded-md border border-input bg-background p-1 sm:grid-cols-2"
+      >
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={current === option.value}
+            onClick={() => onChange("llm_topology", option.value)}
+            className={cn(
+              "rounded-sm px-3 py-1.5 text-left text-sm font-medium transition-colors",
+              current === option.value
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+      <p id="llm_topology-desc" className="text-xs text-muted-foreground">
+        {options.find((o) => o.value === current)?.description} Applies live;
+        admission budgets regroup at the next restart.
+      </p>
+    </div>
+  );
+}
+
+// Radix Select forbids an empty-string item value, so the "omit" choice of
+// thinking_reasoning_effort ("") rides a sentinel in the control only.
+const OMIT_SENTINEL = "__omit__";
+
+interface ChoiceFieldProps<V extends string> {
+  field: keyof SettingsFormData;
+  label: string;
+  description: string;
+  value: V;
+  options: ReadonlyArray<{ value: V; label: string }>;
+  onChange: (value: V) => void;
+  errors: SettingsErrors;
+  source?: "kv" | "env" | "default";
+}
+
+function ChoiceField<V extends string>({
+  field,
+  label,
+  description,
+  value,
+  options,
+  onChange,
+  errors,
+  source,
+}: ChoiceFieldProps<V>) {
+  const id = String(field);
+  const err = (errors as Record<string, string | undefined>)[id];
+  const toControl = (v: string) => (v === "" ? OMIT_SENTINEL : v);
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <Label htmlFor={id} className="text-sm font-medium">
+          {label}
+        </Label>
+        <SourceBadge source={source} />
+      </div>
+      <Select
+        value={toControl(value)}
+        onValueChange={(v) => onChange((v === OMIT_SENTINEL ? "" : v) as V)}
+      >
+        <SelectTrigger
+          id={id}
+          aria-describedby={`${id}-desc`}
+          aria-invalid={err ? true : undefined}
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((option) => (
+            <SelectItem key={option.value} value={toControl(option.value)}>
+              {option.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {err && (
+        <p className="text-xs text-destructive" role="alert">
+          {err}
+        </p>
+      )}
+      <p id={`${id}-desc`} className="text-xs text-muted-foreground">
+        {description}
+      </p>
+    </div>
+  );
+}
+
+const REASONING_CONTROL_OPTIONS: ReadonlyArray<{
+  value: ReasoningControl;
+  label: string;
+}> = [
+  { value: "auto", label: "Auto (by model family)" },
+  { value: "enable_thinking", label: "enable_thinking" },
+  { value: "reasoning", label: "reasoning" },
+  { value: "none", label: "None (never send)" },
+];
+
+const REASONING_CONTROL_HELP =
+  "How the chat template switches reasoning off. Auto picks by model name (Qwen/LFM3 → enable_thinking, GigaChat → reasoning, otherwise nothing); force a kwarg for models served under an alias.";
+
+const REASONING_EFFORT_OPTIONS: ReadonlyArray<{
+  value: ThinkingReasoningEffort;
+  label: string;
+}> = [
+  { value: "", label: "Omit (do not send)" },
+  { value: "none", label: "None" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "max", label: "Max" },
+];
+
 type VaultMultimodal = {
   multimodal_provider_enabled: boolean | null;
   effective_multimodal_enabled: boolean;
@@ -573,6 +735,8 @@ function ModelsTabContent({
     }
   };
 
+  const unified = formData.llm_topology === "unified";
+
   const retryVaultRead = () => {
     const lease = mountedLeaseRef.current;
     if (!isLive(lease) || togglePendingRef.current || readPendingRef.current) return;
@@ -582,6 +746,32 @@ function ModelsTabContent({
   return (
     <div className="space-y-4">
       {clearError && <p role="alert" className="text-sm text-destructive">{clearError}</p>}
+      <Card>
+        <CardHeader>
+          <CardTitle>Chat setup</CardTitle>
+          <CardDescription>
+            Choose whether Thinking and Instant modes run on separate models
+            or on one hybrid model.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <TopologyField
+            formData={formData}
+            onChange={onChange}
+            source={effectiveSources.llm_topology}
+          />
+          {unified && (
+            <p
+              role="note"
+              className="rounded-sm border border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
+            >
+              Instant mode uses the Thinking model with reasoning switched off
+              per request. The Instant URL, model, API key, and reasoning
+              control are ignored while this setup is active.
+            </p>
+          )}
+        </CardContent>
+      </Card>
       <Card>
         <CardHeader>
           <CardTitle>Model endpoints</CardTitle>
@@ -614,17 +804,19 @@ function ModelsTabContent({
             onChange={onChange}
             source={effectiveSources.ollama_chat_url}
           />
-          <StringField
-            field="instant_chat_url"
-            label="Instant chat service URL"
-            placeholder="http://your-inference-host:1234"
-            description="Endpoint for the smaller/faster Instant chat model, such as LM Studio on the host."
-            type="url"
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.instant_chat_url}
-          />
+          {!unified && (
+            <StringField
+              field="instant_chat_url"
+              label="Instant chat service URL"
+              placeholder="http://your-inference-host:1234"
+              description="Endpoint for the smaller/faster Instant chat model, such as LM Studio on the host."
+              type="url"
+              formData={formData}
+              errors={errors}
+              onChange={onChange}
+              source={effectiveSources.instant_chat_url}
+            />
+          )}
           <StringField
             field="reranker_url"
             label="Reranker service URL"
@@ -660,7 +852,11 @@ function ModelsTabContent({
             field="chat_model"
             label="Thinking chat model"
             placeholder="e.g. gemma4:26b"
-            description="Larger model used for Thinking mode responses."
+            description={
+              unified
+                ? "Hybrid model used for both Thinking and Instant mode responses."
+                : "Larger model used for Thinking mode responses."
+            }
             formData={formData}
             errors={errors}
             onChange={onChange}
@@ -700,50 +896,54 @@ function ModelsTabContent({
                 : "Sent as a Bearer token to the thinking endpoint. Leave empty for local servers."}
             </p>
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="settings-instant-api-key">Instant API key</Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="settings-instant-api-key"
-                type="password"
-                autoComplete="off"
-                placeholder={
-                  formData.instant_api_key_set
-                    ? "Stored — type a new key to replace it"
-                    : "Optional — defaults to the thinking endpoint's key"
-                }
-                value={formData.instant_api_key}
-                onChange={(e) => onChange("instant_api_key", e.target.value)}
+          {!unified && (
+            <>
+              <div className="space-y-2">
+                <Label htmlFor="settings-instant-api-key">Instant API key</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="settings-instant-api-key"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={
+                      formData.instant_api_key_set
+                        ? "Stored — type a new key to replace it"
+                        : "Optional — defaults to the thinking endpoint's key"
+                    }
+                    value={formData.instant_api_key}
+                    onChange={(e) => onChange("instant_api_key", e.target.value)}
+                  />
+                  {formData.instant_api_key_set && onClearKey && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={clearingKey !== null}
+                      aria-label="Clear instant API key"
+                      onClick={() => void handleClearKey("instant_api_key")}
+                    >
+                      Clear
+                    </Button>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {formData.instant_api_key_set
+                    ? "A key is stored (write-only — it is never shown). Type a new key to rotate it, or use Clear to remove it."
+                    : "Sent as a Bearer token to the instant endpoint; defaults to the thinking endpoint's key."}
+                </p>
+              </div>
+              <StringField
+                field="instant_chat_model"
+                label="Instant chat model"
+                placeholder="e.g. minicpm5-2b"
+                description="Smaller/faster model used for Instant mode responses."
+                formData={formData}
+                errors={errors}
+                onChange={onChange}
+                source={effectiveSources.instant_chat_model}
               />
-              {formData.instant_api_key_set && onClearKey && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={clearingKey !== null}
-                  aria-label="Clear instant API key"
-                  onClick={() => void handleClearKey("instant_api_key")}
-                >
-                  Clear
-                </Button>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {formData.instant_api_key_set
-                ? "A key is stored (write-only — it is never shown). Type a new key to rotate it, or use Clear to remove it."
-                : "Sent as a Bearer token to the instant endpoint; defaults to the thinking endpoint's key."}
-            </p>
-          </div>
-          <StringField
-            field="instant_chat_model"
-            label="Instant chat model"
-            placeholder="e.g. minicpm5-2b"
-            description="Smaller/faster model used for Instant mode responses."
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.instant_chat_model}
-          />
+            </>
+          )}
           <DefaultModeField
             formData={formData}
             errors={errors}
@@ -835,6 +1035,176 @@ function ModelsTabContent({
             Qwen-family models; none for unrecognized families). On sends no control so the
             model template default governs.
           </p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Reasoning controls</CardTitle>
+          <CardDescription>
+            Sent to the model as chat_template_kwargs and reasoning_effort.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-6 md:grid-cols-2">
+          <ChoiceField
+            field="thinking_reasoning_control"
+            label="Thinking reasoning control"
+            description={
+              unified
+                ? `${REASONING_CONTROL_HELP} Governs both modes in the hybrid setup.`
+                : REASONING_CONTROL_HELP
+            }
+            value={formData.thinking_reasoning_control ?? "auto"}
+            options={REASONING_CONTROL_OPTIONS}
+            onChange={(v) => onChange("thinking_reasoning_control", v)}
+            errors={errors}
+            source={effectiveSources.thinking_reasoning_control}
+          />
+          {!unified && (
+            <ChoiceField
+              field="instant_reasoning_control"
+              label="Instant reasoning control"
+              description={REASONING_CONTROL_HELP}
+              value={formData.instant_reasoning_control ?? "auto"}
+              options={REASONING_CONTROL_OPTIONS}
+              onChange={(v) => onChange("instant_reasoning_control", v)}
+              errors={errors}
+              source={effectiveSources.instant_reasoning_control}
+            />
+          )}
+          <ChoiceField
+            field="thinking_reasoning_effort"
+            label="Thinking reasoning effort"
+            description="reasoning_effort sent with Thinking requests. Choose Omit for providers that reject the field."
+            value={formData.thinking_reasoning_effort ?? "high"}
+            options={REASONING_EFFORT_OPTIONS}
+            onChange={(v) => onChange("thinking_reasoning_effort", v)}
+            errors={errors}
+            source={effectiveSources.thinking_reasoning_effort}
+          />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Editorial lane</CardTitle>
+          <CardDescription>
+            Model used by the Draft Room editorial desk (copy, standards, fact
+            checks). Leave the URL and model empty to use the Thinking pair.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-6">
+          <StringField
+            field="editorial_chat_url"
+            label="Editorial chat service URL"
+            placeholder="Empty = Thinking chat service URL"
+            description="OpenAI-compatible endpoint for the editorial model. Empty falls back to the Thinking URL."
+            type="url"
+            formData={formData}
+            errors={errors}
+            onChange={onChange}
+            source={effectiveSources.editorial_chat_url}
+          />
+          <StringField
+            field="editorial_chat_model"
+            label="Editorial chat model"
+            placeholder="Empty = Thinking chat model"
+            description="Model name passed verbatim to the editorial endpoint. Empty falls back to the Thinking model."
+            formData={formData}
+            errors={errors}
+            onChange={onChange}
+            source={effectiveSources.editorial_chat_model}
+          />
+          <div className="space-y-2">
+            <div className="flex items-center space-x-2">
+              <Checkbox
+                id="editorial-enable-thinking"
+                checked={formData.editorial_enable_thinking ?? false}
+                onCheckedChange={(checked) =>
+                  onChange("editorial_enable_thinking", checked === true)
+                }
+                aria-describedby="editorial-enable-thinking-desc"
+              />
+              <Label
+                htmlFor="editorial-enable-thinking"
+                className="text-sm font-normal"
+              >
+                Enable thinking in the editorial lane
+              </Label>
+            </div>
+            <p
+              id="editorial-enable-thinking-desc"
+              className="text-xs text-muted-foreground"
+            >
+              Off (default) switches reasoning off for editorial requests using
+              the editorial reasoning control below.
+            </p>
+          </div>
+          <ChoiceField
+            field="editorial_reasoning_control"
+            label="Editorial reasoning control"
+            description={`${REASONING_CONTROL_HELP} Applies only when an editorial model is set.`}
+            value={formData.editorial_reasoning_control ?? "enable_thinking"}
+            options={REASONING_CONTROL_OPTIONS}
+            onChange={(v) => onChange("editorial_reasoning_control", v)}
+            errors={errors}
+            source={effectiveSources.editorial_reasoning_control}
+          />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Provider residency</CardTitle>
+          <CardDescription>
+            How long models stay loaded and the context window they load
+            with. Ollama keep-alive, Ollama context size, and LM Studio
+            context length apply at the next restart; LM Studio TTL applies
+            live. LM Studio settings apply only to the Instant model in the
+            separate-models setup.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-6 md:grid-cols-2">
+          <StringField
+            field="ollama_keep_alive"
+            label="Ollama keep-alive"
+            placeholder="-1"
+            description="Ollama duration such as -1 (stay loaded), 30m, or 0. Applies at the next restart."
+            formData={formData}
+            errors={errors}
+            onChange={onChange}
+            source={effectiveSources.ollama_keep_alive}
+          />
+          <NumberField
+            field="ollama_num_ctx"
+            label="Ollama context size (num_ctx)"
+            description="Context window in tokens requested from Ollama. Applies at the next restart."
+            min={1}
+            formData={formData}
+            errors={errors}
+            onChange={onChange}
+            source={effectiveSources.ollama_num_ctx}
+          />
+          <NumberField
+            field="lm_studio_ttl"
+            label="LM Studio TTL (seconds)"
+            description="Idle seconds before LM Studio unloads the Instant model. Applies live."
+            min={1}
+            formData={formData}
+            errors={errors}
+            onChange={onChange}
+            source={effectiveSources.lm_studio_ttl}
+          />
+          <NumberField
+            field="lm_studio_context_length"
+            label="LM Studio context length"
+            description="Context window in tokens LM Studio loads the Instant model with. Applies at the next restart."
+            min={1}
+            formData={formData}
+            errors={errors}
+            onChange={onChange}
+            source={effectiveSources.lm_studio_context_length}
+          />
         </CardContent>
       </Card>
 

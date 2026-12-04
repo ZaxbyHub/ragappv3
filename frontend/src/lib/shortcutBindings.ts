@@ -23,25 +23,100 @@ export function loadShortcutBindings(): ShortcutBindings {
       if (typeof combo !== "string" || combo.length === 0) {
         continue;
       }
-      // Issue #775: a showShortcuts combo in the palette's reserved set is
-      // dead state — focusSearch's default claims it on /chat and the palette
-      // claims it everywhere else — so a value persisted by a pre-#775 build
-      // is ignored here rather than stranding the shortcut (the dialog and
-      // its Reset control would otherwise be unreachable). Review PRR-203:
-      // the dead entry is dropped from the NEXT write too — every write path
-      // rebuilds from this filtered view — so it does not survive an
-      // unrelated rebind; until then it stays unread in storage and every
-      // consumer falls back to the default.
-      if (id === "showShortcuts" && PALETTE_TOGGLE_COMBOS.has(combo)) {
+      // Issue #775, generalized by issue #1254: a combo in the palette's
+      // reserved set is dead state for EVERY id — the palette claims it on
+      // every route — so a value persisted by an older build (e.g. the
+      // pre-#1254 focusSearch default "Ctrl+K") is ignored here and its
+      // holder falls back to its default rather than stranding the shortcut.
+      // Review PRR-203: the dead entry is dropped from the NEXT write too —
+      // every write path rebuilds from this filtered view — so it does not
+      // survive an unrelated rebind; until then it stays unread in storage
+      // and every consumer falls back to the default.
+      if (PALETTE_TOGGLE_COMBOS.has(combo)) {
         continue;
       }
       bindings[id] = combo;
     }
-    return bindings;
+    return dropCollidingBindings(bindings);
   } catch {
     // Corrupt or unavailable storage falls back to defaults.
     return {};
   }
+}
+
+/**
+ * Shipped defaults of the rebindable window-level shortcuts, in
+ * comboFromEvent's normalized form. KeyboardShortcuts compares against these
+ * for conflicts, and the read-time collision rule below uses them to know
+ * which combo an id holds when nothing is persisted for it.
+ */
+export const REBINDABLE_SHORTCUT_DEFAULTS: Readonly<Record<string, string>> = {
+  focusSearch: "Ctrl+/",
+  showShortcuts: "?",
+};
+
+/**
+ * Review F-002 (PR #1263): a persisted binding that equals ANOTHER rebindable
+ * id's effective combo would give that combo two owners — e.g. a pre-#1254
+ * `showShortcuts: "Ctrl+/"`, which collides with the new focusSearch default.
+ * Deterministic rule: such a persisted binding is dropped (its holder falls
+ * back to its default), where "effective" means the other id's persisted
+ * value or, absent one, its default. When two persisted bindings hold the
+ * same combo, BOTH are dropped, so the result never depends on key order.
+ * Repeats until stable, because a dropped holder's default can collide with
+ * a binding that was kept. Ids outside REBINDABLE_SHORTCUT_DEFAULTS are left
+ * untouched. Like the palette guard, the dropped entry disappears from
+ * storage on the next write.
+ */
+function dropCollidingBindings(bindings: ShortcutBindings): ShortcutBindings {
+  const rebindable = Object.keys(REBINDABLE_SHORTCUT_DEFAULTS);
+  const effective = (id: string) => bindings[id] ?? REBINDABLE_SHORTCUT_DEFAULTS[id];
+  for (;;) {
+    const colliding = rebindable.filter(
+      (id) =>
+        id in bindings &&
+        rebindable.some((other) => other !== id && effective(other) === bindings[id]),
+    );
+    if (colliding.length === 0) return bindings;
+    for (const id of colliding) delete bindings[id];
+  }
+}
+
+// Review F-002 (PR #1263): change notification so render-time consumers (the
+// SessionRail <kbd> hint) follow a rebind or reset made in the shortcuts
+// dialog — a sibling subtree that does not re-render them. Every write path
+// below notifies; `storage` events cover writes from other tabs.
+const bindingListeners = new Set<() => void>();
+// The parsed bindings, cached between changes so a subscribed render does not
+// read localStorage; dropped on every change and when the last subscriber
+// leaves (the next mount re-reads storage).
+let bindingsSnapshot: ShortcutBindings | null = null;
+
+function notifyShortcutBindingsChanged(): void {
+  bindingsSnapshot = null;
+  for (const listener of bindingListeners) listener();
+}
+
+/** useSyncExternalStore subscribe: fires after any binding write or reset. */
+export function subscribeShortcutBindings(listener: () => void): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === null || e.key === SHORTCUT_BINDINGS_STORAGE_KEY) {
+      notifyShortcutBindingsChanged();
+    }
+  };
+  bindingListeners.add(listener);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    bindingListeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+    if (bindingListeners.size === 0) bindingsSnapshot = null;
+  };
+}
+
+/** useSyncExternalStore snapshot: the resolved bindings, stable until a change. */
+export function getShortcutBindingsSnapshot(): ShortcutBindings {
+  if (bindingsSnapshot === null) bindingsSnapshot = loadShortcutBindings();
+  return bindingsSnapshot;
 }
 
 export function saveShortcutBinding(id: string, combo: string): void {
@@ -54,6 +129,7 @@ export function saveShortcutBinding(id: string, combo: string): void {
   } catch {
     // Persistence failures must not break the rebind interaction itself.
   }
+  notifyShortcutBindingsChanged();
 }
 
 export function clearShortcutBindings(): void {
@@ -62,6 +138,7 @@ export function clearShortcutBindings(): void {
   } catch {
     // Ignore unavailable storage.
   }
+  notifyShortcutBindingsChanged();
 }
 
 /** Drop a single shortcut's override (its holder reverts to the default). */
@@ -81,6 +158,7 @@ export function clearShortcutBinding(id: string): void {
   } catch {
     // Ignore unavailable storage.
   }
+  notifyShortcutBindingsChanged();
 }
 
 /** The combo currently bound to `id`, or `fallback` (the shipped default). */
@@ -97,11 +175,26 @@ const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "Dead", "Proce
  * existing "Ctrl/Cmd" presentation). Returns null for bare modifier presses
  * and for Escape (reserved as the capture-cancel gesture), so neither can be
  * captured as a binding.
+ *
+ * Review F-002 (PR #1263): AltGr is not Ctrl. Windows reports AltGr as
+ * ctrlKey + altKey, and browsers that know the key report the "AltGraph"
+ * modifier state; either way the event is a character typed on an
+ * international layout (e.g. "/" via AltGr+Q on ABNT2), so it normalizes to
+ * that character, never to a Ctrl chord. Consequence: a Ctrl+Alt chord is
+ * not a Ctrl chord either. Cmd (metaKey) still always is.
  */
-export function comboFromEvent(e: { key: string; ctrlKey: boolean; metaKey: boolean }): string | null {
+export function comboFromEvent(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey?: boolean;
+  getModifierState?: (key: string) => boolean;
+}): string | null {
   const key = e.key;
   if (key === "Escape" || MODIFIER_KEYS.has(key)) return null;
-  if (e.ctrlKey || e.metaKey) {
+  const altGraph =
+    e.getModifierState?.("AltGraph") === true || (e.ctrlKey && e.altKey === true);
+  if ((e.ctrlKey && !altGraph) || e.metaKey) {
     if (key.length === 1) {
       return `Ctrl+${key.toUpperCase()}`;
     }
@@ -117,6 +210,13 @@ export function comboFromEvent(e: { key: string; ctrlKey: boolean; metaKey: bool
  * read-time guard in loadShortcutBindings — exactly one owner per combo.
  */
 export const PALETTE_TOGGLE_COMBOS: ReadonlySet<string> = new Set(["Ctrl+K"]);
+
+/**
+ * Issue #1254: the focus-session-search default, in comboFromEvent's
+ * normalized form. Ctrl/Cmd+K has one meaning (the command palette) on every
+ * route, so the session search moved to Ctrl/Cmd+/.
+ */
+export const FOCUS_SEARCH_DEFAULT_COMBO = REBINDABLE_SHORTCUT_DEFAULTS.focusSearch;
 
 /**
  * True when an event target is a text-entry surface (issue #775). Tolerates

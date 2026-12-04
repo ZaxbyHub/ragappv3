@@ -64,7 +64,6 @@ def test_environment_alias_uses_the_shared_metric_canonicalization(
     [
         ("euclidean", "l2"),
         ("dot_product", "dot"),
-        ("unrecognized_metric", "unrecognized_metric"),
     ],
 )
 def test_settings_update_normalizes_aliases_before_live_apply_and_persistence(
@@ -98,7 +97,9 @@ def test_settings_update_normalizes_aliases_before_live_apply_and_persistence(
         ("euclidean", "l2"),
         (json.dumps("dot_product"), "dot"),
         ("dot_product", "dot"),
-        (json.dumps("unrecognized_metric"), "unrecognized_metric"),
+        # Issue #1245: an unknown persisted metric is skipped on replay (the
+        # pre-replay value is kept) instead of passing through.
+        (json.dumps("unrecognized_metric"), "cosine"),
     ],
 )
 def test_persisted_metric_replay_canonicalizes_only_legacy_aliases(

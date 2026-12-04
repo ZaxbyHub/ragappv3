@@ -894,13 +894,21 @@ class BackgroundProcessor:
         error, exactly like the startup sweep.
         """
         while True:
-            interval = settings.orphan_rescan_interval_seconds
-            # Tolerate a fully-mocked settings object (tests patch the module
-            # attribute wholesale); same defensive coercion pattern as the
-            # vector-store semaphore helpers.
-            if not isinstance(interval, (int, float)):
-                interval = 3600.0
-            await asyncio.sleep(interval)
+            # Due-time wait in slices of at most 1 s, re-reading the interval
+            # each slice, so a saved interval change applies mid-wait instead
+            # of after the in-flight sleep (up to 24 h; issue #1246).
+            started = time.monotonic()
+            while True:
+                interval = settings.orphan_rescan_interval_seconds
+                # Tolerate a fully-mocked settings object (tests patch the
+                # module attribute wholesale); same defensive coercion
+                # pattern as the vector-store semaphore helpers.
+                if not isinstance(interval, (int, float)):
+                    interval = 3600.0
+                remaining = interval - (time.monotonic() - started)
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(1.0, remaining))
             if self.shutdown_event.is_set():
                 break
             try:

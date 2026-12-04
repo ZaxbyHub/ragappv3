@@ -27,7 +27,7 @@ from app.services.document_extraction import DocumentExtractionService
 from app.services.draft_input_storage import DraftInputStorage
 from app.services.draft_job_processor import DraftJobProcessor
 from app.services.email_service import EmailIngestionService
-from app.services.embeddings import EmbeddingService
+from app.services.embeddings import EmbeddingError, EmbeddingService
 from app.services.file_watcher import FileWatcher
 from app.services.kms_compile_processor import KMSCompileProcessor
 from app.services.kms_retrieval import KMSRetrievalService
@@ -213,14 +213,44 @@ def _create_llm_clients() -> "tuple[LLMClient | None, LLMClient | None]":
             e,
         )
     return thinking, instant
+
+
+def _create_embedding_service(app: FastAPI) -> EmbeddingService:
+    """Build the embedding service, degrading instead of aborting startup.
+
+    ``EmbeddingService()`` fails fast on an empty / non-http(s) URL
+    (``EmbeddingError``) and on an SSRF-rejected or unresolvable host
+    (``URLBlocked``). A persisted value is replayed on every boot, so letting
+    that abort the lifespan would crash-loop the container (issue #1245).
+    Mirrors ``_create_llm_clients``' #799 AC3 degrade: the service is built
+    without the startup check (each request re-validates the live URL) and
+    ``app.state.embedding_config_ok`` records the outcome for /api/healthz.
+    """
+    try:
+        service = EmbeddingService()
+    except (EmbeddingError, URLBlocked) as exc:
+        # Class name only: the message can carry the configured hostname.
+        logger.error(
+            "Embedding endpoint is unusable at startup (%s); starting degraded. "
+            "Embedding requests fail and readiness reports not-ready until "
+            "ollama_embedding_url is fixed (Settings -> Models or "
+            "OLLAMA_EMBEDDING_URL)",
+            type(exc).__name__,
+        )
+        app.state.embedding_config_ok = False
+        return EmbeddingService(validate_url=False)
+    app.state.embedding_config_ok = True
+    return service
+
+
 def _validate_setting_value(key: str, value) -> bool:
     """Validate a single setting value through Pydantic field validation.
 
     Returns True if the value is valid, False otherwise.
     """
     try:
-        current = settings.model_dump()
-        current[key] = value
+        current = settings.model_dump(by_alias=True)
+        current[_validation_key(key)] = value
         type(settings).model_validate(current)
         return True
     except Exception:
@@ -241,13 +271,27 @@ def _batch_validate_persisted(converted_pairs: dict) -> bool:
     callers fall back to per-key replay when this returns False.
     """
     try:
-        candidate = settings.model_dump()
-        candidate.update(converted_pairs)
+        candidate = settings.model_dump(by_alias=True)
+        candidate.update(
+            {_validation_key(key): value for key, value in converted_pairs.items()}
+        )
         type(settings).model_validate(candidate)
         return True
     except Exception:
         logger.warning("Persisted settings rejected as a set; falling back to per-key replay")
         return False
+
+
+def _validation_key(key: str) -> str:
+    """Input key Settings validation reads for ``key``.
+
+    Settings has no ``populate_by_name``: an aliased field (e.g.
+    ``editorial_chat_url`` <- ``DRAFT_EDITORIAL_CHAT_URL``) is only read from
+    its alias, so validating a candidate keyed by field name would silently
+    ignore the persisted value instead of validating it.
+    """
+    field_info = type(settings).model_fields.get(key)
+    return (getattr(field_info, "alias", None) or key) if field_info else key
 
 
 def _load_persisted_settings(sqlite_path: str) -> None:
@@ -350,6 +394,21 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             "thinking_request_timeout_seconds",
             "editorial_request_timeout_seconds",
             "instant_request_timeout_seconds",
+            # Chat-model topology + reasoning controls
+            "llm_topology",
+            "thinking_reasoning_control",
+            "instant_reasoning_control",
+            "thinking_reasoning_effort",
+            # Editorial desk lane
+            "editorial_chat_url",
+            "editorial_chat_model",
+            "editorial_enable_thinking",
+            "editorial_reasoning_control",
+            # Provider residency / context contracts (issue #571)
+            "ollama_keep_alive",
+            "ollama_num_ctx",
+            "lm_studio_ttl",
+            "lm_studio_context_length",
             # Instant-mode latency skips
             "instant_skip_query_transformation",
             "instant_skip_retrieval_evaluation",
@@ -457,6 +516,17 @@ def _load_persisted_settings(sqlite_path: str) -> None:
                             converted = raw
                 if key == "vector_metric":
                     converted = canonicalize_vector_metric(converted)
+                if key == "ollama_embedding_url" and (
+                    not isinstance(converted, str) or not converted.strip()
+                ):
+                    # There is no "unconfigured" embedding mode: an empty URL
+                    # would make EmbeddingService() fail at startup (issue
+                    # #1245). Keep the env/default value; field name only.
+                    logger.warning(
+                        "Persisted setting %s is empty; keeping the configured value",
+                        key,
+                    )
+                    continue
                 converted_pairs[key] = converted
             except Exception:
                 logger.warning("Failed to restore persisted setting %s", key)
@@ -874,10 +944,11 @@ async def lifespan(app: FastAPI):
     # Back-compat alias — every existing consumer (LLMHealthChecker,
     # background_processor, keepalive, RAGEngine) reads ``llm_client``.
     app.state.llm_client = app.state.thinking_llm_client
-    app.state.embedding_service = EmbeddingService()
+    app.state.embedding_service = _create_embedding_service(app)
 
-    # Validate that live TEI model matches EMBEDDING_MODEL config
-    if settings.strict_embedding_model_check:
+    # Validate that live TEI model matches EMBEDDING_MODEL config (skipped
+    # when the endpoint already failed the startup check, issue #1245)
+    if settings.strict_embedding_model_check and app.state.embedding_config_ok:
         await _validate_tei_embedding_model(app.state.embedding_service)
 
     app.state.vector_store = VectorStore()

@@ -28,15 +28,31 @@ export function PageTitleHeader({ title, description, actions, before, srOnly, i
       </h1>
     );
   }
+  const titleChip = (
+    <div className="flex min-w-0 max-w-full flex-col items-start justify-start gap-1 py-1.5 px-6 bg-accent/50 rounded-sm">
+      <h1 id={id} className="w-full text-3xl font-semibold tracking-tight [overflow-wrap:anywhere]">
+        {title}
+      </h1>
+      {description && <p className="text-muted-foreground mt-1 font-normal">{description}</p>}
+    </div>
+  );
   return (
     <div className={cn("flex flex-wrap items-center justify-between gap-x-4 gap-y-2", className)}>
-      {before}
-      <div className="flex min-w-0 max-w-full flex-col items-start justify-start gap-1 py-1.5 px-6 bg-accent/50 rounded-sm">
-        <h1 id={id} className="w-full text-3xl font-semibold tracking-tight [overflow-wrap:anywhere]">
-          {title}
-        </h1>
-        {description && <p className="text-muted-foreground mt-1 font-normal">{description}</p>}
-      </div>
+      {/* Issue #1256 (U-08): a leading control is grouped with the title so
+          `justify-between` separates only (leading group | actions). */}
+      {before ? (
+        // Wraps: when the title cannot fit beside a wide leading control
+        // (e.g. a "back" button on a phone), the chip drops to its own line
+        // at full width instead of being squeezed.
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <span data-slot="page-title-before" className="shrink-0">
+            {before}
+          </span>
+          {titleChip}
+        </div>
+      ) : (
+        titleChip
+      )}
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );

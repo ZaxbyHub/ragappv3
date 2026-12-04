@@ -43,7 +43,7 @@ import { useVaultStore } from "@/stores/useVaultStore";
 import { useUploadStore } from "@/stores/useUploadStore";
 import type { UploadFile } from "@/stores/useUploadStore";
 import { useUploadMonitoring } from "@/hooks/useUploadMonitoring";
-import { computeEffectiveChatMode } from "@/lib/chatMode";
+import { computeEffectiveChatMode, isLlmHealthKnown, resolveChatModeInputs } from "@/lib/chatMode";
 import {
   MAX_INPUT_LENGTH,
   CHAT_INPUT_CAP_ADVISORY,
@@ -52,6 +52,7 @@ import {
   getChatInputCapSnapshot,
 } from "@/hooks/useSendMessage";
 import { useEscapeToStop } from "@/hooks/useEscapeToStop";
+import { usePublishedClearance } from "@/hooks/usePublishedClearance";
 import { toast } from "sonner";
 import { currentDraftGeneration, getDraftKey } from "@/lib/chatDrafts";
 import { normalizeAllowedExtension, serverAcceptsFilename } from "@/lib/uploadLimits";
@@ -188,6 +189,9 @@ function ComposerPaletteAction({ open, guardRef, isStreaming }: {
   return null;
 }
 
+// Issue #1254: a failed health REQUEST says so instead of blaming a backend.
+const HEALTH_CHECK_FAILED_TITLE = "Mode availability unknown (health check failed)";
+
 export function Composer({ onSend, onStop, isStreaming, className, inputRef }: ComposerProps) {
   const inRouter = useInRouterContext();
   const attachmentGuardRef = useRef<CommandPaletteActionGuard | null>(null);
@@ -232,6 +236,7 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
   const activeChatId = useChatStore((s) => s.activeChatId);
   const storedChatMode = useChatModeStore((s) => s.chatMode);
   const setStoredChatMode = useChatModeStore((s) => s.setChatMode);
+  const clearStoredChatMode = useChatModeStore((s) => s.clearChatMode);
   const temperature = useChatModeStore((s) => s.temperature);
   const setTemperature = useChatModeStore((s) => s.setTemperature);
   const retrievalMode = useChatModeStore((s) => s.retrievalMode);
@@ -246,21 +251,53 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
   const setMetadataFilterTags = useChatModeStore((s) => s.setMetadataFilterTags);
   const metadataFilterAuthor = useChatModeStore((s) => s.metadataFilterAuthor);
   const setMetadataFilterAuthor = useChatModeStore((s) => s.setMetadataFilterAuthor);
-  const defaultChatMode = useSettingsStore((s) => s.formData.default_chat_mode);
-  const thinkingHealthy = useLlmHealthStore((s) => s.thinking);
-  const instantHealthy = useLlmHealthStore((s) => s.instant);
+  // Issue #1254: the default is the SERVER's saved value (filled by
+  // PageShell's /settings fetch), never the unsaved Settings form.
+  const defaultChatMode = useSettingsStore((s) => s.settings?.default_chat_mode);
+  // Before the first probe completes the health is unknown, not down: no
+  // health-based disable and no fallback (issue #1254). A failed probe keeps
+  // the fail-closed disable but says the check failed.
+  const healthKnown = useLlmHealthStore(isLlmHealthKnown);
+  const healthCheckFailed = useLlmHealthStore((s) => s.checkFailed === true);
+  const thinkingProbe = useLlmHealthStore((s) => s.thinking);
+  const instantProbe = useLlmHealthStore((s) => s.instant);
   const refreshLlmHealth = useLlmHealthStore((s) => s.refresh);
-  // Reflects the mode that will actually be sent, including health fallback,
-  // so the toggle highlight cannot disagree with the request payload.
-  const effectiveChatMode = computeEffectiveChatMode({
+  // One shared resolution with useSendMessage (review F-009).
+  const chatModeInputs = resolveChatModeInputs({
     stored: storedChatMode,
-    defaultMode: defaultChatMode,
+    serverDefault: defaultChatMode,
+    healthKnown,
+    thinkingProbe,
+    instantProbe,
+  });
+  const {
     thinkingHealthy,
     instantHealthy,
-  });
-  const desiredChatMode: "instant" | "thinking" =
-    storedChatMode ?? defaultChatMode ?? "thinking";
+    desired: desiredChatMode,
+    serverDefaultMode,
+    serverDefaultKnown,
+  } = chatModeInputs;
+  // Reflects the mode that will actually be sent, including health fallback,
+  // so the toggle highlight cannot disagree with the request payload.
+  const effectiveChatMode = computeEffectiveChatMode(chatModeInputs);
   const isFallenBack = effectiveChatMode !== desiredChatMode;
+  // Clicking the server default releases the pin; any other mode pins it.
+  const selectChatMode = (mode: "instant" | "thinking") => {
+    // Until the server default is known, a click always pins: releasing a
+    // pin against an assumed default could follow the opposite mode once
+    // settings load.
+    if (serverDefaultKnown && mode === serverDefaultMode) clearStoredChatMode();
+    else setStoredChatMode(mode);
+  };
+  const pinnedSuffix = (mode: "instant" | "thinking") => {
+    if (storedChatMode !== mode) return "";
+    // Review F-005: before settings load the server default is unknown and a
+    // click always pins (above), so promise no release.
+    if (!serverDefaultKnown) return " (pinned)";
+    return mode !== serverDefaultMode
+      ? ` (pinned - click ${serverDefaultMode === "instant" ? "Instant" : "Thinking"} to follow the server default)`
+      : "";
+  };
 
   // Poll backend LLM health on mount and every 30s so the Instant toggle
   // can disable when LM Studio is unreachable.
@@ -608,7 +645,7 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
     [activeVaultId, addUploads, attachToChat, inRouter, allowedExtensions, allowedExtensionsLoaded]
   );
 
-  const { getRootProps, getInputProps, isDragActive, open: openFilePicker } = useDropzone({
+  const { getRootProps, getInputProps, isDragActive, open: openFilePicker, rootRef } = useDropzone({
     noClick: true,
     noKeyboard: true,
     onDrop: (files, _rejections, event) => {
@@ -621,6 +658,17 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
       enqueueFiles(files, guard);
     },
   });
+
+  // Issue #1256 (U-01), layout only: publish the distance from the viewport
+  // bottom to this composer's top edge (+8px) as `--composer-clearance`, so
+  // the fixed Activity tray anchors above the composer however tall it wraps.
+  // Removed on unmount: routes without a composer fall back to the tray's
+  // own floor anchors. The composer can also MOVE without resizing (ChatShell
+  // pads the chat column's <main> while the below-lg evidence sheet is open),
+  // so the nearest <main> is observed too; the hook's post-mount settle loop
+  // covers PageShell's route-entry transform (usePublishedClearance.ts).
+  usePublishedClearance(rootRef, "--composer-clearance", { observe: "nearest-main" });
+
   const openAttachmentPicker = () => {
     const guard = attachmentGuardRef.current;
     if (isStreaming || (inRouter && !guard) || (guard && !guard.isCurrent())) return;
@@ -926,13 +974,6 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
               })} />
             </div>
 
-            {/* Generation status label */}
-            {isStreaming && (
-              <span className="text-xs text-muted-foreground animate-pulse select-none">
-                Generating…
-              </span>
-            )}
-
             {/* Mode toggle (Instant / Thinking) */}
             <div className="flex min-w-0 flex-1 flex-col items-end gap-1">
               <div className="flex flex-wrap items-center justify-end gap-1">
@@ -946,13 +987,15 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
                     role="radio"
                     aria-checked={effectiveChatMode === "instant"}
                     disabled={!instantHealthy || isStreaming}
-                    onClick={() => setStoredChatMode("instant")}
+                    onClick={() => selectChatMode("instant")}
                     title={
-                      !instantHealthy
-                        ? "Instant mode unavailable (LM Studio unreachable)"
-                        : isFallenBack && desiredChatMode === "thinking"
-                          ? "Instant — auto-selected because Thinking is unavailable"
-                          : "Instant — fast, lightweight model"
+                      healthCheckFailed
+                        ? HEALTH_CHECK_FAILED_TITLE
+                        : !instantHealthy
+                          ? "Instant mode unavailable (LM Studio unreachable)"
+                          : (isFallenBack && desiredChatMode === "thinking"
+                              ? "Instant — auto-selected because Thinking is unavailable"
+                              : "Instant — fast, lightweight model") + pinnedSuffix("instant")
                     }
                     className={cn(
                       "h-full px-3 transition-colors",
@@ -969,13 +1012,15 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
                     role="radio"
                     aria-checked={effectiveChatMode === "thinking"}
                     disabled={!thinkingHealthy || isStreaming}
-                    onClick={() => setStoredChatMode("thinking")}
+                    onClick={() => selectChatMode("thinking")}
                     title={
-                      !thinkingHealthy
-                        ? "Thinking mode unavailable (backend unreachable)"
-                        : isFallenBack && desiredChatMode === "instant"
-                          ? "Thinking — auto-selected because Instant is unavailable"
-                          : "Thinking — full-quality model"
+                      healthCheckFailed
+                        ? HEALTH_CHECK_FAILED_TITLE
+                        : !thinkingHealthy
+                          ? "Thinking mode unavailable (backend unreachable)"
+                          : (isFallenBack && desiredChatMode === "instant"
+                              ? "Thinking — auto-selected because Instant is unavailable"
+                              : "Thinking — full-quality model") + pinnedSuffix("thinking")
                     }
                     className={cn(
                       "h-full px-3 border-l border-input transition-colors",
@@ -1102,16 +1147,22 @@ export function Composer({ onSend, onStop, isStreaming, className, inputRef }: C
 
             {/* Send / Stop */}
             {isStreaming ? (
-              <Button
-                variant="destructive"
-                size="sm"
-                onClick={onStop}
-                className="gap-1.5 h-8 shrink-0 active:scale-95"
-                aria-label="Stop generating"
-              >
-                <Square className="h-3 w-3 fill-current" />
-                Stop
-              </Button>
+              // Issue #1254: icon-only, the same footprint as Send, so the
+              // toolbar does not reflow when streaming starts or stops.
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={onStop}
+                    className="h-8 w-8 shrink-0 rounded-full p-0 active:scale-95"
+                    aria-label="Stop generating"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent><p>Stop (Esc)</p></TooltipContent>
+              </Tooltip>
             ) : (
               <Button
                 size="sm"

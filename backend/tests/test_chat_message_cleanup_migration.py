@@ -86,8 +86,16 @@ class TestCleanupMigration(unittest.TestCase):
 
     def test_runs_in_full_migrations_pipeline(self):
         # Exercise the cleanup as part of run_migrations() so we know the
-        # sequencing in models.database is correct.
+        # sequencing in models.database is correct. The boot scrub runs once
+        # per database (issue #1248): drop its journal row to simulate a
+        # database that predates the ledger.
         self._seed(("assistant", "<think>x</think>visible"))
+        with sqlite3.connect(self.path) as conn:
+            conn.execute(
+                "DELETE FROM migration_journal"
+                " WHERE migration_name = 'migrate_sanitize_existing_chat_messages'"
+            )
+            conn.commit()
         run_migrations(self.path)
         with sqlite3.connect(self.path) as conn:
             content = conn.execute(

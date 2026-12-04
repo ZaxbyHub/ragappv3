@@ -20,6 +20,11 @@ Compose-managed GPU services: `harrier-embed` (TEI embeddings) and `reranker`
 (TEI reranking). Host- or off-box-managed: whatever serves your chat models
 (Ollama, LM Studio, llama-server, vLLM — any OpenAI-compatible endpoint).
 
+A hybrid model can also serve both chat modes from one endpoint
+(`LLM_TOPOLOGY=unified`): the Instant row below then needs no card of its own,
+and the Thinking server carries both modes' concurrency (Instant turns share
+its admission budget after a restart).
+
 ## Layout A — the deployed layout (observed state, 2026-09-17)
 
 This is what the R640 actually runs today, verified by a read-only

@@ -97,9 +97,11 @@ if settings.users_enabled and settings.admin_secret_token == "admin-secret-token
 # Middleware is applied in reverse order of add_middleware calls:
 # last added = outermost (first to see request, last to modify response).
 # CORSMiddleware MUST be outermost OF THE ALWAYS-REGISTERED CORE so CORS
-# headers are always present on responses that reach the core (two
-# conditional layers may register outside it when enabled: the host-header
-# validator and the telemetry span middleware — see below).
+# headers are always present on responses that reach the core. The always-
+# registered HttpTelemetryMiddleware sits outside CORS and observes every
+# request, including maintenance responses and CORS preflights. Conditional
+# layers may also register outside CORS when enabled: the host-header
+# validator and the telemetry span middleware — see below.
 # LoggingMiddleware must sit OUTSIDE MaintenanceMiddleware and
 # SlowAPIMiddleware (#731): both can answer a request without calling
 # through (maintenance 503, slowapi's application-level-limit 429), and
@@ -207,7 +209,8 @@ app.include_router(health_router, prefix="/api")
 app.include_router(errors_router, prefix="/api")
 
 # E3 telemetry (issue #518): GET /metrics — Prometheus exposition of the
-# measured turn/stage/queue/provider metrics (multiprocess-aggregated).
+# measured turn, request, queue, and provider metrics.
+from app.middleware.http_telemetry import HttpTelemetryMiddleware  # noqa: E402
 from app.services.telemetry import (  # noqa: E402
     register_metrics_route,
     register_span_middleware,
@@ -217,6 +220,7 @@ register_metrics_route(app)
 # E3 closure (issue #518 amendment): FastAPI server spans — registers the
 # span middleware only when the optional OTel extra + telemetry are live.
 register_span_middleware(app)
+app.add_middleware(HttpTelemetryMiddleware)
 app.include_router(activity_router, prefix="/api")
 app.include_router(draft_room_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")

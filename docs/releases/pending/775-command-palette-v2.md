@@ -12,7 +12,9 @@ TQ-sibling-batch-03-05).
   comboFromEvent-normalized); the chat rail's `focusSearch` listener does the
   same. On `/chat` one Ctrl+K now focuses the session search (document-level
   listener wins) and the palette stays closed; everywhere else it opens the
-  palette. The second `ChatSearchInput` instance (mobile sheet) also yields
+  palette. [Superseded by #1254 — Ctrl/Cmd+K now opens the palette on every
+  route, /chat included; session-search focus moved to Ctrl/Cmd+/, where the
+  visible-instance ownership rule below still applies.] The second `ChatSearchInput` instance (mobile sheet) also yields
   to the first, and a HIDDEN instance never claims the combo at all: the
   desktop rail stays mounted while hidden (display:none below `md`, or
   collapsed to w-0/opacity-0), so ownership now resolves to the visible
@@ -28,7 +30,8 @@ TQ-sibling-batch-03-05).
   armed, exactly like a bare modifier press, in BOTH directions (the reverse
   steal of `?` for `focusSearch` is refused; re-capturing `focusSearch`'s
   own shipped default `Ctrl+K` stays allowed — an identity rebind that
-  fires). A read-time guard in `loadShortcutBindings` also ignores a
+  fires). [Superseded by #1254 — `Ctrl+K` is reserved for every id at
+  capture and at read time, and `focusSearch`'s default is `Ctrl+/`.] A read-time guard in `loadShortcutBindings` also ignores a
   pre-existing persisted `showShortcuts: "Ctrl+K"` (writable by pre-#775
   builds) so that state can no longer strand the shortcuts dialog behind a
   dead binding; the guard never writes — the dead entry is dropped from
@@ -132,7 +135,9 @@ command-palette.issue258 = C9/AC9; KeyboardShortcuts.rebind = C10/AC10.
 - The visible-owner rule for `focusSearch` uses `checkVisibility` where the
   browser provides it. Older browsers without that API keep the pre-#775
   claim behavior: the hidden instance still claims Ctrl+K and the keypress
-  does nothing visible (the pre-fix symptom persists there).
+  does nothing visible (the pre-fix symptom persists there). [Superseded by
+  #1254 — the search no longer claims Ctrl+K; the same caveat now applies to
+  its default Ctrl/Cmd+/.]
 - The palette's own toggle combo is reserved and not user-rebindable — the
   shipped contract, now enforced at capture time instead of silently
   shadowed.

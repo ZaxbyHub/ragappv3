@@ -198,6 +198,37 @@ const createManySources = (count: number, startIndex = 0) =>
     })
   );
 
+// Issue #1256 (U-04): the non-virtualized Sources list scrolls in a plain
+// overflow-y-auto div instead of the Radix ScrollArea. It is the parent of the
+// role="list" Sources list when that list is NOT the virtualizer's
+// absolutely-positioned sizing div (which carries an inline position style).
+const plainSourcesScroller = (sourcesContent: HTMLElement): HTMLElement | null => {
+  const list = sourcesContent.querySelector<HTMLElement>('[role="list"][aria-label="Sources list"]');
+  if (!list || list.style.position) return null;
+  const scroller = list.parentElement;
+  return scroller && scroller.classList.contains("overflow-y-auto") ? scroller : null;
+};
+
+// The negative check looks at the WHOLE Sources tab (#1256 F-005b), as the
+// base ScrollArea check did: no overflow-y-auto scroller other than the
+// virtualizer's own (the parent of the inline-positioned sizing list), and
+// no ScrollArea. Checking only the first "Sources list" would let a stray
+// plain scroller rendered beside the virtualized list pass.
+const expectNoPlainSourcesScroller = (sourcesContent: HTMLElement) => {
+  const virtualizerScrollers = new Set(
+    Array.from(
+      sourcesContent.querySelectorAll<HTMLElement>('[role="list"][aria-label="Sources list"]'),
+    )
+      .filter((list) => list.style.position)
+      .map((list) => list.parentElement),
+  );
+  const plainScrollers = Array.from(
+    sourcesContent.querySelectorAll<HTMLElement>(".overflow-y-auto"),
+  ).filter((el) => !virtualizerScrollers.has(el));
+  expect(plainScrollers).toHaveLength(0);
+  expect(sourcesContent.querySelector('[data-testid="scroll-area"]')).not.toBeInTheDocument();
+};
+
 describe("RightPane virtualization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -242,10 +273,9 @@ describe("RightPane virtualization", () => {
 
       render(<RightPane />);
 
-      // Should show ScrollArea within sources tab content (non-virtualized path)
+      // Should show the plain scroller within sources tab content (non-virtualized path)
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      const scrollArea = sourcesContent.querySelector('[data-testid="scroll-area"]');
-      expect(scrollArea).toBeInTheDocument();
+      expect(plainSourcesScroller(sourcesContent)).toBeInTheDocument();
     });
 
     it("should use virtualization with exactly 21 sources", () => {
@@ -286,7 +316,7 @@ describe("RightPane virtualization", () => {
       expect(screen.getByText("Send a message to see retrieved sources.")).toBeInTheDocument();
     });
 
-    it("should not render ScrollArea or virtualized container when no sources", () => {
+    it("should not render the plain scroller or virtualized container when no sources", () => {
       mockUseChatStore.mockReturnValue({
         messages: [],
         expandedSources: new Set(),
@@ -295,7 +325,7 @@ describe("RightPane virtualization", () => {
       render(<RightPane />);
 
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      expect(sourcesContent.querySelector('[data-testid="scroll-area"]')).not.toBeInTheDocument();
+      expectNoPlainSourcesScroller(sourcesContent);
       expect(screen.queryByLabelText("Sources list")).not.toBeInTheDocument();
     });
   });
@@ -304,7 +334,7 @@ describe("RightPane virtualization", () => {
   // NON-VIRTUALIZED PATH: <= 20 sources
   // =============================================================================
   describe("non-virtualized path (<= 20 sources)", () => {
-    it("should render ScrollArea for 1 source", () => {
+    it("should render the plain scroller for 1 source", () => {
       const sources = [createMockSource({ id: "src-1", filename: "one.pdf" })];
       mockUseChatStore.mockReturnValue({
         messages: [
@@ -317,11 +347,10 @@ describe("RightPane virtualization", () => {
       render(<RightPane />);
 
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      const scrollArea = sourcesContent.querySelector('[data-testid="scroll-area"]');
-      expect(scrollArea).toBeInTheDocument();
+      expect(plainSourcesScroller(sourcesContent)).toBeInTheDocument();
     });
 
-    it("should render ScrollArea for 10 sources", () => {
+    it("should render the plain scroller for 10 sources", () => {
       const sources = createManySources(10);
       mockUseChatStore.mockReturnValue({
         messages: [
@@ -334,11 +363,10 @@ describe("RightPane virtualization", () => {
       render(<RightPane />);
 
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      const scrollArea = sourcesContent.querySelector('[data-testid="scroll-area"]');
-      expect(scrollArea).toBeInTheDocument();
+      expect(plainSourcesScroller(sourcesContent)).toBeInTheDocument();
     });
 
-    it("should render ScrollArea for 20 sources", () => {
+    it("should render the plain scroller for 20 sources", () => {
       const sources = createManySources(20);
       mockUseChatStore.mockReturnValue({
         messages: [
@@ -351,8 +379,7 @@ describe("RightPane virtualization", () => {
       render(<RightPane />);
 
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      const scrollArea = sourcesContent.querySelector('[data-testid="scroll-area"]');
-      expect(scrollArea).toBeInTheDocument();
+      expect(plainSourcesScroller(sourcesContent)).toBeInTheDocument();
     });
 
     it("should render all source items in non-virtualized list", () => {
@@ -462,7 +489,7 @@ describe("RightPane virtualization", () => {
       expect(screen.getByText("(50)")).toBeInTheDocument();
     });
 
-    it("should NOT render ScrollArea when virtualized", () => {
+    it("should NOT render the plain scroller when virtualized", () => {
       const sources = createManySources(25);
       mockUseChatStore.mockReturnValue({
         messages: [
@@ -474,9 +501,9 @@ describe("RightPane virtualization", () => {
 
       render(<RightPane />);
 
-      // ScrollArea should NOT be in the sources tab content (it's in the preview tab)
+      // The plain scroller should NOT be in the sources tab content
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      expect(sourcesContent.querySelector('[data-testid="scroll-area"]')).not.toBeInTheDocument();
+      expectNoPlainSourcesScroller(sourcesContent);
     });
   });
 
@@ -612,7 +639,7 @@ describe("RightPane virtualization", () => {
 
       const { rerender } = render(<RightPane />);
       const sourcesContent = screen.getByTestId("tab-content-sources");
-      expect(sourcesContent.querySelector('[data-testid="scroll-area"]')).toBeInTheDocument();
+      expect(plainSourcesScroller(sourcesContent)).toBeInTheDocument();
 
       // Rerender with 25 sources (virtualized)
       const sources25 = createManySources(25);
@@ -626,6 +653,7 @@ describe("RightPane virtualization", () => {
 
       rerender(<RightPane />);
       expect(screen.getByLabelText("Sources list")).toBeInTheDocument();
+      expectNoPlainSourcesScroller(screen.getByTestId("tab-content-sources"));
     });
   });
 

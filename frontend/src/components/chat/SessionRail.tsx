@@ -47,8 +47,10 @@ import {
 import {
   comboFromEvent,
   effectiveBinding,
+  FOCUS_SEARCH_DEFAULT_COMBO,
   isEditableTarget,
 } from "@/lib/shortcutBindings";
+import { useEffectiveShortcutBinding } from "@/hooks/useEffectiveShortcutBinding";
 import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useChatStore } from "@/stores/useChatStore";
 import { useVaultStore } from "@/stores/useVaultStore";
@@ -217,17 +219,20 @@ export function ChatSearchInput({
 }: ChatSearchInputProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Focus-search shortcut (default Ctrl/Cmd+K; rebindable per-browser via
-  // issue #573 AC4 — the effective binding is read at event time so a
-  // persisted override applies on every mount).
+  // Focus-search shortcut (default Ctrl/Cmd+/ since issue #1254 — Ctrl/Cmd+K
+  // always toggles the command palette; rebindable per-browser via issue #573
+  // AC4 — the effective binding is read at event time so a persisted
+  // override applies on every mount).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || e.isComposing) return;
       const combo = comboFromEvent(e);
-      if (combo === null || combo !== effectiveBinding("focusSearch", "Ctrl+K")) return;
+      if (combo === null || combo !== effectiveBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO)) return;
       // Printable bindings do not run from an editor. Modifier bindings such
-      // as Ctrl+K retain the chat search behavior from editable surfaces.
-      if (isEditableTarget(e.target) && !e.ctrlKey && !e.metaKey) return;
+      // as Ctrl+/ retain the chat search behavior from editable surfaces.
+      // The normalized combo decides (review F-002): an AltGr keypress
+      // carries ctrlKey on Windows but is a typed character, not a chord.
+      if (isEditableTarget(e.target) && !combo.startsWith("Ctrl+")) return;
       const input = inputRef.current;
       if (!input || !canFocusChatSearch(input)) return;
       // ChatShell keeps the desktop rail mounted while hidden. Do not claim
@@ -252,6 +257,10 @@ export function ChatSearchInput({
     onChange("");
     inputRef.current?.focus();
   }, [onChange]);
+  // Issue #1254: the hint shows the effective binding, not a literal combo.
+  // Review F-002: subscribed, so a rebind or reset in the shortcuts dialog
+  // (a sibling subtree) updates it while mounted.
+  const focusSearchCombo = useEffectiveShortcutBinding("focusSearch", FOCUS_SEARCH_DEFAULT_COMBO);
 
   return (
     <div className={className}>
@@ -282,7 +291,14 @@ export function ChatSearchInput({
             </Button>
           )}
           <kbd className="hidden sm:inline-flex h-5 select-none items-center gap-1 rounded-sm border bg-muted px-1.5 font-mono text-[10px] font-medium text-muted-foreground">
-            <span className="text-xs">Ctrl</span>K
+            {focusSearchCombo.startsWith("Ctrl+") ? (
+              <>
+                <span className="text-xs">Ctrl</span>
+                {focusSearchCombo.slice("Ctrl+".length)}
+              </>
+            ) : (
+              focusSearchCombo
+            )}
           </kbd>
         </div>
       </div>
@@ -382,11 +398,14 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
         `}
         role={asListItem ? "listitem" : undefined}
       >
-        <div className="flex flex-col items-start gap-2">
-          <div className="flex items-center justify-between gap-2">
+        {/* #1256 (U-06): every wrapper down to the title row is bounded by
+            the rail (w-full + min-w-0), so the title truncates and the
+            More options button stays inside the rail. */}
+        <div className="flex w-full min-w-0 flex-col items-start gap-2">
+          <div className="flex w-full min-w-0 items-center justify-between gap-2">
             <HugeiconsIcon icon={Message01Icon} strokeWidth={1.2} size={16} className={isActive ? "text-accent-foreground" : "text-muted-foreground"} aria-hidden="true" />
 
-            <div className="w-full">
+            <div className="w-full min-w-0">
               {isEditing ? (
                 <div className="flex items-center gap-2">
                   <Input
@@ -425,7 +444,7 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
                   </Button>
                 </div>
               ) : (
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                   {/* #866: the title carries the row's activation, roving
                       tabIndex, and keyboard contract (arrows delegate to the
                       container's handler; Enter/Space activate). */}
@@ -444,9 +463,9 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
                         onClick();
                       }
                     }}
-                    className="flex items-center justify-between gap-2 w-full text-left rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                   >
-                    <span className={`truncate font-medium${isActive ? " text-foreground" : ""}`}>{truncatedTitle}</span>
+                    <span className={`truncate font-medium${isActive ? " text-foreground" : ""}`} title={displayTitle}>{truncatedTitle}</span>
                     {session.forked_from_session_id != null && (
                       <span title="Branched conversation"><GitBranch className="h-3 w-3 text-muted-foreground shrink-0" aria-hidden="true" /></span>
                     )}
@@ -455,7 +474,7 @@ export const SessionItem = forwardRef<HTMLButtonElement, SessionItemProps>(
                     )}
                   </button>
                   {!isEditing && (
-                    <div className="justify-items-end">
+                    <div className="shrink-0">
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
