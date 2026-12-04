@@ -30,6 +30,48 @@ def _state(db_path):
         conn.close()
 
 
+def test_schema_swap_preflight_failure_ends_marker_and_releases_claim(
+    tmp_path, monkeypatch
+):
+    """A pre-task preflight failure ends its marker and releases ownership."""
+    from app.models import migration_journal
+    from app.services.vector_store import VectorStore
+
+    store_dir = _new_crash_store(tmp_path, monkeypatch)
+    lance_dir = store_dir / "lancedb"
+    original_failure = RuntimeError("injected preflight failure")
+
+    def fail_preflight(*_args, **_kwargs):
+        raise original_failure
+
+    monkeypatch.setattr(
+        migration_journal, "index_swap_preflight_token", fail_preflight
+    )
+
+    async def attempt_swap():
+        store = VectorStore(db_path=lance_dir)
+        await store.connect()
+        try:
+            await store.init_table(H.OLD_DIM)
+            with pytest.raises(RuntimeError) as raised:
+                await store._swap_chunks_table(
+                    H.replacement_frame(), migration_name="preflight failure test"
+                )
+            assert raised.value is original_failure
+        finally:
+            H.close_connection(store)
+
+    asyncio.run(attempt_swap())
+
+    with migration_journal.index_swap_owner_claim(lance_dir, timeout=0):
+        state = _state(store_dir / "app.db")
+        assert len(state["markers"]) == 1
+        marker = state["markers"][0]
+        assert marker["active"] is False
+        assert marker["outcome"] == "failed"
+        assert not state["debts"]
+
+
 def test_post_drop_failure_retains_descriptor_artifact_and_exact_debt(
     tmp_path, monkeypatch
 ):

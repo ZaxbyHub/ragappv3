@@ -5048,21 +5048,42 @@ class VectorStore:
         except BaseException:
             claim.release()
             raise
-        self._swap_preflight = {}
-        conn = self._swap_db_connection()
         try:
-            for marker in self._read_swap_state()["markers"]:
-                if marker["active"]:
-                    self._swap_preflight[marker["swap_id"]] = migration_journal.index_swap_preflight_token(
-                        conn, swap_id=marker["swap_id"]
-                    )
-        finally:
-            conn.close()
-        owner = asyncio.create_task(
-            self._swap_chunks_table_owned(
-                df, migration_name=migration_name, swap_id=swap_id, claim=claim
+            self._swap_preflight = {}
+            conn = self._swap_db_connection()
+            try:
+                for marker in self._read_swap_state()["markers"]:
+                    if marker["active"]:
+                        self._swap_preflight[marker["swap_id"]] = migration_journal.index_swap_preflight_token(
+                            conn, swap_id=marker["swap_id"]
+                        )
+            finally:
+                conn.close()
+            owner = asyncio.create_task(
+                self._swap_chunks_table_owned(
+                    df, migration_name=migration_name, swap_id=swap_id, claim=claim
+                )
             )
-        )
+        except BaseException:
+            self._swap_preflight = None
+            try:
+                self._end_index_swap(swap_id, "failed")
+            except BaseException:
+                logger.warning(
+                    "%s: failed to end swap marker after preflight error",
+                    migration_name,
+                    exc_info=True,
+                )
+            finally:
+                try:
+                    claim.release()
+                except BaseException:
+                    logger.warning(
+                        "%s: failed to release writer claim after preflight error",
+                        migration_name,
+                        exc_info=True,
+                    )
+            raise
         try:
             await asyncio.shield(owner)
         except asyncio.CancelledError:
