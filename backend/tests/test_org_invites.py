@@ -795,7 +795,9 @@ class TestAcceptInvite:
 
         Exercises the BEGIN IMMEDIATE + UNIQUE-violation path: the first request
         acquires the exclusive lock and inserts the membership; the second request
-        hits the UNIQUE constraint, rolls back, and is rejected (409 or 400).
+        either fails the pre-check (409), or re-reads the now-accepted invite
+        inside its transaction (#1219) and is refused 400, or hits the UNIQUE
+        constraint, rolls back, and gets 409.
         """
         org_id = _create_org("Concurrent Org", 2)
         conn = _get_db_conn()

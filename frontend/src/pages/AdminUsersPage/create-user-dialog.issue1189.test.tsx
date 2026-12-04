@@ -47,7 +47,9 @@ vi.mock('@/components/ui/select', async () => {
   const React = await import('react');
   const SelectTrigger: any = ({ children }: any) => React.createElement(React.Fragment, null, children);
   SelectTrigger.__isSelectTrigger = true;
-  const SelectItem: any = ({ children }: any) => React.createElement(React.Fragment, null, children);
+  // Expose real <option>s so tests can pick a role via fireEvent.change.
+  const SelectItem: any = ({ value, children }: any) =>
+    React.createElement('option', { value }, children);
   SelectItem.__isSelectItem = true;
   return {
     Select: ({ value, onValueChange, disabled, children }: any) =>
@@ -63,7 +65,7 @@ vi.mock('@/components/ui/select', async () => {
   };
 });
 
-const onCreate = vi.fn().mockResolvedValue(undefined);
+const onCreate = vi.fn().mockResolvedValue(true);
 
 function renderDialog() {
   return render(
@@ -89,7 +91,7 @@ async function submit() {
 describe('CreateUserDialog — issue #1189 admin-user creation contract', () => {
   beforeEach(() => {
     onCreate.mockClear();
-    onCreate.mockResolvedValue(undefined);
+    onCreate.mockResolvedValue(true);
   });
 
   it('AC1: shows two password fields and states the password must change at first sign-in', () => {
@@ -171,6 +173,76 @@ describe('CreateUserDialog — issue #1189 admin-user creation contract', () => 
     expect(onCreate).toHaveBeenCalledWith('newuser', '', 'Password123', 'member');
   });
 
+  it('#1224 AC2: a successful create resets every field', async () => {
+    renderDialog();
+
+    fill('create-username', 'newuser');
+    fill('create-fullname', 'Alice Admin');
+    fill('create-password', 'Password123');
+    fill('create-confirm-password', 'Password123');
+    await submit();
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect((document.getElementById('create-username') as HTMLInputElement).value).toBe('');
+      expect((document.getElementById('create-fullname') as HTMLInputElement).value).toBe('');
+      expect((document.getElementById('create-password') as HTMLInputElement).value).toBe('');
+      expect((document.getElementById('create-confirm-password') as HTMLInputElement).value).toBe('');
+    });
+  });
+
+  it('#1224 AC1: a failed create keeps the username/full name and clears only the passwords', async () => {
+    // runDialogMutation resolves false when POST /users/ fails (the error
+    // toast is raised by the page; the dialog only needs the flag).
+    onCreate.mockResolvedValue(false);
+    renderDialog();
+
+    fill('create-username', 'newuser');
+    fill('create-fullname', 'Alice Admin');
+    fill('create-password', 'Password123');
+    fill('create-confirm-password', 'Password123');
+    await submit();
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect((document.getElementById('create-username') as HTMLInputElement).value).toBe('newuser');
+    expect((document.getElementById('create-fullname') as HTMLInputElement).value).toBe('Alice Admin');
+    expect((document.getElementById('create-password') as HTMLInputElement).value).toBe('');
+    expect((document.getElementById('create-confirm-password') as HTMLInputElement).value).toBe('');
+  });
+
+  it('#1224 AC1: a failed create keeps the chosen role, and the retry submits it', async () => {
+    // Non-default role (viewer; the default is member). A mutant that resets
+    // the role to "member" in the failure branch must make the retry carry
+    // "member" and fail this test.
+    onCreate.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    renderDialog();
+
+    fill('create-username', 'newuser');
+    fill('create-password', 'Password123');
+    fill('create-confirm-password', 'Password123');
+    const roleSelect = screen.getByRole('combobox') as HTMLSelectElement;
+    act(() => {
+      fireEvent.change(roleSelect, { target: { value: 'viewer' } });
+    });
+    expect(roleSelect.value).toBe('viewer');
+    await submit();
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect(onCreate).toHaveBeenNthCalledWith(1, 'newuser', '', 'Password123', 'viewer');
+    // Failure branch: role still selected; passwords were cleared, so retype.
+    await waitFor(() =>
+      expect((document.getElementById('create-password') as HTMLInputElement).value).toBe(''),
+    );
+    expect(roleSelect.value).toBe('viewer');
+
+    fill('create-password', 'Password123');
+    fill('create-confirm-password', 'Password123');
+    await submit();
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(2));
+    expect(onCreate).toHaveBeenNthCalledWith(2, 'newuser', '', 'Password123', 'viewer');
+  });
+
   it('AC1: cancelling the dialog clears the confirm entry', async () => {
     const onOpenChange = vi.fn();
     const { rerender } = render(
@@ -210,7 +282,7 @@ describe('EditUserDialog — issue #1189 edit-dialog contract', () => {
   };
 
   it('prefills from the user, keeps username read-only, and saves the edited full name', async () => {
-    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onSave = vi.fn().mockResolvedValue(true);
     render(<EditUserDialog open user={bob} onSave={onSave} onClose={vi.fn()} isSuperAdmin={false} />);
 
     const username = document.getElementById('edit-username') as HTMLInputElement;

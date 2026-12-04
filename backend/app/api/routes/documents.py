@@ -3833,23 +3833,39 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     from fastapi.responses import JSONResponse
 
     error_dicts = []
+    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key"}
     for error in errors:
         entry = {
             "loc": error.get("loc"),
             "msg": error.get("msg"),
             "type": error.get("type"),
         }
-        try:
-            # Issue #494 (API-001): the raw error 'input' can be non-JSON
-            # (e.g. bytes when a text/plain body hits a JSON endpoint);
-            # encode it safely instead of letting JSONResponse serialization
-            # fail inside the handler and surface a 500 to the client.
-            entry["input"] = jsonable_encoder(error.get("input"))
-        except Exception as exc:
-            # Still unencodable: omit the echo rather than break the
-            # documented {"detail": [{loc, msg, type}]} envelope.
-            logger.debug(
-                "omitting unencodable validation 'input' from 422 detail: %s", exc
+        location = error.get("loc") or ()
+        input_value = error.get("input")
+        contains_write_only_secret = (
+            isinstance(location, (tuple, list))
+            and bool(location)
+            and location[0] == "body"
+            and (
+                location[-1] in write_only_secret_fields
+                or (
+                    isinstance(input_value, dict)
+                    and any(name in input_value for name in write_only_secret_fields)
+                )
             )
+        )
+        if not contains_write_only_secret:
+            try:
+                # Issue #494 (API-001): the raw error 'input' can be non-JSON
+                # (e.g. bytes when a text/plain body hits a JSON endpoint);
+                # encode it safely instead of letting JSONResponse serialization
+                # fail inside the handler and surface a 500 to the client.
+                entry["input"] = jsonable_encoder(input_value)
+            except Exception as exc:
+                # Still unencodable: omit the echo rather than break the
+                # documented {"detail": [{loc, msg, type}]} envelope.
+                logger.debug(
+                    "omitting unencodable validation 'input' from 422 detail: %s", exc
+                )
         error_dicts.append(entry)
     return JSONResponse(status_code=422, content={"detail": error_dicts})
