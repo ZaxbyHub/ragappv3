@@ -32,7 +32,11 @@ from app.services.embeddings import (
     EmbeddingService,
     resolve_effective_prefixes,
 )
-from app.services.vector_store import VectorStore, _list_table_names
+from app.services.vector_store import (
+    VectorStore,
+    _chunks_table_schema,
+    _list_table_names,
+)
 
 OLD_MODEL = "old-model"
 NEW_MODEL = "new-model"
@@ -58,6 +62,21 @@ def _insert_indexed_file(conn, vault_id, file_path):
         (file_path, vault_id),
     )
     conn.commit()
+
+
+def _publish_prior_generation(store):
+    from app.models.migration_journal import publish_index_generation
+
+    conn = sqlite3.connect(str(settings.sqlite_path))
+    try:
+        publish_index_generation(
+            conn,
+            store="vector_store",
+            table_name="chunks",
+            detail="test prior binding",
+        )
+    finally:
+        conn.close()
 
 
 class _ContractEmbeddingService:
@@ -173,15 +192,31 @@ def test_gate_admits_only_while_rebuild_open(tmp_path, monkeypatch):
 
     async def _run():
         await vs.init_table(8)
+        vs.db_path.mkdir(parents=True, exist_ok=True)
+        await vs.record_embedding_metadata(
+            8,
+            model_id=settings.embedding_model,
+            prefix_hash=vs._compute_embedding_prefix_hash(),
+            raise_on_error=True,
+        )
+        _publish_prior_generation(vs)
         await vs.mark_ready(False)
-        handle = await vs.begin_dimension_rebuild(8)
+        handle = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": OLD_MODEL, "prefix_hash": OLD_PREFIX_HASH}
+        )
         try:
             assert _gate_status(vs) == 200
         finally:
             await vs.abort_dimension_rebuild(handle)
         assert _gate_status(vs) == 503
         # A second begin while closed is allowed again (flag cleared).
-        handle2 = await vs.begin_dimension_rebuild(8)
+        handle2 = await vs.begin_dimension_rebuild(
+            8,
+            staged_metadata={
+                "model_id": settings.embedding_model,
+                "prefix_hash": vs._compute_embedding_prefix_hash(),
+            },
+        )
         assert _gate_status(vs) == 200
         # commit clears admission at entry as well.
         await vs.commit_dimension_rebuild(handle2)
@@ -201,6 +236,7 @@ def test_second_begin_refused_while_rebuild_open(tmp_path, monkeypatch):
 
     async def _run():
         await vs.init_table(8)
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         handle = await vs.begin_dimension_rebuild(8)
         try:
             with pytest.raises(VectorStoreError) as excinfo:
@@ -615,9 +651,7 @@ async def test_commit_failure_preserves_staged_table(job_harness):
 
 
 def test_commit_failure_preserves_real_temp_table(tmp_path, monkeypatch):
-    """Real-store variant: the staged table survives a mid-swap commit
-    failure (recovery requires manual promotion before any re-run — the next
-    begin's stale-reclaim drops it)."""
+    """A post-drop commit failure retains staged data for managed re-entry."""
     import asyncio
 
     from app.services.vector_store import DIMENSION_REBUILD_TABLE
@@ -626,17 +660,27 @@ def test_commit_failure_preserves_real_temp_table(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "multi_scale_indexing_enabled", False)
     run_migrations(str(tmp_path / "app.db"))
     vs = VectorStore(db_path=tmp_path / "lancedb")
-    fake = _FakeDB()
-    # Simulate the post-drop swap failure: dropping the live table raises.
-    fake.fail_drop_chunks = True
+    vs.db_path.mkdir(parents=True, exist_ok=True)
+    fake = _FakeDB(
+        {"chunks": _FakeTable("chunks", _chunks_table_schema(8))}
+    )
+    # Simulate a failure after the canonical table has actually been dropped.
+    fake.fail_after_drop_chunks = True
     vs.db = fake
 
     async def _run():
         await vs.init_table(8)
-        handle = await vs.begin_dimension_rebuild(8)
-        with pytest.raises(RuntimeError):
+        handle = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": "m", "prefix_hash": "p"}
+        )
+        with pytest.raises(
+            RuntimeError, match="^simulated post-drop swap failure$"
+        ):
             await vs.commit_dimension_rebuild(handle)
-        return DIMENSION_REBUILD_TABLE in await _list_table_names(vs.db)
+        names = await _list_table_names(vs.db)
+        assert "chunks" not in names
+        assert DIMENSION_REBUILD_TABLE in names
+        return True
 
     assert asyncio.run(_run()) is True
 
@@ -667,6 +711,7 @@ def test_draining_snapshot_lifecycle(tmp_path, monkeypatch):
     vs.db = _FakeDB()
 
     async def _run():
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         # Write-if-absent: first flip wins.
         assert vs.register_draining_embedding_config(
             {"model": OLD_MODEL, "url": "http://old:8080/embed",
@@ -682,9 +727,15 @@ def test_draining_snapshot_lifecycle(tmp_path, monkeypatch):
         # During a rebuild: the snapshot is served when the sidecar says the
         # live table was built under the SAME model as the snapshot.
         await vs.init_table(8)
+        await vs.record_embedding_metadata(
+            8, model_id=OLD_MODEL, prefix_hash=OLD_PREFIX_HASH, raise_on_error=True
+        )
+        _publish_prior_generation(vs)
         await vs.mark_ready(False)
         await asyncio.to_thread(_force_sidecar_model, OLD_MODEL)
-        handle = await vs.begin_dimension_rebuild(8)
+        handle = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": OLD_MODEL, "prefix_hash": OLD_PREFIX_HASH}
+        )
         try:
             identity = await vs.serving_embedding_identity()
             assert identity is not None and identity.model == OLD_MODEL
@@ -692,7 +743,9 @@ def test_draining_snapshot_lifecycle(tmp_path, monkeypatch):
             await vs.abort_dimension_rebuild(handle)
         # Clear at cutover: the next rebuild serves None.
         await vs.clear_draining_embedding_config()
-        handle2 = await vs.begin_dimension_rebuild(8)
+        handle2 = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": OLD_MODEL, "prefix_hash": OLD_PREFIX_HASH}
+        )
         try:
             assert await vs.serving_embedding_identity() is None
         finally:
@@ -708,16 +761,23 @@ def test_draining_snapshot_stale_model_refuses_pin(tmp_path, monkeypatch):
     vs.db = _FakeDB()
 
     async def _run():
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         vs.register_draining_embedding_config(
             {"model": OLD_MODEL, "url": "http://old:8080/embed",
              "doc_prefix": "", "query_prefix": ""}
         )
         await vs.init_table(8)
         await vs.mark_ready(False)
+        await vs.record_embedding_metadata(
+            8, model_id=OLD_MODEL, prefix_hash=OLD_PREFIX_HASH, raise_on_error=True
+        )
+        _publish_prior_generation(vs)
+        await asyncio.to_thread(_force_sidecar_model, THIRD_MODEL)
         # Sidecar recorded under a DIFFERENT model than the snapshot: the
         # snapshot is stale -> refuse to pin (surfaced unpinned path).
-        await asyncio.to_thread(_force_sidecar_model, THIRD_MODEL)
-        handle = await vs.begin_dimension_rebuild(8)
+        handle = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": OLD_MODEL, "prefix_hash": OLD_PREFIX_HASH}
+        )
         try:
             assert await vs.serving_embedding_identity() is None
         finally:
@@ -742,10 +802,64 @@ class _FakeTable:
     def __init__(self, name, schema=None):
         self.name = name
         self._schema = schema
+        self.rows = []
         self.indices = []
+        self._version = 1
 
     async def schema(self):
         return self._schema
+
+    async def update_field_metadata(self, *updates):
+        import pyarrow as pa
+
+        for update in updates:
+            path = update["path"]
+            field = self._schema.field(path)
+            metadata = dict(field.metadata or {})
+            for key, value in update.get("metadata", {}).items():
+                key = key.encode("utf-8") if isinstance(key, str) else key
+                value = value.encode("utf-8") if isinstance(value, str) else value
+                if value is None:
+                    metadata.pop(key, None)
+                else:
+                    metadata[key] = value
+            if isinstance(self._schema, pa.Schema):
+                index = self._schema.get_field_index(path)
+                self._schema = self._schema.set(
+                    index,
+                    pa.field(
+                        field.name,
+                        field.type,
+                        nullable=field.nullable,
+                        metadata=metadata or None,
+                    ),
+                )
+            else:
+                field.metadata = metadata or None
+        self._version += 1
+        return SimpleNamespace(version=self._version)
+
+    async def to_arrow(self):
+        import pyarrow as pa
+
+        if isinstance(self._schema, pa.Schema):
+            schema = self._schema
+        elif self.rows:
+            schema = pa.Table.from_pylist(self.rows).schema
+        else:
+            schema = pa.schema(
+                [pa.field(name, pa.string()) for name in getattr(self._schema, "names", [])]
+            )
+        return pa.Table.from_pylist(self.rows, schema=schema)
+
+    async def version(self):
+        return self._version
+
+    async def checkout(self, version):
+        assert version == self._version
+
+    async def checkout_latest(self):
+        return None
 
     async def list_indices(self):
         return list(self.indices)
@@ -756,18 +870,18 @@ class _FakeTable:
         return None
 
     async def count_rows(self):
-        return 0
+        return len(self.rows)
 
     async def to_pandas(self):
         import pandas as pd
 
-        return pd.DataFrame()
+        return pd.DataFrame(self.rows)
 
 
 class _FakeDB:
-    def __init__(self):
-        self._tables = {}
-        self.fail_drop_chunks = False
+    def __init__(self, tables=None):
+        self._tables = dict(tables or {})
+        self.fail_after_drop_chunks = False
 
     async def list_tables(self, page_token=None):
         from types import SimpleNamespace
@@ -785,12 +899,15 @@ class _FakeDB:
         return self._tables[name]
 
     async def drop_table(self, name):
-        if name == "chunks" and self.fail_drop_chunks:
-            raise RuntimeError("simulated post-drop swap failure")
         self._tables.pop(name, None)
+        if name == "chunks" and self.fail_after_drop_chunks:
+            self.fail_after_drop_chunks = False
+            raise RuntimeError("simulated post-drop swap failure")
 
     async def create_table(self, name, schema=None, data=None, mode="create"):
         table = _FakeTable(name, schema)
+        if data is not None:
+            table.rows = data.to_dict("records")
         self._tables[name] = table
         return table
 
@@ -845,6 +962,7 @@ def test_pin_resolved_at_begin_from_persisted_row(tmp_path, monkeypatch):
     vs.db = _FakeDB()
 
     async def _run():
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         vs.register_draining_embedding_config(
             {"model": OLD_MODEL, "url": "http://old:8080/embed",
              "doc_prefix": "doc:", "query_prefix": "query:"}
@@ -852,7 +970,9 @@ def test_pin_resolved_at_begin_from_persisted_row(tmp_path, monkeypatch):
         await vs.init_table(8)
         await vs.mark_ready(False)
         await asyncio.to_thread(_force_sidecar_model, OLD_MODEL)
-        handle = await vs.begin_dimension_rebuild(8)
+        handle = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": OLD_MODEL, "prefix_hash": OLD_PREFIX_HASH}
+        )
         try:
             assert vs.rebuild_in_progress is True
             # Prove resolution happened at BEGIN, not lazily: the pin and
@@ -879,6 +999,7 @@ def test_begin_pin_resolution_failure_is_soft(tmp_path, monkeypatch):
 
     async def _run():
         await vs.init_table(8)
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         await vs.mark_ready(False)
         vs.register_draining_embedding_config(
             {"model": OLD_MODEL, "url": "http://old:8080/embed",
@@ -889,7 +1010,9 @@ def test_begin_pin_resolution_failure_is_soft(tmp_path, monkeypatch):
             raise sqlite3.OperationalError("disk I/O error")
 
         monkeypatch.setattr(vs, "_load_draining_config_sync", _boom)
-        handle = await vs.begin_dimension_rebuild(8)
+        handle = await vs.begin_dimension_rebuild(
+            8, staged_metadata={"model_id": "m", "prefix_hash": "p"}
+        )
         try:
             assert vs.rebuild_in_progress is True
             assert await vs.serving_embedding_identity() is None
@@ -1174,6 +1297,7 @@ def test_begin_time_warning_fires_for_unpinned_rebuild(tmp_path, monkeypatch, ca
 
     async def _run():
         await vs.init_table(8)
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         await vs.mark_ready(False)
         handle = await vs.begin_dimension_rebuild(8)
         await vs.abort_dimension_rebuild(handle)
@@ -1200,6 +1324,7 @@ def test_begin_cancellation_rolls_back_flag_and_staged_table(
 
     async def _run():
         await vs.init_table(8)
+        vs.db_path.mkdir(parents=True, exist_ok=True)
         await vs.mark_ready(False)
 
         async def _cancelled():

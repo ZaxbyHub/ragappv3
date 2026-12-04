@@ -3,6 +3,7 @@ LanceDB vector store service for semantic search.
 """
 
 import asyncio
+import base64
 import hashlib
 import inspect
 import json
@@ -10,6 +11,7 @@ import logging
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -204,6 +206,7 @@ def publish_index_generation(
     store: str = "vector_store",
     table_name: str = "chunks",
     detail: str,
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     """Publish the authoritative index generation to the recovery journal.
 
@@ -214,15 +217,19 @@ def publish_index_generation(
     (store, table). May raise on journal failure — callers on success paths
     guard the call so a journal problem never undoes a completed swap.
     """
-    conn = sqlite3.connect(str(settings.sqlite_path))
+    owns_connection = conn is None
+    target = conn or sqlite3.connect(str(settings.sqlite_path))
     try:
         generation = migration_journal.publish_index_generation(
-            conn, store=store, table_name=table_name, detail=detail
+            target, store=store, table_name=table_name, detail=detail,
+            commit=owns_connection,
         )
-        conn.commit()
+        if owns_connection:
+            target.commit()
         return generation
     finally:
-        conn.close()
+        if owns_connection:
+            target.close()
 
 
 # Staging table used by the non-destructive chunks rewrite swaps (issue #512
@@ -235,6 +242,8 @@ CHUNKS_STAGING_TABLE = "chunks_rebuild"
 # Distinct from CHUNKS_STAGING_TABLE so a dimension rebuild never collides
 # with the migration machinery's own staging reconciliation.
 DIMENSION_REBUILD_TABLE = "chunks_dim_rebuild"
+_SWAP_ARTIFACT_METADATA_KEY = b"index_swap_descriptor"
+
 
 # How many overlapping chunk ids the recovery reconcile projects when comparing
 # the two tables' vector GENERATION (issue #706). Ids and text already matched;
@@ -270,6 +279,8 @@ class DimensionRebuildHandle:
         # part of the swap so concurrent reindex jobs observe convergence
         # immediately instead of racing the job-completion metadata write.
         self.staged_metadata = staged_metadata
+
+
 
 
 def _chunks_table_schema(embedding_dim: int) -> pa.Schema:
@@ -412,6 +423,7 @@ class VectorStore:
         self._rebuild_admission = asyncio.Condition()
         self._rebuild_slot_open: bool = False
         self._rebuild_owner_task: Optional[asyncio.Task] = None
+        self._active_swap_claim = None
         # Shared semaphore limiting concurrent LanceDB search operations across all callers.
         # Lazily initialised on first use to avoid event-loop binding issues.
         self._search_semaphore: Optional[asyncio.Semaphore] = None
@@ -881,6 +893,11 @@ class VectorStore:
         # Create or open table with error handling
         try:
             table_names = await _list_table_names(self.db)
+            if "chunks" not in table_names and DIMENSION_REBUILD_TABLE in table_names:
+                await self._reconcile_dimension_rebuild_state(
+                    migration_name="table initialization"
+                )
+                table_names = await _list_table_names(self.db)
             if "chunks" in table_names:
                 try:
                     self.table = await self.db.open_table("chunks")
@@ -932,6 +949,16 @@ class VectorStore:
                 except Exception as _seed_exc:
                     logger.debug("Could not seed index row count baseline: %s", _seed_exc)
             else:
+                swap_state = self._read_swap_state()
+                if swap_state["debts"]:
+                    if CHUNKS_STAGING_TABLE in table_names:
+                        logger.info(
+                            "Leaving canonical 'chunks' absent for staging recovery before a validating successor"
+                        )
+                        return self
+                    raise VectorStoreError(
+                        "refusing to create canonical chunks over unresolved swap debt"
+                    )
                 self.table = await self.db.create_table("chunks", schema=schema)
                 table_just_created = True
         except (OSError, RuntimeError, ValueError) as e:
@@ -2786,6 +2813,1805 @@ class VectorStore:
             f"either generation."
         )
 
+    def _swap_db_connection(self):
+        return sqlite3.connect(str(settings.sqlite_path))
+
+    def _swap_marker_for_this_store(self, marker: dict) -> bool:
+        proof = marker.get("owner_proof")
+        if not isinstance(proof, dict):
+            return True
+        expected = str((Path(self.db_path).resolve() / "index_swap.lock"))
+        return proof.get("sidecar_path") == expected
+
+    def _read_swap_state(self) -> dict:
+        return migration_journal.read_index_swap_state_path(
+            settings.sqlite_path, store="vector_store", table_name="chunks"
+        )
+
+    def _begin_index_swap(self, claim, *, required_facts, detail) -> int:
+        conn = self._swap_db_connection()
+        try:
+            return migration_journal.begin_index_swap(
+                conn, store="vector_store", table_name="chunks", detail=detail,
+                required_facts=required_facts, owner_claim=claim,
+            )
+        finally:
+            conn.close()
+
+    def _record_swap_intent(self, swap_id: int, descriptor: dict) -> None:
+        conn = self._swap_db_connection()
+        try:
+            migration_journal.record_index_swap_intent(
+                conn, swap_id=swap_id, descriptor=descriptor
+            )
+        finally:
+            conn.close()
+
+    def _end_index_swap(self, swap_id: int, outcome: str) -> None:
+        conn = self._swap_db_connection()
+        try:
+            migration_journal.end_index_swap(conn, swap_id=swap_id, outcome=outcome)
+        finally:
+            conn.close()
+
+    def _has_index_swap_debt(self, swap_id: int) -> bool:
+        state = self._read_swap_state()
+        return any(debt["swap_id"] == swap_id for debt in state["debts"])
+
+    def _swap_artifact_references(
+        self, table_name: str, *, excluding_swap_id: int | None = None
+    ) -> list[dict]:
+        state = self._read_swap_state()
+        debt_ids = {debt["swap_id"] for debt in state["debts"]}
+        return [
+            marker for marker in state["markers"]
+            if marker["swap_id"] != excluding_swap_id
+            and isinstance(marker.get("intent"), dict)
+            and marker["intent"].get("stage_table") == table_name
+            and (
+                marker["active"]
+                or marker["swap_id"] in debt_ids
+                or (
+                    marker.get("old_intact") is not None
+                    and (
+                        not marker.get("artifact_retired", False)
+                        or marker.get("artifact_pending", False)
+                    )
+                )
+            )
+        ]
+
+    @staticmethod
+    def _canonical_schema_digest(schema: pa.Schema) -> str:
+        metadata = dict(schema.metadata or {})
+        metadata.pop(_SWAP_ARTIFACT_METADATA_KEY, None)
+        payload = {
+            "fields": [
+                {
+                    "name": field.name,
+                    "type": str(field.type),
+                    "nullable": field.nullable,
+                    "metadata": {
+                        key.decode("utf-8", errors="replace"): value.decode("utf-8", errors="replace")
+                        for key, value in (field.metadata or {}).items()
+                        if key != _SWAP_ARTIFACT_METADATA_KEY
+                    },
+                }
+                for field in schema
+            ],
+            "metadata": {
+                key.decode("utf-8", errors="replace"): value.decode("utf-8", errors="replace")
+                for key, value in metadata.items()
+            },
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _arrow_proof(self, arrow: pa.Table, table_version: int) -> dict:
+        digest = hashlib.sha256()
+        digest.update(self._canonical_schema_digest(arrow.schema).encode("ascii"))
+        for row in arrow.to_pylist():
+            encoded = json.dumps(
+                row, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+        return {
+            "row_count": arrow.num_rows,
+            "schema": base64.b64encode(arrow.schema.serialize().to_pybytes()).decode("ascii"),
+            "schema_sha256": self._canonical_schema_digest(arrow.schema),
+            "content_sha256": digest.hexdigest(),
+            "table_version": table_version,
+        }
+
+    async def _table_proof(self, table) -> tuple[dict, pa.Table]:
+        arrow = await table.to_arrow()
+        return self._arrow_proof(arrow, int(await table.version())), arrow
+
+    @staticmethod
+    async def _swap_artifact_id(table) -> str | None:
+        schema = table.schema
+        schema = await schema() if callable(schema) else schema
+        metadata = (schema.field("id").metadata or {}).get(
+            _SWAP_ARTIFACT_METADATA_KEY
+        )
+        if metadata is None:
+            return None
+        try:
+            value = json.loads(metadata)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        artifact_id = value.get("artifact_id") if isinstance(value, dict) else None
+        return artifact_id if isinstance(artifact_id, str) and artifact_id else None
+
+    async def _stamp_swap_artifact(self, table, artifact_id: str) -> None:
+        await table.update_field_metadata(
+            {
+                "path": "id",
+                "metadata": {
+                    _SWAP_ARTIFACT_METADATA_KEY.decode("ascii"): json.dumps(
+                        {"artifact_id": artifact_id}, sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                },
+            }
+        )
+
+    @staticmethod
+    def _validate_preintent_artifact_proof(schema, artifact_id: str, reservation: dict) -> bool:
+        # The reservation binds the UUID stamped in the native table metadata.
+        # Schema and content proofs are recorded separately before mutation intent.
+        return (
+            isinstance(schema, pa.Schema)
+            and isinstance(artifact_id, str)
+            and isinstance(reservation, dict)
+            and reservation.get("stage_table") == CHUNKS_STAGING_TABLE
+            and reservation.get("artifact_id") == artifact_id
+            and reservation.get("schema_sha256")
+            == VectorStore._canonical_schema_digest(schema)
+        )
+
+    @classmethod
+    def _canonical_proofs_match(cls, expected: dict, actual: dict) -> bool:
+        proof_keys = {
+            "row_count", "schema", "schema_sha256", "content_sha256", "table_version"
+        }
+        if (
+            not isinstance(expected, dict)
+            or not isinstance(actual, dict)
+            or set(expected) != proof_keys
+            or set(actual) != proof_keys
+        ):
+            return False
+        for key in ("row_count", "table_version"):
+            if type(expected.get(key)) is not int or type(actual.get(key)) is not int:
+                return False
+            if expected[key] != actual[key]:
+                return False
+        for key in ("schema_sha256", "content_sha256"):
+            if not isinstance(expected.get(key), str) or expected[key] != actual.get(key):
+                return False
+        try:
+            expected_schema = pa.ipc.read_schema(
+                pa.BufferReader(base64.b64decode(expected["schema"], validate=True))
+            )
+            actual_schema = pa.ipc.read_schema(
+                pa.BufferReader(base64.b64decode(actual["schema"], validate=True))
+            )
+        except Exception:
+            return False
+        expected_digest = cls._canonical_schema_digest(expected_schema)
+        return (
+            expected_schema.equals(actual_schema, check_metadata=True)
+            and expected["schema_sha256"] == expected_digest
+            and actual["schema_sha256"] == expected_digest
+        )
+
+    def _preintent_stage_schema(self, schema, artifact_id: str) -> pa.Schema:
+        metadata = dict(schema.metadata or {})
+        metadata.pop(_SWAP_ARTIFACT_METADATA_KEY, None)
+        schema = schema.with_metadata(metadata)
+        field = schema.field("id")
+        field_metadata = dict(field.metadata or {})
+        field_metadata[_SWAP_ARTIFACT_METADATA_KEY] = json.dumps(
+            {"artifact_id": artifact_id}, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return schema.set(schema.get_field_index("id"), field.with_metadata(field_metadata))
+
+    async def _reserve_preintent_stage(
+        self, claim, swap_id: int, schema: pa.Schema, *, migration_name: str
+    ) -> dict:
+        artifact_id = uuid.uuid4().hex
+        schema = self._preintent_stage_schema(schema, artifact_id)
+        schema_payload = base64.b64encode(schema.serialize().to_pybytes()).decode("ascii")
+        schema_sha256 = self._canonical_schema_digest(schema)
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current_state = migration_journal.read_index_swap_state(
+                conn, store="vector_store", table_name="chunks"
+            )
+            if any(
+                    marker["swap_id"] != swap_id
+                    and (
+                        (isinstance(marker.get("intent"), dict)
+                         and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE)
+                        or isinstance(marker.get("preintent_artifact"), dict)
+                    )
+                    and not marker.get("artifact_retired", False)
+
+                and (marker["active"] or marker.get("artifact_pending", False))
+                for marker in current_state["markers"]
+            ):
+                raise VectorStoreError(
+                    f"{migration_name}: pre-intent schema stage name has another owner"
+                )
+            marker = next(
+                item for item in current_state["markers"]
+                if item["swap_id"] == swap_id
+            )
+            migration_journal.record_index_swap_preintent_artifact(
+                conn,
+                swap_id=swap_id,
+                store_path=self.db_path,
+                owner_claim=claim,
+                expected_marker=marker,
+                artifact_id=artifact_id,
+                stage_table=CHUNKS_STAGING_TABLE,
+                schema_sha256=schema_sha256,
+            )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {
+            "artifact_id": artifact_id,
+            "stage_table": CHUNKS_STAGING_TABLE,
+            "schema": schema_payload,
+            "schema_sha256": schema_sha256,
+            "schema_object": schema,
+        }
+
+    async def _create_reserved_preintent_stage(
+        self,
+        claim,
+        swap_id: int,
+        data,
+        schema: pa.Schema,
+        *,
+        migration_name: str,
+    ):
+        reservation = await self._reserve_preintent_stage(
+            claim, swap_id, schema, migration_name=migration_name
+        )
+        table = await self.db.create_table(
+            CHUNKS_STAGING_TABLE,
+            data=data,
+            schema=reservation["schema_object"],
+        )
+        artifact_id = await self._swap_artifact_id(table)
+        if not self._validate_preintent_artifact_proof(
+            await table.schema(), artifact_id, reservation
+        ):
+            raise VectorStoreError(
+                f"{migration_name}: created stage differs from pre-create reservation"
+            )
+        return table, reservation
+
+    async def _reserve_stage_artifact(
+        self, claim, stage, *, stage_name: str, migration_name: str
+    ) -> None:
+        references = self._swap_artifact_references(stage_name)
+        blocking = [
+            marker for marker in references
+            if not marker.get("old_intact")
+            or not isinstance(marker.get("intent"), dict)
+            or not marker["intent"].get("artifact_id")
+        ]
+        if blocking:
+            raise VectorStoreError(
+                f"{migration_name}: stage is owned by an unsettled index swap"
+            )
+        await self._retire_old_intact_stage_references(
+            claim,
+            stage_name=stage_name,
+            stage=stage,
+            migration_name=migration_name,
+        )
+    async def _stage_descriptor(self, stage, *, stage_name: str, mutation_kind: str, identity=None) -> dict:
+        artifact_id = await self._swap_artifact_id(stage)
+        if artifact_id is None:
+            artifact_id = uuid.uuid4().hex
+            await self._stamp_swap_artifact(stage, artifact_id)
+        proof, arrow = await self._table_proof(stage)
+        prior_identity = {}
+        store_identity = {}
+        prior_canonical = None
+        prior_generation = None
+        generation_known = False
+        conn = self._swap_db_connection()
+        try:
+            try:
+                prior_identity = dict(conn.execute(
+                    "SELECT key, value FROM settings_kv WHERE key LIKE 'embedding_%'"
+                ).fetchall())
+                store_identity = dict(prior_identity)
+                generation_row = conn.execute(
+                    "SELECT id FROM migration_journal "
+                    "WHERE migration_name = 'index_generation:vector_store:chunks' "
+                    "ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                prior_generation = None if generation_row is None else int(generation_row[0])
+                generation_known = True
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc).casefold():
+                    raise
+                if "migration_journal" in str(exc).casefold():
+                    generation_known = True
+        finally:
+            conn.close()
+        names = await _list_table_names(self.db)
+        if "chunks" in names:
+            canonical = await self.db.open_table("chunks")
+            prior_canonical, _ = await self._table_proof(canonical)
+        return {
+            "version": 1,
+            "artifact_id": artifact_id,
+            "stage_table": stage_name,
+            "stage_version": proof["table_version"],
+            "row_count": proof["row_count"],
+            "schema": proof["schema"],
+            "schema_sha256": proof["schema_sha256"],
+            "content_sha256": proof["content_sha256"],
+            "mutation_kind": mutation_kind,
+            "identity": identity,
+            "preintent_schema_sha256": self._canonical_schema_digest(arrow.schema),
+            "store_identity": store_identity,
+            "prior_identity": prior_identity,
+            "prior_generation": prior_generation if generation_known else "unknown",
+            "prior_canonical": prior_canonical,
+        }
+
+    async def _validate_stage_descriptor(self, table, descriptor: dict) -> pa.Table | None:
+        arrow = None
+        valid = False
+        proof = {}
+        schema_matches = False
+        try:
+            stage_version = int(descriptor["stage_version"])
+            await table.checkout(stage_version)
+            proof, arrow = await self._table_proof(table)
+            schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(descriptor["schema"])))
+            schema_matches = arrow.schema.equals(schema, check_metadata=True)
+            valid = (
+                proof["table_version"] == stage_version
+                and proof["row_count"] == descriptor["row_count"]
+                and proof["content_sha256"] == descriptor["content_sha256"]
+                and schema_matches
+            )
+            if not valid:
+                logger.warning(
+                    "Pinned staging proof mismatch: rows=%s/%s content=%s/%s schema=%s",
+                    proof["row_count"], descriptor["row_count"],
+                    proof.get("content_sha256"), descriptor.get("content_sha256"),
+                    schema_matches,
+                )
+        except Exception as exc:
+            logger.warning("Could not prove pinned staging version: %s", exc)
+        try:
+            await table.checkout_latest()
+        except Exception as exc:
+            logger.warning("Could not restore staging table version after proof: %s", exc)
+            return None
+        return arrow if valid else None
+
+    def _finalize_index_swap(
+        self, *, swap_id: int, detail: str, table_proof: dict, claim, identity=None
+    ) -> int | None:
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                generation = publish_index_generation(
+                    store="vector_store", table_name="chunks", detail=detail, conn=conn
+                )
+            except Exception as exc:
+                conn.rollback()
+                conn.execute("BEGIN IMMEDIATE")
+                migration_journal.end_index_swap_transactional(
+                    conn, swap_id=swap_id, outcome="failed"
+                )
+                conn.commit()
+                logger.warning(
+                    "%s: index-generation publication failed after replacement; "
+                    "retaining swap debt and recovery artifact: %s",
+                    detail,
+                    exc,
+                )
+                return None
+
+            migration_journal.record_index_swap_fact(
+                conn, swap_id=swap_id, fact="table", value=table_proof, commit=False
+            )
+            migration_journal.record_index_swap_fact(
+                conn, swap_id=swap_id, fact="generation", value=generation, commit=False
+            )
+            if identity is not None:
+                migration_journal.record_index_swap_fact(
+                    conn, swap_id=swap_id, fact="identity", value=identity, commit=False
+                )
+            state = migration_journal.read_index_swap_state(
+                conn, store="vector_store", table_name="chunks"
+            )
+            markers = {marker["swap_id"]: marker for marker in state["markers"]}
+            debts = {debt["swap_id"]: debt for debt in state["debts"]}
+            for old_id, debt in debts.items():
+                if old_id == swap_id or not self._swap_marker_for_this_store(markers[old_id]):
+                    continue
+                predecessor = markers[old_id]
+                if predecessor["active"]:
+                    if predecessor["owner_proof"] is not None:
+                        valid = migration_journal.validate_stale_index_swap_owner(
+                            conn, swap_id=old_id, store_path=self.db_path,
+                            owner_claim=claim,
+                            expected_marker=predecessor,
+                            preflight_token=self._swap_preflight[old_id],
+                        )
+                    else:
+                        valid = migration_journal.validate_stale_replacement_successor(
+                            conn, swap_id=old_id, store_path=self.db_path,
+                            owner_claim=claim,
+                            expected_marker=predecessor,
+                            preflight_token=self._swap_preflight[old_id],
+                        )
+                    if not valid:
+                        raise VectorStoreError("predecessor swap ownership is not proven")
+                elif predecessor["owner_proof"] is not None:
+                    if not migration_journal.validate_terminal_index_swap_owner(
+                        conn,
+                        swap_id=old_id,
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=predecessor,
+                        expected_facts=set(debt["facts"]),
+                    ):
+                        raise VectorStoreError("terminal predecessor proof is not exact")
+                elif (
+                    predecessor["stage"] != "replacement_started"
+                    or "identity" in predecessor["required_facts"]
+                    or "identity" in debt["facts"]
+                ):
+                    raise VectorStoreError("bare terminal debt cannot be cleared by a newer swap")
+                facts_to_settle = (
+                    ("table", "generation")
+                    if identity is not None or "identity" not in predecessor["required_facts"]
+                    else ()
+                )
+                for fact in facts_to_settle:
+                    if fact in debt["facts"]:
+                        migration_journal.settle_index_swap_fact(
+                            conn, swap_id=old_id, fact=fact, store="vector_store",
+                            table_name="chunks",
+                            evidence=f"validated successor generation {generation}: {fact}",
+                            commit=False,
+                        )
+                updated = migration_journal.read_index_swap_state(
+                    conn, store="vector_store", table_name="chunks"
+                )
+                remains = any(item["swap_id"] == old_id for item in updated["debts"])
+                if predecessor["active"] and not remains:
+                    migration_journal.end_index_swap_transactional(
+                        conn, swap_id=old_id, outcome="recovered"
+                    )
+            migration_journal.end_index_swap_transactional(
+                conn, swap_id=swap_id, outcome="succeeded"
+            )
+            conn.commit()
+            return generation
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _read_embedding_identity_binding(self) -> dict:
+        conn = self._swap_db_connection()
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_kv'"
+            ).fetchone()
+            if exists is None:
+                return {}
+            return dict(conn.execute(
+                "SELECT key, value FROM settings_kv WHERE key LIKE 'embedding_%'"
+            ).fetchall())
+        finally:
+            conn.close()
+
+    def _read_published_generation(self) -> int | None:
+        conn = self._swap_db_connection()
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_journal'"
+            ).fetchone()
+            if exists is None:
+                return None
+            row = conn.execute(
+                "SELECT id FROM migration_journal "
+                "WHERE migration_name = 'index_generation:vector_store:chunks' "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return None if row is None else int(row[0])
+        finally:
+            conn.close()
+
+    def _validate_managed_repair_owner(
+        self, conn, *, marker: dict, claim, preflight_token: str | None
+    ) -> tuple[bool, dict | None]:
+        if claim.store_path != Path(self.db_path).resolve() or not migration_journal._lock_is_held(
+            claim.file_descriptor
+        ):
+            return False, None
+        state = migration_journal.read_index_swap_state(
+            conn, store="vector_store", table_name="chunks"
+        )
+        current = next(
+            (item for item in state["markers"] if item["swap_id"] == marker["swap_id"]),
+            None,
+        )
+        debt = next(
+            (item for item in state["debts"] if item["swap_id"] == marker["swap_id"]),
+            None,
+        )
+        if current != marker or debt is None:
+            return False, debt
+        if marker["active"]:
+            valid = preflight_token is not None and migration_journal.validate_stale_index_swap_owner(
+                conn,
+                swap_id=marker["swap_id"],
+                store_path=self.db_path,
+                owner_claim=claim,
+                expected_marker=marker,
+                preflight_token=preflight_token,
+            )
+        else:
+            valid = migration_journal.validate_terminal_index_swap_owner(
+                conn,
+                swap_id=marker["swap_id"],
+                store_path=self.db_path,
+                owner_claim=claim,
+                expected_marker=marker,
+                expected_facts=set(debt["facts"]),
+            )
+        return valid, debt
+
+    def _validate_pending_old_intact_artifact(
+        self,
+        conn,
+        *,
+        claim,
+        marker: dict,
+        allowed_retiring_ids: set[int] | None = None,
+    ) -> bool:
+        if (
+            claim.store_path != Path(self.db_path).resolve()
+            or not migration_journal._lock_is_held(claim.file_descriptor)
+        ):
+            return False
+        state = migration_journal.read_index_swap_state(
+            conn, store="vector_store", table_name="chunks"
+        )
+        current = next(
+            (item for item in state["markers"] if item["swap_id"] == marker["swap_id"]),
+            None,
+        )
+        if (
+            current != marker
+            or not marker.get("artifact_pending", False)
+            or marker.get("artifact_retired", False)
+            or marker["active"]
+            or marker.get("debt")
+        ):
+            return False
+        evidence = marker["old_intact"]
+        identity = self._embedding_identity_from_connection(conn)
+        generation = self._published_generation_from_connection(conn)
+        if identity != evidence["identity"] or generation != evidence["generation"]:
+            return False
+        stage_name = marker["intent"]["stage_table"]
+        allowed = allowed_retiring_ids or set()
+        debt_ids = {item["swap_id"] for item in state["debts"]}
+        return not any(
+            item["swap_id"] != marker["swap_id"]
+            and item["swap_id"] not in allowed
+            and isinstance(item.get("intent"), dict)
+            and item["intent"].get("stage_table") == stage_name
+            and (
+                item["active"]
+                or item["swap_id"] in debt_ids
+                or (
+                    item.get("old_intact") is not None
+                    and not item.get("artifact_retired", False)
+                )
+            )
+            for item in state["markers"]
+        )
+
+    async def _validate_pending_old_intact_native(
+        self, claim, marker: dict, stage, *, migration_name: str
+    ) -> bool:
+        connection = self._swap_db_connection()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            if not self._validate_pending_old_intact_artifact(
+                connection, claim=claim, marker=marker
+            ):
+                connection.rollback()
+                return False
+            connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+        descriptor = marker["intent"]
+        if await self._swap_artifact_id(stage) != descriptor.get("artifact_id"):
+            return False
+        proof = await self._validate_stage_descriptor(stage, descriptor)
+        return proof is not None
+
+    @staticmethod
+    def _embedding_identity_from_connection(conn) -> dict:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_kv'"
+        ).fetchone()
+        if exists is None:
+            return {}
+        return dict(conn.execute(
+            "SELECT key, value FROM settings_kv WHERE key LIKE 'embedding_%'"
+        ).fetchall())
+
+    @staticmethod
+    def _published_generation_from_connection(conn) -> int | None:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_journal'"
+        ).fetchone()
+        if exists is None:
+            return None
+        row = conn.execute(
+            "SELECT id FROM migration_journal "
+            "WHERE migration_name = 'index_generation:vector_store:chunks' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return None if row is None else int(row[0])
+
+    def _validate_old_intact_cleanup_state(
+        self, conn, *, claim, marker: dict
+    ) -> bool:
+        if (
+            claim.store_path != Path(self.db_path).resolve()
+            or not migration_journal._lock_is_held(claim.file_descriptor)
+        ):
+            return False
+        state = migration_journal.read_index_swap_state(
+            conn, store="vector_store", table_name="chunks"
+        )
+        current = next(
+            (item for item in state["markers"] if item["swap_id"] == marker["swap_id"]),
+            None,
+        )
+        if (
+            current != marker
+            or not self._validate_old_intact_artifact_reference(marker)
+            or marker.get("artifact_pending", False)
+            or any(item["swap_id"] == marker["swap_id"] for item in state["debts"])
+        ):
+            return False
+        stage_name = marker["intent"]["stage_table"]
+        debt_ids = {item["swap_id"] for item in state["debts"]}
+        if any(
+            item["swap_id"] != marker["swap_id"]
+            and isinstance(item.get("intent"), dict)
+            and item["intent"].get("stage_table") == stage_name
+            and (item["active"] or item["swap_id"] in debt_ids)
+            for item in state["markers"]
+        ):
+            return False
+        evidence = marker["old_intact"]
+        descriptor = marker["intent"]
+        if evidence != {
+            "canonical_proof": descriptor.get("prior_canonical"),
+            "identity": descriptor.get("prior_identity"),
+            "generation": descriptor.get("prior_generation"),
+        }:
+            return False
+        identity_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings_kv'"
+        ).fetchone()
+        identity = (
+            dict(conn.execute(
+                "SELECT key, value FROM settings_kv WHERE key LIKE 'embedding_%'"
+            ).fetchall())
+            if identity_table is not None
+            else {}
+        )
+        if identity != evidence["identity"]:
+            return False
+        latest = conn.execute(
+            "SELECT id FROM migration_journal"
+            " WHERE migration_name = 'index_generation:vector_store:chunks'"
+            " ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        generation = None if latest is None else int(latest[0])
+        return generation == evidence["generation"]
+
+    def _validate_old_intact_artifact_reference(
+        self, marker: dict
+    ) -> bool:
+        if (
+            not self._swap_marker_for_this_store(marker)
+            or marker.get("artifact_retired", False)
+            or marker.get("old_intact") is None
+            or not isinstance(marker.get("intent"), dict)
+            or marker["intent"].get("artifact_id") is None
+            or marker["intent"].get("stage_table") not in {
+                CHUNKS_STAGING_TABLE, DIMENSION_REBUILD_TABLE
+            }
+            or marker["active"]
+            or marker.get("debt")
+            or marker.get("artifact_pending", False)
+        ):
+            return False
+        evidence = marker["old_intact"]
+        descriptor = marker["intent"]
+        return evidence == {
+            "canonical_proof": descriptor.get("prior_canonical"),
+            "identity": descriptor.get("prior_identity"),
+            "generation": descriptor.get("prior_generation"),
+        }
+
+    async def _complete_old_intact_artifact_retirement(
+        self, claim, marker: dict, *, migration_name: str
+    ) -> None:
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            migration_journal.complete_old_intact_artifact_retirement(
+                conn,
+                swap_id=marker["swap_id"],
+                store_path=self.db_path,
+                owner_claim=claim,
+                expected_marker=marker,
+            )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    async def _retire_old_intact_stage_references_obsolete(
+        self, claim, *, stage_name: str, stage=None, migration_name: str
+    ) -> None:
+        state = self._read_swap_state()
+        references = [
+            marker for marker in state["markers"]
+            if self._swap_marker_for_this_store(marker)
+            and marker.get("old_intact") is not None
+            and isinstance(marker.get("intent"), dict)
+            and marker["intent"].get("stage_table") == stage_name
+            and not marker.get("artifact_retired", False)
+        ]
+        if not references:
+            return
+        if stage is not None and len(references) > 1:
+            artifact_ids = {
+                intent.get("artifact_id")
+                for item in references
+                if isinstance((intent := item.get("intent")), dict)
+            }
+            if len(artifact_ids) > 1:
+                raise VectorStoreError(
+                    f"{migration_name}: stacked old-intact references describe different artifacts"
+                )
+            artifact_id = await self._swap_artifact_id(stage)
+            stage_schema = stage.schema
+            if callable(stage_schema):
+                stage_schema = await stage_schema()
+            stage_proof, _ = await self._table_proof(stage)
+            for reference in references:
+                descriptor = reference["intent"]
+                if (
+                    descriptor.get("artifact_id") != artifact_id
+                    or await self._validate_stage_descriptor(stage, descriptor) is None
+                ):
+                    raise VectorStoreError(
+                        f"{migration_name}: stacked old-intact artifact identity differs"
+                    )
+                if (
+                    stage_proof["schema_sha256"]
+                    != reference["old_intact"]["canonical_proof"]["schema_sha256"]
+                    and descriptor.get("mutation_kind") == "dimension"
+                ):
+                    # Dimension stages are expected to differ from the old canonical
+                    # vector width; their own pinned descriptor is validated above.
+                    pass
+            names = await _list_table_names(self.db)
+            if "chunks" not in names:
+                raise VectorStoreError(f"{migration_name}: old-intact canonical table is missing")
+            canonical = await self.db.open_table("chunks")
+            canonical_proof, _ = await self._table_proof(canonical)
+            for reference in references:
+                evidence = reference["old_intact"]
+                if not self._canonical_proofs_match(
+                    evidence.get("canonical_proof"), canonical_proof
+                ):
+                    raise VectorStoreError(
+                        f"{migration_name}: stacked old-intact canonical proof changed"
+                    )
+        retirement_ids = tuple(item["swap_id"] for item in references)
+        ordered_references = sorted(
+            references,
+            key=lambda item: (item.get("artifact_pending", False), item["swap_id"]),
+            reverse=True,
+        )
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for reference in ordered_references:
+                current = next(
+                    item for item in migration_journal.read_index_swap_state(
+                        conn, store="vector_store", table_name="chunks"
+                    )["markers"]
+                    if item["swap_id"] == reference["swap_id"]
+                )
+                if current.get("artifact_retired", False):
+                    continue
+                if current.get("artifact_pending", False):
+                    valid = self._validate_pending_old_intact_artifact(
+                        conn, claim=claim, marker=current
+                    )
+                else:
+                    valid = self._validate_old_intact_cleanup_state(
+                        conn, claim=claim, marker=current
+                    )
+                if not valid:
+                    raise VectorStoreError(
+                        f"{migration_name}: stacked old-intact retirement proof changed"
+                    )
+                if not current.get("artifact_pending", False):
+                    migration_journal.retire_old_intact_artifact(
+                        conn,
+                        swap_id=current["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=current,
+                        expected_retiring_ids=retirement_ids,
+                    )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if stage is not None:
+            await self.db.drop_table(stage_name)
+        for reference in references:
+            latest = next(
+                item for item in self._read_swap_state()["markers"]
+                if item["swap_id"] == reference["swap_id"]
+            )
+            if latest.get("artifact_pending", False):
+                conn = self._swap_db_connection()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not self._validate_pending_old_intact_artifact(
+                        conn, claim=claim, marker=latest
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: stacked retirement completion proof changed"
+                        )
+                    migration_journal.complete_old_intact_artifact_retirement(
+                        conn,
+                        swap_id=latest["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=latest,
+                    )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+
+    async def _retire_old_intact_stage_references(
+        self, claim, *, stage_name: str, stage, migration_name: str
+    ) -> None:
+        state = self._read_swap_state()
+        references = [
+            marker for marker in state["markers"]
+            if marker.get("old_intact") is not None
+            and isinstance(marker.get("intent"), dict)
+            and marker["intent"].get("stage_table") == stage_name
+            and not marker.get("artifact_retired", False)
+            and self._swap_marker_for_this_store(marker)
+        ]
+        if not references:
+            return
+        artifact_id = await self._swap_artifact_id(stage)
+        canonical_names = await _list_table_names(self.db)
+        if "chunks" not in canonical_names:
+            raise VectorStoreError(f"{migration_name}: old-intact canonical table is missing")
+        canonical = await self.db.open_table("chunks")
+        canonical_proof, _ = await self._table_proof(canonical)
+        artifact_ids = set()
+        for item in references:
+            intent = item.get("intent")
+            if isinstance(intent, dict):
+                artifact_ids.add(intent.get("artifact_id"))
+            reservation = item.get("preintent_artifact")
+            if isinstance(reservation, dict):
+                artifact_ids.add(reservation.get("artifact_id"))
+        if len(artifact_ids) != 1:
+            raise VectorStoreError(
+                f"{migration_name}: stacked old-intact references describe different artifacts"
+            )
+        retirement_ids = {item["swap_id"] for item in references}
+        ordered_references = sorted(
+            references,
+            key=lambda item: (item.get("artifact_pending", False), item["swap_id"]),
+            reverse=True,
+        )
+        for reference in ordered_references:
+            descriptor = reference["intent"]
+            if (
+                descriptor.get("artifact_id") != artifact_id
+                or await self._validate_stage_descriptor(stage, descriptor) is None
+                or not self._canonical_proofs_match(
+                    reference["old_intact"].get("canonical_proof"), canonical_proof
+                )
+                or self._read_embedding_identity_binding()
+                != reference["old_intact"].get("identity")
+                or self._read_published_generation()
+                != reference["old_intact"].get("generation")
+            ):
+                raise VectorStoreError(
+                    f"{migration_name}: stacked old-intact artifact proof differs"
+                )
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for reference in ordered_references:
+                current = next(
+                    item for item in migration_journal.read_index_swap_state(
+                        conn, store="vector_store", table_name="chunks"
+                    )["markers"]
+                    if item["swap_id"] == reference["swap_id"]
+                )
+                expected_current = dict(reference)
+                expected_current["artifact_pending"] = current["artifact_pending"]
+                expected_current["artifact_retired"] = current["artifact_retired"]
+                if current != expected_current:
+                    raise VectorStoreError(
+                        f"{migration_name}: stacked old-intact marker changed"
+                    )
+                if current.get("artifact_pending", False):
+                    if not self._validate_pending_old_intact_artifact(
+                        conn,
+                        claim=claim,
+                        marker=current,
+                        allowed_retiring_ids=set(retirement_ids),
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: pending stacked retirement proof changed"
+                        )
+                else:
+                    if not self._validate_old_intact_cleanup_state(
+                        conn, claim=claim, marker=current
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: stacked retirement proof changed"
+                        )
+                    migration_journal.retire_old_intact_artifact(
+                        conn,
+                        swap_id=current["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=current,
+                        expected_retiring_ids=tuple(
+                            item["swap_id"] for item in references
+                        ),
+                    )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        await self.db.drop_table(stage_name)
+        for reference in references:
+            latest = next(
+                item for item in self._read_swap_state()["markers"]
+                if item["swap_id"] == reference["swap_id"]
+            )
+            if not latest.get("artifact_pending", False):
+                continue
+            conn = self._swap_db_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not self._validate_pending_old_intact_artifact(
+                    conn,
+                    claim=claim,
+                    marker=latest,
+                    allowed_retiring_ids=set(retirement_ids),
+                ):
+                    raise VectorStoreError(
+                        f"{migration_name}: stacked retirement completion proof changed"
+                    )
+                migration_journal.complete_old_intact_artifact_retirement(
+                    conn,
+                    swap_id=latest["swap_id"],
+                    store_path=self.db_path,
+                    owner_claim=claim,
+                    expected_marker=latest,
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    async def _cleanup_old_intact_artifact(
+        self, claim, marker: dict, *, migration_name: str
+    ) -> bool:
+        descriptor = marker.get("intent")
+        if not isinstance(descriptor, dict):
+            raise VectorStoreError(f"{migration_name}: old-intact marker has no descriptor")
+        stage_name = descriptor.get("stage_table")
+        table_names = await _list_table_names(self.db)
+        if stage_name not in table_names:
+            if marker.get("artifact_pending", False):
+                conn = self._swap_db_connection()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not self._validate_pending_old_intact_artifact(
+                        conn, claim=claim, marker=marker
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: pending old-intact cleanup proof changed"
+                        )
+                    migration_journal.complete_old_intact_artifact_retirement(
+                        conn,
+                        swap_id=marker["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=marker,
+                    )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+            elif marker.get("artifact_retired", False):
+                return True
+            else:
+                conn = self._swap_db_connection()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not self._validate_old_intact_cleanup_state(
+                        conn, claim=claim, marker=marker
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: old-intact absent-artifact proof changed"
+                        )
+                    migration_journal.retire_old_intact_artifact(
+                        conn,
+                        swap_id=marker["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=marker,
+                    )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+                retired_marker = next(
+                    item for item in self._read_swap_state()["markers"]
+                    if item["swap_id"] == marker["swap_id"]
+                )
+                await self._complete_old_intact_artifact_retirement(
+                    claim, retired_marker, migration_name=migration_name
+                )
+            return True
+        stage = await self.db.open_table(stage_name)
+        actual_artifact_id = await self._swap_artifact_id(stage)
+        if marker.get("artifact_pending", False) and actual_artifact_id == descriptor.get("artifact_id"):
+            if not await self._validate_pending_old_intact_native(
+                claim, marker, stage, migration_name=migration_name
+            ):
+                raise VectorStoreError(
+                    f"{migration_name}: pending old-intact cleanup proof changed"
+                )
+        stage_schema = stage.schema
+        if callable(stage_schema):
+            stage_schema = await stage_schema()
+        actual_stage_proof, _stage_arrow = await self._table_proof(stage)
+        if marker.get("artifact_pending", False) and actual_artifact_id != descriptor.get("artifact_id"):
+            state = self._read_swap_state()
+            debt_ids = {item["swap_id"] for item in state["debts"]}
+            newer_owner = any(
+                item["swap_id"] > marker["swap_id"]
+                and item["owner_proof"] is not None
+                and item["active"]
+                and self._swap_marker_for_this_store(item)
+                and (
+                    item.get("intent") is None
+                    or (
+                        isinstance(item.get("intent"), dict)
+                        and item["intent"].get("stage_table") == stage_name
+                        and item["intent"].get("artifact_id") == actual_artifact_id
+                    )
+                )
+                for item in state["markers"]
+                if item["active"] or item["swap_id"] in debt_ids
+            )
+            if not newer_owner:
+                raise VectorStoreError(
+                    f"{migration_name}: pending old-intact artifact identity differs"
+                )
+            newer_markers = [
+                item for item in state["markers"]
+                if item["swap_id"] > marker["swap_id"]
+                and item["owner_proof"] is not None
+                and item["active"]
+                and self._swap_marker_for_this_store(item)
+                and item.get("intent") is None
+                and isinstance(item.get("preintent_artifact"), dict)
+                and item["preintent_artifact"].get("artifact_id")
+                == actual_artifact_id
+            ]
+            if not any(
+                self._validate_preintent_artifact_proof(
+                    stage_schema, actual_artifact_id, item["preintent_artifact"]
+                )
+                and actual_stage_proof["schema_sha256"]
+                == item["preintent_artifact"]["schema_sha256"]
+                for item in newer_markers
+            ):
+                raise VectorStoreError(
+                    f"{migration_name}: newer pre-intent artifact proof does not match native stage"
+                )
+            await self._complete_old_intact_artifact_retirement(
+                claim, marker, migration_name=migration_name
+            )
+            return False
+        if actual_artifact_id != descriptor.get("artifact_id"):
+            if marker.get("artifact_retired", False):
+                state = self._read_swap_state()
+                debt_ids = {item["swap_id"] for item in state["debts"]}
+                newer_owners = [
+                    item for item in state["markers"]
+                    if item["swap_id"] > marker["swap_id"]
+                    and item.get("owner_proof") is not None
+                    and item["active"]
+                    and self._swap_marker_for_this_store(item)
+                    and (
+                        (isinstance(item.get("intent"), dict)
+                         and item["intent"].get("stage_table") == stage_name
+                         and item["intent"].get("artifact_id") == actual_artifact_id)
+                        or (isinstance(item.get("preintent_artifact"), dict)
+                            and item["preintent_artifact"].get("stage_table") == stage_name
+                            and item["preintent_artifact"].get("artifact_id") == actual_artifact_id)
+                    )
+                    for item in state["markers"]
+                    if item["active"] or item["swap_id"] in debt_ids
+                ]
+                if newer_owners:
+                    return False
+                raise VectorStoreError(
+                    f"{migration_name}: retired old-intact staging name was reused unexpectedly"
+                )
+            if marker.get("artifact_pending", False):
+                raise VectorStoreError(
+                    f"{migration_name}: pending old-intact artifact identity differs"
+                )
+            state = self._read_swap_state()
+            debt_ids = {item["swap_id"] for item in state["debts"]}
+            newer_owner = any(
+                item["swap_id"] > marker["swap_id"]
+                and self._swap_marker_for_this_store(item)
+                and item["owner_proof"] is not None
+                and item["active"]
+                and (
+                    item.get("intent") is None
+                    or (
+                        isinstance(item.get("intent"), dict)
+                        and item["intent"].get("stage_table") == stage_name
+                        and item["intent"].get("artifact_id") == actual_artifact_id
+                    )
+                )
+                and (item["active"] or item["swap_id"] in debt_ids)
+                for item in state["markers"]
+            )
+            if newer_owner:
+                if marker.get("artifact_pending", False):
+                    conn = self._swap_db_connection()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        if not self._validate_pending_old_intact_artifact(
+                            conn, claim=claim, marker=marker
+                        ):
+                            raise VectorStoreError(
+                                f"{migration_name}: pending retirement owner changed"
+                            )
+                        migration_journal.complete_old_intact_artifact_retirement(
+                            conn,
+                            swap_id=marker["swap_id"],
+                            store_path=self.db_path,
+                            owner_claim=claim,
+                            expected_marker=marker,
+                        )
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+                    return False
+                if marker.get("artifact_pending", False):
+                    raise VectorStoreError(
+                        f"{migration_name}: pending old-intact artifact must validate its exact instance before completion"
+                    )
+                else:
+                    conn = self._swap_db_connection()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        if not self._validate_old_intact_cleanup_state(
+                            conn, claim=claim, marker=marker
+                        ):
+                            raise VectorStoreError(
+                                f"{migration_name}: old-intact cleanup proof changed"
+                            )
+                        migration_journal.retire_old_intact_artifact(
+                            conn,
+                            swap_id=marker["swap_id"],
+                            store_path=self.db_path,
+                            owner_claim=claim,
+                            expected_marker=marker,
+                        )
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+                    retired_marker = next(
+                        item for item in self._read_swap_state()["markers"]
+                        if item["swap_id"] == marker["swap_id"]
+                    )
+                    await self._complete_old_intact_artifact_retirement(
+                        claim, retired_marker, migration_name=migration_name
+                    )
+                return True
+            raise VectorStoreError(
+                f"{migration_name}: old-intact staging artifact identity differs"
+            )
+        if await self._validate_stage_descriptor(stage, descriptor) is None:
+            raise VectorStoreError(
+                f"{migration_name}: old-intact staging artifact failed validation"
+            )
+        canonical_names = await _list_table_names(self.db)
+        if "chunks" not in canonical_names:
+            raise VectorStoreError(
+                f"{migration_name}: old-intact canonical table is missing"
+            )
+        canonical = await self.db.open_table("chunks")
+        canonical_proof, _ = await self._table_proof(canonical)
+        evidence = marker["old_intact"]
+        if (
+            not self._canonical_proofs_match(evidence.get("canonical_proof"), canonical_proof)
+            or self._read_embedding_identity_binding() != evidence.get("identity")
+            or self._read_published_generation() != evidence.get("generation")
+        ):
+            raise VectorStoreError(
+                f"{migration_name}: old-intact canonical binding changed"
+            )
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if marker.get("artifact_pending", False):
+                if not self._validate_pending_old_intact_artifact(
+                    conn, claim=claim, marker=marker
+                ):
+                    raise VectorStoreError(
+                        f"{migration_name}: pending old-intact cleanup proof changed"
+                    )
+            else:
+                if not self._validate_old_intact_cleanup_state(
+                    conn, claim=claim, marker=marker
+                ):
+                    raise VectorStoreError(
+                        f"{migration_name}: old-intact cleanup proof changed or artifact is referenced"
+                    )
+                migration_journal.retire_old_intact_artifact(
+                    conn,
+                    swap_id=marker["swap_id"],
+                    store_path=self.db_path,
+                    owner_claim=claim,
+                    expected_marker=marker,
+                )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        retired_marker = next(
+            item for item in self._read_swap_state()["markers"]
+            if item["swap_id"] == marker["swap_id"]
+        )
+        await self.db.drop_table(stage_name)
+        for pending_marker in self._read_swap_state()["markers"]:
+            if (
+                pending_marker.get("artifact_pending", False)
+                and isinstance(pending_marker.get("intent"), dict)
+                and pending_marker["intent"].get("stage_table") == stage_name
+                and pending_marker.get("old_intact") is not None
+                and self._swap_marker_for_this_store(pending_marker)
+            ):
+                pending_conn = self._swap_db_connection()
+                try:
+                    pending_conn.execute("BEGIN IMMEDIATE")
+                    if not self._validate_pending_old_intact_artifact(
+                        pending_conn, claim=claim, marker=pending_marker
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: stacked pending retirement proof changed"
+                        )
+                    migration_journal.complete_old_intact_artifact_retirement(
+                        pending_conn,
+                        swap_id=pending_marker["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=pending_marker,
+                    )
+                    pending_conn.commit()
+                except BaseException:
+                    if pending_conn.in_transaction:
+                        pending_conn.rollback()
+                    raise
+                finally:
+                    pending_conn.close()
+        return True
+
+    async def _repair_managed_swap(
+        self, claim, marker: dict, *, migration_name: str, preflight_token: str | None
+    ) -> None:
+        descriptor = marker.get("intent")
+        if not isinstance(descriptor, dict):
+            raise VectorStoreError(f"{migration_name}: managed swap has no descriptor")
+        stage_name = descriptor.get("stage_table")
+        if stage_name not in await _list_table_names(self.db):
+            raise VectorStoreError(f"{migration_name}: retained swap artifact is missing")
+        stage = await self.db.open_table(stage_name)
+        if await self._swap_artifact_id(stage) != descriptor.get("artifact_id"):
+            raise VectorStoreError(f"{migration_name}: retained artifact identity differs")
+        pinned_arrow = await self._validate_stage_descriptor(stage, descriptor)
+        if pinned_arrow is None:
+            raise VectorStoreError(f"{migration_name}: retained swap artifact failed validation")
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN")
+            valid, debt = self._validate_managed_repair_owner(
+                conn,
+                marker=marker,
+                claim=claim,
+                preflight_token=preflight_token,
+            )
+            if not valid:
+                reason = (
+                    "owner proof changed"
+                    if marker["owner_proof"] is not None
+                    else "owner proof is missing"
+                )
+                raise VectorStoreError(f"{migration_name}: retained swap {reason}")
+            conn.rollback()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        canonical_names = await _list_table_names(self.db)
+        if "chunks" in canonical_names:
+            canonical = await self.db.open_table("chunks")
+            canonical_proof, _ = await self._table_proof(canonical)
+            current_identity = self._read_embedding_identity_binding()
+            current_generation = self._read_published_generation()
+            old_intact = (
+                descriptor.get("mutation_kind") in {"schema", "dimension"}
+                and descriptor.get("prior_generation") != "unknown"
+                and self._canonical_proofs_match(
+                    descriptor.get("prior_canonical"), canonical_proof
+                )
+                and descriptor.get("prior_identity") == current_identity
+                and descriptor.get("prior_generation") == current_generation
+            )
+            if old_intact:
+                conn = self._swap_db_connection()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    valid, debt = self._validate_managed_repair_owner(
+                        conn,
+                        marker=marker,
+                        claim=claim,
+                        preflight_token=preflight_token,
+                    )
+                    if not valid:
+                        raise VectorStoreError(f"{migration_name}: old-intact owner proof changed")
+                    migration_journal.resolve_index_swap_old_intact(
+                        conn,
+                        swap_id=marker["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=marker,
+                        descriptor=descriptor,
+                        evidence={
+                            "canonical_proof": descriptor["prior_canonical"],
+                            "identity": current_identity,
+                            "generation": current_generation,
+                        },
+                    )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+                marker = next(
+                    item for item in self._read_swap_state()["markers"]
+                    if item["swap_id"] == marker["swap_id"]
+                )
+                await self._cleanup_old_intact_artifact(
+                    claim, marker, migration_name=migration_name
+                )
+                return
+            conn = self._swap_db_connection()
+            try:
+                conn.execute("BEGIN")
+                valid, _debt = self._validate_managed_repair_owner(
+                    conn,
+                    marker=marker,
+                    claim=claim,
+                    preflight_token=preflight_token,
+                )
+                if not valid:
+                    raise VectorStoreError(f"{migration_name}: final pre-drop owner proof changed")
+                conn.rollback()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+            await self.db.drop_table("chunks")
+        frame = pinned_arrow.to_pandas()
+        schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(descriptor["schema"])))
+        self.table = await self.db.create_table("chunks", data=frame, schema=schema)
+        if await self.table.count_rows() != descriptor["row_count"]:
+            raise VectorStoreError(f"{migration_name}: recovered row count differs")
+        await self._restore_default_indices(migration_name=migration_name)
+        proof, _ = await self._table_proof(self.table)
+        if proof["content_sha256"] != descriptor["content_sha256"]:
+            raise VectorStoreError(f"{migration_name}: recovered content differs")
+        identity = descriptor.get("identity")
+        identity_persisted = isinstance(identity, dict)
+        if identity_persisted:
+            try:
+                await self.record_embedding_metadata(
+                    identity["dim"], model_id=identity["model_id"],
+                    prefix_hash=identity["prefix_hash"], raise_on_error=True,
+                )
+            except sqlite3.Error as exc:
+                logger.critical(
+                    "%s: recovered embedding identity could not be persisted; "
+                    "retaining debt and artifact: %s",
+                    migration_name,
+                    exc,
+                )
+                return
+        conn = self._swap_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            valid, debt = self._validate_managed_repair_owner(
+                conn,
+                marker=marker,
+                claim=claim,
+                preflight_token=preflight_token,
+            )
+            if not valid:
+                raise VectorStoreError(f"{migration_name}: final retained owner proof changed")
+            generation = migration_journal.publish_index_generation(
+                conn, store="vector_store", table_name="chunks",
+                detail=f"{migration_name}: retained swap recovery", commit=False,
+            )
+            valid, debt = self._validate_managed_repair_owner(
+                conn,
+                marker=marker,
+                claim=claim,
+                preflight_token=preflight_token,
+            )
+            if not valid:
+                raise VectorStoreError(f"{migration_name}: final settlement owner proof changed")
+            for fact in ("table", "generation"):
+                if fact in debt["facts"]:
+                    migration_journal.settle_index_swap_fact(
+                        conn, swap_id=marker["swap_id"], fact=fact,
+                        store="vector_store", table_name="chunks",
+                        evidence=f"retained artifact validated at generation {generation}:{fact}",
+                        commit=False,
+                    )
+            if identity_persisted and "identity" in debt["facts"]:
+                migration_journal.settle_index_swap_fact(
+                    conn, swap_id=marker["swap_id"], fact="identity",
+                    store="vector_store", table_name="chunks",
+                    evidence=f"retained identity persisted at generation {generation}",
+                    commit=False,
+                )
+            updated = migration_journal.read_index_swap_state(
+                conn, store="vector_store", table_name="chunks"
+            )
+            if marker["active"] and not any(
+                item["swap_id"] == marker["swap_id"] for item in updated["debts"]
+            ):
+                migration_journal.end_index_swap_transactional(
+                    conn, swap_id=marker["swap_id"], outcome="recovered"
+                )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        await self.db.drop_table(stage_name)
+
+    async def _reconcile_dimension_rebuild_state(self, *, migration_name: str) -> None:
+        """Recover a managed dimension artifact before dimension-table reclaim."""
+        if self.db is None:
+            return
+        state = self._read_swap_state()
+        old_intact = [
+            marker for marker in state["markers"]
+            if marker.get("old_intact") is not None
+            and marker.get("artifact_pending", False)
+            and isinstance(marker.get("intent"), dict)
+            and self._swap_marker_for_this_store(marker)
+            and marker["intent"].get("stage_table") == DIMENSION_REBUILD_TABLE
+        ]
+        candidates = [
+            marker for marker in state["markers"]
+            if isinstance(marker.get("intent"), dict)
+            and self._swap_marker_for_this_store(marker)
+            and marker["intent"].get("stage_table") == DIMENSION_REBUILD_TABLE
+            and not marker.get("old_intact")
+            and any(debt["swap_id"] == marker["swap_id"] and debt["facts"] for debt in state["debts"])
+        ]
+        if not candidates and not old_intact:
+            settled_old = [
+                marker for marker in state["markers"]
+                if marker.get("old_intact") is not None
+                and not marker.get("artifact_retired", False)
+                and isinstance(marker.get("intent"), dict)
+                and marker["intent"].get("stage_table") == DIMENSION_REBUILD_TABLE
+                and self._swap_marker_for_this_store(marker)
+            ]
+            if not settled_old:
+                return
+            with migration_journal.index_swap_owner_claim(
+                self.db_path, timeout=0
+            ) as claim:
+                for marker in settled_old:
+                    await self._cleanup_old_intact_artifact(
+                        claim, marker, migration_name=migration_name
+                    )
+            return
+
+        if not candidates:
+            with migration_journal.index_swap_owner_claim(
+                self.db_path, timeout=0
+            ) as claim:
+                for marker in old_intact:
+                    await self._cleanup_old_intact_artifact(
+                        claim, marker, migration_name=migration_name
+                    )
+            return
+        active = [marker for marker in candidates if marker["active"]]
+        conn = self._swap_db_connection()
+        try:
+            tokens = {
+                marker["swap_id"]: migration_journal.index_swap_preflight_token(
+                    conn, swap_id=marker["swap_id"]
+                )
+                for marker in active
+            }
+        finally:
+            conn.close()
+        with migration_journal.index_swap_owner_claim(self.db_path, timeout=0) as claim:
+            for marker in active:
+                conn = self._swap_db_connection()
+                try:
+                    if not migration_journal.validate_stale_index_swap_owner(
+                        conn,
+                        swap_id=marker["swap_id"],
+                        store_path=self.db_path,
+                        owner_claim=claim,
+                        expected_marker=marker,
+                        preflight_token=tokens[marker["swap_id"]],
+                    ):
+                        raise VectorStoreError(
+                            f"{migration_name}: dimension swap owner cannot be recovered safely"
+                        )
+                finally:
+                    conn.close()
+            cleaned_old = False
+            for marker in old_intact:
+                cleaned = await self._cleanup_old_intact_artifact(
+                    claim, marker, migration_name=migration_name
+                )
+                cleaned_old = cleaned_old or cleaned
+                if not cleaned:
+                    newest_candidate = max(
+                        candidates, key=lambda item: item["swap_id"]
+                    )
+                    if newest_candidate["swap_id"] < marker["swap_id"]:
+                        return
+            if cleaned_old:
+                return
+            await self._repair_managed_swap(
+                claim,
+                candidates[-1],
+                migration_name=migration_name,
+                preflight_token=tokens.get(candidates[-1]["swap_id"]),
+            )
+            for old_marker in self._read_swap_state()["markers"]:
+                if (
+                    old_marker.get("artifact_pending", False)
+                    and isinstance(old_marker.get("intent"), dict)
+                    and old_marker["intent"].get("stage_table") == DIMENSION_REBUILD_TABLE
+                    and old_marker["old_intact"] is not None
+                ):
+                    await self._complete_old_intact_artifact_retirement(
+                        claim, old_marker, migration_name=migration_name
+                    )
+
+
+    async def _recover_legacy_chunks_from_staging(
+        self, staging, staging_df, *, migration_name: str, canonical_exists: bool
+    ) -> None:
+        """Journal legacy recovery and retain ownership through async completion."""
+        owner = asyncio.create_task(
+            self._recover_legacy_chunks_from_staging_owned(
+                staging,
+                staging_df,
+                migration_name=migration_name,
+                canonical_exists=canonical_exists,
+            )
+        )
+        try:
+            await asyncio.shield(owner)
+        except asyncio.CancelledError:
+            try:
+                await owner
+            finally:
+                raise
+
+    async def _recover_legacy_chunks_from_staging_owned(
+        self, staging, staging_df, *, migration_name: str, canonical_exists: bool
+    ) -> None:
+        """Journal a data-bearing legacy recovery before replacing canonical."""
+        claim = self._active_swap_claim or migration_journal.index_swap_owner_claim(
+            self.db_path, timeout=0
+        )
+        owns_claim = claim is not self._active_swap_claim
+        self._active_swap_claim = claim
+        swap_id = None
+        self._swap_preflight = {}
+        try:
+            conn = self._swap_db_connection()
+            try:
+                for marker in self._read_swap_state()["markers"]:
+                    if marker["active"]:
+                        self._swap_preflight[marker["swap_id"]] = (
+                            migration_journal.index_swap_preflight_token(
+                                conn, swap_id=marker["swap_id"]
+                            )
+                        )
+                swap_id = migration_journal.begin_index_swap(
+                    conn,
+                    store="vector_store",
+                    table_name="chunks",
+                    detail=f"{migration_name}: legacy staging recovery",
+                    required_facts=("table", "generation"),
+                    owner_claim=claim,
+                )
+                self._active_swap_claim = claim
+                self._dimension_swap_id = swap_id
+
+            finally:
+                conn.close()
+            descriptor = await self._stage_descriptor(
+                staging,
+                stage_name=CHUNKS_STAGING_TABLE,
+                mutation_kind="schema",
+            )
+            self._record_swap_intent(swap_id, descriptor)
+            conn = self._swap_db_connection()
+            try:
+                migration_journal.mark_index_swap_replacement_started(
+                    conn, swap_id=swap_id
+                )
+            finally:
+                conn.close()
+            if canonical_exists:
+                await self.db.drop_table("chunks")
+            self.table = await self.db.create_table("chunks", data=staging_df)
+            recovered_rows = await self.table.count_rows()
+            if recovered_rows != len(staging_df):
+                raise VectorStoreError(
+                    f"{migration_name}: canonical 'chunks' rebuild from "
+                    f"'{CHUNKS_STAGING_TABLE}' failed row parity "
+                    f"({len(staging_df)} -> {recovered_rows})."
+                )
+            await self._restore_default_indices(migration_name=migration_name)
+            proof, _ = await self._table_proof(self.table)
+            generation = self._finalize_index_swap(
+                swap_id=swap_id,
+                detail=f"{migration_name}: legacy staging recovery validated",
+                table_proof=proof,
+                claim=claim,
+            )
+            if generation is None or self._has_index_swap_debt(swap_id):
+                return
+            await self.db.drop_table(CHUNKS_STAGING_TABLE)
+        except BaseException:
+            if swap_id is not None:
+                try:
+                    self._end_index_swap(swap_id, "failed")
+                except Exception:
+                    logger.warning(
+                        "%s: failed to end legacy recovery marker", migration_name,
+                        exc_info=True,
+                    )
+            raise
+        finally:
+            self._swap_preflight = None
+            if owns_claim:
+                self._active_swap_claim = None
+                claim.release()
+
     async def _reconcile_chunks_rebuild_state(self, *, migration_name: str) -> None:
         """Recovery-first reconciliation of a crashed ``chunks`` table swap.
 
@@ -2813,9 +4639,276 @@ class VectorStore:
         """
         if self.db is None:
             return
+        swap_state = self._read_swap_state()
+        active_markers = [marker for marker in swap_state["markers"] if marker["active"]]
+        old_intact_markers = [
+            marker for marker in swap_state["markers"]
+            if marker.get("old_intact") is not None
+            and not marker.get("artifact_retired", False)
+            and isinstance(marker.get("intent"), dict)
+            and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+            and self._swap_marker_for_this_store(marker)
+        ]
+        managed = [
+            marker
+            for marker in swap_state["markers"]
+            if isinstance(marker.get("intent"), dict)
+            and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+            and (
+                any(
+                    debt["swap_id"] == marker["swap_id"]
+                    for debt in swap_state["debts"]
+                )
+                or (
+                    marker.get("old_intact") is not None
+                    and not marker.get("artifact_retired", False)
+                )
+            )
+            and marker["owner_proof"] is not None
+            and self._swap_marker_for_this_store(marker)
+        ]
+        if active_markers or swap_state["debts"] or old_intact_markers:
+            conn = self._swap_db_connection()
+            try:
+                preflight = {
+                    marker["swap_id"]: migration_journal.index_swap_preflight_token(
+                        conn, swap_id=marker["swap_id"]
+                    )
+                    for marker in active_markers
+                }
+            finally:
+                conn.close()
+            with migration_journal.index_swap_owner_claim(self.db_path, timeout=0) as claim:
+                for marker in active_markers:
+                    conn = self._swap_db_connection()
+                    try:
+                        if marker["owner_proof"] is not None:
+                            valid = migration_journal.validate_stale_index_swap_owner(
+                                conn, swap_id=marker["swap_id"], store_path=self.db_path,
+                                owner_claim=claim, expected_marker=marker,
+                                preflight_token=preflight[marker["swap_id"]],
+                            )
+                        elif marker["stage"] == "replacement_started":
+                            valid = migration_journal.validate_stale_replacement_successor(
+                                conn, swap_id=marker["swap_id"], store_path=self.db_path,
+                                owner_claim=claim, expected_marker=marker,
+                                preflight_token=preflight[marker["swap_id"]],
+                            )
+                        else:
+                            valid = migration_journal.close_stale_index_swap(
+                                conn, swap_id=marker["swap_id"], store_path=self.db_path,
+                                expected_marker=marker,
+                                preflight_token=preflight[marker["swap_id"]],
+                                owner_claim=claim,
+                            )
+                    finally:
+                        conn.close()
+                    if not valid:
+                        raise VectorStoreError(
+                            f"{migration_name}: active index swap cannot be safely recovered."
+                        )
+                pre_intent_schema_markers = [
+                    marker for marker in active_markers
+                    if marker["owner_proof"] is not None
+                    and marker["stage"] == "swap_started"
+                    and marker.get("intent") is None
+                    and isinstance(marker.get("preintent_artifact"), dict)
+                    and self._swap_marker_for_this_store(marker)
+                ]
+                unreserved_pre_intent_markers = [
+                    marker for marker in active_markers
+                    if marker["owner_proof"] is not None
+                    and marker["stage"] == "swap_started"
+                    and marker.get("intent") is None
+                    and marker.get("preintent_artifact") is None
+                    and self._swap_marker_for_this_store(marker)
+                ]
+                if unreserved_pre_intent_markers and CHUNKS_STAGING_TABLE in await _list_table_names(self.db):
+                    raise VectorStoreError(
+                        f"{migration_name}: pre-intent stage identity is not durably proven"
+                    )
+                pre_intent_schema_markers.extend(unreserved_pre_intent_markers)
+                if pre_intent_schema_markers:
+                    if len(pre_intent_schema_markers) > 1:
+                        raise VectorStoreError(
+                            f"{migration_name}: stacked pre-intent schema references require independent recovery"
+                        )
+                    current_names = await _list_table_names(self.db)
+                    if CHUNKS_STAGING_TABLE in current_names:
+                        current_state = self._read_swap_state()
+                        debt_ids = {item["swap_id"] for item in current_state["debts"]}
+                        reservations = [
+                            marker.get("preintent_artifact")
+                            for marker in pre_intent_schema_markers
+                            if isinstance(marker.get("preintent_artifact"), dict)
+                        ]
+                        stage = await self.db.open_table(CHUNKS_STAGING_TABLE)
+                        stage_schema = stage.schema
+                        if callable(stage_schema):
+                            stage_schema = await stage_schema()
+                        stage_artifact_id = await self._swap_artifact_id(stage)
+                        stage_proof, _stage_arrow = await self._table_proof(stage)
+                        exact_owner = any(
+                            self._validate_preintent_artifact_proof(
+                                stage_schema, stage_artifact_id, reservation
+                            )
+                            and stage_proof["schema_sha256"]
+                            == reservation["schema_sha256"]
+                            for reservation in reservations
+                        )
+                        has_other_reference = any(
+                            marker["swap_id"] not in {
+                                item["swap_id"] for item in pre_intent_schema_markers
+                            }
+                            and (
+                                (isinstance(marker.get("intent"), dict)
+                                 and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+                                 and (marker["active"] or marker["swap_id"] in debt_ids))
+                                or (marker.get("artifact_pending", False)
+                                    and isinstance(marker.get("intent"), dict)
+                                    and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE)
+                            )
+                            for marker in current_state["markers"]
+                        )
+                        if not exact_owner:
+                            raise VectorStoreError(
+                                f"{migration_name}: pre-intent stage identity is not durably proven"
+                            )
+                        if has_other_reference:
+                            raise VectorStoreError(
+                                f"{migration_name}: pre-intent staging has another durable owner"
+                            )
+                        await self.db.drop_table(CHUNKS_STAGING_TABLE)
+                        for pending_marker in current_state["markers"]:
+                            if (
+                                pending_marker.get("artifact_pending", False)
+                                and isinstance(pending_marker.get("intent"), dict)
+                                and pending_marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+                                and pending_marker.get("old_intact") is not None
+                                and self._swap_marker_for_this_store(pending_marker)
+                            ):
+                                await self._complete_old_intact_artifact_retirement(
+                                    claim,
+                                    pending_marker,
+                                    migration_name=migration_name,
+                                )
+                    for marker in pre_intent_schema_markers:
+                        conn = self._swap_db_connection()
+                        try:
+                            closed = migration_journal.close_stale_index_swap(
+                                conn,
+                                swap_id=marker["swap_id"],
+                                store_path=self.db_path,
+                                expected_marker=marker,
+                                preflight_token=preflight[marker["swap_id"]],
+                                owner_claim=claim,
+                            )
+                        finally:
+                            conn.close()
+                        if not closed:
+                            raise VectorStoreError(
+                                f"{migration_name}: pre-intent schema marker changed during cleanup"
+                            )
+                    for marker in self._read_swap_state()["markers"]:
+                        if (
+                            marker.get("artifact_pending", False)
+                            and isinstance(marker.get("intent"), dict)
+                            and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+                            and marker.get("old_intact") is not None
+                        ):
+                            await self._complete_old_intact_artifact_retirement(
+                                claim, marker, migration_name=migration_name
+                            )
+                    return
+                still_protects_table = False
+                if old_intact_markers:
+                    for marker in old_intact_markers:
+                        cleaned = await self._cleanup_old_intact_artifact(
+                            claim, marker, migration_name=migration_name
+                        )
+                        still_protects_table = still_protects_table or not cleaned
+                refreshed = {
+                    item["swap_id"]: item
+                    for item in self._read_swap_state()["markers"]
+                }
+                managed = [
+                    refreshed.get(marker["swap_id"], marker)
+                    for marker in managed
+                ]
+                managed = [
+                    marker for marker in managed
+                    if (
+                        not marker.get("artifact_pending", False)
+                        and not marker.get("artifact_retired", False)
+                        and not self._validate_old_intact_artifact_reference(marker)
+                    )
+                ]
+                if still_protects_table:
+                    return
+                if managed:
+                    managed_marker = managed[-1]
+                    await self._repair_managed_swap(
+                        claim,
+                        managed_marker,
+                        migration_name=migration_name,
+                        preflight_token=preflight.get(managed_marker["swap_id"]),
+                    )
+                    for marker in self._read_swap_state()["markers"]:
+                        if (
+                            marker.get("artifact_pending", False)
+                            and isinstance(marker.get("intent"), dict)
+                            and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+                            and marker.get("old_intact") is not None
+                        ):
+                            await self._complete_old_intact_artifact_retirement(
+                                claim, marker, migration_name=migration_name
+                            )
+                    return
+
+
+                if any(
+                    marker["stage"] == "replacement_started"
+                    for marker in active_markers
+                ):
+                    return
+            if any(
+                marker["stage"] == "replacement_started"
+                and marker.get("intent") is None
+                and any(debt["swap_id"] == marker["swap_id"] for debt in swap_state["debts"])
+                for marker in swap_state["markers"]
+                if self._swap_marker_for_this_store(marker)
+            ):
+                return
         table_names = await _list_table_names(self.db)
         if CHUNKS_STAGING_TABLE not in table_names:
             return
+        if any(
+            marker.get("artifact_pending", False)
+            and isinstance(marker.get("intent"), dict)
+            and marker["intent"].get("stage_table") == CHUNKS_STAGING_TABLE
+            and marker.get("old_intact") is not None
+            for marker in self._read_swap_state()["markers"]
+        ):
+            raise VectorStoreError(
+                f"{migration_name}: pending old-intact artifact is awaiting retirement"
+            )
+
+        if "chunks" not in table_names:
+            swap_state = self._read_swap_state()
+            bare_replacement_debt = any(
+                marker["stage"] == "replacement_started"
+                and marker.get("intent") is None
+                and "identity" not in marker["required_facts"]
+                and any(
+                    debt["swap_id"] == marker["swap_id"]
+                    and set(debt["facts"]) <= {"table", "generation"}
+                    for debt in swap_state["debts"]
+                )
+                and self._swap_marker_for_this_store(marker)
+                for marker in swap_state["markers"]
+            )
+            if bare_replacement_debt:
+                return
 
         if "chunks" in table_names:
             canonical = await self.db.open_table("chunks")
@@ -2874,57 +4967,14 @@ class VectorStore:
                 staging_df = await self._safe_table_to_pandas(
                     staging, f"{migration_name} (staging recovery)"
                 )
-                # Rebind outside _write_lock: recovery runs during lifespan
-                # startup before the app serves requests; acquiring the lock
-                # here would risk re-entrant deadlock if a future caller
-                # holds it.
-                #
-                # The drop/create pair is the destructive window: if the create
-                # fails the corpus survives ONLY in staging, so it is wrapped
-                # in the same CRITICAL-and-raise contract as the parity check
-                # (#706, PR review PRR-005) rather than escaping into the
-                # caller's fail-soft warn-and-continue.
-                await self.db.drop_table("chunks")
-                try:
-                    self.table = await self.db.create_table("chunks", data=staging_df)
-                except Exception as exc:
-                    logger.critical(
-                        "%s: rebuilding 'chunks' from '%s' failed after the "
-                        "original table was dropped (%s). The corpus survives "
-                        "ONLY in '%s', which is preserved for manual recovery.",
-                        migration_name,
-                        CHUNKS_STAGING_TABLE,
-                        exc,
-                        CHUNKS_STAGING_TABLE,
-                    )
-                    raise VectorStoreError(
-                        f"{migration_name}: canonical 'chunks' rebuild from "
-                        f"'{CHUNKS_STAGING_TABLE}' failed ({exc}); the "
-                        f"staging table is the only surviving copy."
-                    ) from exc
-                recovered_rows = await self.table.count_rows()
-                if recovered_rows != len(staging_df):
-                    logger.critical(
-                        "%s: parity check failed rebuilding 'chunks' from '%s' "
-                        "(%d -> %d); staging table preserved for manual recovery.",
-                        migration_name,
-                        CHUNKS_STAGING_TABLE,
-                        len(staging_df),
-                        recovered_rows,
-                    )
-                    raise VectorStoreError(
-                        f"{migration_name}: canonical 'chunks' rebuild from "
-                        f"'{CHUNKS_STAGING_TABLE}' failed row parity "
-                        f"({len(staging_df)} -> {recovered_rows})."
-                    )
-                # No index restore here (NF-A, PR #526 feedback): when the
-                # calling migration's swap follows, the swap recreates the
-                # indices itself; in the worst case where every migration
-                # then early-returns, init_table heals FTS later in the same
-                # startup and ANN self-heals on first search. The
-                # canonical-absent path below is where the restore is
-                # load-bearing (no swap follows).
-                await self.db.drop_table(CHUNKS_STAGING_TABLE)
+                # Recovery runs during startup. Keep the retained artifact
+                # until the replacement and its durable marker facts are settled.
+                await self._recover_legacy_chunks_from_staging(
+                    staging,
+                    staging_df,
+                    migration_name=migration_name,
+                    canonical_exists=True,
+                )
                 logger.warning(
                     "%s: restored incomplete 'chunks' from staging table '%s'",
                     migration_name,
@@ -2943,27 +4993,14 @@ class VectorStore:
         staging_df = await self._safe_table_to_pandas(
             staging, f"{migration_name} (staging recovery)"
         )
-        # Rebind outside _write_lock — see the sibling recovery path above
-        # (startup-only; lock acquisition would risk re-entrant deadlock).
-        self.table = await self.db.create_table("chunks", data=staging_df)
+        # Rebind outside _write_lock — see the sibling recovery path above.
+        await self._recover_legacy_chunks_from_staging(
+            staging,
+            staging_df,
+            migration_name=migration_name,
+            canonical_exists=False,
+        )
         recovered_rows = await self.table.count_rows()
-        if recovered_rows != len(staging_df):
-            logger.critical(
-                "%s: parity check failed rebuilding 'chunks' from '%s' "
-                "(%d -> %d); staging table preserved for manual recovery.",
-                migration_name,
-                CHUNKS_STAGING_TABLE,
-                len(staging_df),
-                recovered_rows,
-            )
-            raise VectorStoreError(
-                f"{migration_name}: canonical 'chunks' rebuild from "
-                f"'{CHUNKS_STAGING_TABLE}' failed row parity "
-                f"({len(staging_df)} -> {recovered_rows})."
-            )
-        # Restore FTS/ANN before releasing the staging copy (PRR-001).
-        await self._restore_default_indices(migration_name=migration_name)
-        await self.db.drop_table(CHUNKS_STAGING_TABLE)
         logger.warning(
             "%s: recovered canonical 'chunks' (%d rows) from staging table '%s'",
             migration_name,
@@ -3002,15 +5039,109 @@ class VectorStore:
         # (a) recovery-first.
         await self._reconcile_chunks_rebuild_state(migration_name=migration_name)
 
+        # The writer claim spans staging creation, canonical replacement, and terminal journal handling.
+        claim = migration_journal.index_swap_owner_claim(self.db_path, timeout=0)
+        try:
+            swap_id = self._begin_index_swap(
+                claim, required_facts=("table", "generation"), detail=migration_name
+            )
+        except BaseException:
+            claim.release()
+            raise
+        self._swap_preflight = {}
+        conn = self._swap_db_connection()
+        try:
+            for marker in self._read_swap_state()["markers"]:
+                if marker["active"]:
+                    self._swap_preflight[marker["swap_id"]] = migration_journal.index_swap_preflight_token(
+                        conn, swap_id=marker["swap_id"]
+                    )
+        finally:
+            conn.close()
+        owner = asyncio.create_task(
+            self._swap_chunks_table_owned(
+                df, migration_name=migration_name, swap_id=swap_id, claim=claim
+            )
+        )
+        try:
+            await asyncio.shield(owner)
+        except asyncio.CancelledError:
+            try:
+                await owner
+            finally:
+                raise
+
+    async def _swap_chunks_table_owned(self, df, *, migration_name: str, swap_id: int, claim) -> None:
+        """Run data-bearing mutation in a shielded owner task through END."""
+        try:
+            await self._swap_chunks_table_body(df, migration_name=migration_name, swap_id=swap_id, claim=claim)
+        except BaseException:
+            try:
+                self._end_index_swap(swap_id, "failed")
+            except Exception:
+                logger.warning("%s: failed to end swap marker after error", migration_name, exc_info=True)
+            raise
+        finally:
+            self._swap_preflight = None
+            claim.release()
+
+    async def _swap_chunks_table_body(self, df, *, migration_name: str, swap_id: int, claim) -> None:
         # (b) staging FIRST — before any drop.
         try:
-            staging = await self.db.create_table(CHUNKS_STAGING_TABLE, data=df)
+            existing = await _list_table_names(self.db)
+            if CHUNKS_STAGING_TABLE in existing:
+                references = self._swap_artifact_references(
+                    CHUNKS_STAGING_TABLE, excluding_swap_id=swap_id
+                )
+                blocking = [
+                    marker for marker in references
+                    if not marker.get("old_intact")
+                    or not isinstance(marker.get("intent"), dict)
+                    or not marker["intent"].get("artifact_id")
+                ]
+                if blocking:
+                    raise VectorStoreError("refusing to reclaim referenced swap debt artifact")
+                await self._reserve_stage_artifact(
+                    claim, await self.db.open_table(CHUNKS_STAGING_TABLE),
+                    stage_name=CHUNKS_STAGING_TABLE, migration_name=migration_name,
+                )
+                await self.db.drop_table(CHUNKS_STAGING_TABLE)
+            base_schema = pa.Schema.from_pandas(df)
+            staging, reservation = await self._create_reserved_preintent_stage(
+                claim,
+                swap_id,
+                df,
+                base_schema,
+                migration_name=migration_name,
+            )
             staging_rows = await staging.count_rows()
             if staging_rows != len(df):
                 raise VectorStoreError(
                     f"{migration_name}: staging table row count {staging_rows} "
                     f"!= expected {len(df)} — aborting before any drop."
                 )
+            descriptor = await self._stage_descriptor(
+                staging,
+                stage_name=CHUNKS_STAGING_TABLE,
+                mutation_kind="schema",
+            )
+            if (
+                descriptor["artifact_id"] != reservation["artifact_id"]
+                or descriptor["preintent_schema_sha256"]
+                != reservation["schema_sha256"]
+            ):
+                raise VectorStoreError(
+                    f"{migration_name}: created stage differs from pre-create reservation"
+                )
+            descriptor["preintent_schema_sha256"] = reservation["schema_sha256"]
+            self._record_swap_intent(swap_id, descriptor)
+            conn = self._swap_db_connection()
+            try:
+                migration_journal.mark_index_swap_replacement_started(
+                    conn, swap_id=swap_id
+                )
+            finally:
+                conn.close()
         except Exception as exc:
             logger.critical(
                 "%s: staging table '%s' create/validate failed BEFORE any "
@@ -3050,7 +5181,18 @@ class VectorStore:
                 )
                 self._last_index_build_row_count = final_rows
                 self._last_index_build_generation = self._index_mutation_generation
+            proof, _ = await self._table_proof(self.table)
+            generation = self._finalize_index_swap(
+                swap_id=swap_id,
+                detail=f"{migration_name}: chunks replacement validated",
+                table_proof=proof,
+                claim=claim,
+            )
+            if generation is None:
+                return
+
         except Exception as exc:
+
             logger.critical(
                 "%s: 'chunks' swap failed after the original table was dropped "
                 "(%s). The replacement data is durably preserved in the "
@@ -3063,23 +5205,6 @@ class VectorStore:
             raise
 
         await self.db.drop_table(CHUNKS_STAGING_TABLE)
-
-        # Publish the authoritative generation; a journal failure must never
-        # break an already-completed swap.
-        try:
-            publish_index_generation(
-                detail=(
-                    f"{migration_name}: 'chunks' swapped via staging table "
-                    f"'{CHUNKS_STAGING_TABLE}' ({len(df)} rows)"
-                )
-            )
-        except Exception as exc:
-            logger.warning(
-                "%s: index-generation publication failed (swap already "
-                "complete): %s",
-                migration_name,
-                exc,
-            )
 
     async def get_live_embedding_dim(self) -> Optional[int]:
         """Public read of the live ``chunks`` table's embedding dimension.
@@ -3187,18 +5312,63 @@ class VectorStore:
                         "Database connection is not available."
                     )
                 try:
-                    table_names = await _list_table_names(self.db)
-                    if DIMENSION_REBUILD_TABLE in table_names:
-                        await self.db.drop_table(DIMENSION_REBUILD_TABLE)
-                        logger.warning(
-                            "Dropped stale dimension-rebuild table '%s' from a "
-                            "prior aborted run (live 'chunks' untouched)",
-                            DIMENSION_REBUILD_TABLE,
-                        )
-                    table = await self.db.create_table(
-                        DIMENSION_REBUILD_TABLE,
-                        schema=_chunks_table_schema(new_dim),
+                    await self._reconcile_chunks_rebuild_state(
+                        migration_name="dimension rebuild entry"
                     )
+                    await self._reconcile_dimension_rebuild_state(
+                        migration_name="dimension rebuild entry"
+                    )
+                    claim = migration_journal.index_swap_owner_claim(
+                        self.db_path, timeout=0
+                    )
+                    self._active_swap_claim = claim
+                    try:
+                        table_names = await _list_table_names(self.db)
+                        if DIMENSION_REBUILD_TABLE not in table_names:
+                            swap_state = self._read_swap_state()
+                            active_dimensions = [
+                                marker for marker in swap_state["markers"]
+                                if marker["active"]
+                                and isinstance(marker.get("intent"), dict)
+                                and marker["intent"].get("stage_table") == DIMENSION_REBUILD_TABLE
+                            ]
+                            if active_dimensions:
+                                raise VectorStoreError(
+                                    "refusing to replace dimension staging owned by an active swap"
+                                )
+                        if DIMENSION_REBUILD_TABLE in table_names:
+                            references = self._swap_artifact_references(
+                                DIMENSION_REBUILD_TABLE
+                            )
+                            blocking = [
+                                marker for marker in references
+                                if not marker.get("old_intact")
+                                or not isinstance(marker.get("intent"), dict)
+                                or not marker["intent"].get("artifact_id")
+                            ]
+                            if blocking:
+                                raise VectorStoreError(
+                                    "refusing to reclaim dimension staging referenced by swap debt"
+                                )
+                            await self._reserve_stage_artifact(
+                                claim,
+                                await self.db.open_table(DIMENSION_REBUILD_TABLE),
+                                stage_name=DIMENSION_REBUILD_TABLE,
+                                migration_name="dimension rebuild entry",
+                            )
+                            await self.db.drop_table(DIMENSION_REBUILD_TABLE)
+                            logger.warning(
+                                "Dropped stale dimension-rebuild table '%s' from a "
+                                "prior aborted run (live 'chunks' untouched)",
+                                DIMENSION_REBUILD_TABLE,
+                            )
+                        table = await self.db.create_table(
+                            DIMENSION_REBUILD_TABLE,
+                            schema=_chunks_table_schema(new_dim),
+                        )
+                    finally:
+                        self._active_swap_claim = None
+                        claim.release()
                 except (OSError, RuntimeError, ValueError) as e:
                     raise VectorStoreConnectionError(
                         f"Failed to create dimension-rebuild table: {e}"
@@ -3240,6 +5410,12 @@ class VectorStore:
                     self._serving_pin = None
                     self._serving_pin_resolved = False
                     self.rebuild_in_progress = False
+                    if self._swap_artifact_references(DIMENSION_REBUILD_TABLE):
+                        logger.critical(
+                            "Retaining dimension staging '%s' because swap debt references it",
+                            DIMENSION_REBUILD_TABLE,
+                        )
+                        raise
                     try:
                         await self.db.drop_table(DIMENSION_REBUILD_TABLE)
                     except Exception:  # noqa: BLE001 - best-effort rollback
@@ -3268,6 +5444,16 @@ class VectorStore:
 
 
     async def commit_dimension_rebuild(self, handle: DimensionRebuildHandle) -> None:
+        task = asyncio.create_task(self._commit_dimension_rebuild_owned(handle))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                await task
+            finally:
+                raise
+
+    async def _commit_dimension_rebuild_owned(self, handle: DimensionRebuildHandle) -> None:
         """Atomically swap the rebuild temp table in as the live ``chunks``.
 
         Mirrors the validated staging-swap guarantees of
@@ -3289,6 +5475,9 @@ class VectorStore:
         self.rebuild_in_progress = False
         self._serving_pin = None
         self._serving_pin_resolved = False
+        claim = None
+        owns_claim = False
+        swap_id = None
         try:
             async with self._acquire_write_lock():
                 if self.db is None:
@@ -3303,7 +5492,66 @@ class VectorStore:
                     handle.table, "dimension rebuild commit"
                 )
                 expected_rows = len(df)
+                claim = self._active_swap_claim or migration_journal.index_swap_owner_claim(
+                    self.db_path, timeout=0
+                )
+                owns_claim = claim is not self._active_swap_claim
+                swap_id = self._begin_index_swap(
+                    claim,
+                    required_facts=("table", "generation", "identity"),
+                    detail="dimension rebuild",
+                )
+                self._active_swap_claim = claim
+                self._dimension_swap_id = swap_id
+                previous_swap_id = swap_id
+                self._swap_preflight = {}
+                conn = self._swap_db_connection()
                 try:
+                    for marker in self._read_swap_state()["markers"]:
+                        if marker["active"]:
+                            self._swap_preflight[marker["swap_id"]] = migration_journal.index_swap_preflight_token(
+                                conn, swap_id=marker["swap_id"]
+                            )
+                finally:
+                    conn.close()
+                metadata = getattr(handle, "staged_metadata", None)
+                identity = None
+                if isinstance(metadata, dict):
+                    model_id = metadata.get("model_id")
+                    prefix_hash = metadata.get("prefix_hash")
+                    if isinstance(model_id, str) and model_id and isinstance(prefix_hash, str) and prefix_hash:
+                        identity = {"model_id": model_id, "prefix_hash": prefix_hash, "dim": handle.dim}
+                if identity is None:
+                    raise VectorStoreError(
+                        "dimension rebuild requires the staged embedding identity; "
+                        "refusing an unbound canonical replacement"
+                    )
+                if self._swap_artifact_references(
+                    handle.table_name, excluding_swap_id=swap_id
+                ):
+                    raise VectorStoreError(
+                        "refusing to commit dimension rebuild over referenced swap artifact"
+                    )
+                descriptor = await self._stage_descriptor(
+                    handle.table,
+                    stage_name=handle.table_name,
+                    mutation_kind="dimension",
+                    identity=identity,
+                )
+                if descriptor["prior_generation"] == "unknown":
+                    raise VectorStoreError(
+                        "dimension rebuild lacks a durable prior generation binding"
+                    )
+                self._record_swap_intent(swap_id, descriptor)
+                conn = self._swap_db_connection()
+                try:
+                    migration_journal.mark_index_swap_replacement_started(
+                        conn, swap_id=swap_id
+                    )
+                finally:
+                    conn.close()
+                try:
+
                     await self.db.drop_table("chunks")
                     # Explicit schema keeps the fixed-size embedding list type at
                     # the NEW dimension (create-from-data alone would infer a
@@ -3353,23 +5601,8 @@ class VectorStore:
                         handle.table_name,
                     )
                     raise
-                await self.db.drop_table(handle.table_name)
                 self._index_mutation_generation += 1
                 self._optimize_counter = 0
-                try:
-                    publish_index_generation(
-                        detail=(
-                            f"dimension rebuild: 'chunks' swapped via temp table "
-                            f"'{handle.table_name}' at dim={handle.dim} "
-                            f"({expected_rows} rows)"
-                        )
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "dimension rebuild: index-generation publication failed "
-                        "(swap already complete): %s",
-                        exc,
-                    )
                 logger.info(
                     "Committed dimension rebuild: 'chunks' now dim=%d (%d rows)",
                     handle.dim,
@@ -3383,47 +5616,80 @@ class VectorStore:
                 # one's rows. The swap is already durable — a sidecar failure is
                 # logged CRITICAL (the waiter window reopens loudly) and the
                 # R1-guarded job-completion write remains the second chance.
-                metadata = getattr(handle, "staged_metadata", None)
-                if isinstance(metadata, dict):
-                    model_id = metadata.get("model_id")
-                    prefix_hash = metadata.get("prefix_hash")
-                    # BOTH or NEITHER: a partial snapshot would persist the
-                    # job-start model id next to a LIVE-settings prefix hash,
-                    # a triple that describes neither generation (#706, PR
-                    # review PRR-012).
-                    if (
-                        isinstance(model_id, str)
-                        and isinstance(prefix_hash, str)
-                        and model_id
-                        and prefix_hash
-                    ):
-                        try:
-                            await self.record_embedding_metadata(
-                                handle.dim,
-                                model_id=model_id,
-                                prefix_hash=prefix_hash,
-                                raise_on_error=True,
-                            )
-                        except sqlite3.Error as exc:
-                            logger.critical(
-                                "dimension rebuild commit: embedding-metadata "
-                                "write failed after the swap (%s). The swapped "
-                                "table is durable; the admission-waiter "
-                                "convergence window is REOPENED until the "
-                                "job-completion metadata write - do not start "
-                                "another reindex until it completes.",
-                                exc,
-                            )
-                    else:
+                try:
+                    await self.record_embedding_metadata(
+                        handle.dim,
+                        model_id=identity["model_id"],
+                        prefix_hash=identity["prefix_hash"],
+                        raise_on_error=True,
+                    )
+                except sqlite3.Error as exc:
+                    logger.critical(
+                        "dimension rebuild commit: embedding-metadata "
+                        "write failed after the swap (%s). The swapped "
+                        "table is durable; the admission-waiter "
+                        "convergence window is REOPENED until the "
+                        "job-completion metadata write - do not start "
+                        "another reindex until it completes.",
+                        exc,
+                    )
+                    self._swap_preflight = None
+                    try:
+                        self._end_index_swap(swap_id, "failed")
+                    except Exception:
                         logger.warning(
-                            "dimension rebuild commit: staged identity snapshot "
-                            "was incomplete (model_id=%r prefix_hash=%r); "
-                            "skipped the commit-time sidecar write so a "
-                            "partial snapshot cannot mix generations.",
-                            model_id,
-                            prefix_hash,
+                            "dimension rebuild: failed to end marker after metadata failure",
+                            exc_info=True,
                         )
+                    return
+                proof, _ = await self._table_proof(self.table)
+                generation = self._finalize_index_swap(
+                    swap_id=swap_id,
+                    detail=(
+                        f"dimension rebuild: 'chunks' swapped via temp table "
+                        f"'{handle.table_name}' at dim={handle.dim} ({expected_rows} rows)"
+                    ),
+                    table_proof=proof,
+                    claim=claim,
+                    identity=identity,
+                )
+                if self._has_index_swap_debt(swap_id):
+                    return
+                if generation is None:
+                    return
+                if self._swap_artifact_references(
+                    handle.table_name, excluding_swap_id=swap_id
+                ):
+                    logger.warning(
+                        "dimension rebuild: retaining referenced artifact '%s'",
+                        handle.table_name,
+                    )
+                    return
+                if self._swap_artifact_references(
+                    handle.table_name, excluding_swap_id=previous_swap_id
+                ):
+                    logger.warning(
+                        "dimension rebuild: retaining artifact claimed by another swap '%s'",
+                        handle.table_name,
+                    )
+                    return
+                if self._active_swap_claim is not claim:
+                    raise VectorStoreError("dimension swap writer claim changed before cleanup")
+                await self.db.drop_table(handle.table_name)
+                self._swap_preflight = None
+        except BaseException:
+            if swap_id is not None:
+                try:
+                    self._end_index_swap(swap_id, "failed")
+                except Exception:
+                    logger.warning("dimension rebuild: failed to end swap marker", exc_info=True)
+            raise
         finally:
+            if owns_claim and claim is not None:
+                if self._active_swap_claim is claim:
+                    self._active_swap_claim = None
+                self._swap_preflight = None
+                claim.release()
             # Release the admission slot once the swap (and metadata write)
             # are complete, so waiters wake on the terminal state (#706).
             async with self._rebuild_admission:
@@ -3452,14 +5718,22 @@ class VectorStore:
                 if self.db is None:
                     return
                 try:
-                    table_names = await _list_table_names(self.db)
-                    if handle.table_name in table_names:
-                        await self.db.drop_table(handle.table_name)
-                        logger.info(
-                            "Aborted dimension rebuild: dropped temp table '%s' "
-                            "(live 'chunks' untouched)",
-                            handle.table_name,
-                        )
+                    claim = self._active_swap_claim or migration_journal.index_swap_owner_claim(
+                        self.db_path, timeout=0
+                    )
+                    try:
+                        table_names = await _list_table_names(self.db)
+                        retained = self._swap_artifact_references(handle.table_name)
+                        if handle.table_name in table_names and not retained:
+                            await self.db.drop_table(handle.table_name)
+                            logger.info(
+                                "Aborted dimension rebuild: dropped temp table '%s' "
+                                "(live 'chunks' untouched)",
+                                handle.table_name,
+                            )
+                    finally:
+                        if claim is not self._active_swap_claim:
+                            claim.release()
                 except (OSError, RuntimeError, ValueError) as e:
                     logger.warning(
                         "Failed to drop dimension-rebuild temp table '%s': %s "

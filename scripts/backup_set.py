@@ -32,6 +32,7 @@ docs/operations.md and docs/admin-guide.md.
 """
 
 import argparse
+import contextvars
 import gc
 import hashlib
 import json
@@ -58,6 +59,7 @@ sys.path.append(str(ROOT / "backend"))
 from backend.app.config import settings  # noqa: E402
 from backend.app.services.secret_manager import SecretManager  # noqa: E402
 
+from app.models import migration_journal  # noqa: E402
 from scripts._backup_cipher import (  # noqa: E402
     DEFAULT_ENCRYPTION_CHUNK_SIZE,
     encrypt_sqlite_snapshot,
@@ -74,6 +76,9 @@ LANCEDB_DIRNAME = "lancedb"
 ENCRYPTION_CHUNK_SIZE = DEFAULT_ENCRYPTION_CHUNK_SIZE
 _VECTOR_REF_ATTEMPTS = 3
 _VECTOR_RESNAPSHOT_LIMIT = 3
+_LIVE_READ_CONNECTION: contextvars.ContextVar[Optional[sqlite3.Connection]] = (
+    contextvars.ContextVar("backup_live_read_connection", default=None)
+)
 
 
 class BackupError(Exception):
@@ -112,6 +117,7 @@ class _WriteState:
     write_sqlite_artifact: Callable[[object], None]
     initial_generation: Optional[dict]
     scans: Optional[dict[str, _TableScan]] = None
+    swap_state: Optional[dict] = None
 
 
 @dataclass
@@ -308,7 +314,78 @@ def _sqlite_file_ids_from_connection(conn: sqlite3.Connection) -> Optional[set[s
 
 
 def live_generation_binding(db_path: Path) -> Optional[dict]:
+    connection = _LIVE_READ_CONNECTION.get()
+    if connection is not None:
+        return _read_generation_binding(connection)
     return _live_sqlite_read(db_path, _read_generation_binding)
+
+
+def _live_generation_and_swap_state(db_path: Path) -> tuple[Optional[dict], dict, dict[int, str]]:
+    if not Path(db_path).exists():
+        return live_generation_binding(db_path), {"markers": [], "debts": []}, {}
+
+    def read_state(conn: sqlite3.Connection):
+        conn.execute("BEGIN")
+        token = _LIVE_READ_CONNECTION.set(conn)
+        try:
+            generation = live_generation_binding(db_path)
+            swap_state = migration_journal.read_index_swap_state(
+                conn, store="vector_store", table_name="chunks"
+            )
+            tokens = {
+                int(marker["swap_id"]): migration_journal.index_swap_preflight_token(
+                    conn, swap_id=int(marker["swap_id"])
+                )
+                for marker in swap_state["markers"]
+                if marker["active"]
+            }
+            conn.commit()
+            return generation, swap_state, tokens
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            _LIVE_READ_CONNECTION.reset(token)
+
+    return _live_sqlite_read(db_path, read_state)
+
+
+def _close_proven_stale_markers(
+    db_path: Path,
+    live_lancedb_dir: Path,
+    markers: Sequence[dict],
+    preflight_tokens: Mapping[int, str],
+) -> None:
+    """Close exact dead markers only when mutation has not begun."""
+    for marker in markers:
+        if not marker["active"]:
+            continue
+        if marker["stage"] != "swap_started" or marker["intent"] is not None:
+            continue
+        try:
+            owner = migration_journal.inspect_index_swap_owner(
+                live_lancedb_dir, marker=marker
+            )
+        except migration_journal.IndexSwapOwnershipError:
+            continue
+        if owner != "dead":
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=30)
+            migration_journal.close_stale_index_swap(
+                conn,
+                swap_id=int(marker["swap_id"]),
+                store_path=Path(live_lancedb_dir).resolve(),
+                expected_marker=marker,
+                preflight_token=preflight_tokens.get(int(marker["swap_id"])),
+            )
+        except (sqlite3.Error, migration_journal.IndexSwapJournalError):
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 def _table_refs_from_arrow(array: object) -> _TableRefs:
@@ -482,6 +559,17 @@ def _snapshot_generation_binding(snapshot_bytes: bytes) -> Optional[dict]:
     return _read_snapshot_bytes(snapshot_bytes, _read_generation_binding, "generation")
 
 
+def _snapshot_swap_state(snapshot_bytes: bytes) -> dict:
+    """Read index-swap markers and fact debt FROM THE SNAPSHOT BYTES."""
+    return _read_snapshot_bytes(
+        snapshot_bytes,
+        lambda conn: migration_journal.read_index_swap_state(
+            conn, store="vector_store", table_name="chunks"
+        ),
+        "index swap state",
+    )
+
+
 def _tree_item(
     name: str, kind: str, rel_path: str, files: dict, source: Path
 ) -> dict:
@@ -525,7 +613,37 @@ def _reconcile_vector_refs(
     for scan in scans.values():
         if scan.refs.has_file_id and snapshot_ids is not None:
             absent.update(scan.refs.file_ids - snapshot_ids)
-    live_generation = live_generation_binding(live_db_path)
+    try:
+        live_generation, live_swap_state, preflight_tokens = (
+            _live_generation_and_swap_state(live_db_path)
+        )
+    except (BackupError, migration_journal.IndexSwapJournalError) as exc:
+        return _ReconcileVerdict(
+            "restart", absent, evidence["unverifiable"], scans,
+            f"could not read live index swap state: {exc}",
+        )
+    snapshot_swap_state = state.swap_state or {"markers": [], "debts": []}
+    snapshot_active = [
+        marker for marker in snapshot_swap_state["markers"] if marker["active"]
+    ]
+    live_active = [marker for marker in live_swap_state["markers"] if marker["active"]]
+    if live_active:
+        _close_proven_stale_markers(
+            live_db_path, live_lancedb_dir, live_active, preflight_tokens
+        )
+        return _ReconcileVerdict(
+            "restart", absent, evidence["unverifiable"], scans,
+            "live index swap marker is active",
+        )
+    if (
+        snapshot_active
+        or snapshot_swap_state["debts"]
+        or live_swap_state["debts"]
+    ):
+        return _ReconcileVerdict(
+            "restart", absent, evidence["unverifiable"], scans,
+            "index swap marker or unsettled fact debt is present",
+        )
     drift = live_generation != state.generation
     if not drift and not absent:
         state.scans = scans
@@ -596,12 +714,13 @@ def _write_set(
         "path": SQLITE_ARTIFACT,
         "key_version": key_version,
     }
-    state_data = {"snapshot_ids": None, "generation": None}
+    state_data = {"snapshot_ids": None, "generation": None, "swap_state": None}
 
     def _write_sqlite_artifact(state: object) -> None:
         nonce = secrets.token_bytes(12)
         plaintext = snapshot_sqlite(Path(settings.sqlite_path))
         state_data["generation"] = _snapshot_generation_binding(plaintext)
+        state_data["swap_state"] = _snapshot_swap_state(plaintext)
         ciphertext = encrypt_sqlite_snapshot(
             AESGCM(key), nonce, plaintext, ENCRYPTION_CHUNK_SIZE
         )
@@ -658,6 +777,7 @@ def _write_set(
             generation=generation_binding,
             write_sqlite_artifact=_write_sqlite_artifact,
             initial_generation=generation_binding,
+            swap_state=state_data["swap_state"],
         )
         verdict = _reconcile_vector_refs(
             write_state,
@@ -669,6 +789,7 @@ def _write_set(
                 break
             _write_sqlite_artifact(write_state)
             write_state.snapshot_ids = state_data["snapshot_ids"]
+            write_state.swap_state = state_data["swap_state"]
             if state_data["generation"] != write_state.initial_generation:
                 verdict = _ReconcileVerdict(
                     "restart", verdict.absent, verdict.unverifiable,

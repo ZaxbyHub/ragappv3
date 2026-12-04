@@ -1,6 +1,19 @@
 {
   "errors": [],
   "metrics": {
+    "./scripts/_backup_cipher.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 103,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
     "./scripts/backup_set.py": {
       "CONFIDENCE.HIGH": 0,
       "CONFIDENCE.LOW": 0,
@@ -10,7 +23,33 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 446,
+      "loc": 965,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "./scripts/backup_sqlite.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 70,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "./scripts/migrate_memories.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 286,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -23,7 +62,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 970,
+      "loc": 1185,
       "nosec": 0,
       "skipped_tests": 1
     },
@@ -36,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 105448,
+      "loc": 111072,
       "nosec": 0,
       "skipped_tests": 73
     },
@@ -127,7 +166,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3310,
+      "loc": 3341,
       "nosec": 0,
       "skipped_tests": 7
     },
@@ -153,7 +192,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4392,
+      "loc": 4401,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -231,7 +270,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 399,
+      "loc": 428,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -361,7 +400,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1852,
+      "loc": 2058,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -439,7 +478,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1841,
+      "loc": 1936,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -452,7 +491,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1249,
+      "loc": 1304,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -595,7 +634,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 208,
+      "loc": 1609,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -647,7 +686,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 774,
+      "loc": 779,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -660,7 +699,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 233,
+      "loc": 235,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -751,7 +790,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 207,
+      "loc": 224,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -803,7 +842,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 280,
+      "loc": 286,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -868,7 +907,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 388,
+      "loc": 392,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -881,7 +920,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 357,
+      "loc": 358,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1037,7 +1076,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3984,
+      "loc": 3987,
       "nosec": 0,
       "skipped_tests": 3
     },
@@ -1154,7 +1193,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1659,
+      "loc": 1672,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1362,7 +1401,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1231,
+      "loc": 1441,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1375,7 +1414,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 234,
+      "loc": 248,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1440,7 +1479,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 501,
+      "loc": 499,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1466,7 +1505,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 665,
+      "loc": 669,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1531,7 +1570,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 915,
+      "loc": 923,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1544,7 +1583,7 @@
       "SEVERITY.LOW": 19,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3737,
+      "loc": 3776,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -1596,7 +1635,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 103,
+      "loc": 110,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1622,7 +1661,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 61,
+      "loc": 93,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1804,7 +1843,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3348,
+      "loc": 5586,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1882,7 +1921,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 299,
+      "loc": 303,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -3628,7 +3667,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "792         # frozen snapshot so the key describes the issuing configuration).\n793         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n794         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n",
+      "code": "806         # frozen snapshot so the key describes the issuing configuration).\n807         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n808         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n",
       "col_offset": 28,
       "end_col_offset": 69,
       "filename": "backend/app/services/embeddings.py",
@@ -3648,7 +3687,7 @@
       "test_name": "hashlib"
     },
     {
-      "code": "793         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n794         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n795         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n",
+      "code": "807         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n808         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n809         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n",
       "col_offset": 26,
       "end_col_offset": 65,
       "filename": "backend/app/services/embeddings.py",
@@ -3668,7 +3707,7 @@
       "test_name": "hashlib"
     },
     {
-      "code": "794         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n795         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n796         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n",
+      "code": "808         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n809         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n810         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n",
       "col_offset": 29,
       "end_col_offset": 72,
       "filename": "backend/app/services/embeddings.py",
@@ -3688,7 +3727,7 @@
       "test_name": "hashlib"
     },
     {
-      "code": "795         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n796         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n797 \n",
+      "code": "809         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n810         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n811 \n",
       "col_offset": 82,
       "end_col_offset": 124,
       "filename": "backend/app/services/embeddings.py",
@@ -3708,7 +3747,7 @@
       "test_name": "hashlib"
     },
     {
-      "code": "1645                 )\n1646         except Exception:\n1647             pass  # Silently ignore any errors accessing internal pool state\n1648 \n",
+      "code": "1659                 )\n1660         except Exception:\n1661             pass  # Silently ignore any errors accessing internal pool state\n1662 \n",
       "col_offset": 8,
       "end_col_offset": 16,
       "filename": "backend/app/services/embeddings.py",
@@ -3964,7 +4003,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1846             token_pack_stats: Dict[str, int] = {\n1847                 \"token_pack_included\": 0,\n1848                 \"token_pack_skipped\": 0,\n1849                 \"token_pack_truncated\": 0,\n1850             }\n1851             # ------------------------------------------------------------------\n1852             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
+      "code": "1854             token_pack_stats: Dict[str, int] = {\n1855                 \"token_pack_included\": 0,\n1856                 \"token_pack_skipped\": 0,\n1857                 \"token_pack_truncated\": 0,\n1858             }\n1859             # ------------------------------------------------------------------\n1860             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
       "col_offset": 16,
       "end_col_offset": 37,
       "filename": "backend/app/services/rag_engine.py",
@@ -3988,7 +4027,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1847                 \"token_pack_included\": 0,\n1848                 \"token_pack_skipped\": 0,\n1849                 \"token_pack_truncated\": 0,\n1850             }\n1851             # ------------------------------------------------------------------\n1852             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n1853             # retrievals for each sub-query and RRF-fuse the results before\n",
+      "code": "1855                 \"token_pack_included\": 0,\n1856                 \"token_pack_skipped\": 0,\n1857                 \"token_pack_truncated\": 0,\n1858             }\n1859             # ------------------------------------------------------------------\n1860             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n1861             # retrievals for each sub-query and RRF-fuse the results before\n",
       "col_offset": 16,
       "end_col_offset": 36,
       "filename": "backend/app/services/rag_engine.py",
@@ -4012,7 +4051,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1848                 \"token_pack_skipped\": 0,\n1849                 \"token_pack_truncated\": 0,\n1850             }\n1851             # ------------------------------------------------------------------\n1852             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n1853             # retrievals for each sub-query and RRF-fuse the results before\n1854             # feeding the fused, deduplicated set into distillation.\n",
+      "code": "1856                 \"token_pack_skipped\": 0,\n1857                 \"token_pack_truncated\": 0,\n1858             }\n1859             # ------------------------------------------------------------------\n1860             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n1861             # retrievals for each sub-query and RRF-fuse the results before\n1862             # feeding the fused, deduplicated set into distillation.\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4036,7 +4075,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1995                 token_pack_stats = {\n1996                     \"token_pack_included\": 0,\n1997                     \"token_pack_skipped\": 0,\n1998                     \"token_pack_truncated\": 0,\n1999                 }\n2000             elif not _skip_standard_retrieval:\n2001                 # Standard single-query (or fallback) retrieval path.\n",
+      "code": "2003                 token_pack_stats = {\n2004                     \"token_pack_included\": 0,\n2005                     \"token_pack_skipped\": 0,\n2006                     \"token_pack_truncated\": 0,\n2007                 }\n2008             elif not _skip_standard_retrieval:\n2009                 # Standard single-query (or fallback) retrieval path.\n",
       "col_offset": 20,
       "end_col_offset": 41,
       "filename": "backend/app/services/rag_engine.py",
@@ -4060,7 +4099,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1996                     \"token_pack_included\": 0,\n1997                     \"token_pack_skipped\": 0,\n1998                     \"token_pack_truncated\": 0,\n1999                 }\n2000             elif not _skip_standard_retrieval:\n2001                 # Standard single-query (or fallback) retrieval path.\n2002                 if self.maintenance_mode:\n",
+      "code": "2004                     \"token_pack_included\": 0,\n2005                     \"token_pack_skipped\": 0,\n2006                     \"token_pack_truncated\": 0,\n2007                 }\n2008             elif not _skip_standard_retrieval:\n2009                 # Standard single-query (or fallback) retrieval path.\n2010                 if self.maintenance_mode:\n",
       "col_offset": 20,
       "end_col_offset": 40,
       "filename": "backend/app/services/rag_engine.py",
@@ -4084,7 +4123,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1997                     \"token_pack_skipped\": 0,\n1998                     \"token_pack_truncated\": 0,\n1999                 }\n2000             elif not _skip_standard_retrieval:\n2001                 # Standard single-query (or fallback) retrieval path.\n2002                 if self.maintenance_mode:\n2003                     fallback_reason = \"RAG index is under maintenance\"\n",
+      "code": "2005                     \"token_pack_skipped\": 0,\n2006                     \"token_pack_truncated\": 0,\n2007                 }\n2008             elif not _skip_standard_retrieval:\n2009                 # Standard single-query (or fallback) retrieval path.\n2010                 if self.maintenance_mode:\n2011                     fallback_reason = \"RAG index is under maintenance\"\n",
       "col_offset": 20,
       "end_col_offset": 42,
       "filename": "backend/app/services/rag_engine.py",
@@ -4108,7 +4147,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2043                         token_pack_stats = {\n2044                             \"token_pack_included\": 0,\n2045                             \"token_pack_skipped\": 0,\n2046                             \"token_pack_truncated\": 0,\n2047                         }\n2048 \n2049             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n",
+      "code": "2051                         token_pack_stats = {\n2052                             \"token_pack_included\": 0,\n2053                             \"token_pack_skipped\": 0,\n2054                             \"token_pack_truncated\": 0,\n2055                         }\n2056 \n2057             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n",
       "col_offset": 28,
       "end_col_offset": 49,
       "filename": "backend/app/services/rag_engine.py",
@@ -4132,7 +4171,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2044                             \"token_pack_included\": 0,\n2045                             \"token_pack_skipped\": 0,\n2046                             \"token_pack_truncated\": 0,\n2047                         }\n2048 \n2049             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2050             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
+      "code": "2052                             \"token_pack_included\": 0,\n2053                             \"token_pack_skipped\": 0,\n2054                             \"token_pack_truncated\": 0,\n2055                         }\n2056 \n2057             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2058             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
       "col_offset": 28,
       "end_col_offset": 48,
       "filename": "backend/app/services/rag_engine.py",
@@ -4156,7 +4195,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2045                             \"token_pack_skipped\": 0,\n2046                             \"token_pack_truncated\": 0,\n2047                         }\n2048 \n2049             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2050             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2051             indexed_file_ids: Optional[Set[str]] = None\n",
+      "code": "2053                             \"token_pack_skipped\": 0,\n2054                             \"token_pack_truncated\": 0,\n2055                         }\n2056 \n2057             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2058             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2059             indexed_file_ids: Optional[Set[str]] = None\n",
       "col_offset": 28,
       "end_col_offset": 50,
       "filename": "backend/app/services/rag_engine.py",
@@ -4180,7 +4219,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "3603         token_pack_stats: Dict[str, int] = {\n3604             \"token_pack_included\": 0,\n3605             \"token_pack_skipped\": 0,\n3606             \"token_pack_truncated\": 0,\n3607         }\n3608         if vector_results:\n3609             try:\n",
+      "code": "3611         token_pack_stats: Dict[str, int] = {\n3612             \"token_pack_included\": 0,\n3613             \"token_pack_skipped\": 0,\n3614             \"token_pack_truncated\": 0,\n3615         }\n3616         if vector_results:\n3617             try:\n",
       "col_offset": 12,
       "end_col_offset": 33,
       "filename": "backend/app/services/rag_engine.py",
@@ -4204,7 +4243,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "3604             \"token_pack_included\": 0,\n3605             \"token_pack_skipped\": 0,\n3606             \"token_pack_truncated\": 0,\n3607         }\n3608         if vector_results:\n3609             try:\n3610                 # Token packing (only if we have results)\n",
+      "code": "3612             \"token_pack_included\": 0,\n3613             \"token_pack_skipped\": 0,\n3614             \"token_pack_truncated\": 0,\n3615         }\n3616         if vector_results:\n3617             try:\n3618                 # Token packing (only if we have results)\n",
       "col_offset": 12,
       "end_col_offset": 32,
       "filename": "backend/app/services/rag_engine.py",
@@ -4228,7 +4267,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "3605             \"token_pack_skipped\": 0,\n3606             \"token_pack_truncated\": 0,\n3607         }\n3608         if vector_results:\n3609             try:\n3610                 # Token packing (only if we have results)\n3611                 if settings.context_max_tokens > 0:\n",
+      "code": "3613             \"token_pack_skipped\": 0,\n3614             \"token_pack_truncated\": 0,\n3615         }\n3616         if vector_results:\n3617             try:\n3618                 # Token packing (only if we have results)\n3619                 if settings.context_max_tokens > 0:\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/services/rag_engine.py",
@@ -4252,7 +4291,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4010         _pack_stats = token_pack_stats or {\n4011             \"token_pack_included\": 0,\n4012             \"token_pack_skipped\": 0,\n4013             \"token_pack_truncated\": 0,\n4014         }\n4015         retrieval_debug: Dict[str, Any] = {\n4016             \"max_distance_threshold\": self.max_distance_threshold,\n",
+      "code": "4059         _pack_stats = token_pack_stats or {\n4060             \"token_pack_included\": 0,\n4061             \"token_pack_skipped\": 0,\n4062             \"token_pack_truncated\": 0,\n4063         }\n4064         retrieval_debug: Dict[str, Any] = {\n4065             \"max_distance_threshold\": self.max_distance_threshold,\n",
       "col_offset": 12,
       "end_col_offset": 33,
       "filename": "backend/app/services/rag_engine.py",
@@ -4276,7 +4315,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4011             \"token_pack_included\": 0,\n4012             \"token_pack_skipped\": 0,\n4013             \"token_pack_truncated\": 0,\n4014         }\n4015         retrieval_debug: Dict[str, Any] = {\n4016             \"max_distance_threshold\": self.max_distance_threshold,\n4017             \"vector_metric\": self.vector_metric,\n",
+      "code": "4060             \"token_pack_included\": 0,\n4061             \"token_pack_skipped\": 0,\n4062             \"token_pack_truncated\": 0,\n4063         }\n4064         retrieval_debug: Dict[str, Any] = {\n4065             \"max_distance_threshold\": self.max_distance_threshold,\n4066             \"vector_metric\": self.vector_metric,\n",
       "col_offset": 12,
       "end_col_offset": 32,
       "filename": "backend/app/services/rag_engine.py",
@@ -4300,7 +4339,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4012             \"token_pack_skipped\": 0,\n4013             \"token_pack_truncated\": 0,\n4014         }\n4015         retrieval_debug: Dict[str, Any] = {\n4016             \"max_distance_threshold\": self.max_distance_threshold,\n4017             \"vector_metric\": self.vector_metric,\n4018             \"retrieval_top_k\": self.retrieval_top_k,\n",
+      "code": "4061             \"token_pack_skipped\": 0,\n4062             \"token_pack_truncated\": 0,\n4063         }\n4064         retrieval_debug: Dict[str, Any] = {\n4065             \"max_distance_threshold\": self.max_distance_threshold,\n4066             \"vector_metric\": self.vector_metric,\n4067             \"retrieval_top_k\": self.retrieval_top_k,\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/services/rag_engine.py",
@@ -4324,7 +4363,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4164         _empty_stats: Dict[str, int] = {\n4165             \"token_pack_included\": 0,\n4166             \"token_pack_skipped\": 0,\n4167             \"token_pack_truncated\": 0,\n4168         }\n4169         if not chunks:\n4170             return [], _empty_stats\n",
+      "code": "4213         _empty_stats: Dict[str, int] = {\n4214             \"token_pack_included\": 0,\n4215             \"token_pack_skipped\": 0,\n4216             \"token_pack_truncated\": 0,\n4217         }\n4218         if not chunks:\n4219             return [], _empty_stats\n",
       "col_offset": 12,
       "end_col_offset": 33,
       "filename": "backend/app/services/rag_engine.py",
@@ -4348,7 +4387,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4165             \"token_pack_included\": 0,\n4166             \"token_pack_skipped\": 0,\n4167             \"token_pack_truncated\": 0,\n4168         }\n4169         if not chunks:\n4170             return [], _empty_stats\n4171 \n",
+      "code": "4214             \"token_pack_included\": 0,\n4215             \"token_pack_skipped\": 0,\n4216             \"token_pack_truncated\": 0,\n4217         }\n4218         if not chunks:\n4219             return [], _empty_stats\n4220 \n",
       "col_offset": 12,
       "end_col_offset": 32,
       "filename": "backend/app/services/rag_engine.py",
@@ -4372,7 +4411,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4166             \"token_pack_skipped\": 0,\n4167             \"token_pack_truncated\": 0,\n4168         }\n4169         if not chunks:\n4170             return [], _empty_stats\n4171 \n4172         strategy = settings.token_pack_strategy\n",
+      "code": "4215             \"token_pack_skipped\": 0,\n4216             \"token_pack_truncated\": 0,\n4217         }\n4218         if not chunks:\n4219             return [], _empty_stats\n4220 \n4221         strategy = settings.token_pack_strategy\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/services/rag_engine.py",
@@ -4396,7 +4435,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4185                 \"token_pack_skipped\": max(0, len(chunks) - len(packed)),\n4186                 \"token_pack_truncated\": 0,\n4187             }\n4188             return packed, stats\n4189 \n4190         # reserved_best_fit (default)\n4191         n_reserved = min(3, len(chunks))\n",
+      "code": "4234                 \"token_pack_skipped\": max(0, len(chunks) - len(packed)),\n4235                 \"token_pack_truncated\": 0,\n4236             }\n4237             return packed, stats\n4238 \n4239         # reserved_best_fit (default)\n4240         n_reserved = min(3, len(chunks))\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4420,7 +4459,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4279                     sql = (\n4280                         f\"SELECT file_name FROM files \"\n4281                         f\"WHERE supersedes_file_id IN ({placeholders}) \"\n4282                         f\"AND status IN ('indexed', 'partial')\"\n4283                     )\n",
+      "code": "4328                     sql = (\n4329                         f\"SELECT file_name FROM files \"\n4330                         f\"WHERE supersedes_file_id IN ({placeholders}) \"\n4331                         f\"AND status IN ('indexed', 'partial')\"\n4332                     )\n",
       "col_offset": 24,
       "end_col_offset": 63,
       "filename": "backend/app/services/rag_engine.py",
@@ -4527,7 +4566,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "4255         # Create a deterministic seed from the text\n4256         seed_value = int(hashlib.md5(text.encode(\"utf-8\")).hexdigest(), 16) % (2**32)\n4257         random.seed(seed_value)\n",
+      "code": "6529         # Create a deterministic seed from the text\n6530         seed_value = int(hashlib.md5(text.encode(\"utf-8\")).hexdigest(), 16) % (2**32)\n6531         random.seed(seed_value)\n",
       "col_offset": 25,
       "end_col_offset": 58,
       "filename": "backend/app/services/vector_store.py",
@@ -4538,9 +4577,9 @@
       },
       "issue_severity": "HIGH",
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 4256,
+      "line_number": 6530,
       "line_range": [
-        4256
+        6530
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
       "test_id": "B324",
