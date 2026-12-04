@@ -56,6 +56,7 @@ from app.config import settings
 # Metric primitives — imported at top level so the pure eval functions are
 # available before any service class is instantiated.
 from app.services.eval_compare import environment_fingerprint
+from app.services.eval_metrics import FILE_RANK_METRIC_VERSION
 from app.services.eval_metrics import mean_reciprocal_rank as _mrr
 from app.services.eval_metrics import ndcg_at_k as _ndcg
 from app.services.eval_metrics import recall_at_k as _recall
@@ -128,6 +129,7 @@ class RetrievedRanking:
     retrieved_ids: List[str] = field(default_factory=list)
     artifact_ids: List[str] = field(default_factory=list)
     status: str = "ok"  # "ok" | "partial" | "unavailable"
+    file_rank_slots: tuple[str | None, ...] | None = None
 
 
 @dataclass
@@ -142,6 +144,9 @@ class RetrievalOutcome:
     status: str = "ok"  # "ok" | "partial" | "unavailable"
     retrieved_ids: List[str] = field(default_factory=list)
     artifact_ids: List[str] = field(default_factory=list)
+    # Preserve chunk positions, including chunks without a file ID. The
+    # filtered IDs above remain available to legacy retrieval consumers.
+    file_rank_slots: tuple[str | None, ...] | None = None
 
 
 @dataclass
@@ -155,6 +160,7 @@ class QueryMetrics:
     # Issue #462 — surfaced artifact ids + explicit retrieval status (observation).
     artifact_ids: List[str] = field(default_factory=list)
     status: str = "ok"  # "ok" | "partial" | "unavailable"
+    effective_top_k: int | None = None
 
 
 # Issue #718: module-level persistence lock — one lock per adapter instance
@@ -170,7 +176,7 @@ class RunResult:
         run_id: Unique identifier for this run.
         timestamp: ISO 8601 UTC when the run started.
         release_id: Git short hash of the running commit, or a fallback string.
-        top_k: The k used for recall@n and nDCG@n.
+        top_k: Requested cutoff for recall and nDCG.
         query_metrics: Per-query metric records.
         mrr_mean: Mean Reciprocal Rank across all queries.
         ndcg_mean: Mean nDCG@k across all queries.
@@ -187,6 +193,7 @@ class RunResult:
     ndcg_mean: Optional[float] = None
     recall_mean: Optional[float] = None
     progress_events: List[ProgressEvent] = field(default_factory=list)
+    metric_version: str = FILE_RANK_METRIC_VERSION
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -194,6 +201,7 @@ class RunResult:
             "timestamp": self.timestamp,
             "release_id": self.release_id,
             "top_k": self.top_k,
+            "metric_version": self.metric_version,
             "query_metrics": [qm.__dict__ for qm in self.query_metrics],
             "mrr_mean": self.mrr_mean,
             "ndcg_mean": self.ndcg_mean,
@@ -354,7 +362,7 @@ class LiveEvalAdapter:
         Returns:
             ``RunResult`` with per-query metrics and aggregate means.
         """
-        effective_top_k = top_k_override if top_k_override is not None else self.top_k
+        requested_top_k = top_k_override if top_k_override is not None else self.top_k
 
         # EVAL-002 (issue #237): association below is keyed by id, so duplicate
         # ids must fail loudly here — silently keeping the last entry mis-scores
@@ -386,14 +394,15 @@ class LiveEvalAdapter:
 
         for item in benchmark:
             ranking = retrieved_map.get(item.id)
-            retrieved_ids = list(ranking.retrieved_ids) if ranking else []
+            slots: Sequence[str | None] = ranking.retrieved_ids if ranking else []
+            if ranking and ranking.file_rank_slots is not None:
+                slots = ranking.file_rank_slots
 
-            # MRR
-            mrr = _mrr(retrieved_ids, list(item.relevant_ids))
-            # nDCG — computed at effective_top_k
-            ndcg = _ndcg(retrieved_ids, list(item.relevant_ids), effective_top_k)
-            # Recall — computed at effective_top_k
-            recall = _recall(retrieved_ids, list(item.relevant_ids), effective_top_k)
+            mrr = _mrr(slots, item.relevant_ids)
+            # Keep the requested cutoff for ideal DCG. A short result list
+            # has missing gains; lowering the ideal would hide that loss.
+            ndcg = _ndcg(slots, item.relevant_ids, requested_top_k)
+            recall = _recall(slots, item.relevant_ids, requested_top_k)
 
             # Only record a metric when we have ground-truth AND retrieval was not
             # a total outage. Plan F: "denominators exclude `unavailable`" so an
@@ -413,6 +422,7 @@ class LiveEvalAdapter:
                     recall_at_k=recall if has_expected else None,
                     artifact_ids=list(ranking.artifact_ids) if ranking else [],
                     status=ranking.status if ranking else "unavailable",
+                    effective_top_k=min(len(slots), requested_top_k) if not_outage else None,
                 )
             )
 
@@ -433,7 +443,7 @@ class LiveEvalAdapter:
             run_id=run_id,
             timestamp=timestamp,
             release_id=release_id if release_id is not None else _get_release_id(),
-            top_k=effective_top_k,
+            top_k=requested_top_k,
             query_metrics=query_metrics,
             mrr_mean=mrr_mean,
             ndcg_mean=ndcg_mean,
@@ -465,7 +475,7 @@ class LiveEvalAdapter:
         Returns:
             ``RunResult`` with per-query metrics and aggregate means.
         """
-        effective_top_k = top_k if top_k is not None else self.top_k
+        requested_top_k = top_k if top_k is not None else self.top_k
         all_events = list(progress_events or [])
 
         retrieved_per_query: List[RetrievedRanking] = []
@@ -478,20 +488,24 @@ class LiveEvalAdapter:
             # outage is never misrepresented as empty recall (issue #462). Fall
             # back to the legacy file_ids call for mocks that only implement it.
             outcome = getattr(rag_engine, "retrieve_eval_results", None)
+            file_rank_slots = None
             if outcome is not None:
                 res = await outcome(
                     query=item.query,
                     vault_id=vault_id,
-                    top_k=effective_top_k,
+                    top_k=requested_top_k,
                 )
                 retrieved_ids = list(res.retrieved_ids)
                 artifact_ids = list(res.artifact_ids)
                 status = res.status
+                raw_slots = getattr(res, "file_rank_slots", None)
+                if isinstance(raw_slots, tuple):
+                    file_rank_slots = raw_slots
             else:
                 retrieved_ids = await rag_engine.query_retrieve_only(
                     query=item.query,
                     vault_id=vault_id,
-                    top_k=effective_top_k,
+                    top_k=requested_top_k,
                 )
                 artifact_ids = []
                 status = "ok"
@@ -504,6 +518,7 @@ class LiveEvalAdapter:
                     retrieved_ids=retrieved_ids,
                     artifact_ids=artifact_ids,
                     status=status,
+                    file_rank_slots=file_rank_slots,
                 )
             )
 
@@ -514,14 +529,12 @@ class LiveEvalAdapter:
         # not cache — issue #800 AC4 is the quality-report _config_ref only).
         release_id = await asyncio.to_thread(_get_release_id) or "unknown"
 
-        # Delegate to score_run for metric computation (injecting progress events).
-        # score_run uses effective_top_k for both the nDCG/recall cutoff and the
-        # recorded result.top_k, so no post-mutation is needed.
+        # Score at the requested cutoff and report observed depth per query.
         result = self.score_run(
             benchmark=benchmark,
             retrieved_per_query=retrieved_per_query,
             progress_events=all_events,
-            top_k_override=effective_top_k,
+            top_k_override=requested_top_k,
             release_id=release_id,
         )
 

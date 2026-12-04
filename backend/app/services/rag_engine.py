@@ -4785,12 +4785,14 @@ class RAGEngine:
             indexed_file_ids=indexed_file_ids,
         )
         capped = relevant_chunks[:top_k]
+        file_rank_slots = tuple(src.file_id or None for src in capped)
         return RetrievalOutcome(
             status="ok",
-            retrieved_ids=[src.file_id for src in capped if src.file_id],
+            retrieved_ids=[file_id for file_id in file_rank_slots if file_id is not None],
             artifact_ids=[
                 src.artifact_id for src in capped if getattr(src, "artifact_id", None)
             ],
+            file_rank_slots=file_rank_slots,
         )
 
     # ------------------------------------------------------------------
