@@ -88,6 +88,9 @@ Repository contract job:
 - `python scripts/check_settings_consumers.py` — fails if a settings field
   loses its last consumer (an unwired setting), a consumer reads an unknown
   field, or the documented settings-consumer contract drifts (issue #662).
+- `python scripts/check_g02_connection_result_type.py` — fails if a
+  `ConnectionTestResult` declaration lacks the optional
+  `reranker?: ConnectionCheck` field.
 - `python scripts/check_batch_mock_seq.py` — fails if a batch-save mock
   sequence drifts from the recorded call-shape contract.
 - `python scripts/check_a04_http500_detail_hygiene.py` — fails if any audited
@@ -205,6 +208,7 @@ python scripts/check_config_contract.py
 python scripts/check_double_hold_routes.py
 python scripts/check_g06_setup_docs.py --check all
 python scripts/check_settings_consumers.py
+python scripts/check_g02_connection_result_type.py
 python scripts/check_batch_mock_seq.py
 python scripts/check_pr_scope_drift.py
 python scripts/check_sast_baseline.py

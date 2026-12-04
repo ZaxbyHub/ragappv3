@@ -50,6 +50,15 @@ def _validate_model_url_shape(v):
     return v
 
 
+def _validate_api_key(value: Optional[str]) -> Optional[str]:
+    if value is not None:
+        if len(value) > 4096:
+            raise ValueError("api_key must be at most 4096 characters")
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("must not contain control characters")
+    return value
+
+
 class SettingsUpdate(BaseModel):
     # Legacy fields (deprecated, still supported for backward compatibility)
     chunk_size: Optional[int] = None
@@ -848,6 +857,11 @@ class SettingsUpdate(BaseModel):
             raise ValueError("wiki_llm_curator_model must not contain control characters")
         return v
 
+    @field_validator("chat_api_key", "instant_api_key")
+    @classmethod
+    def validate_api_key(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_api_key(value)
+
 
 ALLOWED_FIELDS = [
     "chunk_size",
@@ -1523,13 +1537,17 @@ def _build_settings_dict() -> dict:
     return base
 
 
-# Fields that disclose infrastructure topology (URLs) and model identities to
-# a caller. Blanked on GET /settings for callers below the admin role so a
-# viewer/member cannot map the deployment's internal hosts/ports or model
-# inventory. Admins/superadmins (and admin-secret / service-account callers,
-# which are hardcoded to the superadmin role) still see the real values so the
-# Settings form is populated for them.
+# Fields that disclose deployment infrastructure or configuration when
+# returned by GET /settings: data storage location, listening port, CORS and
+# service origins, service URLs, and model identities. Blank them for callers
+# below the admin role so viewers/members cannot map the deployment or its
+# configured model inventory. Admins/superadmins (and admin-secret /
+# service-account callers, which are hardcoded to the superadmin role) still
+# see the real values so the Settings form is populated for them.
 INFRA_REDACTED_FIELDS: tuple[str, ...] = (
+    "data_dir",
+    "port",
+    "backend_cors_origins",
     "ollama_embedding_url",
     "ollama_chat_url",
     "instant_chat_url",
@@ -1545,10 +1563,8 @@ INFRA_REDACTED_FIELDS: tuple[str, ...] = (
     "multimodal_chat_url",
     "multimodal_model",
     # The multimodal allowlist is itself a list of normalized scheme://host:port
-    # origins — exactly the topology (internal hosts/ports) that redaction exists
-    # to hide from viewers/members, and the sibling redaction of multimodal_chat_url
-    # is defeated if the allowlist is returned wholesale. A non-empty list also
-    # discloses that a multimodal backend is wired at all.
+    # origins and reveals deployment topology. A non-empty list also reveals
+    # that a multimodal backend is configured.
     "multimodal_allowed_model_origins",
     # Operator API-key presence flags (issue #622): whether a keyed provider
     # is in use is itself a configuration fact a non-admin should not learn.
@@ -1564,9 +1580,9 @@ _REDACT_TO_FALSE_FIELDS: frozenset[str] = frozenset(
     {"chat_api_key_set", "instant_api_key_set"}
 )
 
-# These booleans are redacted for the same deployment-privacy reason as their
-# related infrastructure fields, but must remain separate from the type-aware
-# blanking set above. They are forced to False for non-admin responses.
+# These feature flags can reveal which optional services are configured. Hide
+# them from non-admin responses alongside the related infrastructure fields,
+# but keep them separate from the type-aware blanking set above.
 _NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS: frozenset[str] = frozenset(
     {
         "wiki_llm_curator_enabled",
@@ -1577,7 +1593,7 @@ _NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS: frozenset[str] = frozenset(
 
 
 def _redact_infra_for_non_admin(settings_dict: dict, role: str) -> dict:
-    """Blank infra-URL/model fields for callers below the admin role.
+    """Blank deployment details for callers below the admin role.
 
     Also forces ``wiki_llm_curator_enabled`` to False for non-admins: the
     curator URL and model are redacted, so leaving the enable flag True would
@@ -1603,8 +1619,10 @@ def _redact_infra_for_non_admin(settings_dict: dict, role: str) -> dict:
             # list[str] response field, so blank it to [] (not "") or SettingsResponse
             # validation would fail for every non-admin. The api-key presence
             # flags (issue #622) are bools and blank to False for the same reason.
-            if field == "multimodal_allowed_model_origins":
+            if field in {"multimodal_allowed_model_origins", "backend_cors_origins"}:
                 settings_dict[field] = []
+            elif field == "port":
+                settings_dict[field] = 0
             elif field in _REDACT_TO_FALSE_FIELDS:
                 settings_dict[field] = False
             else:
@@ -1619,6 +1637,9 @@ def _redact_infra_for_non_admin(settings_dict: dict, role: str) -> dict:
     if isinstance(effective_sources, dict):
         for field in (*INFRA_REDACTED_FIELDS, *_NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS):
             effective_sources.pop(field, None)
+        for field in tuple(effective_sources):
+            if field.startswith("multimodal_"):
+                del effective_sources[field]
     return settings_dict
 
 
@@ -2293,7 +2314,8 @@ def _embedding_probe_payload(url: str) -> dict:
 
 
 @router.get("/settings/connection")
-async def test_connection(user: dict = Depends(get_current_active_user)):
+@limiter.limit(settings.admin_rate_limit)
+async def test_connection(request: Request, user: dict = Depends(get_current_active_user)):
     """Test connectivity to Ollama endpoints and reranker.
 
     The embeddings target is probed with a minimal POST embedding request
@@ -2320,8 +2342,9 @@ async def test_connection(user: dict = Depends(get_current_active_user)):
         "embeddings": settings.ollama_embedding_url,
         "chat": settings.ollama_chat_url,
     }
-    if settings.reranker_url:
-        targets["reranker"] = settings.reranker_url
+    reranker_url = (settings.reranker_url or "").strip()
+    if reranker_url:
+        targets["reranker"] = reranker_url
 
     # Role-aware redaction (issue #660): callers below the admin role must not
     # learn the deployment's inference topology. Applied to the finished
@@ -2435,14 +2458,9 @@ class _ProbeBody(BaseModel):
     model: str
     api_key: Optional[str] = None
 
-    @field_validator("model", "api_key")
+    @field_validator("model")
     @classmethod
     def _reject_control_characters(cls, v: Optional[str]) -> Optional[str]:
-        # Same invariant as SettingsUpdate's curator-model validator: control
-        # characters must never reach outbound requests. For api_key this is
-        # load-bearing — a CRLF would otherwise be rejected late by h11 and
-        # surface as a misleading "unreachable" probe status instead of a
-        # clean validation error.
         if v is not None and any(ord(c) < 32 or ord(c) == 127 for c in v):
             raise ValueError("must not contain control characters")
         return v
@@ -2464,9 +2482,7 @@ class _ProbeBody(BaseModel):
     @field_validator("api_key")
     @classmethod
     def _bound_api_key(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and len(v) > 4096:
-            raise ValueError("api_key must be at most 4096 characters")
-        return v
+        return _validate_api_key(v)
 
 
 @router.post("/settings/probe")
@@ -2536,9 +2552,21 @@ class _CuratorTestBody(BaseModel):
     url: Optional[str] = None
     model: Optional[str] = None
 
+    @field_validator("url", mode="before")
+    @classmethod
+    def _validate_url(cls, value):
+        return SettingsUpdate.validate_curator_url(value)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, value):
+        return SettingsUpdate.validate_curator_model(value)
+
 
 @router.post("/settings/curator/test")
+@limiter.limit(settings.admin_rate_limit)
 async def test_curator_connection(
+    request: Request,
     body: Optional[_CuratorTestBody] = None,
     _role: dict = Depends(require_role("admin")),
     _csrf_token: str = Depends(csrf_protect),
@@ -2619,7 +2647,7 @@ async def test_curator_connection(
         ) as client:
             resp = await client.post(endpoint, json=payload)
         latency_ms = int((_time.monotonic() - started) * 1000)
-        if resp.status_code >= 300:
+        if not 200 <= resp.status_code < 300:
             logger.debug(
                 "Curator probe error body (HTTP %d): %s",
                 resp.status_code,
@@ -2629,21 +2657,22 @@ async def test_curator_connection(
                 "ok": False,
                 "model": model,
                 "latency_ms": latency_ms,
-                # issue #982 Family A: bounded summary in the admin-channel
-                # error; full body at DEBUG.
+                # Issue #982: the admin response keeps only a bounded summary.
                 "error": (
                     f"Curator returned HTTP {resp.status_code} "
                     f"(body_len={len(resp.text)})"
                 ),
             }
-        # Parsing the response is best-effort — if the model returns plain
-        # text instead of JSON, the test still passes (the curator client
-        # in PR C does robust JSON extraction during real runs).
+        try:
+            content = resp.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            content = None
+        ok = isinstance(content, str) and bool(content.strip())
         return {
-            "ok": True,
+            "ok": ok,
             "model": model,
             "latency_ms": latency_ms,
-            "error": None,
+            "error": None if ok else "Curator returned no usable model reply.",
         }
     except httpx.TimeoutException:
         latency_ms = int((_time.monotonic() - started) * 1000)

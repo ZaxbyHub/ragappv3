@@ -853,8 +853,8 @@ groups:
 #### Settings and Connection API
 
 - `POST /api/settings` and `PUT /api/settings` are documented as admin-only settings write operations.
-- `GET /api/settings/connection` is documented as an authenticated connection probe that checks embedding, thinking-chat, and reranker availability (no instant-chat probe), and — since issue #660 — returns role-redacted responses: callers below the admin role receive target names instead of configured endpoint URLs, and error details are reduced to the exception type.
-- Release connection-test guidance now covers the instant chat endpoint and reports instant model health alongside embedding and thinking-chat model health.
+- `GET /api/settings/connection` is an authenticated connection probe for embedding, thinking-chat, and reranker availability. It does not probe instant chat. Since issue #660, callers below the admin role receive target names instead of configured endpoint URLs, with error details reduced to the exception type. For admins, a `URLBlocked` raised during the transport's request-time recheck is reported as a `transport failure`, matching the existing connection-test diagnostic contract.
+- The `test-instant-llm.sh` example script checks the instant-chat endpoint. The separate `test-integration.sh` example script reports embedding, thinking-chat, and instant-chat model health from `/api/health`.
 
 #### Configuration and Supply Chain
 

@@ -193,6 +193,9 @@ jobs:
       - name: Settings consumers check
         run: python scripts/check_settings_consumers.py
 
+      - name: Settings connection result type check
+        run: python scripts/check_g02_connection_result_type.py
+
       - name: Batch-save mock seq contract check
         run: python scripts/check_batch_mock_seq.py
 
