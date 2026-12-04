@@ -1,7 +1,8 @@
-"""Benchmark chat query latency against the FastAPI app.
+"""Benchmark non-streaming JSON /api/chat latency against the FastAPI app.
 
-Targets FR-007. Uses mocks/no live LLM and the same dependency-override /
-SimpleConnectionPool pattern as the backend tests so it is CI-stable.
+Targets FR-007. The workload uses a mocked model, a temporary SQLite
+database, and no shared admission or telemetry. Use a valid app
+configuration for the initial import.
 
 Run:
     python scripts/benchmark_chat_queries.py
@@ -11,13 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tests"))
@@ -47,6 +48,7 @@ from app.config import settings  # noqa: E402
 from app.limiter import limiter  # noqa: E402
 from app.main import app  # noqa: E402
 from app.security import csrf_protect  # noqa: E402
+from app.services import admission, telemetry  # noqa: E402
 from app.services.auth_service import create_access_token  # noqa: E402
 
 DEFAULT_CONCURRENCY_LEVELS = [5, 10, 20]
@@ -64,9 +66,14 @@ def _percentile(sorted_values: list[float], percentile: float) -> float:
     return sorted_values[lower] * (1 - weight) + sorted_values[upper] * weight
 
 
-def _report(label: str, latencies: list[float]) -> None:
-    sorted_latencies = sorted(latencies)
+def _report(label: str, latencies: list[float], failed: int = 0) -> None:
     print(f"Concurrent users: {label}")
+    print(f"  Attempted: {len(latencies) + failed}, successful: {len(latencies)}, failed: {failed}")
+    if failed or not latencies:
+        print("  INVALID: one or more requests failed or no samples succeeded")
+    if not latencies:
+        return
+    sorted_latencies = sorted(latencies)
     print(f"  p50: {_percentile(sorted_latencies, 50):.3f}s")
     print(f"  p95: {_percentile(sorted_latencies, 95):.3f}s")
     print(f"  p99: {_percentile(sorted_latencies, 99):.3f}s")
@@ -80,7 +87,7 @@ async def _send_chat_request(
     start = time.perf_counter()
     response = await client.post(
         "/api/chat",
-        json={"message": message, "history": [], "vault_id": 10},
+        json={"message": message, "history": [], "vault_id": 10, "mode": "thinking", "stream": False},
         headers={"Authorization": f"Bearer {token}"},
     )
     elapsed = time.perf_counter() - start
@@ -93,13 +100,21 @@ async def _warmup(client: httpx.AsyncClient, token: str, count: int) -> None:
         await _send_chat_request(client, token, f"warmup-{index}")
 
 
+def _failure_reason(error: BaseException) -> str:
+    name = type(error).__name__
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"{name}, HTTP {error.response.status_code}"
+    return name
+
+
 async def _run_concurrent(
     client: httpx.AsyncClient,
     token: str,
     concurrency: int,
     iterations: int,
-) -> list[float]:
+) -> tuple[list[float], int]:
     latencies: list[float] = []
+    failed = 0
     for iteration in range(iterations):
         results = await asyncio.gather(
             *(
@@ -110,35 +125,60 @@ async def _run_concurrent(
         )
         errors = [result for result in results if isinstance(result, BaseException)]
         if errors:
-            print(f"  WARNING: {len(errors)}/{concurrency} request(s) failed: {errors[0]}")
+            failed += len(errors)
+            print(f"  WARNING: {len(errors)}/{concurrency} request(s) failed ({_failure_reason(errors[0])})")
         latencies.extend(result for result in results if isinstance(result, float))
-    return latencies
+    return latencies, failed
 
 
 def _setup_app() -> tuple[str, SimpleConnectionPool, Path, Callable[[], None]]:
-    temp_dir = Path(tempfile.mkdtemp())
-    original_jwt_secret = settings.jwt_secret_key
-    original_users_enabled = settings.users_enabled
-    original_data_dir = settings.data_dir
+    with ExitStack() as cleanup:
+        temp_dir = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
+        token, pool = _configure_app(temp_dir, cleanup)
+        return token, pool, temp_dir, cleanup.pop_all().close
 
-    settings.data_dir = temp_dir
-    settings.jwt_secret_key = os.urandom(32).hex()
-    settings.users_enabled = False
+
+def _configure_app(temp_dir: Path, cleanup: ExitStack) -> tuple[str, SimpleConnectionPool]:
+    cleanup.enter_context(patch.multiple(
+        settings,
+        data_dir=temp_dir,
+        jwt_secret_key=os.urandom(32).hex(),
+        users_enabled=False,
+        ollama_chat_url="http://benchmark.invalid",
+        chat_model="benchmark",
+        telemetry_enabled=False,
+    ))
+    cleanup.enter_context(patch.dict(app.dependency_overrides))
+    cleanup.enter_context(patch.multiple(
+        telemetry,
+        _singleton=telemetry.Telemetry(enabled=False),
+        _tracer=None,
+        _tracer_resolved=False,
+    ))
+    cleanup.enter_context(patch.object(
+        admission,
+        "_controller",
+        admission.AdmissionController(budgets={}, class_budgets={}, enabled=False),
+    ))
 
     db_path = temp_dir / "app.db"
 
     from app.models.database import _pool_cache, _pool_cache_lock
 
-    with _pool_cache_lock:
-        for _, pool in list(_pool_cache.items()):
+    def _close_benchmark_pools() -> None:
+        with _pool_cache_lock:
+            pool = _pool_cache.pop(str(db_path), None)
+        if pool is not None:
             pool.close_all()
-        _pool_cache.clear()
+
+    cleanup.callback(_close_benchmark_pools)
 
     from app.models.database import init_db, run_migrations
 
     init_db(str(db_path))
     run_migrations(str(db_path))
     connection_pool = SimpleConnectionPool(str(db_path))
+    cleanup.callback(connection_pool.close_all)
 
     def override_get_db():
         conn = connection_pool.get_connection()
@@ -177,7 +217,8 @@ def _setup_app() -> tuple[str, SimpleConnectionPool, Path, Callable[[], None]]:
     mock_rag_engine = MagicMock()
 
     async def _fake_query(*args, **kwargs):
-        yield {"type": "done", "content": "ok", "sources": [], "memories_used": [], "wiki_used": [], "kms_used": []}
+        yield {"type": "content", "content": "ok"}
+        yield {"type": "done", "sources": [], "memories_used": [], "wiki_used": [], "kms_used": []}
 
     mock_rag_engine.query = _fake_query
     app.dependency_overrides[get_rag_engine] = lambda: mock_rag_engine
@@ -206,52 +247,36 @@ def _setup_app() -> tuple[str, SimpleConnectionPool, Path, Callable[[], None]]:
         request.state.view_rate_limit = []
         return None
 
-    _original_check = limiter._check_request_limit
-    limiter._check_request_limit = _noop_check
-
-    def _teardown() -> None:
-        limiter._check_request_limit = _original_check
-
-        from app.models.database import _pool_cache, _pool_cache_lock
-
-        with _pool_cache_lock:
-            for _, pool in list(_pool_cache.items()):
-                pool.close_all()
-            _pool_cache.clear()
-
-        settings.jwt_secret_key = original_jwt_secret
-        settings.users_enabled = original_users_enabled
-        settings.data_dir = original_data_dir
-        app.dependency_overrides.pop(get_db, None)
-        app.dependency_overrides.pop(csrf_protect, None)
-        app.dependency_overrides.pop(get_current_active_user, None)
-        app.dependency_overrides.pop(get_evaluate_policy, None)
-        app.dependency_overrides.pop(get_vector_store, None)
-        app.dependency_overrides.pop(get_rag_engine, None)
-        connection_pool.close_all()
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-    return token, connection_pool, temp_dir, _teardown
+    cleanup.enter_context(patch.object(limiter, "_check_request_limit", _noop_check))
+    return token, connection_pool
 
 
-async def _run_benchmark() -> None:
-    token, connection_pool, temp_dir, teardown = _setup_app()
+async def _run_benchmark() -> int:
+    print("Chat benchmark for non-streaming JSON /api/chat")
+    token, _, _, teardown = _setup_app()
+    invalid = False
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
         ) as client:
-            await _warmup(client, token, DEFAULT_WARMUP)
+            try:
+                await _warmup(client, token, DEFAULT_WARMUP)
+            except Exception as exc:
+                print(f"INVALID: warmup failed ({_failure_reason(exc)})")
+                return 1
             for concurrency in DEFAULT_CONCURRENCY_LEVELS:
-                latencies = await _run_concurrent(client, token, concurrency, DEFAULT_ITERATIONS)
-                _report(str(concurrency), latencies)
+                latencies, failed = await _run_concurrent(client, token, concurrency, DEFAULT_ITERATIONS)
+                _report(str(concurrency), latencies, failed)
+                invalid = invalid or bool(failed) or not latencies
     finally:
         teardown()
+    return int(invalid)
 
 
-def main() -> None:
-    asyncio.run(_run_benchmark())
+def main() -> int:
+    return asyncio.run(_run_benchmark())
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
