@@ -10,7 +10,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
 import httpx
 
@@ -59,13 +59,130 @@ _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 _THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE)
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
-# Matches any partial opening sequence — used to decide whether to hold the buffer.
-# Covers: <, <t, <th, <thi, <thin, <think (any case)
-_THINK_PARTIAL_OPEN_RE = re.compile(r"^<[tT]?[hH]?[iI]?[nN]?[kK]?$")
+# Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
+# (e.g. ``<think type="r`` split mid-attribute) — the prefix-region filter
+# holds such a buffer instead of yielding it (issue #1247).
+_THINK_PARTIAL_ATTR_RE = re.compile(r"<think\s[^>]*\Z", re.IGNORECASE)
 # Full "Thinking Process:" literal used for the anchored startswith check
 # that distinguishes a real qwen3.5-122b prefix marker from a benign
 # mid-content occurrence (e.g. quoted from a RAG document).
 _THINKING_PROCESS_MARKER = "Thinking Process:"
+
+# Longest response prefix the stream filter holds while it might still be an
+# open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
+# the per-chunk rescan cost; a longer held prefix is released as answer text.
+_PREFIX_HOLD_LIMIT = 4096
+
+
+class _ThinkStreamFilter:
+    """Incremental content-channel reasoning filter for streamed answers.
+
+    Before any answer text is yielded, and for complete markers, its output
+    does not depend on how the provider split the content into chunks
+    (issue #1247). Once answer text has streamed, a ``<think>`` tag is
+    recognised only if it arrives whole within one feed (issue #227 rule). ``feed`` returns
+    the text safe to yield now (possibly ``""``); ``finish`` returns the
+    held non-reasoning text at stream end (``""`` inside a reasoning block,
+    so an unterminated block never leaks).
+
+    Modes: ``prefix`` (nothing yielded yet), ``content`` and ``thinking``.
+    Open markers: ``<think ...>`` anywhere (``think``); ``Thinking Process:``
+    and ``_lhs`` only at the start of the response, after optional
+    whitespace (``process`` / ``lhs``) — once answer text has streamed those
+    bare substrings are ordinary content (issue #227). Close markers:
+    ``</think>`` (any case) closes ``think`` and ``process``; ``_rhs``
+    closes only ``lhs``.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self._mode = "prefix"
+        self._opener: Optional[str] = None
+        # Set once non-whitespace answer text has been returned.
+        self._shown = False
+
+    def _open(self, opener: str, end: int) -> None:
+        self._mode = "thinking"
+        self._opener = opener
+        self.buffer = self.buffer[end:]
+
+    def feed(self, text: str) -> str:
+        self.buffer += text
+        out: List[str] = []
+        while self.buffer:
+            if self._mode == "thinking":
+                if self._opener == "lhs":
+                    idx = self.buffer.find("_rhs")
+                    close_end = idx + len("_rhs") if idx >= 0 else -1
+                else:
+                    close_match = _THINK_CLOSE_RE.search(self.buffer)
+                    close_end = close_match.end() if close_match else -1
+                if close_end < 0:
+                    # Still inside the block: drop accumulated reasoning
+                    # periodically so the buffer cap protects against
+                    # runaway thinking blocks.
+                    if len(self.buffer) > _MAX_THINKING_BUFFER // 2:
+                        self.buffer = self.buffer[-256:]
+                    break
+                # No answer text yet: stay in the prefix region so a second
+                # block whose ``<think`` is split across chunks is still held.
+                shown = self._shown or any(s.strip() for s in out)
+                self._mode = "content" if shown else "prefix"
+                self._opener = None
+                self.buffer = self.buffer[close_end:]
+            elif self._mode == "prefix":
+                stripped = self.buffer.lstrip()
+                ws = len(self.buffer) - len(stripped)
+                open_match = _THINK_OPEN_RE.match(stripped)
+                if stripped.startswith("_lhs"):
+                    logger.debug(
+                        "Filtering thinking content from model response (_lhs/_rhs pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("lhs", ws + len("_lhs"))
+                elif stripped.startswith(_THINKING_PROCESS_MARKER):
+                    logger.debug(
+                        "Filtering thinking content from model response (Thinking Process pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("process", ws + len(_THINKING_PROCESS_MARKER))
+                elif open_match:
+                    logger.debug(
+                        "Filtering thinking content from model response (<think> pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("think", ws + open_match.end())
+                elif (
+                    "<think".startswith(stripped.lower())
+                    or _THINKING_PROCESS_MARKER.startswith(stripped)
+                    or "_lhs".startswith(stripped)
+                    or _THINK_PARTIAL_ATTR_RE.match(stripped)
+                ) and len(self.buffer) <= _PREFIX_HOLD_LIMIT:
+                    # A marker may still be streaming in: hold (leading
+                    # whitespace included) until it completes or diverges.
+                    break
+                else:
+                    self._mode = "content"
+            else:
+                open_match = _THINK_OPEN_RE.search(self.buffer)
+                if open_match is None:
+                    out.append(self.buffer)
+                    self.buffer = ""
+                    break
+                logger.debug(
+                    "Filtering thinking content from model response (<think> pattern)"
+                )
+                out.append(self.buffer[: open_match.start()])
+                self._open("think", open_match.end())
+        result = "".join(out)
+        if result.strip():
+            self._shown = True
+        return result
+
+    def finish(self) -> str:
+        held = "" if self._mode == "thinking" else self.buffer
+        self.buffer = ""
+        return held
 
 # Legacy hardcoded generation budget; still the signature default of
 # chat_completion/chat_completion_stream (a pinned contract test asserts
@@ -112,30 +229,79 @@ class ReasoningDelta:
     text: str
 
 
+# chat_template_kwargs keys that switch a chat template's reasoning off when
+# set to False (issue #554): Qwen3.5+/LFM3 templates read ``enable_thinking``;
+# GigaChat 4 templates read ``reasoning`` (default ON when omitted).
+NO_THINK_TEMPLATE_KEYS = ("enable_thinking", "reasoning")
+
+_LFM3_RE = re.compile(r"lfm-?3")
+_NO_CONTROL_WARNED: set = set()
+
+
+def _family_no_think_key(model: Optional[str]) -> Optional[str]:
+    """Template key verified for the model-name family, or None."""
+    name = model.lower() if isinstance(model, str) else ""
+    if "qwen" in name or _LFM3_RE.search(name):
+        return "enable_thinking"
+    if "gigachat" in name:
+        return "reasoning"
+    return None
+
+
 def select_no_think_chat_template_kwargs(
     model: Optional[str],
+    control: str = "auto",
 ) -> Optional[Dict[str, Any]]:
-    """Select the family-appropriate no-think template control (issue #554).
+    """Select the no-think chat-template control for a model (issue #554).
 
-    Only model families with a *verified* chat-template mechanism get a
-    control: Qwen-family names (matched case-insensitively as a substring,
-    so ``qwen/qwen3.5``, ``Qwen3-Coder-30B`` and org-prefixed variants all
-    match) document the
-    ``chat_template_kwargs={'enable_thinking': False}`` no-think control on
-    their model cards (Qwen3.5+ chat templates). Any other family —
-    including empty/missing names — gets ``None``: the client logs a
-    warning and sends no control, failing open rather than hard-coding a
-    Qwen-specific kwarg for a model that may not honor it (the pre-#554
-    behavior shipped it for every model, e.g. nemotron).
+    ``control`` is the operator's reasoning-control setting:
+
+    * ``"auto"`` — only model families with a *verified* chat-template
+      mechanism get a control, matched case-insensitively as a substring of
+      the model id: Qwen (``qwen/qwen3.5``, ``Qwen3-Coder-30B``) and LFM3
+      (``lfm3-1.7b``, ``LFM-3-Flash``) document
+      ``{'enable_thinking': False}``; GigaChat 4 documents
+      ``{'reasoning': False}``. Any other family — including empty/missing
+      names and models served under an alias — gets ``None``: a warning is
+      logged and no control is sent, failing open rather than handing a
+      model a kwarg it may not honor.
+    * ``"enable_thinking"`` / ``"reasoning"`` — force that key (the
+      operator knows the template; e.g. a GigaChat build served as
+      ``my-hybrid``).
+    * ``"none"`` — never send a template control.
     """
-    if model and "qwen" in model.lower():
-        return {"enable_thinking": False}
-    logger.warning(
-        "No verified no-think control for model %r; sending none "
-        "(fail open — provider default governs)",
-        model,
-    )
+    if control == "none":
+        return None
+    key = control if control in NO_THINK_TEMPLATE_KEYS else _family_no_think_key(model)
+    if key is not None:
+        return {key: False}
+    # Warn once per model id: factories and hot rebinds re-resolve this on
+    # every client construction (each Draft Room stage builds one).
+    if model not in _NO_CONTROL_WARNED:
+        _NO_CONTROL_WARNED.add(model)
+        logger.warning(
+            "No verified no-think control for model %r; sending none "
+            "(fail open — provider default governs; set the lane's reasoning "
+            "control in Settings -> Models to force one)",
+            model,
+        )
     return None
+
+
+def family_no_think_template_kwargs(model: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Name-based no-think control for clients with no reasoning-control
+    setting of their own (wiki curator, multimodal enrichment): verified
+    families only, silently ``None`` otherwise (these clients call per item,
+    so the ``auto`` fail-open warning would repeat on every request)."""
+    key = _family_no_think_key(model)
+    return {key: False} if key is not None else None
+
+
+def requests_no_think(template_kwargs: Optional[Dict[str, Any]]) -> bool:
+    """True when ``template_kwargs`` switches the template's reasoning off."""
+    return any(
+        (template_kwargs or {}).get(key) is False for key in NO_THINK_TEMPLATE_KEYS
+    )
 
 
 def _httpcore_live_pool_counts(
@@ -199,6 +365,7 @@ class LLMClient:
         ttl: Optional[int] = None,
         context_length: Optional[int] = None,
         api_key: Optional[str] = None,
+        no_think_template_kwargs: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the LLM client.
@@ -241,16 +408,23 @@ class LLMClient:
                 ``Authorization: Bearer <key>``; hot-updatable via
                 :meth:`reconfigure`. Never logged; write-only through the
                 settings pipeline.
+            no_think_template_kwargs: The chat-template control that switches
+                THIS client's model's reasoning off (e.g.
+                ``{"reasoning": False}`` for GigaChat 4). Not sent by default;
+                short machine-shaped callers (titles, planners, evaluators)
+                pass it per call via ``chat_completion(chat_template_kwargs=
+                client.no_think_template_kwargs)`` so a reasoning-on default
+                cannot starve a tiny token budget (issue #712). ``None`` means
+                no verified control for this model.
         """
         self.base_url = (base_url or settings.ollama_chat_url).rstrip("/")
         self.model = model or settings.chat_model
         self.api_key = api_key
         self.timeout = timeout
         self.max_tokens = max_tokens
-        # Provider residency/context contracts (issue #571). Factory-fixed
-        # like reasoning_effort: a hot reconfigure never silently flips the
-        # residency posture mid-operation; a settings change applies on
-        # restart when the factories run again.
+        # Provider residency/context contracts (issue #571). Updated only by
+        # an explicit reconfigure() from the settings hot-rebind; ttl rides
+        # every payload, the others apply at the next prime_residency.
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
         self.ttl = ttl
@@ -258,13 +432,28 @@ class LLMClient:
         # Per-client template controls (e.g. Qwen-family Instant no-thinking).
         # Copy so callers cannot mutate the live request policy after creation.
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
-        # Per-client provider-native reasoning control (issue #554). Not part
-        # of reconfigure(): it is factory-fixed so a hot rebind of URL/model
-        # never silently flips the thinking posture mid-operation.
+        # Per-client provider-native reasoning control (issue #554). Changed
+        # only by an explicit reconfigure(reasoning_effort=...) — a URL/model
+        # rebind alone never flips the thinking posture.
         self.reasoning_effort = reasoning_effort
+        self.no_think_template_kwargs = (
+            dict(no_think_template_kwargs) if no_think_template_kwargs else None
+        )
         assert_url_safe(base_url or settings.ollama_chat_url)
         self._circuit_breaker = create_llm_circuit_breaker(name=cb_name)
         self._client: Optional[httpx.AsyncClient] = None
+        # Event loop that owns the transport (captured in start() /
+        # _ensure_started()) and pools retired when no loop was known yet;
+        # see _retire_client (issue #1246).
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._retired_clients: List[httpx.AsyncClient] = []
+        # Requests in flight per pool (_acquire_client/_release_client): a
+        # retired pool is closed only once its last request ends, so a key
+        # change never aborts a running stream. Owner-loop-only state.
+        self._inflight: Dict[httpx.AsyncClient, int] = {}
+        self._pending_close: Set[httpx.AsyncClient] = set()
+        # Strong references so a close task is not garbage-collected mid-run.
+        self._close_tasks: Set[asyncio.Task] = set()
         # Configured pool limits; start() replaces these with the live
         # settings values. Kept in sync at construction so _log_pool_stats
         # can report configured caps even for directly injected clients
@@ -290,8 +479,23 @@ class LLMClient:
         max_tokens: Optional[int] = None,
         chat_template_kwargs: object = _KEEP_TEMPLATE_KWARGS,
         api_key: Optional[str] = None,
+        *,
+        no_think_template_kwargs: object = _KEEP_TEMPLATE_KWARGS,
+        reasoning_effort: object = _KEEP_REASONING,
+        ttl: object = _KEEP_REASONING,
+        context_length: object = _KEEP_REASONING,
+        keep_alive: object = _KEEP_REASONING,
+        num_ctx: object = _KEEP_REASONING,
     ) -> None:
         """Hot-update base_url, model, default max_tokens, template kwargs and/or api key in place.
+
+        The keyword-only request-policy fields (``no_think_template_kwargs``,
+        ``reasoning_effort``, ``ttl``, ``context_length``, ``keep_alive``,
+        ``num_ctx``) use a keep-unchanged sentinel because ``None`` is
+        meaningful for each (omit the field / no control). They let a saved
+        topology or reasoning-control change reach the running client;
+        ``context_length``/``keep_alive``/``num_ctx`` only matter to
+        :meth:`prime_residency`, which runs at startup.
 
         ``chat_template_kwargs`` uses a sentinel default because ``None`` is a
         MEANINGFUL value here (omit the kwarg from the payload — instant-mode
@@ -332,28 +536,124 @@ class LLMClient:
             changed = True
         if chat_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
             normalized = chat_template_kwargs or None
-            if normalized != self.chat_template_kwargs:
+            # The constructor stores ``{}`` for "no control" and reconfigure
+            # stores ``None``; both mean the same payload, so an unchanged
+            # rebind must not count as a change (issue #1246).
+            if normalized != (self.chat_template_kwargs or None):
                 self.chat_template_kwargs = normalized
                 changed = True
-        if api_key is not None and api_key != self.api_key:
+        if no_think_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
+            normalized_nt = (
+                dict(no_think_template_kwargs) if no_think_template_kwargs else None
+            )
+            if normalized_nt != self.no_think_template_kwargs:
+                self.no_think_template_kwargs = normalized_nt
+                changed = True
+        for attr, value in (
+            ("reasoning_effort", reasoning_effort),
+            ("ttl", ttl),
+            ("context_length", context_length),
+            ("keep_alive", keep_alive),
+            ("num_ctx", num_ctx),
+        ):
+            if value is not _KEEP_REASONING and value != getattr(self, attr):
+                setattr(self, attr, value)
+                changed = True
+        # ``None`` (factory) and ``""`` (settings rebind) both mean "no key";
+        # only a real key change retires the pool (issue #1246).
+        if api_key is not None and (api_key or None) != (self.api_key or None):
             self.api_key = api_key
             changed = True
             # The running AsyncClient baked the old (or absent) Authorization
             # header at construction; drop it so _ensure_started rebuilds
             # with the new header instead of mutating httpx header state.
-            # Best-effort close of the retired pool (PR #644 review PRR-005):
-            # sync settings handlers run in a threadpool with no running
-            # loop, where the dropped client falls back to GC; async callers
-            # close it promptly on the next loop tick.
             old_client = self._client
             self._client = None
             if old_client is not None:
-                try:
-                    asyncio.get_running_loop().create_task(old_client.aclose())
-                except RuntimeError:
-                    pass
+                self._retire_client(old_client)
         if changed:
             self._circuit_breaker.reset()
+
+    def _retire_client(self, old_client: httpx.AsyncClient) -> None:
+        """Close a pool dropped by :meth:`reconfigure` exactly once.
+
+        The close decision runs on the loop that owns the pool, where every
+        request takes its lease (:meth:`_acquire_client`), so it cannot race
+        one: a pool with requests in flight is closed when the last one ends
+        (:meth:`_release_client`). Async callers decide on their own loop
+        (PR #644 review PRR-005). The sync settings handlers run in a
+        threadpool with no running loop (issue #1246): the decision is handed
+        to the owner loop. With no live owner loop the pool is stashed and
+        closed by the next :meth:`_ensure_started` or :meth:`close`.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._finalize_retired(old_client)
+            return
+        owner = self._owner_loop
+        if owner is not None and owner.is_running():
+            try:
+                # A callable, not a coroutine: if the loop stops before
+                # running it, no un-awaited coroutine is left behind.
+                owner.call_soon_threadsafe(self._finalize_retired, old_client)
+                return
+            except RuntimeError:
+                # The owner loop closed between the check and the handoff.
+                pass
+        self._retired_clients.append(old_client)
+
+    def _finalize_retired(self, old_client: httpx.AsyncClient) -> None:
+        """Close a retired pool now, or when its last request ends (owner loop only)."""
+        if self._inflight.get(old_client):
+            self._pending_close.add(old_client)
+        else:
+            self._spawn_close(old_client)
+
+    def _spawn_close(self, old_client: httpx.AsyncClient) -> None:
+        task = asyncio.get_running_loop().create_task(old_client.aclose())
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+
+    async def _acquire_client(self) -> httpx.AsyncClient:
+        """Return the live pool with one request lease taken on it.
+
+        Pair every call with :meth:`_release_client` in a ``finally``. There
+        is no await between reading the pool and counting the lease, so a
+        retire decision (made on this loop) always sees it.
+        """
+        client = await self._ensure_started()
+        self._inflight[client] = self._inflight.get(client, 0) + 1
+        return client
+
+    def _release_client(self, client: httpx.AsyncClient) -> None:
+        """Drop a request lease; close the pool if it was retired meanwhile."""
+        remaining = self._inflight.get(client, 0) - 1
+        if remaining > 0:
+            self._inflight[client] = remaining
+            return
+        self._inflight.pop(client, None)
+        if client in self._pending_close:
+            self._pending_close.discard(client)
+            self._spawn_close(client)
+
+    async def _drain_retired_clients(self) -> None:
+        """Close pools stashed by :meth:`_retire_client` (each popped once).
+
+        A stashed pool that still has requests in flight is closed when the
+        last one ends instead.
+        """
+        while self._retired_clients:
+            old_client = self._retired_clients.pop()
+            if self._inflight.get(old_client):
+                self._pending_close.add(old_client)
+                continue
+            try:
+                await old_client.aclose()
+            except Exception as exc:  # noqa: BLE001 — best-effort pool close
+                logger.debug("Retired LLM transport close failed: %s", exc)
 
     async def _drain_stream_tail(self, events: AsyncGenerator[str, None]) -> None:
         """Consume the SSE tail after ``[DONE]`` so httpx can pool the connection.
@@ -410,7 +710,7 @@ class LLMClient:
         """
         if self.keep_alive is None and self.num_ctx is None and self.context_length is None:
             return False
-        client = await self._ensure_started()
+        client = await self._acquire_client()
         try:
             if self.context_length is not None:
                 # LM Studio native load via the v1 REST API. The pre-0.4.0
@@ -466,6 +766,8 @@ class LLMClient:
                 type(e).__name__ if isinstance(e, LLMError) else str(e),
             )
             return False
+        finally:
+            self._release_client(client)
 
     async def start(self):
         """Start the HTTP client. Must be called before using the client."""
@@ -495,6 +797,7 @@ class LLMClient:
         # defaults.
         from app.services.ssrf_transport import SSRFSafeTransport
 
+        self._owner_loop = asyncio.get_running_loop()
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
             headers=headers,
@@ -521,6 +824,9 @@ class LLMClient:
         instead of raising, matching EmbeddingService's constructor-built
         client).
         """
+        self._owner_loop = asyncio.get_running_loop()
+        if self._retired_clients:
+            await self._drain_retired_clients()
         if self._client is None:
             await self.start()
         return self._client
@@ -622,7 +928,6 @@ class LLMClient:
             max_tokens = (
                 self.max_tokens if self.max_tokens is not None else _DEFAULT_MAX_TOKENS
             )
-        client = await self._ensure_started()
         url = f"{self.base_url}/v1/chat/completions"
 
         payload = {
@@ -670,6 +975,8 @@ class LLMClient:
             "model": self.model,
             "status": "started",
         }
+        # Leased for the whole call; released in the finally (issue #1246).
+        client = await self._acquire_client()
         try:
             # OPS-002 (issue #494): run the POST and the HTTP status check
             # as ONE breaker-wrapped operation so HTTPStatusError trips the
@@ -745,6 +1052,23 @@ class LLMClient:
             # off by the token limit (issue #511 FULL-ENH-01). None when the
             # provider omits the field.
             finish_reason = data["choices"][0].get("finish_reason")
+            if (
+                not (content or "").strip()
+                and finish_reason in TRUNCATION_FINISH_REASONS
+                # A 1-token health probe always stops on length; not starvation.
+                and (payload.get("max_tokens") or 0) > 1
+                and (message.get("reasoning_content") or message.get("reasoning"))
+            ):
+                # Issue #712 starvation signature: the model reasoned until the
+                # token limit and produced no answer. Callers treat empty
+                # content as a failure; this names the cause for operators.
+                logger.warning(
+                    "Model %s spent the whole %s-token budget reasoning and "
+                    "returned no content; set the lane's reasoning control "
+                    "(Settings -> Models) so short calls switch reasoning off",
+                    self.model,
+                    payload.get("max_tokens"),
+                )
 
             # Log connection pool metrics
             self._log_pool_stats()
@@ -820,6 +1144,8 @@ class LLMClient:
         except json.JSONDecodeError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
+        finally:
+            self._release_client(client)
 
     async def chat_completion_stream(
         self,
@@ -857,7 +1183,10 @@ class LLMClient:
             max_tokens = (
                 self.max_tokens if self.max_tokens is not None else _DEFAULT_MAX_TOKENS
             )
-        client = await self._ensure_started()
+        # Leased as the first step of the protected try below and released
+        # in its finally, which covers the whole generator including the
+        # post-[DONE] tail drain (issue #1246).
+        client: Optional[httpx.AsyncClient] = None
         url = f"{self.base_url}/v1/chat/completions"
 
         payload = {
@@ -924,21 +1253,18 @@ class LLMClient:
         # ``reasoning_content`` deltas are *never* streamed to users; they are
         # treated like any other thinking content and suppressed at the source.
         #
-        # The ``_in_prefix_region`` flag is True until we yield any
-        # user-visible content. It gates the two bare-substring legacy markers
-        # (``_lhs`` and ``"Thinking Process:"``): these
-        # markers are only valid as a *prefix* of the model response
-        # (Qwen-style models always emit their reasoning up front, before
-        # the actual answer). Once any answer text has been streamed, a
-        # bare ``_lhs`` or ``"Thinking Process:"`` substring appearing in a
+        # The bare-substring legacy markers (``_lhs`` and
+        # ``"Thinking Process:"``) are only valid as a *prefix* of the model
+        # response (Qwen-style models always emit their reasoning up front,
+        # before the actual answer). Once any answer text has been streamed,
+        # a bare ``_lhs`` or ``"Thinking Process:"`` substring appearing in a
         # later delta is no longer a thinking-block open marker — it is
         # almost certainly legitimate content (e.g. an identifier like
         # ``expr_lhs`` or a section title quoted from a RAG document), and
         # treating it as an open would silently truncate the answer. See
-        # issue #227.
-        _thinking_active = False
-        _in_prefix_region = True
-        _buffer = ""
+        # issue #227. The rules live in :class:`_ThinkStreamFilter`, whose
+        # output does not depend on chunk boundaries (issue #1247).
+        _think_filter = _ThinkStreamFilter()
         # The bare legacy reasoning markers ("_lhs", "Thinking Process:") are only
         # ever emitted as a prefix to the whole response. Once any real content has
         # been streamed to the user, a later occurrence of those substrings is
@@ -987,6 +1313,7 @@ class LLMClient:
         # wedge that trial permanently.
         _genai_stream_cm: Optional[Any] = None
         try:
+            client = await self._acquire_client()
             _genai_stream_cm = start_span(
                 "gen_ai chat stream",
                 attributes={
@@ -1105,12 +1432,47 @@ class LLMClient:
 
                 try:
                     _events = _sse_events()
-                    async for data_str in _events:
+                    # Total wall-clock deadline (issue #1247). It bounds only
+                    # the awaits on the provider: an asyncio.timeout spanning
+                    # this generator's yields would cancel the CONSUMER's task
+                    # wherever it is awaiting between chunks. The explicit
+                    # check covers events that arrive without suspending.
+                    _loop = asyncio.get_running_loop()
+                    _budget = settings.stream_total_deadline_seconds
+                    _deadline = _loop.time() + _budget
+                    while True:
+                        _deadline_cm = asyncio.timeout_at(_deadline)
+                        try:
+                            if _loop.time() >= _deadline:
+                                raise TimeoutError
+                            async with _deadline_cm:
+                                data_str = await _events.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError:
+                            if _deadline_cm.expired() or _loop.time() >= _deadline:
+                                self.last_metrics = {
+                                    "provider_url": self.base_url,
+                                    "model": self.model,
+                                    "status": "deadline_exceeded",
+                                }
+                                raise LLMError(
+                                    "Streaming response exceeded the total deadline "
+                                    f"of {_budget}s"
+                                ) from None
+                            raise
                         # Check for stream end marker
                         if data_str == "[DONE]":
                             done_seen = True
+                            # Deliver held text now, not after the tail drain.
+                            visible = _think_filter.finish()
+                            if visible:
+                                completion_chars += len(visible)
+                                yield visible
+                                _content_emitted = True
                             # The generation is complete; the remaining tail
                             # exists only so httpx can pool the connection.
+                            # Outside the total deadline: it has its own bound.
                             await self._drain_stream_tail(_events)
                             break
 
@@ -1210,21 +1572,19 @@ class LLMClient:
                             # None-safe because reconfigure() stores None when
                             # thinking is (re-)enabled.
                             if (
-                                (self.chat_template_kwargs or {}).get(
-                                    "enable_thinking"
-                                )
-                                is False
+                                requests_no_think(self.chat_template_kwargs)
                                 and not _no_think_leak_warned
                             ):
                                 _no_think_leak_warned = True
                                 logger.warning(
                                     "Model %s produced reasoning content despite "
-                                    "the instant-mode no-think control "
-                                    "(chat_template_kwargs enable_thinking=false); "
+                                    "the no-think control "
+                                    "(chat_template_kwargs %s); "
                                     "the host ignored the control - reasoning is "
                                     "being routed to the reasoning channel. Check "
                                     "the model build/host capability.",
                                     self.model,
+                                    self.chat_template_kwargs,
                                 )
                             _now = time.perf_counter()
                             if _reasoning_started_at is None:
@@ -1239,9 +1599,10 @@ class LLMClient:
                             # yielded on its own channel above).
                             continue
 
-                        _buffer += content
-
-                        if len(_buffer) > _MAX_THINKING_BUFFER:
+                        if (
+                            len(_think_filter.buffer) + len(content)
+                            > _MAX_THINKING_BUFFER
+                        ):
                             logger.error(
                                 "Thinking content buffer exceeded %d bytes, possible malformed response",
                                 _MAX_THINKING_BUFFER,
@@ -1250,145 +1611,32 @@ class LLMClient:
                                 "Thinking content buffer overflow - model response may be malformed"
                             )
 
-                        if not _thinking_active:
-                            # Not currently in a thinking block.  Look for
-                            # complete open markers first; if none found,
-                            # check whether the buffer is a partial prefix
-                            # of a known marker (hold it) or safe to yield.
-                            think_open_match = _THINK_OPEN_RE.search(_buffer)
-                            _stripped = _buffer.lstrip()
-                            if think_open_match:
-                                logger.debug(
-                                    "Filtering thinking content from model response (<think> pattern)"
-                                )
-                                pre_think = _buffer[: think_open_match.start()]
-                                if pre_think:
-                                    completion_chars += len(pre_think)
-                                    yield pre_think
-                                    _content_emitted = True
-                                _thinking_active = True
-                                _in_prefix_region = False
-                                _buffer = _buffer[think_open_match.end() :]
-                                # Handle inline close in the same buffer
-                                close_match = _THINK_CLOSE_RE.search(_buffer)
-                                if close_match:
-                                    _thinking_active = False
-                                    _buffer = _buffer[close_match.end() :]
-                            elif _in_prefix_region and _buffer.lstrip().startswith("_lhs"):
-                                # Legacy Qwen-style marker. Only valid as a
-                                # prefix of the model response: once we
-                                # have streamed any non-thinking answer
-                                # text, a bare ``_lhs`` substring (e.g.
-                                # ``expr_lhs``, ``node_lhs``) is just
-                                # legitimate content and must not be
-                                # treated as a thinking-block open.
-                                logger.debug(
-                                    "Filtering thinking content from model response (_lhs/_rhs pattern)"
-                                )
-                                pre_think, _, remainder = _buffer.partition("_lhs")
-                                if pre_think:
-                                    # Counted like the <think> sibling above
-                                    # (issue #717): text yielded before the
-                                    # marker is visible output and must be
-                                    # billed into the token estimate.
-                                    completion_chars += len(pre_think)
-                                    yield pre_think
-                                    _content_emitted = True
-                                _thinking_active = True
-                                _in_prefix_region = False
-                                _buffer = remainder
-                                if "_rhs" in _buffer:
-                                    _, _, after_think = _buffer.partition("_rhs")
-                                    _thinking_active = False
-                                    _buffer = after_think
-                            elif _in_prefix_region and (
-                                _THINKING_PROCESS_MARKER.startswith(_buffer)
-                                or _buffer.startswith(_THINKING_PROCESS_MARKER)
-                                or _THINK_PARTIAL_OPEN_RE.match(_buffer)
-                            ):
-                                # Two related hold-buffer cases, both
-                                # anchored to the start of the buffer:
-                                #
-                                # 1. qwen3.5-122b "Thinking Process:"
-                                #    prefix — the marker must appear at
-                                #    the start of the buffer (either as
-                                #    a full marker or as a partial
-                                #    prefix still streaming in). A bare
-                                #    substring match later in the
-                                #    buffer is treated as legitimate
-                                #    content. See issue #227.
-                                #
-                                # 2. ``<think`` partial prefix — we
-                                #    hold the buffer while the angle-
-                                #    bracketed open tag streams in.
-                                if _THINKING_PROCESS_MARKER in _buffer:
-                                    logger.debug(
-                                        "Filtering thinking content from model response (Thinking Process pattern)"
-                                    )
-                                    pre_marker, _, _ = _buffer.partition(
-                                        _THINKING_PROCESS_MARKER
-                                    )
-                                    if pre_marker:
-                                        completion_chars += len(pre_marker)
-                                        yield pre_marker
-                                        _content_emitted = True
-                                    _thinking_active = True
-                                    _in_prefix_region = False
-                                    _buffer = ""
-                                # else: still accumulating a partial
-                                # open marker — hold buffer until full
-                                # marker arrives or it diverges from
-                                # any prefix.
-                            elif _buffer:
-                                # No opening pattern and no partial-open
-                                # prefix — safe to yield.
-                                completion_chars += len(_buffer)
-                                yield _buffer
-                                _in_prefix_region = False
-                                _buffer = ""
-                        else:
-                            # Currently inside a thinking block — look for any
-                            # of the known closing markers (case-insensitive).
-                            close_match = _THINK_CLOSE_RE.search(_buffer)
-                            if close_match:
-                                _thinking_active = False
-                                _buffer = _buffer[close_match.end() :]
-                            elif "_rhs" in _buffer:
-                                _, _, after_think = _buffer.partition("_rhs")
-                                _thinking_active = False
-                                _buffer = after_think
-                            # Else: still inside thinking; drop accumulated
-                            # thinking content periodically so the buffer
-                            # cap protects against runaway thinking blocks.
-                            if (
-                                _thinking_active
-                                and len(_buffer) > _MAX_THINKING_BUFFER // 2
-                            ):
-                                _buffer = _buffer[-256:]
-                        # Yield any buffered content when not in thinking
-                        # mode and not holding a partial open marker.
-                        # The partial-prefix-holding checks (e.g. for
-                        # ``<think`` or ``Thinking Process:``) only
-                        # apply while we are still in the prefix region
-                        # of the model response; once any non-thinking
-                        # answer text has been streamed, partial
-                        # substrings of those markers are just ordinary
-                        # content and must be yielded. See issue #227.
-                        if (
-                            not _thinking_active
-                            and _buffer
-                            and not (
-                                _in_prefix_region
-                                and (
-                                    "Thinking Process:".startswith(_buffer)
-                                    or _THINK_PARTIAL_OPEN_RE.match(_buffer)
-                                )
-                            )
-                        ):
-                            completion_chars += len(_buffer)
-                            yield _buffer
-                            _in_prefix_region = False
-                            _buffer = ""
+                        visible = _think_filter.feed(content)
+                        if visible:
+                            completion_chars += len(visible)
+                            yield visible
+                            _content_emitted = True
+                    # Stream end: flush text held as a possible marker prefix
+                    # (an unterminated reasoning block stays suppressed).
+                    visible = _think_filter.finish()
+                    if visible:
+                        completion_chars += len(visible)
+                        yield visible
+                        _content_emitted = True
+                    # Completion contract (issue #1247): an EOF with neither
+                    # [DONE] nor a finish_reason is a truncated generation,
+                    # not a success. Not charged to the breaker — an EOF after
+                    # well-formed events is not outage evidence.
+                    if not done_seen and _finish_reason is None:
+                        self.last_metrics = {
+                            "provider_url": self.base_url,
+                            "model": self.model,
+                            "status": "incomplete",
+                        }
+                        raise LLMError(
+                            "Streaming response ended before completion "
+                            "(no [DONE] and no finish_reason)"
+                        )
                     stream_succeeded = True
                 except GeneratorExit:
                     # Generator was closed by consumer - clean exit
@@ -1541,12 +1789,26 @@ class LLMClient:
                         "status": "error",
                         "stream": True,
                     }
+            # Last, so a failure here cannot skip the breaker bookkeeping.
+            if client is not None:
+                self._release_client(client)
 
         # Log connection pool metrics after streaming completes
         self._log_pool_stats()
 
     async def close(self):
-        """Close the HTTP client (idempotent — safe to call multiple times)."""
+        """Close the HTTP client (idempotent — safe to call multiple times).
+
+        Shutdown closes every retired pool, including ones still waiting for
+        in-flight requests to end.
+        """
+        await self._drain_retired_clients()
+        while self._pending_close:
+            pending = self._pending_close.pop()
+            try:
+                await pending.aclose()
+            except Exception as exc:  # noqa: BLE001 — best-effort pool close
+                logger.debug("Retired LLM transport close failed: %s", exc)
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -1561,45 +1823,188 @@ class ModelNotConfiguredError(RuntimeError):
     """
 
 
+def no_think_call_kwargs(client: Any) -> Dict[str, Any]:
+    """Per-call ``chat_completion`` overrides for a short machine-shaped call.
+
+    Titles, planners, query rewrites and distillation run on small token
+    budgets; a reasoning-on default spends the whole budget reasoning and
+    returns empty content (issue #712). This strips the client's
+    ``reasoning_effort`` for the call (a Thinking client carries ``"high"``)
+    and adds the client's no-think template control when one is known for
+    its model. Returns ``{}`` for objects that are not an :class:`LLMClient`
+    (callers may hold duck-typed clients without the override parameters).
+    """
+    if not isinstance(client, LLMClient):
+        return {}
+    kwargs: Dict[str, Any] = {"reasoning_effort": None}
+    no_think = getattr(client, "no_think_template_kwargs", None)
+    if isinstance(no_think, dict) and no_think:
+        kwargs["chat_template_kwargs"] = dict(no_think)
+    return kwargs
+
+
+def is_unified_topology(cfg: Any = None) -> bool:
+    """True when one hybrid model serves both chat modes (LLM_TOPOLOGY=unified).
+
+    Every topology helper takes an optional settings object ``cfg`` (default:
+    this module's ``settings``) so callers holding their own reference — the
+    settings routes — resolve through the same single implementation.
+    """
+    return (cfg or settings).llm_topology == "unified"
+
+
+def thinking_endpoint_configured(cfg: Any = None) -> bool:
+    """The Thinking endpoint pair (OLLAMA_CHAT_URL + CHAT_MODEL) is complete."""
+    cfg = cfg or settings
+    return bool(cfg.ollama_chat_url and cfg.chat_model)
+
+
+def instant_endpoint(cfg: Any = None) -> "tuple[str, str, str]":
+    """``(base_url, model, api_key)`` the Instant lane talks to.
+
+    Split topology: the INSTANT_CHAT_* pair, with the instant key falling back
+    to the thinking key (issue #622). Unified topology: the Thinking pair and
+    key — the same hybrid model, switched to its no-think mode per request.
+    Every Instant-configured gate (409 guard, health, ingestion, settings
+    banner, model checker, Draft Room labels) resolves through here so the two
+    topologies cannot drift apart.
+    """
+    cfg = cfg or settings
+    if is_unified_topology(cfg):
+        return (cfg.ollama_chat_url, cfg.chat_model, cfg.chat_api_key)
+    return (
+        cfg.instant_chat_url,
+        cfg.instant_chat_model,
+        cfg.instant_api_key or cfg.chat_api_key,
+    )
+
+
+def instant_endpoint_configured(cfg: Any = None) -> bool:
+    """The Instant lane has a complete endpoint pair in the active topology."""
+    url, model, _ = instant_endpoint(cfg)
+    return bool(url and model)
+
+
+def thinking_no_think_template_kwargs(cfg: Any = None) -> Optional[Dict[str, Any]]:
+    """No-think template control for the Thinking model (per-call use only)."""
+    cfg = cfg or settings
+    return select_no_think_chat_template_kwargs(
+        cfg.chat_model, cfg.thinking_reasoning_control
+    )
+
+
+def instant_no_think_template_kwargs(cfg: Any = None) -> Optional[Dict[str, Any]]:
+    """No-think template control for the Instant model.
+
+    Unified topology reuses the Thinking lane's control — it is the same
+    model, so one operator setting governs both lanes.
+    """
+    cfg = cfg or settings
+    _, model, _ = instant_endpoint(cfg)
+    control = (
+        cfg.thinking_reasoning_control
+        if is_unified_topology(cfg)
+        else cfg.instant_reasoning_control
+    )
+    return select_no_think_chat_template_kwargs(model, control)
+
+
+def thinking_client_settings(cfg: Any = None) -> Dict[str, Any]:
+    """Settings-derived request policy for the Thinking client.
+
+    Shared by :func:`create_thinking_client` and the settings hot-rebind
+    (``LLMClient.reconfigure(**thinking_client_settings())``) so a live
+    settings save and a restart produce the same client.
+
+    The Thinking client sends NO template control by default: hybrid
+    templates (GigaChat 4, Qwen3.5+, LFM3) default reasoning ON, which is the
+    Thinking lane's job. ``no_think_template_kwargs`` is carried for the short
+    machine-shaped calls that must switch it off per call.
+    """
+    cfg = cfg or settings
+    effort = cfg.thinking_reasoning_effort
+    return {
+        "base_url": cfg.ollama_chat_url,
+        "model": cfg.chat_model,
+        "max_tokens": cfg.thinking_max_tokens,
+        "api_key": cfg.chat_api_key or None,
+        "reasoning_effort": (effort or None) if isinstance(effort, str) else "high",
+        "no_think_template_kwargs": thinking_no_think_template_kwargs(cfg),
+        "keep_alive": cfg.ollama_keep_alive,
+        "num_ctx": cfg.ollama_num_ctx,
+    }
+
+
+def instant_client_settings(cfg: Any = None) -> Dict[str, Any]:
+    """Settings-derived request policy for the Instant client.
+
+    ``chat_template_kwargs`` is the no-think control unless
+    ``instant_enable_thinking`` opts out (FU-005, issue #494). LM Studio
+    residency contracts (``ttl`` on every payload, ``context_length`` at
+    priming; issue #571) apply in split topology only — in unified topology
+    the Instant lane shares the Thinking server, whose residency the Thinking
+    client already primes, so LM Studio-only fields are not sent to it.
+    """
+    cfg = cfg or settings
+    base_url, model, api_key = instant_endpoint(cfg)
+    no_think = instant_no_think_template_kwargs(cfg)
+    unified = is_unified_topology(cfg)
+    lm_studio_ttl = getattr(cfg, "lm_studio_ttl", None)
+    lm_studio_ctx = getattr(cfg, "lm_studio_context_length", None)
+    instant_max_tokens = getattr(cfg, "instant_max_tokens", None)
+    return {
+        "base_url": base_url,
+        "model": model,
+        "max_tokens": instant_max_tokens if isinstance(instant_max_tokens, int) else None,
+        # Pydantic guarantees a real bool here; the identity check keeps
+        # partially mocked settings objects (tests) on the default-False branch.
+        "chat_template_kwargs": (
+            None if cfg.instant_enable_thinking is True else no_think
+        ),
+        "no_think_template_kwargs": no_think,
+        "api_key": api_key or None,
+        "ttl": (
+            lm_studio_ttl if isinstance(lm_studio_ttl, int) and not unified else None
+        ),
+        "context_length": (
+            lm_studio_ctx if isinstance(lm_studio_ctx, int) and not unified else None
+        ),
+    }
+
+
 def create_thinking_client(timeout: Optional[float] = None) -> "LLMClient":
-    """Create an LLMClient configured for the Thinking backend (Ollama).
+    """Create an LLMClient configured for the Thinking backend.
 
     Talks to ``settings.ollama_chat_url`` with ``settings.chat_model`` —
     both operator-configured (no shipped default; configure them via
     ``OLLAMA_CHAT_URL``/``CHAT_MODEL`` or Settings -> Models). Carries the
-    Ollama /v1-documented reasoning control ``reasoning_effort='high'``
-    (issue #554): Ollama's OpenAI-compatibility doc lists
-    ``reasoning_effort`` (high/medium/low/max/none) as the supported
-    ``/v1/chat/completions`` request field and documents no ``think``
-    field there (``think`` is native ``/api/chat``-only). Deployments on
-    older Ollama versions that do not recognize the field ignore it, which
-    degrades to the pre-#554 provider-default behavior.
+    Ollama /v1-documented reasoning control ``reasoning_effort`` from
+    ``settings.thinking_reasoning_effort`` (default ``"high"``, issue #554;
+    empty omits the field for providers that reject it). Ollama's
+    OpenAI-compatibility doc lists ``reasoning_effort`` (high/medium/low/
+    max/none) as the supported ``/v1/chat/completions`` request field
+    (``think`` is native ``/api/chat``-only).
 
     The client also carries ``settings.thinking_max_tokens`` as its default
-    generation budget (ENH-015, issue #494): callers that do not pass an
-    explicit ``max_tokens`` get the configured thinking budget instead of
-    the legacy hardcoded 32768. An explicit per-call ``max_tokens`` still
-    wins.
+    generation budget (ENH-015, issue #494). See
+    :func:`thinking_client_settings` for the full request policy.
 
     Read timeout (issue #652): ``timeout`` defaults to
-    ``settings.thinking_request_timeout_seconds`` (300.0 unless configured)
-    instead of a hardcoded constant, so operators can raise it for slow
-    model deployments; an explicit ``timeout=`` argument still wins. This
-    bounds the longest per-read gap on streamed responses, not the total
-    generation; a change requires a restart (the timeout is captured at
-    client construction).
+    ``settings.thinking_request_timeout_seconds`` (300.0 unless configured);
+    an explicit ``timeout=`` argument still wins. This bounds the longest
+    per-read gap on streamed responses, not the total generation; a change
+    requires a restart (the timeout is captured at client construction).
 
     Provider residency contracts (issue #571): the Ollama-native
-    ``keep_alive`` (default ``"-1"``, the same indefinite residency the
-    retired ping loop provided) and ``num_ctx`` (default 4096, Ollama's
-    documented default) are applied by :meth:`LLMClient.prime_residency`
-    at startup — the OpenAI-compatible surface cannot express either.
+    ``keep_alive`` (default ``"-1"``) and ``num_ctx`` (default 4096) are
+    applied by :meth:`LLMClient.prime_residency` at startup — the
+    OpenAI-compatible surface cannot express either.
     """
-    if not settings.ollama_chat_url or not settings.chat_model:
+    if not thinking_endpoint_configured():
         raise ModelNotConfiguredError(
             "Thinking chat model is not configured. Set OLLAMA_CHAT_URL and "
-            "CHAT_MODEL (e.g. an Ollama, LM Studio, or vLLM endpoint), or "
-            "configure it in Settings -> Models."
+            "CHAT_MODEL (e.g. an Ollama, LM Studio, llama.cpp, or vLLM "
+            "endpoint), or configure it in Settings -> Models."
         )
     return LLMClient(
         timeout=(
@@ -1607,15 +2012,35 @@ def create_thinking_client(timeout: Optional[float] = None) -> "LLMClient":
             if timeout is not None
             else settings.thinking_request_timeout_seconds
         ),
-        base_url=settings.ollama_chat_url,
-        model=settings.chat_model,
         cb_name="llm_thinking",
-        max_tokens=settings.thinking_max_tokens,
-        reasoning_effort="high",
-        keep_alive=settings.ollama_keep_alive,
-        num_ctx=settings.ollama_num_ctx,
-        api_key=settings.chat_api_key or None,
+        **thinking_client_settings(),
     )
+
+
+def editorial_no_think_template_kwargs() -> Optional[Dict[str, Any]]:
+    """No-think control for the editorial desk lane (issue #712).
+
+    With an explicit editorial model (DRAFT_EDITORIAL_CHAT_MODEL) the
+    ``editorial_reasoning_control`` setting governs; its default
+    ``enable_thinking`` preserves the pre-existing behavior of sending
+    ``{"enable_thinking": False}`` directly, because that control is meant for
+    editorial models served under an alias the name heuristic cannot see.
+    Without one, the editorial stages run on the Thinking model, so the
+    Thinking lane's control applies (a GigaChat Thinking model needs
+    ``{"reasoning": False}``, not ``enable_thinking``); when ``auto`` finds no
+    verified family, the legacy ``{"enable_thinking": False}`` is kept.
+    """
+    if isinstance(settings.editorial_chat_model, str) and settings.editorial_chat_model:
+        return select_no_think_chat_template_kwargs(
+            settings.editorial_chat_model, settings.editorial_reasoning_control
+        )
+    resolved = thinking_no_think_template_kwargs()
+    if resolved is None and settings.thinking_reasoning_control == "auto":
+        # No verified family for the Thinking model (e.g. served under an
+        # alias): keep the pre-existing editorial default rather than send
+        # nothing, so issue #712 starvation cannot return on desk stages.
+        return {"enable_thinking": False}
+    return resolved
 
 
 def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
@@ -1635,6 +2060,13 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
     Read timeout (issue #652): ``timeout`` defaults to
     ``settings.editorial_request_timeout_seconds`` (300.0 unless
     configured); an explicit ``timeout=`` argument still wins.
+
+    No-think control (issue #712): editorial desk stages need short,
+    machine-shaped answers, and a reasoning-on template default burns the
+    whole budget reasoning and can return empty content. The control comes
+    from :func:`editorial_no_think_template_kwargs`;
+    ``editorial_enable_thinking=True`` opts out (provider default governs),
+    mirroring the instant lane.
     """
     base_url = settings.editorial_chat_url or settings.ollama_chat_url
     model = settings.editorial_chat_model or settings.chat_model
@@ -1645,19 +2077,7 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
             "(OLLAMA_CHAT_URL + CHAT_MODEL) it falls back to, or configure "
             "them in Settings -> Models."
         )
-    # No-think control (issue #712): editorial desk stages need short,
-    # machine-shaped answers, and a reasoning-on template default burns the
-    # whole budget reasoning and can return empty content. The control is
-    # sent directly rather than via select_no_think_chat_template_kwargs
-    # because that helper only matches model ids containing "qwen" - a
-    # family served under an unrelated alias would silently miss it. A
-    # sturdier key would be the server-reported chat-template capability or
-    # an explicit operator setting; left as a note until a second family is
-    # actually deployed. editorial_enable_thinking=True opts out (provider
-    # default governs), mirroring the instant lane.
-    editorial_no_think = (
-        None if settings.editorial_enable_thinking else {"enable_thinking": False}
-    )
+    no_think = editorial_no_think_template_kwargs()
     return LLMClient(
         timeout=(
             timeout
@@ -1667,7 +2087,10 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
         base_url=base_url,
         model=model,
         cb_name="llm_editorial",
-        chat_template_kwargs=editorial_no_think,
+        chat_template_kwargs=(
+            None if settings.editorial_enable_thinking is True else no_think
+        ),
+        no_think_template_kwargs=no_think,
         keep_alive=settings.ollama_keep_alive,
         num_ctx=settings.ollama_num_ctx,
         api_key=settings.chat_api_key or None,
@@ -1675,73 +2098,54 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
 
 
 def create_instant_client(timeout: Optional[float] = None) -> "LLMClient":
-    """Create the Instant client (LM Studio, ``settings.instant_chat_url``).
+    """Create the Instant client.
 
-    Both the URL and ``settings.instant_chat_model`` are
-    operator-configured (no shipped default; configure via
-    ``INSTANT_CHAT_URL``/``INSTANT_CHAT_MODEL`` or Settings -> Models).
+    Split topology (default): talks to ``settings.instant_chat_url`` with
+    ``settings.instant_chat_model`` (operator-configured; no shipped
+    default — configure via ``INSTANT_CHAT_URL``/``INSTANT_CHAT_MODEL`` or
+    Settings -> Models). Unified topology (``LLM_TOPOLOGY=unified``): talks
+    to the Thinking pair — the same hybrid model — with its reasoning
+    switched off per request. See :func:`instant_endpoint` and
+    :func:`instant_client_settings`.
+
     ``settings.instant_enable_thinking`` (FU-005, issue #494; default False)
     selects the posture: True sends no control at all and the provider/model
-    chat-template default governs; False sends the family-appropriate
-    no-think control chosen by
-    :func:`select_no_think_chat_template_kwargs` for the configured
-    ``instant_chat_model`` (issue #554) — Qwen-family names get
-    ``chat_template_kwargs={'enable_thinking': False}``, unrecognized
-    families (e.g. nemotron models, whose cards name no template
-    mechanism) log a warning and send nothing, failing open. The client
-    also carries ``settings.instant_max_tokens`` as its default generation
-    budget (ENH-015, issue #494), mirroring ``create_thinking_client``.
+    chat-template default governs; False sends the no-think control chosen
+    by :func:`select_no_think_chat_template_kwargs` from the lane's
+    reasoning-control setting and model id (issue #554) — unrecognized
+    families under ``auto`` log a warning and send nothing, failing open.
+    The client also carries ``settings.instant_max_tokens`` as its default
+    generation budget (ENH-015, issue #494).
 
     Read timeout (issue #652): ``timeout`` defaults to
-    ``settings.instant_request_timeout_seconds`` (120.0 unless configured)
-    instead of a hardcoded constant; an explicit ``timeout=`` argument
-    still wins.
+    ``settings.instant_request_timeout_seconds`` (120.0 unless configured);
+    an explicit ``timeout=`` argument still wins.
 
-    Provider residency contracts (issue #571): every chat payload carries
-    LM Studio's per-request idle ``ttl`` (default 86400s — far more generous
-    than the 60-minute JIT default and the retired ping loop's interval), and
-    ``context_length`` (default 4096) is requested from LM Studio's native
-    model-load endpoint by :meth:`LLMClient.prime_residency` at startup.
-    Note LM Studio's JIT Auto-Evict unloads this model when a DIFFERENT
-    model is requested on the same server.
+    Provider residency contracts (issue #571, split topology only): every
+    chat payload carries LM Studio's per-request idle ``ttl`` (default
+    86400s), and ``context_length`` (default 4096) is requested from LM
+    Studio's native model-load endpoint by :meth:`LLMClient.prime_residency`
+    at startup. Note LM Studio's JIT Auto-Evict unloads this model when a
+    DIFFERENT model is requested on the same server.
     """
-    if not settings.instant_chat_url or not settings.instant_chat_model:
+    if not instant_endpoint_configured():
+        if is_unified_topology():
+            raise ModelNotConfiguredError(
+                "Instant chat is served by the unified model, which is not "
+                "configured. Set OLLAMA_CHAT_URL and CHAT_MODEL, or configure "
+                "them in Settings -> Models."
+            )
         raise ModelNotConfiguredError(
             "Instant chat model is not configured. Set INSTANT_CHAT_URL and "
             "INSTANT_CHAT_MODEL (e.g. an LM Studio or llama-server endpoint), "
             "or configure it in Settings -> Models."
         )
-    # Pydantic guarantees a real bool here; the identity check keeps
-    # partially mocked settings objects (tests) on the default-False branch.
-    chat_template_kwargs = (
-        None
-        if settings.instant_enable_thinking is True
-        else select_no_think_chat_template_kwargs(settings.instant_chat_model)
-    )
-    instant_max_tokens = getattr(settings, "instant_max_tokens", None)
-    lm_studio_ttl = getattr(settings, "lm_studio_ttl", None)
-    lm_studio_ctx = getattr(settings, "lm_studio_context_length", None)
     return LLMClient(
         timeout=(
             timeout
             if timeout is not None
             else settings.instant_request_timeout_seconds
         ),
-        base_url=settings.instant_chat_url,
-        model=settings.instant_chat_model,
         cb_name="llm_instant",
-        max_tokens=instant_max_tokens if isinstance(instant_max_tokens, int) else None,
-        chat_template_kwargs=chat_template_kwargs,
-        ttl=lm_studio_ttl if isinstance(lm_studio_ttl, int) else None,
-        context_length=(
-            lm_studio_ctx if isinstance(lm_studio_ctx, int) else None
-        ),
-        # Instant key override with thinking-key fallback (issue #622): a
-        # deployment that uses one keyed provider for both endpoints sets
-        # only the thinking key; a distinct instant provider sets its own.
-        api_key=(
-            settings.instant_api_key
-            or settings.chat_api_key
-            or None
-        ),
+        **instant_client_settings(),
     )

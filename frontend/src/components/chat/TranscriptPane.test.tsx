@@ -871,7 +871,9 @@ describe("TranscriptPane", () => {
   describe("13. Composer stop button visible during streaming", () => {
     it("shows stop button when isStreaming is true", () => {
       renderComposerWithProviders({ onSend: mockHandleSend, onStop: mockHandleStop, isStreaming: true });
-      expect(screen.getByText("Stop")).toBeInTheDocument();
+      // AMEND (issue #1254, Design 9): Stop is icon-only with Send's footprint
+      // (no visible "Stop" text); its accessible name is unchanged.
+      expect(screen.queryByText("Stop")).not.toBeInTheDocument();
       expect(screen.getByLabelText("Stop generating")).toBeInTheDocument();
     });
 

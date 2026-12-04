@@ -35,10 +35,13 @@ describe("SessionRail search-focus shortcut rebinding (issue #573 AC4)", () => {
     cleanup();
   });
 
-  it("default binding: Ctrl+K focuses the session search", () => {
+  // AMEND (issue #1254, Design 7): Ctrl/Cmd+K now always toggles the command
+  // palette, so the focus-search default moved to Ctrl/Cmd+/ (was: "default
+  // binding: Ctrl+K focuses the session search").
+  it("default binding: Ctrl+/ focuses the session search", () => {
     render(<ChatSearchInput value="" onChange={vi.fn()} />);
     (document.activeElement as HTMLElement | null)?.blur();
-    fireEvent.keyDown(document, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(document, { key: "/", ctrlKey: true });
     expect(document.activeElement).toBe(searchInput());
   });
 
@@ -50,10 +53,12 @@ describe("SessionRail search-focus shortcut rebinding (issue #573 AC4)", () => {
     render(<ChatSearchInput value="" onChange={vi.fn()} />);
 
     (document.activeElement as HTMLElement | null)?.blur();
-    fireEvent.keyDown(document, { key: "k", ctrlKey: true });
+    // AMEND (issue #1254, Design 7): the default this clause stands down is
+    // now Ctrl+/ (was Ctrl+K, which no longer focuses the search at all).
+    fireEvent.keyDown(document, { key: "/", ctrlKey: true });
     expect(
       document.activeElement,
-      "the default Ctrl+K must stand down while a custom focus-search binding is persisted"
+      "the default Ctrl+/ must stand down while a custom focus-search binding is persisted"
     ).not.toBe(searchInput());
 
     fireEvent.keyDown(document, { key: "F6" });

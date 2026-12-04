@@ -13,6 +13,7 @@ import {
   effectiveBinding,
   isEditableTarget,
   PALETTE_TOGGLE_COMBOS,
+  REBINDABLE_SHORTCUT_DEFAULTS,
   saveShortcutBinding,
   clearShortcutBinding,
   clearShortcutBindings,
@@ -30,7 +31,8 @@ const shortcuts = [
   { id: "sendMessage", key: "Enter", description: "Send message", rebindable: false },
   { id: "newLine", key: "Shift + Enter", description: "New line in message", rebindable: false },
   { id: "sendMessageAlt", key: "Ctrl/Cmd + Enter", description: "Send message (alternative)", rebindable: false },
-  { id: "focusSearch", key: "Ctrl/Cmd + K", description: "Focus session search", rebindable: true },
+  { id: "openPalette", key: "Ctrl/Cmd + K", description: "Open command palette", rebindable: false },
+  { id: "focusSearch", key: "Ctrl/Cmd + /", description: "Focus session search", rebindable: true },
   { id: "navigateSessions", key: "↑ / ↓", description: "Navigate sessions (when search focused)", rebindable: false },
   { id: "showShortcuts", key: "?", description: "Show keyboard shortcuts", rebindable: true },
   { id: "closeStop", key: "Esc", description: "Close dialogs / Stop streaming", rebindable: false },
@@ -39,11 +41,9 @@ const shortcuts = [
 export type ShortcutId = (typeof shortcuts)[number]["id"];
 
 /** Canonical (comboFromEvent-normalized) forms of the rebindable defaults —
- * used for conflict comparison, since stored bindings are normalized. */
-const CANONICAL_DEFAULT: Partial<Record<ShortcutId, string>> = {
-  focusSearch: "Ctrl+K",
-  showShortcuts: "?",
-};
+ * used for conflict comparison, since stored bindings are normalized. Shared
+ * with the read-time collision rule in loadShortcutBindings (review F-002). */
+const CANONICAL_DEFAULT: Partial<Record<ShortcutId, string>> = REBINDABLE_SHORTCUT_DEFAULTS;
 
 /** Default combo for a shortcut id (the shipped binding). */
 export function defaultBinding(id: ShortcutId): string {
@@ -125,13 +125,11 @@ export function KeyboardShortcutsDialog({ open, onOpenChange }: { open: boolean;
       // combo is still claimed when ANOTHER rebindable shortcut's post-clear
       // effective binding equals it (a steal of a persisted combo reverts
       // that holder to its default, so only a combo equal to the holder's
-      // default remains claimed), or — for showShortcuts — when the combo is
-      // in PALETTE_TOGGLE_COMBOS (the palette's app-wide window listener
-      // claims it off /chat; the reserve is one-directional because
-      // focusSearch capturing its OWN shipped default "Ctrl+K" is an
-      // identity rebind that fires fine and was always allowed).
+      // default remains claimed), or when the combo is in
+      // PALETTE_TOGGLE_COMBOS — reserved for EVERY rebindable id since issue
+      // #1254 (the palette owns Ctrl/Cmd+K on every route).
       const current = loadShortcutBindings();
-      let shadowed = capturing === "showShortcuts" && PALETTE_TOGGLE_COMBOS.has(combo);
+      let shadowed = PALETTE_TOGGLE_COMBOS.has(combo);
       if (!shadowed) {
         for (const other of shortcuts) {
           if (other.id === capturing || !other.rebindable) continue;
@@ -153,8 +151,8 @@ export function KeyboardShortcutsDialog({ open, onOpenChange }: { open: boolean;
       // holds this combo, clear that binding so the combo drives exactly one
       // action (the previous holder reverts to its default). Comparison uses
       // canonical combos — stored bindings are comboFromEvent-normalized, and
-      // the rebindable defaults have canonical forms ("Ctrl/Cmd + K" →
-      // "Ctrl+K", "?" → "?").
+      // the rebindable defaults have canonical forms ("Ctrl/Cmd + /" →
+      // "Ctrl+/", "?" → "?").
       for (const other of shortcuts) {
         if (other.id === capturing || !other.rebindable) continue;
         const otherCanonical = CANONICAL_DEFAULT[other.id] ?? other.key;

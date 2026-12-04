@@ -249,9 +249,13 @@ class _Issue660Harness:
         self.hash_password = hash_password
 
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self._original_data_dir = settings.data_dir
         self._original_jwt = settings.jwt_secret_key
         self._original_users = settings.users_enabled
+        self.addCleanup(setattr, settings, "data_dir", self._original_data_dir)
+        self.addCleanup(setattr, settings, "jwt_secret_key", self._original_jwt)
+        self.addCleanup(setattr, settings, "users_enabled", self._original_users)
         settings.data_dir = Path(self.tmp)
         settings.users_enabled = True
         settings.jwt_secret_key = "test-secret-key-for-testing-at-least-32-chars-long"
@@ -268,23 +272,41 @@ class _Issue660Harness:
         self._settings_snapshot = {
             field: getattr(settings, field) for field in self._family_fields
         }
+        for field, value in self._settings_snapshot.items():
+            self.addCleanup(setattr, settings, field, value)
         # The SSRF guard must block loopback deterministically: the
         # ALLOW_LOCAL_SERVICES opt-in must be absent for these tests.
-        self._original_allow_local = os.environ.pop("ALLOW_LOCAL_SERVICES", None)
+        self._original_allow_local = os.environ.get("ALLOW_LOCAL_SERVICES")
+        if self._original_allow_local is None:
+            self.addCleanup(os.environ.pop, "ALLOW_LOCAL_SERVICES", None)
+        else:
+            self.addCleanup(
+                os.environ.__setitem__, "ALLOW_LOCAL_SERVICES", self._original_allow_local
+            )
+        os.environ.pop("ALLOW_LOCAL_SERVICES", None)
 
         self.db = str(Path(self.tmp) / "app.db")
 
         from app.models.database import _pool_cache, _pool_cache_lock
 
+        def restore_pool_cache(previous):
+            with _pool_cache_lock:
+                for pool in _pool_cache.values():
+                    if pool not in previous.values():
+                        pool.close_all()
+                _pool_cache.clear()
+                _pool_cache.update(previous)
+
         with _pool_cache_lock:
-            for _, p in list(_pool_cache.items()):
-                p.close_all()
+            previous_pools = dict(_pool_cache)
+            self.addCleanup(restore_pool_cache, previous_pools)
             _pool_cache.clear()
 
         from app.models.database import run_migrations
 
         run_migrations(self.db)
         self.pool = _SimplePool(self.db)
+        self.addCleanup(self.pool.close_all)
 
         def override_db():
             conn = self.pool.get_connection()
@@ -293,6 +315,13 @@ class _Issue660Harness:
             finally:
                 self.pool.release_connection(conn)
 
+        previous_overrides = dict(app.dependency_overrides)
+
+        def restore_overrides():
+            app.dependency_overrides.clear()
+            app.dependency_overrides.update(previous_overrides)
+
+        self.addCleanup(restore_overrides)
         app.dependency_overrides[get_db] = override_db
         app.dependency_overrides[get_db_pool] = lambda: self.pool
 
@@ -318,31 +347,16 @@ class _Issue660Harness:
             self.pool.release_connection(conn)
 
         self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        from app.limiter import limiter
+
+        limiter.reset()
+        self.addCleanup(limiter.reset)
         self.tokens = {
             "admin": self.create_token(1, "admin1", "admin"),
             "member": self.create_token(2, "member1", "member"),
             "viewer": self.create_token(3, "viewer1", "viewer"),
         }
-
-    def tearDown(self):
-        from app.models.database import _pool_cache, _pool_cache_lock
-
-        self.app.dependency_overrides.clear()
-        with _pool_cache_lock:
-            for _, p in list(_pool_cache.items()):
-                p.close_all()
-            _pool_cache.clear()
-        self.pool.close_all()
-        for field, value in self._settings_snapshot.items():
-            setattr(settings, field, value)
-        settings.data_dir = self._original_data_dir
-        settings.jwt_secret_key = self._original_jwt
-        settings.users_enabled = self._original_users
-        if self._original_allow_local is not None:
-            os.environ["ALLOW_LOCAL_SERVICES"] = self._original_allow_local
-        else:
-            os.environ.pop("ALLOW_LOCAL_SERVICES", None)
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- role/token helpers ------------------------------------------------
 
@@ -704,20 +718,8 @@ class TestIssue660DiagnosticsPreserved(_Issue660Harness, unittest.TestCase):
 # C4 -- structural contract: canonical family + recursive sweep.
 # ---------------------------------------------------------------------------
 
-# Route-path fragments excluded from the full-app GET sweep, each with its
-# justification. Kept deliberately small and honest: as of this writing no
-# parameterless GET path in the OpenAPI schema matches any fragment, so the
-# exclusions below guard future route additions, not current ones.
-_SWEEP_SKIP_FRAGMENTS = (
-    # Server-sent-event endpoints never return a finite JSON body to walk.
-    "stream",
-    # WebSocket handshake routes are not GET-JSON contracts.
-    "ws",
-    # Binary/file payloads are not JSON-walkable.
-    "download",
-    # Bulk exports can mutate job state on the deployment being probed.
-    "export",
-)
+# Only add an exclusion when a current parameterless GET route needs it.
+_SWEEP_SKIP_FRAGMENTS = ()
 
 
 class TestIssue660StructuralContract(_Issue660Harness, unittest.TestCase):
@@ -772,7 +774,8 @@ class TestIssue660StructuralContract(_Issue660Harness, unittest.TestCase):
             {self.family["ollama_embedding_url"], self.family["ollama_chat_url"]},
         )
 
-    def test_c4d_real_view_settings_endpoints_clean(self):
+    @patch("socket.getaddrinfo", side_effect=socket.gaierror("offline test"))
+    def test_c4d_real_view_settings_endpoints_clean(self, _resolve):
         headers = {"Authorization": "Bearer %s" % self.tokens["viewer"]}
         for path in ("/api/settings", "/api/settings/", "/api/settings/connection"):
             response = self.client.get(path, headers=headers)
@@ -784,7 +787,8 @@ class TestIssue660StructuralContract(_Issue660Harness, unittest.TestCase):
                 )
                 self.fail("ISSUE660-STRUCT: seeded infra value leaked: %s" % detail)
 
-    def test_c4e_full_app_get_sweep_clean(self):
+    @patch("socket.getaddrinfo", side_effect=socket.gaierror("offline test"))
+    def test_c4e_full_app_get_sweep_clean(self, _resolve):
         headers = {"Authorization": "Bearer %s" % self.tokens["viewer"]}
         schema = self.app.openapi()
         skipped = []

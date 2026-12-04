@@ -61,11 +61,16 @@ CONFIG = BACKEND / ".bandit"
 # ``backend/app/...``) rather than machine-specific absolute paths. Separators
 # are normalized to forward slashes in ``_normalize``.
 #
-# The operator-facing backup/restore scripts are scanned too (swarm review
-# NEW-SAST-SCOPE-GAP): they handle attacker-reachable manifest paths and
-# decrypt secrets — leaving them out of TARGET is why a path-traversal bug
-# shipped unflagged despite the SAST gate passing.
-TARGETS = ("backend/app", "scripts/backup_set.py", "scripts/restore.py")
+# The operator-facing backup/restore and migration scripts are included in
+# the scan because they handle backup data and database migrations.
+TARGETS = (
+    "backend/app",
+    "scripts/backup_set.py",
+    "scripts/restore.py",
+    "scripts/backup_sqlite.py",
+    "scripts/migrate_memories.py",
+    "scripts/_backup_cipher.py",
+)
 BASELINE = BACKEND / "security" / "bandit-baseline.json"
 
 

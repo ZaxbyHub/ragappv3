@@ -2006,7 +2006,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_chat_mode_column(sqlite_path)
     migrate_add_memory_embedding_column(sqlite_path)
     migrate_add_memory_retention_columns(sqlite_path)
-    migrate_sanitize_existing_chat_messages(sqlite_path)
+    migrate_sanitize_existing_chat_messages_once(sqlite_path)
     migrate_add_wiki_tables(sqlite_path)
     migrate_add_wiki_refs_and_job_input(sqlite_path)
     migrate_add_wiki_jobs_retry_count(sqlite_path)
@@ -2740,48 +2740,105 @@ def migrate_add_chat_mode_column(sqlite_path: str) -> None:
         conn.close()
 
 
-def migrate_sanitize_existing_chat_messages(sqlite_path: str) -> None:
-    """Migration: scrub model thinking/reasoning blocks from previously
-    persisted assistant chat_messages rows.
+_CHAT_HISTORY_SCRUB_JOURNAL_NAME = "migrate_sanitize_existing_chat_messages"
 
-    Idempotent: rows whose content is unchanged after sanitization are
-    skipped, so re-running the migration is a no-op once clean. Uses the
-    same canonical sanitizer as the runtime persistence path so the
-    cleanup produces exactly the same content the live ingest would
-    produce today.
+
+def _scrub_assistant_chat_rows(conn: sqlite3.Connection) -> int:
+    """Rewrite assistant ``chat_messages`` rows the sanitizer changes.
+
+    Returns the number of rows rewritten (0 when the table is absent: some
+    very old test fixtures call run_migrations on a partially-bootstrapped
+    schema). Does not commit; the caller owns the transaction.
     """
     # Import inside the function to avoid cycles during initial schema setup.
     from app.utils.assistant_sanitizer import (
         cleanup_existing_chat_messages_rows,
     )
 
-    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
-    try:
-        # Check the table exists and has the expected columns first; some
-        # very old test fixtures call run_migrations on a partially-bootstrapped
-        # schema and we should not crash there.
-        cursor = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_messages'"
+    cursor = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_messages'"
+    )
+    if cursor.fetchone() is None:
+        return 0
+    cursor = conn.execute(
+        "SELECT id, content FROM chat_messages WHERE role = 'assistant'"
+    )
+    cleaned = cleanup_existing_chat_messages_rows(cursor.fetchall())
+    for row_id, new_content in cleaned:
+        conn.execute(
+            "UPDATE chat_messages SET content = ? WHERE id = ?",
+            (new_content, row_id),
         )
-        if cursor.fetchone() is None:
-            return
-        cursor = conn.execute(
-            "SELECT id, content FROM chat_messages WHERE role = 'assistant'"
-        )
-        rows = cursor.fetchall()
-        cleaned = cleanup_existing_chat_messages_rows(rows)
-        if not cleaned:
-            return
-        for row_id, new_content in cleaned:
-            conn.execute(
-                "UPDATE chat_messages SET content = ? WHERE id = ?",
-                (new_content, row_id),
-            )
-        conn.commit()
+    if cleaned:
         logger.info(
             "Sanitized %d existing assistant chat_messages rows during migration",
             len(cleaned),
         )
+    return len(cleaned)
+
+
+def migrate_sanitize_existing_chat_messages(sqlite_path: str) -> None:
+    """Migration: scrub model thinking/reasoning blocks from previously
+    persisted assistant chat_messages rows.
+
+    Ungated: every call re-applies the current sanitizer. Rows whose content
+    is unchanged after sanitization are skipped, so a repeat call is a no-op
+    for ordinary text (see :func:`sanitize_assistant_content` for the
+    contrived inputs a second pass can still change). Uses the same
+    canonical sanitizer as the runtime persistence path. Boot runs the
+    journal-gated :func:`migrate_sanitize_existing_chat_messages_once`
+    instead (issue #1248); this entry point remains for direct callers.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        if _scrub_assistant_chat_rows(conn):
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate_sanitize_existing_chat_messages_once(sqlite_path: str) -> None:
+    """Run the chat-history scrub once per database (issue #1248).
+
+    Re-running the scrub on every boot let any later sanitizer change
+    silently rewrite all stored history and cost a full-table read per boot.
+    Follows the ``migrate_purge_orphaned_group_members`` precedent: the gate,
+    the rewrite and the ``'ok'`` journal row commit in one ``BEGIN
+    IMMEDIATE`` transaction, so concurrent startups serialize and the second
+    sees the first's row. A failure rolls back, journals ``'error'`` and
+    retries on the next boot (the gate matches only ``'ok'``). Rows damaged
+    by an earlier sanitizer are not recoverable; the gate only stops further
+    rewrites.
+    """
+    journal_name = _CHAT_HISTORY_SCRUB_JOURNAL_NAME
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        already = conn.execute(
+            "SELECT COUNT(*) FROM migration_journal WHERE migration_name = ? AND outcome = 'ok'",
+            (journal_name,),
+        ).fetchone()[0]
+        if already:
+            conn.rollback()
+            return
+        rewritten = _scrub_assistant_chat_rows(conn)
+        conn.execute(
+            "INSERT INTO migration_journal (migration_name, phase, outcome, detail)"
+            " VALUES (?, ?, ?, ?)",
+            (journal_name, "succeeded", "ok", f"assistant rows rewritten: {rewritten}"),
+        )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        record_migration_outcome(
+            conn,
+            migration_name=journal_name,
+            phase="failed",
+            outcome="error",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+        conn.commit()
+        raise
     finally:
         conn.close()
 

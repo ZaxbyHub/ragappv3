@@ -16,6 +16,7 @@ from html import unescape as _xml_unescape
 from typing import Any, Dict, List, Optional
 
 from app.services.agentic_tools import ToolRegistry
+from app.services.llm_client import no_think_call_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,10 @@ class AgenticPlanner:
                 ],
                 temperature=0.0,
                 max_tokens=256,
+                # Planning is a short machine-shaped call: switch the
+                # model's reasoning off so it cannot starve the 256-token
+                # budget (issue #712).
+                **no_think_call_kwargs(self._llm),
                 # Issue #571: constrain the decision to the documented JSON
                 # shape provider-side, so a non-compliant model response is a
                 # provider error instead of a silent parse failure (the

@@ -11,6 +11,7 @@ import { FileIcon } from "@/lib/fileIcon";
 import { formatFileSize, formatDate } from "@/lib/formatters";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { DocumentProgressCell, documentProgress } from "./documentProgress";
+import { usePublishedClearance } from "@/hooks/usePublishedClearance";
 import type {
   Document,
   DocumentWikiStatus,
@@ -106,6 +107,25 @@ export function DocumentTable({
   onSort,
 }: DocumentTableProps) {
   const tableScrollRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  // Issue #1256 (U-01), layout only: publish the distance from the viewport
+  // bottom to this table's top edge (+8px) as `--documents-clearance`, so the
+  // fixed Activity tray anchors above the table, as it does above the chat
+  // composer (`--composer-clearance`, Composer.tsx). A fixed #1158 anchor
+  // cannot: the table's top moves with the content above it (with a vault
+  // selected the upload dropzone drops its 52px "Select a vault" notice).
+  // The tray keeps its own floor (`md:bottom-54`), so a table below the fold
+  // changes nothing. The top is measured in the page's unscrolled
+  // coordinates (plus the scroll container's scrollTop), so scrolling never
+  // moves the tray; any ancestor resizing (stats, upload queue, banners
+  // appearing above) republishes it. Below md the card is display:none and
+  // nothing is published. Removed on unmount (usePublishedClearance.ts).
+  usePublishedClearance(cardRef, "--documents-clearance", {
+    observe: "ancestors-to-scroller",
+    scrollCompensation: true,
+    removeWhenHidden: true,
+  });
 
   // Header checkbox state derives from the selection INTERSECTED with the
   // visible rows — never from size coincidence (selection.size ===
@@ -153,7 +173,7 @@ export function DocumentTable({
         );
 
   return (
-    <Card className="hidden md:block">
+    <Card ref={cardRef} className="hidden md:block">
       <CardContent className="p-0">
         <div ref={tableScrollRef} className="overflow-auto" style={{ maxHeight: "70vh" }}>
           <table

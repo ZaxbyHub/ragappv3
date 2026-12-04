@@ -105,16 +105,15 @@ def test_telemetry_records_measurements_not_constants():
     assert snap["provider_calls"]["llm"]["empty"] == 1
     assert snap["embedding_cache_hits"] == 2
 
-    text = tel.metrics_text()
-    for name in (
-        "ragapp_chat_turns_total",
-        "ragapp_queue_depth",
-        "ragapp_queue_wait_seconds",
-        "ragapp_provider_calls_total",
-    ):
-        assert name in text, (
-            f"518-C3 METRIC MISSING: Prometheus exposition lacks {name}"
-        )
+    samples = _metric_samples(tel.metrics_text())
+    assert samples["ragapp_chat_turns_total"] == 1
+    assert samples['ragapp_queue_depth{admission_class="chat"}'] == 2
+    assert samples['ragapp_queue_wait_seconds{admission_class="chat"}'] == pytest.approx(0.05)
+    assert samples['ragapp_provider_calls_total{provider="embeddings",outcome="ok"}'] == 1
+    assert samples['ragapp_provider_calls_total{provider="llm",outcome="unavailable"}'] == 1
+    assert samples['ragapp_provider_calls_total{provider="llm",outcome="empty"}'] == 1
+    assert samples["ragapp_embedding_cache_hits_total"] == 2
+    assert samples["ragapp_telemetry_shard_flush_failures_total"] == 0
 
 
 def test_provider_outcome_enum_is_enforced():
@@ -349,9 +348,20 @@ def test_chat_stream_done_carries_turn_correlation_id():
 # ── /metrics surface ─────────────────────────────────────────────────────
 
 
-def test_metrics_endpoint_exposes_required_families():
-    tel = get_telemetry()
-    tel.reset()
+def _metric_samples(exposition: str) -> dict[str, float]:
+    samples = {}
+    for line in exposition.splitlines():
+        if line and not line.startswith("#"):
+            name, value = line.rsplit(" ", 1)
+            samples[name] = float(value)
+    return samples
+
+
+def test_metrics_endpoint_exposes_required_families(monkeypatch):
+    from app.services import telemetry
+
+    tel = Telemetry(enabled=True)
+    monkeypatch.setattr(telemetry, "_singleton", tel)
     tel.record_chat_turn("t1")
     tel.record_queue_wait("chat", 0.05, depth=1)
     tel.record_provider_call("llm", "ok")
@@ -362,15 +372,11 @@ def test_metrics_endpoint_exposes_required_families():
     response = client.get("/metrics")
     assert response.status_code == 200, response.text[:200]
     assert response.headers["content-type"].startswith("text/plain")
-    for name in (
-        "ragapp_chat_turns_total",
-        "ragapp_queue_depth",
-        "ragapp_queue_wait_seconds",
-        "ragapp_provider_calls_total",
-    ):
-        assert name in response.text, (
-            f"518-C3 METRIC MISSING: /metrics lacks {name}"
-        )
+    samples = _metric_samples(response.text)
+    assert samples["ragapp_chat_turns_total"] == 1
+    assert samples['ragapp_queue_depth{admission_class="chat"}'] == 1
+    assert samples['ragapp_queue_wait_seconds{admission_class="chat"}'] == pytest.approx(0.05)
+    assert samples['ragapp_provider_calls_total{provider="llm",outcome="ok"}'] == 1
 
 
 # ── C4 / AC4 — RequestIdFilter registration + shared identity ───────────

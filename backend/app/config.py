@@ -16,6 +16,12 @@ from app.utils.paths import normalize_root_path
 
 logger = logging.getLogger(__name__)
 
+# Chat-model topology and reasoning-control vocabularies (shared with the
+# settings API validators and the LLM client factories).
+LLM_TOPOLOGIES = ("split", "unified")
+REASONING_CONTROLS = ("auto", "enable_thinking", "reasoning", "none")
+REASONING_EFFORTS = ("", "none", "low", "medium", "high", "max")
+
 # The well-known insecure default (issue #494). Compared against in
 # reject_insecure_defaults to REFUSE unchanged secrets: the comparison IS the
 # security guard, so B105 is suppressed at this single definition site.
@@ -45,6 +51,9 @@ LEGACY_SETTINGS_CONVERSIONS: tuple[tuple[str, str, int], ...] = (
 )
 
 
+# LanceDB distance types the app supports (hamming is binary-vector only).
+VECTOR_METRICS: frozenset[str] = frozenset({"cosine", "l2", "dot"})
+
 VECTOR_METRIC_ALIASES: Mapping[str, str] = {
     "euclidean": "l2",
     "dot_product": "dot",
@@ -54,9 +63,10 @@ VECTOR_METRIC_ALIASES: Mapping[str, str] = {
 def canonicalize_vector_metric(value: object) -> object:
     """Map the two supported legacy vector metric aliases to LanceDB names.
 
-    Unknown values deliberately pass through unchanged for existing
-    API, environment, and persisted-setting compatibility. No separate
-    validation rejects values outside this narrow backward-compatibility mapping.
+    Unknown values pass through this mapping unchanged; the ``vector_metric``
+    validators on ``Settings`` and the settings API then reject anything
+    outside ``VECTOR_METRICS`` (issue #1245), and startup replay skips such a
+    persisted value instead of applying it.
     """
     if isinstance(value, str):
         return VECTOR_METRIC_ALIASES.get(value, value)
@@ -212,6 +222,15 @@ class Settings(BaseSettings):
     """Same contract as ``thinking_request_timeout_seconds`` for the editorial
     desk stages (copy/standards/fact), defaulting to the pre-#652 hardcoded
     ``create_editorial_client`` constant."""
+    stream_total_deadline_seconds: float = 3600.0
+    """Total wall-clock budget for one streamed chat generation (seconds,
+    issue #1247). The request timeouts above apply per read, so a provider
+    trickling one chunk per read window could otherwise hold the request (and
+    a circuit-breaker trial slot) indefinitely; this caps the whole stream.
+    The default allows a 32768-token generation at roughly 10 tok/s; raise it
+    for slower deployments. Expiry is reported as ``deadline_exceeded`` and
+    never charges the breaker. Environment-only (not exposed through
+    ``PUT /api/settings``): read at startup, so a change needs a restart."""
 
     # No-think control for the editorial lane (issue #712): editorial desk
     # stages need short, machine-shaped answers; a reasoning-on template
@@ -222,6 +241,15 @@ class Settings(BaseSettings):
     editorial_enable_thinking: bool = Field(
         default=False, alias="DRAFT_EDITORIAL_ENABLE_THINKING"
     )
+    editorial_reasoning_control: str = Field(
+        default="enable_thinking", alias="DRAFT_EDITORIAL_REASONING_CONTROL"
+    )
+    """Which no-think template control the editorial lane sends when an
+    explicit editorial model (DRAFT_EDITORIAL_CHAT_MODEL) is configured; same
+    vocabulary as ``thinking_reasoning_control``. The ``enable_thinking``
+    default preserves the issue #712 behavior for aliased editorial models.
+    Without an editorial model the stages run on the Thinking model and the
+    Thinking lane's control applies."""
     instant_request_timeout_seconds: float = 120.0
     """Same contract for the Instant client, defaulting to the pre-#652
     hardcoded ``create_instant_client`` constant."""
@@ -236,6 +264,27 @@ class Settings(BaseSettings):
     template default governs. Documented call-role setting per issue #494 FU-005;
     per-provider capability tables belong to model qualification (F2), not this
     switch."""
+
+    # Chat-model topology: "split" runs Thinking and Instant on two endpoint
+    # pairs; "unified" serves both modes from the Thinking pair
+    # (OLLAMA_CHAT_URL + CHAT_MODEL) with one hybrid model whose reasoning is
+    # toggled per request, and ignores the INSTANT_CHAT_* pair.
+    llm_topology: str = "split"  # "split" | "unified"
+    thinking_reasoning_control: str = "auto"
+    """How the Thinking model's chat template switches reasoning OFF for the
+    short machine-shaped calls (titles, planning, distillation, editorial
+    fallback). ``auto`` selects by model-name family (Qwen / LFM3 →
+    ``enable_thinking``, GigaChat → ``reasoning``); ``enable_thinking`` /
+    ``reasoning`` force that ``chat_template_kwargs`` key (for models served
+    under an alias); ``none`` sends no template control. In ``unified``
+    topology this also governs the Instant lane (same model)."""
+    instant_reasoning_control: str = "auto"
+    """Same contract as ``thinking_reasoning_control`` for the Instant model in
+    ``split`` topology (ignored in ``unified``)."""
+    thinking_reasoning_effort: str = "high"
+    """``reasoning_effort`` sent on Thinking-lane chat payloads (Ollama /v1
+    field, issue #554). Empty string omits the field for providers that do
+    not accept it."""
 
     # Provider residency / context-window contracts (issue #571, E08)
     ollama_keep_alive: str = "-1"
@@ -1425,21 +1474,23 @@ class Settings(BaseSettings):
         "thinking_request_timeout_seconds",
         "editorial_request_timeout_seconds",
         "instant_request_timeout_seconds",
+        "stream_total_deadline_seconds",
     )
     @classmethod
     def validate_request_timeout_bounds(cls, v):
-        """Reject non-positive or absurd request timeouts at construction.
+        """Reject non-positive or absurd LLM timeouts and deadlines at construction.
 
-        Mirrors the ``PUT /api/settings`` validation for the same fields
-        (issue #654 review): ``0``/negative would fail every provider call,
-        and the httpx error surfaces only per-request, long after startup.
-        Upper bound 86400 (24 h) is generous for a per-read timeout on a
-        streamed response — a larger value is a configuration error, not a
-        tuning choice.
+        For the three ``*_request_timeout_seconds`` fields this mirrors the
+        ``PUT /api/settings`` validation (issue #654 review); the
+        environment-only ``stream_total_deadline_seconds`` (#1247) shares the
+        same bounds. ``0``/negative would fail every provider call, and the
+        error would surface only per-request, long after startup. Upper bound
+        86400 (24 h): a larger value is a configuration error, not a tuning
+        choice.
         """
         if not 0 < float(v) <= 86400:
             raise ValueError(
-                "request timeout must be a positive number of seconds (<= 86400)"
+                "timeout must be a positive number of seconds (<= 86400)"
             )
         return v
 
@@ -1829,6 +1880,46 @@ class Settings(BaseSettings):
             )
         return self
 
+    @field_validator("vector_metric", mode="after")
+    @classmethod
+    def validate_vector_metric(cls, v: str) -> str:
+        """Only LanceDB metrics; aliases are canonicalized before this runs
+        (``_convert_legacy_fields_at_construction``), issue #1245."""
+        return cls._validate_enum(v, set(VECTOR_METRICS), "vector_metric")
+
+    @field_validator("reranker_model", mode="after")
+    @classmethod
+    def validate_reranker_model(cls, v: str) -> str:
+        """Same shape rule as the settings API model-name validator (#1245)."""
+        if len(v) > 256:
+            raise ValueError("reranker_model must be at most 256 characters")
+        v = v.strip()
+        if not v:
+            raise ValueError("reranker_model must not be empty")
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError("reranker_model must not contain control characters")
+        return v
+
+    @field_validator(
+        "multimodal_timeout_seconds",
+        "multimodal_concurrency",
+        "multimodal_max_assets_per_batch",
+        "multimodal_max_asset_bytes",
+        "multimodal_max_total_payload_bytes",
+        "multimodal_max_pixels",
+        "multimodal_max_attempts",
+        mode="after",
+    )
+    @classmethod
+    def validate_multimodal_positive_limits(cls, v, info):
+        """Multimodal limits must be > 0, matching the settings API (#1245):
+        ``multimodal_concurrency=0`` would size a zero-permit semaphore."""
+        if v <= 0:
+            raise ValueError(f"{info.field_name} must be > 0")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"{info.field_name} must be a finite number")
+        return v
+
     @field_validator("document_parsing_strategy", mode="after")
     @classmethod
     def validate_document_parsing_strategy(cls, v: str) -> str:
@@ -1995,6 +2086,37 @@ class Settings(BaseSettings):
         """Validate default chat mode from env/defaults before startup."""
         if v not in ("instant", "thinking"):
             raise ValueError("default_chat_mode must be 'instant' or 'thinking'")
+        return v
+
+    @field_validator("llm_topology", mode="after")
+    @classmethod
+    def validate_llm_topology(cls, v: str) -> str:
+        if v not in LLM_TOPOLOGIES:
+            raise ValueError("llm_topology must be 'split' or 'unified'")
+        return v
+
+    @field_validator(
+        "thinking_reasoning_control",
+        "instant_reasoning_control",
+        "editorial_reasoning_control",
+        mode="after",
+    )
+    @classmethod
+    def validate_reasoning_control(cls, v: str) -> str:
+        if v not in REASONING_CONTROLS:
+            raise ValueError(
+                "reasoning control must be one of: " + ", ".join(REASONING_CONTROLS)
+            )
+        return v
+
+    @field_validator("thinking_reasoning_effort", mode="after")
+    @classmethod
+    def validate_thinking_reasoning_effort(cls, v: str) -> str:
+        if v not in REASONING_EFFORTS:
+            raise ValueError(
+                "thinking_reasoning_effort must be one of: "
+                + ", ".join(repr(e) for e in REASONING_EFFORTS)
+            )
         return v
 
     @field_validator("draft_default_logical_mode", mode="after")

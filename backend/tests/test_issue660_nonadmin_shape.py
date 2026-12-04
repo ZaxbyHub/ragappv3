@@ -359,6 +359,62 @@ class TestIssue660NonAdminShape(unittest.TestCase):
         self.assertEqual(chat["status"], None)
         self.assertIs(chat["ok"], False)
 
+    def test_settings_view_redacts_host_details_and_multimodal_sources(self):
+        from app.services.auth_service import create_access_token
+
+        conn = self.pool.get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO users (id, username, hashed_password, full_name, "
+                "role, is_active) "
+                "SELECT 3, 'member1', hashed_password, 'M', 'member', 1 "
+                "FROM users WHERE id = 2"
+            )
+            conn.commit()
+        finally:
+            self.pool.release_connection(conn)
+
+        member_token = create_access_token(3, "member1", "member")
+        origins = ["https://private-settings.example:8443"]
+        with patch.object(settings, "port", 45783), patch.object(
+            settings, "backend_cors_origins", origins
+        ):
+            responses = {}
+            for role, token in (
+                ("viewer", self.viewer_token),
+                ("member", member_token),
+                ("admin", self.admin_token),
+            ):
+                response = self.client.get(
+                    "/api/settings",
+                    headers={"Authorization": "Bearer %s" % token},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                responses[role] = response.json()
+
+        admin = responses["admin"]
+        self.assertEqual(admin["data_dir"], str(self.tmp))
+        self.assertEqual(admin["port"], 45783)
+        self.assertEqual(admin["backend_cors_origins"], origins)
+        self.assertIn("multimodal_max_pixels", admin["effective_sources"])
+
+        for role in ("viewer", "member"):
+            payload = responses[role]
+            for field, expected in (
+                ("data_dir", ""),
+                ("port", 0),
+                ("backend_cors_origins", []),
+            ):
+                with self.subTest(role=role, field=field):
+                    self.assertEqual(payload[field], expected)
+            with self.subTest(role=role, field="effective_sources"):
+                self.assertFalse(
+                    any(
+                        key.startswith("multimodal_")
+                        for key in payload["effective_sources"]
+                    )
+                )
+
     def test_viewer_settings_view_redacts_api_key_set_flags(self):
         # chat_api_key_set / instant_api_key_set are computed response flags
         # in INFRA_REDACTED_FIELDS but not Settings attributes, so the frozen

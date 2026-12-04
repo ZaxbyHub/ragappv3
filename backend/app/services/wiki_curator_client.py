@@ -171,6 +171,13 @@ class CuratorClient:
             ),
             "stream": False,
         }
+        # Curator output is a JSON document under a fixed token budget; a
+        # reasoning-on hybrid template would spend it reasoning (issue #712).
+        from app.services.llm_client import family_no_think_template_kwargs
+
+        no_think = family_no_think_template_kwargs(self.model)
+        if no_think:
+            payload["chat_template_kwargs"] = no_think
 
         async def _do_post() -> Any:
             # SSRFSafeTransport re-validates the resolved IP at request time to

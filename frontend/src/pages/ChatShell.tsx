@@ -59,6 +59,7 @@ export default function ChatShell() {
     setActiveSessionId,
     closeRightPane,
     evidenceReturnFocusId,
+    setEvidenceSheetOpen,
   } = useChatShellStore();
 
   const isMobile = useIsMobile();
@@ -107,6 +108,18 @@ export default function ChatShell() {
   useEffect(() => {
     setSheetExpanded(false);
   }, [rightPaneOpen, isBelowLg]);
+
+  // Issue #1256: while the below-lg evidence sheet is open (either snap) the
+  // Activity tray stays behind it at its floor anchor instead of riding up
+  // with the composer; publish that state for the tray. Cleared when the
+  // sheet closes, the viewport reaches lg, or ChatShell unmounts.
+  // Optional-chained for partial store mocks (repo convention).
+  const evidenceSheetOpen = isBelowLg && rightPaneOpen;
+  useEffect(() => {
+    if (!evidenceSheetOpen) return;
+    setEvidenceSheetOpen?.(true);
+    return () => setEvidenceSheetOpen?.(false);
+  }, [evidenceSheetOpen, setEvidenceSheetOpen]);
 
   // Drag gesture lifecycle (plan-critic R1+R3, review PRR-009/015): the
   // handle carries touch-action none so the browser never converts a handle
@@ -668,7 +681,8 @@ export default function ChatShell() {
            below-lg viewports, pad the chat column by the sheet height so the
            bottom-docked composer rides ABOVE the non-modal sheet instead of
            underneath it. Keep the 45vh literals in sync with the SheetContent
-           height class below. The padding transition (review PRR-014) tracks
+           height class below and with ActivityTray's behind-sheet list cap
+           (ActivityTray.mobileDefault.test.tsx fails when they differ). The padding transition (review PRR-014) tracks
            the sheet's animated height instead of jumping ahead of it. */
         style={{ paddingBottom: isBelowLg && rightPaneOpen ? (sheetExpanded ? "85vh" : "45vh") : undefined }}
       >
@@ -781,7 +795,8 @@ export default function ChatShell() {
             overlay={false}
             /* Issue #771 (UI-ENH-05): collapsed keeps the #689 45vh peek
                (ChatShell.test.tsx pins that class in the collapsed default);
-               expanded snaps to 85vh. */
+               expanded snaps to 85vh. ActivityTray caps its list under the
+               same 45vh peek (ActivityTray.mobileDefault.test.tsx ties them). */
             className={`flex ${sheetExpanded ? "h-[85vh]" : "h-[45vh]"} flex-col rounded-t-xl p-0 lg:hidden transition-[height] duration-200`}
             /* Review PRR-016: the sheet's data-state duration variants
                (500ms open / 300ms closed) out-specify the duration-200

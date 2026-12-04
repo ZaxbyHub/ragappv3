@@ -52,11 +52,13 @@ _gate_git_spec.loader.exec_module(_gate_git)
 
 EXPECTED_TARGETS = (
     "backend/app",
-    # Operator-facing backup/restore scripts joined the scan with the
-    # issue-518 E3 work (swarm review NEW-SAST-SCOPE-GAP): they parse
-    # manifests and decrypt secrets, so they must be inside the gate.
+    # Operator-facing backup/restore and migration scripts are included in
+    # the scan because they handle backup data and database migrations.
     "scripts/backup_set.py",
     "scripts/restore.py",
+    "scripts/backup_sqlite.py",
+    "scripts/migrate_memories.py",
+    "scripts/_backup_cipher.py",
 )
 ALLOW_EXPANSION = os.environ.get("SAST_ALLOW_BASELINE_EXPANSION") == "1"
 

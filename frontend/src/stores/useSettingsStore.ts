@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import type { SettingsResponse } from "@/lib/api";
+import type {
+  LlmTopology,
+  ReasoningControl,
+  SettingsResponse,
+  ThinkingReasoningEffort,
+} from "@/lib/api";
 
 /**
  * Settings store — phase-aware (PR B).
@@ -67,6 +72,22 @@ export interface SettingsFormData {
   instant_max_tokens: number;
   thinking_max_tokens: number;
   instant_enable_thinking: boolean;
+  // Chat-model topology: "unified" = one hybrid model (the Thinking pair)
+  // serves both modes; the instant_* endpoint fields are ignored.
+  llm_topology: LlmTopology;
+  thinking_reasoning_control: ReasoningControl;
+  instant_reasoning_control: ReasoningControl;
+  thinking_reasoning_effort: ThinkingReasoningEffort;
+  // Editorial desk lane (Draft Room); empty URL/model fall back to Thinking.
+  editorial_chat_url: string;
+  editorial_chat_model: string;
+  editorial_enable_thinking: boolean;
+  editorial_reasoning_control: ReasoningControl;
+  // Provider residency / context contracts
+  ollama_keep_alive: string;
+  ollama_num_ctx: number;
+  lm_studio_ttl: number;
+  lm_studio_context_length: number;
   // Wiki & curator (PR B + PR C)
   wiki_enabled: boolean;
   wiki_compile_on_ingest: boolean;
@@ -156,6 +177,18 @@ export const FIELD_TAB: Record<keyof SettingsFormData, SettingsTab> = {
   instant_max_tokens: "models",
   thinking_max_tokens: "models",
   instant_enable_thinking: "models",
+  llm_topology: "models",
+  thinking_reasoning_control: "models",
+  instant_reasoning_control: "models",
+  thinking_reasoning_effort: "models",
+  editorial_chat_url: "models",
+  editorial_chat_model: "models",
+  editorial_enable_thinking: "models",
+  editorial_reasoning_control: "models",
+  ollama_keep_alive: "models",
+  ollama_num_ctx: "models",
+  lm_studio_ttl: "models",
+  lm_studio_context_length: "models",
   wiki_enabled: "wiki",
   wiki_compile_on_ingest: "wiki",
   wiki_compile_on_query: "wiki",
@@ -316,6 +349,18 @@ const defaultFormData: SettingsFormData = {
   instant_max_tokens: 4096,
   thinking_max_tokens: 32768,
   instant_enable_thinking: false,
+  llm_topology: "split",
+  thinking_reasoning_control: "auto",
+  instant_reasoning_control: "auto",
+  thinking_reasoning_effort: "high",
+  editorial_chat_url: "",
+  editorial_chat_model: "",
+  editorial_enable_thinking: false,
+  editorial_reasoning_control: "enable_thinking",
+  ollama_keep_alive: "-1",
+  ollama_num_ctx: 4096,
+  lm_studio_ttl: 86400,
+  lm_studio_context_length: 4096,
   wiki_enabled: true,
   wiki_compile_on_ingest: true,
   wiki_compile_on_query: true,
@@ -381,6 +426,39 @@ function normalizeVectorMetric(value: string | null | undefined): "l2" | "cosine
   return VECTOR_METRIC_ALIASES[decoded] ?? "cosine";
 }
 
+const REASONING_CONTROLS: ReadonlyArray<ReasoningControl> = [
+  "auto",
+  "enable_thinking",
+  "reasoning",
+  "none",
+];
+
+const THINKING_REASONING_EFFORTS: ReadonlyArray<ThinkingReasoningEffort> = [
+  "",
+  "none",
+  "low",
+  "medium",
+  "high",
+  "max",
+];
+
+function decodeReasoningControl(
+  value: string | null | undefined,
+  fallback: ReasoningControl,
+): ReasoningControl {
+  return REASONING_CONTROLS.includes(value as ReasoningControl)
+    ? (value as ReasoningControl)
+    : fallback;
+}
+
+function decodeReasoningEffort(
+  value: string | null | undefined,
+): ThinkingReasoningEffort {
+  return THINKING_REASONING_EFFORTS.includes(value as ThinkingReasoningEffort)
+    ? (value as ThinkingReasoningEffort)
+    : "high";
+}
+
 function fromSettings(settings: SettingsResponse): SettingsFormData {
   const validModes = ["draft", "active_if_verified"];
   const curatorMode = settings.wiki_llm_curator_mode ?? "draft";
@@ -429,6 +507,29 @@ function fromSettings(settings: SettingsResponse): SettingsFormData {
     instant_max_tokens: settings.instant_max_tokens ?? 4096,
     thinking_max_tokens: settings.thinking_max_tokens ?? 32768,
     instant_enable_thinking: settings.instant_enable_thinking ?? false,
+    llm_topology: settings.llm_topology === "unified" ? "unified" : "split",
+    thinking_reasoning_control: decodeReasoningControl(
+      settings.thinking_reasoning_control,
+      "auto",
+    ),
+    instant_reasoning_control: decodeReasoningControl(
+      settings.instant_reasoning_control,
+      "auto",
+    ),
+    thinking_reasoning_effort: decodeReasoningEffort(
+      settings.thinking_reasoning_effort,
+    ),
+    editorial_chat_url: decodeStr(settings.editorial_chat_url ?? "", ""),
+    editorial_chat_model: decodeStr(settings.editorial_chat_model ?? "", ""),
+    editorial_enable_thinking: settings.editorial_enable_thinking ?? false,
+    editorial_reasoning_control: decodeReasoningControl(
+      settings.editorial_reasoning_control,
+      "enable_thinking",
+    ),
+    ollama_keep_alive: decodeStr(settings.ollama_keep_alive ?? "-1", "-1"),
+    ollama_num_ctx: settings.ollama_num_ctx ?? 4096,
+    lm_studio_ttl: settings.lm_studio_ttl ?? 86400,
+    lm_studio_context_length: settings.lm_studio_context_length ?? 4096,
     wiki_enabled: settings.wiki_enabled ?? true,
     wiki_compile_on_ingest: settings.wiki_compile_on_ingest ?? true,
     wiki_compile_on_query: settings.wiki_compile_on_query ?? true,
@@ -570,13 +671,68 @@ const FIELD_VALIDATORS: Partial<
     d.ollama_chat_url && !/^https?:\/\//.test(d.ollama_chat_url)
       ? "URL must start with http:// or https://"
       : undefined,
+  // Hidden (and ignored by the backend) in unified topology, so it must
+  // not block Save there with an error the operator cannot see.
   instant_chat_url: (d) =>
-    d.instant_chat_url && !/^https?:\/\//.test(d.instant_chat_url)
+    d.llm_topology !== "unified" &&
+    d.instant_chat_url &&
+    !/^https?:\/\//.test(d.instant_chat_url)
       ? "URL must start with http:// or https://"
       : undefined,
+  // In unified topology the Thinking pair serves Instant mode too, so a
+  // default Instant mode requires the Thinking model, not an Instant one.
   instant_chat_model: (d) =>
-    d.default_chat_mode === "instant" && !d.instant_chat_model.trim()
+    d.default_chat_mode === "instant" &&
+    d.llm_topology !== "unified" &&
+    !d.instant_chat_model.trim()
       ? "Instant chat model is required"
+      : undefined,
+  chat_model: (d) =>
+    d.default_chat_mode === "instant" &&
+    d.llm_topology === "unified" &&
+    !d.chat_model.trim()
+      ? "Thinking chat model is required (it serves Instant mode in unified setup)"
+      : undefined,
+  llm_topology: (d) =>
+    d.llm_topology === "split" || d.llm_topology === "unified"
+      ? undefined
+      : "Chat setup must be split or unified",
+  thinking_reasoning_control: (d) =>
+    REASONING_CONTROLS.includes(d.thinking_reasoning_control)
+      ? undefined
+      : "Reasoning control must be auto, enable_thinking, reasoning, or none",
+  instant_reasoning_control: (d) =>
+    REASONING_CONTROLS.includes(d.instant_reasoning_control)
+      ? undefined
+      : "Reasoning control must be auto, enable_thinking, reasoning, or none",
+  editorial_reasoning_control: (d) =>
+    REASONING_CONTROLS.includes(d.editorial_reasoning_control)
+      ? undefined
+      : "Reasoning control must be auto, enable_thinking, reasoning, or none",
+  thinking_reasoning_effort: (d) =>
+    THINKING_REASONING_EFFORTS.includes(d.thinking_reasoning_effort)
+      ? undefined
+      : "Reasoning effort must be omitted, none, low, medium, high, or max",
+  editorial_chat_url: (d) =>
+    d.editorial_chat_url && !/^https?:\/\//.test(d.editorial_chat_url)
+      ? "URL must start with http:// or https://"
+      : undefined,
+  ollama_keep_alive: (d) =>
+    !d.ollama_keep_alive.trim()
+      ? "Ollama keep-alive must not be empty"
+      : undefined,
+  ollama_num_ctx: (d) =>
+    !Number.isInteger(d.ollama_num_ctx) || d.ollama_num_ctx < 1
+      ? "Ollama context size must be a positive integer"
+      : undefined,
+  lm_studio_ttl: (d) =>
+    !Number.isInteger(d.lm_studio_ttl) || d.lm_studio_ttl < 1
+      ? "LM Studio TTL must be a positive integer"
+      : undefined,
+  lm_studio_context_length: (d) =>
+    !Number.isInteger(d.lm_studio_context_length) ||
+    d.lm_studio_context_length < 1
+      ? "LM Studio context length must be a positive integer"
       : undefined,
   default_chat_mode: (d) =>
     ["instant", "thinking"].includes(d.default_chat_mode)
@@ -654,7 +810,8 @@ const VALIDATION_DEPENDENTS: Partial<
   Record<keyof SettingsFormData, ReadonlyArray<keyof SettingsFormData>>
 > = {
   chunk_size_chars: ["chunk_overlap_chars"],
-  default_chat_mode: ["instant_chat_model"],
+  default_chat_mode: ["instant_chat_model", "chat_model"],
+  llm_topology: ["instant_chat_url", "instant_chat_model", "chat_model"],
   wiki_llm_curator_enabled: ["wiki_llm_curator_url", "wiki_llm_curator_model"],
 };
 

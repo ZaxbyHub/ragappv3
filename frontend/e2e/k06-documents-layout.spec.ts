@@ -48,14 +48,28 @@ async function seed(page: Page) {
 }
 
 // The stub's E2E Vault carries current_user_permission "admin"; document
-// delete actions are vault-gated (a fresh context defaults to "All vaults",
-// which selects no concrete vault and hides every Delete affordance).
+// delete actions are vault-gated ("All vaults" selects no concrete vault and
+// hides every Delete affordance). Since issue #1254 a fresh context
+// auto-selects the E2E Vault; the helper below only switches when it did not.
 async function selectE2eVault(page: Page) {
-  await page.getByRole("button", { name: /all vaults.*all vaults selected/is }).click();
-  await page.getByRole("menuitem", { name: /e2e vault/i }).click();
-  await expect(
-    page.getByRole("button", { name: /e2e vault.*active vault/is })
-  ).toBeVisible({ timeout: 10_000 });
+  // AMEND (issue #1254, Design 12): idempotent — a first-run context now
+  // auto-selects the first vault with documents (the stub's E2E Vault), so the
+  // menu is only used when the header does not already name it.
+  // Review F-007 (PR #1263): wait for EITHER settled trigger state (a timeout
+  // or any other error fails setup loudly), and click whichever trigger is
+  // present at click time, so an auto-select landing mid-helper cannot strand
+  // the click on a vanished "All vaults" button. Re-selecting E2E Vault is
+  // harmless, so the helper stays idempotent.
+  const active = page.getByRole("button", { name: /e2e vault.*active vault/is }).first();
+  const allVaults = page
+    .getByRole("button", { name: /all vaults.*all vaults selected/is })
+    .first();
+  await active.or(allVaults).first().waitFor({ state: "visible", timeout: 20_000 });
+  if (!(await active.isVisible())) {
+    await active.or(allVaults).first().click();
+    await page.getByRole("menuitem", { name: /e2e vault/i }).click();
+  }
+  await expect(active).toBeVisible({ timeout: 10_000 });
 }
 
 function docRow(id: number, filename: string) {

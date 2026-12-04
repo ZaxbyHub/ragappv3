@@ -44,6 +44,8 @@
 //         the Stop test can interrupt mid-generation.
 //       * content containing "LENGTH" -> done with
 //         llm_metrics.finish_reason "length"; otherwise "stop".
+//       * content containing "LONGSRC" -> the evidence, sources and done
+//         frames carry a second, long-filename source S2 (issue #1256).
 //
 // All state is in memory; the stub resets when the process restarts.
 
@@ -145,6 +147,29 @@ const SOURCE = {
   score_type: "rerank",
 };
 
+// Issue #1256 (ui-layout geometry): a last user message containing LONGSRC
+// streams this second source alongside SOURCE, so the evidence pane renders a
+// long, unbreakable filename and a long snippet. The default exchange (no
+// marker) is unchanged.
+const LONG_SOURCE = {
+  id: "43_default_0",
+  file_id: "43",
+  filename:
+    "Q3-2026 Fleet Operations Review - FINAL (approved by ops council).docx",
+  section: "Fleet Operations",
+  source_label: "S2",
+  page_number: 7,
+  snippet: (
+    "Fleet availability held at ninety-four percent across the northern " +
+    "region while scheduled maintenance windows moved to the night shift; " +
+    "coolant service intervals stay at five hundred hours, the depot " +
+    "backlog cleared by mid-quarter, and the council approved the revised " +
+    "inspection checklist for every vehicle class in operation."
+  ).slice(0, 300),
+  score: 0.81,
+  score_type: "rerank",
+};
+
 // ---- in-memory state --------------------------------------------------------
 
 const sessions = new Map(); // id -> { session, messages: [] }
@@ -174,6 +199,25 @@ let nextE2eJobId = 1;
 let nextE2eDraftId = 1;
 
 const E2E_TERMINAL_JOB_STATUSES = ["completed", "failed", "cancelled"];
+
+// Issue #1256: vaults/sessions a spec created with `e2e_fixture: true` in the
+// POST body. POST /_e2e/reset-fixtures drops exactly these (never the seeded
+// E2E Vault, walkthrough-created vaults, or other specs' sessions). It is not
+// a full reset: it leaves `onboarding.vault_created` set (creating a fixture
+// vault flips it; /_e2e/onboarding resets onboarding) and keeps sessions the
+// app created itself (POST /api/chat/sessions without `e2e_fixture`, e.g.
+// when a spec sends its first message in a new chat).
+const e2eFixtureVaultIds = new Set();
+const e2eFixtureSessionIds = new Set();
+
+function resetE2eFixtures() {
+  for (let i = vaults.length - 1; i >= 0; i -= 1) {
+    if (e2eFixtureVaultIds.has(vaults[i].id)) vaults.splice(i, 1);
+  }
+  for (const id of e2eFixtureSessionIds) sessions.delete(id);
+  e2eFixtureVaultIds.clear();
+  e2eFixtureSessionIds.clear();
+}
 
 function resetE2eJobs() {
   for (const family of E2E_JOB_FAMILIES) {
@@ -245,12 +289,12 @@ function e2eJobShape(family, seed) {
   };
 }
 
-function createSession(vaultId = 1) {
+function createSession(vaultId = 1, title = null) {
   const id = nextSessionId++;
   const session = {
     id,
     vault_id: vaultId,
-    title: null,
+    title,
     created_at: nowIso(),
     updated_at: nowIso(),
     message_count: 0,
@@ -833,6 +877,7 @@ const server = http.createServer(async (req, res) => {
         indexed_file_count: 0,
       };
       vaults.push(vault);
+      if (body.e2e_fixture === true) e2eFixtureVaultIds.add(vault.id);
       onboarding.vault_created = true;
       return sendJson(req, res, 200, vault);
     }
@@ -1129,7 +1174,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (method === "POST" && path === "/api/chat/sessions") {
       const body = await readBody(req);
-      const session = createSession(Number(body.vault_id) || 1);
+      // Issue #1256: honour a string title (sliced to 200); absent keeps null.
+      const title =
+        typeof body.title === "string" ? body.title.slice(0, 200) : null;
+      const session = createSession(Number(body.vault_id) || 1, title);
+      if (body.e2e_fixture === true) e2eFixtureSessionIds.add(session.id);
       return sendJson(req, res, 200, session);
     }
     let m;
@@ -1198,6 +1247,11 @@ const server = http.createServer(async (req, res) => {
       const userText = String(lastUser?.content ?? "");
       const slow = /SLOW/i.test(userText);
       const finishReason = /LENGTH/i.test(userText) ? "length" : "stop";
+      // Issue #1256: LONGSRC adds the long-filename S2 source to the
+      // evidence, sources and done frames (absent: exactly [SOURCE]).
+      const streamSources = /LONGSRC/.test(userText)
+        ? [SOURCE, LONG_SOURCE]
+        : [SOURCE];
 
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -1250,18 +1304,18 @@ const server = http.createServer(async (req, res) => {
         type: "evidence",
         version: 1,
         phase: "candidates",
-        candidates: [SOURCE],
+        candidates: streamSources,
       });
       await sleep(40);
       sseFrame(res, {
         type: "sources",
-        sources: [SOURCE],
+        sources: streamSources,
         score_type: "rerank",
       });
       await sleep(40);
       sseFrame(res, {
         type: "done",
-        sources: [SOURCE],
+        sources: streamSources,
         turn_id: body.turn_id ?? "stub-turn-1",
         llm_metrics: { finish_reason: finishReason, reasoning_duration_ms: 12 },
       });
@@ -1352,6 +1406,16 @@ const server = http.createServer(async (req, res) => {
     if (method === "POST" && path === "/_e2e/reset-jobs") {
       await readBody(req);
       resetE2eJobs();
+      return sendJson(req, res, 200, { ok: true });
+    }
+    // Issue #1256: drop the vaults/sessions a spec created with
+    // `e2e_fixture: true` (mirrors /_e2e/reset-jobs; the ui-layout geometry
+    // spec calls it in afterAll). Later specs see the default vault list, but
+    // not a pristine stub: onboarding.vault_created stays set and sessions the
+    // app created itself are kept (see resetE2eFixtures).
+    if (method === "POST" && path === "/_e2e/reset-fixtures") {
+      await readBody(req);
+      resetE2eFixtures();
       return sendJson(req, res, 200, { ok: true });
     }
     if (method === "POST" && path === "/_e2e/onboarding") {

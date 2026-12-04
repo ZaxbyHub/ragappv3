@@ -243,6 +243,19 @@ class TestHotRebindHealthChecker:
         update.instant_max_tokens = None
         update.instant_enable_thinking = None
         update.instant_api_key = None
+        # Topology / reasoning-policy fields are not part of this update.
+        for field in (
+            "llm_topology",
+            "thinking_reasoning_control",
+            "instant_reasoning_control",
+            "thinking_reasoning_effort",
+            "ollama_keep_alive",
+            "ollama_num_ctx",
+            "lm_studio_ttl",
+            "lm_studio_context_length",
+            "ingestion_llm_mode",
+        ):
+            setattr(update, field, None)
 
         with (
             patch("app.api.routes.settings.settings") as mock_settings,
