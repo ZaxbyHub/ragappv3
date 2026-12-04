@@ -14,7 +14,8 @@ import type { User } from "./types";
 interface DeleteUserDialogProps {
   open: boolean;
   user: User | null;
-  onDelete: (user: User) => Promise<void>;
+  /** Resolves true only when the delete mutation succeeded (#1224). */
+  onDelete: (user: User) => Promise<boolean>;
   onOpenChange: (open: boolean) => void;
   onClose?: () => void;
 }
