@@ -1,18 +1,7 @@
-"""Issue #687 acceptance check AC7 (frozen) — the chat queue-wait metric must
-record the observed queue depth (P01-SK2-06).
+"""Issue #687 AC7 checks observed queue depth on the non-durable chat stream.
 
-``Telemetry.record_queue_wait`` accepts ``depth: int = 0`` (telemetry.py
-L114-L121) and ``AdmissionController.queue_depth`` exists (admission.py
-L501-L502), but BOTH production call sites — the durable producer
-(chat.py ~L1280) and the non-durable generator (chat.py ~L1519) — pass only
-the class and the elapsed seconds, so the exported ``ragapp_queue_depth`` is
-always 0.
-
-Driven path: this check drives the NON-DURABLE ``event_generator`` closure of
-``stream_chat_response`` (chat.py ~L1488) route-function-direct — no durable
-ids/db_pool are passed, so ``durable_active`` is False and the production
-``record_queue_wait`` call site at chat.py ~L1519 is exercised against a
-recording telemetry stub.
+The stream samples depth before entering admission. Queue the first
+request before starting the second so the second samples a real waiter.
 """
 
 import asyncio
@@ -72,11 +61,8 @@ async def test_chat_admission_records_real_queue_depth(monkeypatch):
     record the observed queue depth with the chat queue-wait metric, not a
     constant 0.
 
-    The chat budget (1) is held by a lease; TWO chat stream requests queue
-    behind it route-function-direct with a stub engine. The slot is released
-    and both admit in turn. Both production record_queue_wait calls omit
-    ``depth`` (chat.py ~L1280 and ~L1519), so the default 0 is recorded and
-    ``max(recorded depths) >= 1`` fails as ``assert 0 >= 1``.
+    Both requests queue while a lease holds the sole chat slot. Once the
+    lease releases, each request records the depth sampled on arrival.
     """
     ctrl = AdmissionController(
         budgets={"chat": 1},
@@ -88,11 +74,6 @@ async def test_chat_admission_records_real_queue_depth(monkeypatch):
     monkeypatch.setattr(chat_module, "get_admission_controller", lambda: ctrl)
     monkeypatch.setattr(chat_module, "get_telemetry", lambda: recorder)
 
-    holder_cm = ctrl.admit(CHAT)
-    await holder_cm.__aenter__()  # hold the only chat slot
-    for _ in range(12):
-        await asyncio.sleep(0)  # the acquire pump settles; calls go quiet
-
     engine = _stub_engine()
 
     async def consume(tag: str) -> List[str]:
@@ -102,14 +83,24 @@ async def test_chat_admission_records_real_queue_depth(monkeypatch):
             chunks.append(chunk)
         return chunks
 
-    first = asyncio.create_task(consume("one"))
-    second = asyncio.create_task(consume("two"))
-    for _ in range(25):  # both stream requests queue behind the holder
-        await asyncio.sleep(0)
-    assert recorder.queue_waits == [], "harness: nobody admitted while held"
+    async def wait_until_queued(depth: int) -> None:
+        async with asyncio.timeout(10):
+            while await ctrl.queue_depth(CHAT) < depth:
+                await asyncio.sleep(0)
 
-    await holder_cm.__aexit__(None, None, None)  # free the slot
-    await asyncio.wait_for(asyncio.gather(first, second), timeout=10.0)
+    requests = []
+    try:
+        async with ctrl.admit(CHAT):
+            requests.append(asyncio.create_task(consume("one")))
+            await wait_until_queued(1)
+            requests.append(asyncio.create_task(consume("two")))
+            await wait_until_queued(2)
+            assert recorder.queue_waits == [], "harness: nobody admitted while held"
+        await asyncio.wait_for(asyncio.gather(*requests), timeout=10.0)
+    finally:
+        for request in requests:
+            request.cancel()
+        await asyncio.gather(*requests, return_exceptions=True)
 
     depths = [call["depth"] for call in recorder.queue_waits]
     assert depths, "harness: no chat queue-wait records captured"

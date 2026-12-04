@@ -34,6 +34,30 @@ class TestReportContract(unittest.TestCase):
 
 
 class TestCompareRuns(unittest.TestCase):
+    def test_versioned_report_cannot_compare_against_unversioned_baseline(self):
+        import json
+
+        from app.services.eval_compare import compare_runs, load_run_report
+
+        payload = {
+            "run_id": "run-1",
+            "environment": ENV,
+            "metrics": {"ndcg_mean": 0.6},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "run.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            legacy = load_run_report(path)
+            payload["metric_version"] = "file-rank-v2"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            versioned = load_run_report(path)
+
+        self.assertIsNone(legacy.metric_version)
+        self.assertEqual(versioned.metric_version, "file-rank-v2")
+        with self.assertRaisesRegex(ValueError, "different metric versions"):
+            compare_runs(legacy, versioned)
+        self.assertEqual(compare_runs(versioned, versioned).deltas["ndcg_mean"].delta, 0.0)
+
     def _load(self, metrics, resources):
         from app.services.eval_compare import RunReport
 

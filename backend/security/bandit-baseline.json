@@ -3791,7 +3791,7 @@
       "test_name": "blacklist"
     },
     {
-      "code": "230     try:\n231         result = subprocess.run(\n232             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n233             capture_output=True,\n234             text=True,\n235             timeout=10,\n236             cwd=settings.data_dir.parent,  # repo root\n237         )\n238         # A successful git with non-empty output is the release id. An empty\n",
+      "code": "238     try:\n239         result = subprocess.run(\n240             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n241             capture_output=True,\n242             text=True,\n243             timeout=10,\n244             cwd=settings.data_dir.parent,  # repo root\n245         )\n246         # A successful git with non-empty output is the release id. An empty\n",
       "col_offset": 17,
       "end_col_offset": 9,
       "filename": "backend/app/services/eval_adapter.py",
@@ -3802,22 +3802,22 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Starting a process with a partial executable path",
-      "line_number": 231,
+      "line_number": 239,
       "line_range": [
-        231,
-        232,
-        233,
-        234,
-        235,
-        236,
-        237
+        239,
+        240,
+        241,
+        242,
+        243,
+        244,
+        245
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b607_start_process_with_partial_path.html",
       "test_id": "B607",
       "test_name": "start_process_with_partial_path"
     },
     {
-      "code": "230     try:\n231         result = subprocess.run(\n232             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n233             capture_output=True,\n234             text=True,\n235             timeout=10,\n236             cwd=settings.data_dir.parent,  # repo root\n237         )\n238         # A successful git with non-empty output is the release id. An empty\n",
+      "code": "238     try:\n239         result = subprocess.run(\n240             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n241             capture_output=True,\n242             text=True,\n243             timeout=10,\n244             cwd=settings.data_dir.parent,  # repo root\n245         )\n246         # A successful git with non-empty output is the release id. An empty\n",
       "col_offset": 17,
       "end_col_offset": 9,
       "filename": "backend/app/services/eval_adapter.py",
@@ -3828,15 +3828,15 @@
       },
       "issue_severity": "LOW",
       "issue_text": "subprocess call - check for execution of untrusted input.",
-      "line_number": 231,
+      "line_number": 239,
       "line_range": [
-        231,
-        232,
-        233,
-        234,
-        235,
-        236,
-        237
+        239,
+        240,
+        241,
+        242,
+        243,
+        244,
+        245
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b603_subprocess_without_shell_equals_true.html",
       "test_id": "B603",

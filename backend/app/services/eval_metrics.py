@@ -14,17 +14,19 @@ from __future__ import annotations
 import math
 from typing import Sequence
 
+FILE_RANK_METRIC_VERSION = "file-rank-v2"
 
-def recall_at_k(retrieved: Sequence[str], expected: Sequence[str], k: int) -> float:
+
+def recall_at_k(retrieved: Sequence[str | None], expected: Sequence[str], k: int) -> float:
     """Fraction of expected items that appear in the top-k retrieved list."""
     if not expected:
         return 0.0
-    top = set(retrieved[:k])
-    return sum(1 for e in expected if e in top) / float(len(expected))
+    expected_set = set(expected)
+    return len(expected_set.intersection(retrieved[:k])) / len(expected_set)
 
 
 def mean_reciprocal_rank(
-    retrieved: Sequence[str], expected: Sequence[str]
+    retrieved: Sequence[str | None], expected: Sequence[str]
 ) -> float:
     """Reciprocal rank of the first expected item; 0.0 if none retrieved."""
     if not expected:
@@ -37,19 +39,21 @@ def mean_reciprocal_rank(
 
 
 def ndcg_at_k(
-    retrieved: Sequence[str], expected: Sequence[str], k: int
+    retrieved: Sequence[str | None], expected: Sequence[str], k: int
 ) -> float:
-    """Binary-relevance nDCG at k. Returns 0.0 when ``expected`` is empty."""
+    """Binary-relevance nDCG over rank slots, with one gain per relevant ID."""
     if not expected:
         return 0.0
     expected_set = set(expected)
+    unseen_relevant = expected_set.copy()
     dcg = 0.0
     for i, item in enumerate(retrieved[:k]):
-        rel = 1.0 if item in expected_set else 0.0
-        dcg += rel / math.log2(i + 2)
+        if item is not None and item in unseen_relevant:
+            dcg += 1.0 / math.log2(i + 2)
+            unseen_relevant.remove(item)
     # Ideal DCG: every expected hits the top.
     ideal = sum(
-        1.0 / math.log2(i + 2) for i in range(min(len(expected), k))
+        1.0 / math.log2(i + 2) for i in range(min(len(expected_set), k))
     )
     if ideal == 0.0:
         return 0.0
@@ -78,6 +82,7 @@ def fact_coverage(answer: str, expected_facts: Sequence[str]) -> float:
 
 
 __all__ = [
+    "FILE_RANK_METRIC_VERSION",
     "citation_validity",
     "fact_coverage",
     "mean_reciprocal_rank",

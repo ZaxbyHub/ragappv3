@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 from typing import List
 
+from app.services.eval_metrics import FILE_RANK_METRIC_VERSION
 from tests.eval.dataset_manifest import load_manifest, split_cases
 from tests.eval.eval_harness import (
     CaseResult,
@@ -136,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         report["run_report"] = {
             "run_id": "run-eval",
+            "metric_version": FILE_RANK_METRIC_VERSION,
             "environment": _environment_stub(summary),
             "metrics": {key: summary[key] for key in mean_keys},
             "resources": sorted(c.id for c in cases),
