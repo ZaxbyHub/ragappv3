@@ -140,21 +140,6 @@ async function measureComposerUncovered(page: Page): Promise<boolean | null> {
   });
 }
 
-  // Same dangling-IDREF class on the mobile sessions sheet: its SheetTitle
-  // overrides the id, so Radix's own aria-labelledby points nowhere unless
-  // ChatShell names the real title id.
-  test("mobile sessions sheet exposes a resolved accessible name and description", async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await loginAndSelectVault(page);
-    await page.getByRole("button", { name: "Show sessions" }).click();
-
-    const sheet = page.locator('[aria-describedby~="chat-sessions-desc"]');
-    await expect(sheet).toBeVisible({ timeout: 10_000 });
-    await expect(sheet).toHaveRole("dialog");
-    await expect(sheet).toHaveAccessibleName("Chat Sessions");
-    await expect(sheet).toHaveAccessibleDescription("Navigate between chat sessions");
-  });
-
 test.describe("k08 evidence sheet snap (issue #771)", () => {
   // #1060 AC1 — WHEN the frontend lock resolves @radix-ui/react-dialog to
   // 1.3.1 or later THE SYSTEM SHALL render the chat evidence sheet after
@@ -492,5 +477,20 @@ test.describe("k08 evidence sheet snap (issue #771)", () => {
       (el) => el.getBoundingClientRect().height / window.innerHeight
     );
     expect(ratio, `sheet height after keyboard activation post-touch-drag: ${Math.round(ratio * 100)}%`).toBeGreaterThanOrEqual(0.7);
+  });
+
+  // Same dangling-IDREF class on the mobile sessions sheet: its SheetTitle
+  // overrides the id, so Radix's own aria-labelledby points nowhere unless
+  // ChatShell names the real title id.
+  test("mobile sessions sheet exposes a resolved accessible name and description", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginAndSelectVault(page);
+    await page.getByRole("button", { name: "Show sessions" }).click();
+
+    const sheet = page.locator('[aria-describedby~="chat-sessions-desc"]');
+    await expect(sheet).toBeVisible({ timeout: 10_000 });
+    await expect(sheet).toHaveRole("dialog");
+    await expect(sheet).toHaveAccessibleName("Chat Sessions");
+    await expect(sheet).toHaveAccessibleDescription("Navigate between chat sessions");
   });
 });

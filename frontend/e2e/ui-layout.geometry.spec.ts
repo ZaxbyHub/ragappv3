@@ -178,7 +178,7 @@ async function expectTrayClearsComposer(page: Page, region: Locator, tag: string
  * its 45vh peek. The chip is activated from the keyboard: an expanded tray
  * can sit over the transcript before the sheet opens. Returns the sheet. */
 async function openEvidenceSheetPeek(page: Page, viewportHeight: number): Promise<Locator> {
-  const sheet = page.locator('[aria-describedby="evidence-sources-desc"]');
+  const sheet = page.locator('[aria-describedby~="evidence-sources-desc"]');
   await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
   // The new answer's citation chip is remounted twice: when streaming ends,
   // and when the saved turn re-keys its row from the temporary id to the

@@ -54,8 +54,9 @@ npm-minor-patch group again.
 
 - Anything that exact-match queries `aria-describedby` on Radix content
   will break on 1.2+ the same way this spec did. Within the e2e tier the
-  only such consumer was this spec (now word-matching) and the ChatShell
-  source that *sets* the attribute. App-wide, however, about 30 dialogs and
+  only such consumers were `k08-evidence-sheet-snap.spec.ts` and
+  `ui-layout.geometry.spec.ts` (both now word-matching with `~=`), plus the
+  ChatShell source that *sets* the attribute. App-wide, however, about 30 dialogs and
   sheets (26 source files with an id-overriding `DialogDescription` /
   `SheetDescription`, e.g. `ConfirmDialog`, `ClearChatDialog`,
   `QualityReportDialog`, `DraftExportDialog`, `DraftPromoteDialog`,
