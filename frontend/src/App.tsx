@@ -343,7 +343,7 @@ function App() {
                 }
               />
               <Route
-                path="/chat"
+                path="/chat/:sessionId?"
                 element={
                   <ProtectedRoute testMode={TEST_MODE}>
                     <MainAppShell testMode={TEST_MODE}>
@@ -354,16 +354,6 @@ function App() {
               />
               {/* /chat/redesign removed — redirect to canonical /chat */}
               <Route path="/chat/redesign" element={<ProtectedRoute testMode={TEST_MODE}><Navigate to="/chat" replace /></ProtectedRoute>} />
-              <Route
-                path="/chat/:sessionId"
-                element={
-                  <ProtectedRoute testMode={TEST_MODE}>
-                    <MainAppShell testMode={TEST_MODE}>
-                      <ChatShell />
-                    </MainAppShell>
-                  </ProtectedRoute>
-                }
-              />
               {/* Versioned code/document canvas opened from a chat answer
                   (issue #509). Same PageShell/protected wrapper as the chat
                   routes; 404/disabled states render inside CanvasPage. */}

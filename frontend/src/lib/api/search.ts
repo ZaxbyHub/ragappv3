@@ -11,12 +11,20 @@ export const UNIFIED_SEARCH_TYPES = ["document", "wiki", "kms", "chat"] as const
 
 export type UnifiedSearchType = (typeof UNIFIED_SEARCH_TYPES)[number];
 
+/** Plain document excerpt fragments with FTS matches identified out of band. */
+export interface SearchSnippetSegment {
+  text: string;
+  highlighted: boolean;
+}
+
 export interface UnifiedSearchResult {
   /** Entity kind - discriminates the renderer and the url_hint target. */
   type: UnifiedSearchType;
   id: number;
   title: string;
   snippet: string;
+  /** Present for document results. `snippet` remains the legacy marked string. */
+  snippet_segments?: SearchSnippetSegment[] | null;
   vault_id: number;
   /** Frontend path that opens the entity (e.g. "/documents/5", "/kms/7"). */
   url_hint: string;

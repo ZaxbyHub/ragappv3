@@ -615,6 +615,13 @@ export function useSendMessage(
           saveState: "saved",
           seq: saveResult.seq,
         });
+        const shell = useChatShellStore.getState();
+        if (shell.selectedEvidenceMessageId === oldId) {
+          shell.setSelectedEvidenceMessageId(dbId);
+        }
+        if (shell.evidenceReturnFocusId === oldId) {
+          shell.setEvidenceReturnFocusId(dbId);
+        }
       };
 
       type PersistOptions = {
@@ -1128,7 +1135,12 @@ export function useSendMessage(
             }
             // The done event delivered the final sources — the streaming-only
             // candidate preview is obsolete.
-            updateMessage(assistantMessageId, { candidateSources: undefined });
+            const completedContent =
+              streamedContent || useChatStore.getState().messagesById[assistantMessageId]?.content || "";
+            updateMessage(assistantMessageId, {
+              candidateSources: undefined,
+              status: ownsPersistence ? (completedContent.trim() ? "complete" : "failed") : "interrupted",
+            });
             // Issue #554: if the model reasoned, attach the typed reasoning
             // part so the collapsible "Thinking for Ns" block renders.
             // Duration/tokens prefer the provider-measured values from the

@@ -349,6 +349,56 @@ async function expectTrayBehindSheetAtBothSnaps(
 }
 
 test.describe("ui-layout geometry (issue #1256)", () => {
+  test("evidence defaults open at the wide breakpoint and keeps an explicit close", async ({ page }) => {
+    await page.setViewportSize({ width: 2559, height: 900 });
+    await login(page);
+    await openChatWithVault(page);
+    await expect(page.getByRole("button", { name: "Show details panel" })).toBeVisible();
+
+    await page.setViewportSize({ width: 2560, height: 900 });
+    await page.reload();
+    const close = page.getByRole("button", { name: "Hide details panel" });
+    await expect(close).toBeVisible();
+    const panel = page.getByLabel("Details panel", { exact: true });
+    await expect.poll(async () => (await panel.boundingBox())?.width ?? 0).toBeGreaterThan(400);
+    await page.getByLabel("Message input").fill("Where is the coolant interval documented?");
+    await page.getByLabel("Message input").press("Enter");
+    await expect(panel.getByRole("tab", { name: "Preview" })).toHaveAttribute("aria-selected", "true");
+    await expect(panel.getByRole("heading", { name: "handbook.pdf" })).toBeVisible();
+    await close.click();
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Show details panel" })).toBeVisible();
+  });
+
+  test("one citation activation opens its exact supporting passage in Preview", async ({ page }) => {
+    await page.setViewportSize({ width: 800, height: 900 });
+    const passage = "The coolant interval is 500 hours.";
+    const context = `Maintenance schedule\n${passage}\nRecord the latest service date.`;
+    await page.route("**/api/search/chunks/**/context?**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      expect(path).toBe("/api/search/chunks/42_default_0/context");
+      return route.fulfill({
+        json: {
+          id: "42_default_0",
+          file_id: "42",
+          filename: "handbook.pdf",
+          chunk_index: 0,
+          chunk_text: passage,
+          context_text: context,
+          context_source: "parent_window",
+        },
+      });
+    });
+    await login(page);
+    await openChatWithVault(page);
+    const sheet = await openEvidenceSheetPeek(page, 900);
+    await expect(sheet.getByRole("tab", { name: "Preview" })).toHaveAttribute("aria-selected", "true");
+    const preview = sheet.getByRole("tabpanel", { name: "Preview" });
+    await expect(preview.getByRole("heading", { name: "handbook.pdf" })).toBeVisible();
+    await expect(preview.locator("mark[data-support-span]")).toHaveText(passage);
+    await expect(preview.getByText("Maintenance schedule", { exact: false })).toHaveCount(1);
+  });
+
   test.beforeAll(async ({ request }) => {
     await ensureVault(request, TYPICAL_VAULT_NAME);
     await ensureVault(request, LONG_VAULT_NAME);

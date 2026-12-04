@@ -700,6 +700,7 @@ function renderCitationChip(
   if (source) {
     const dispIdx = inputs.citedSources.findIndex((s) => s.id === source.id);
     const confidenceScore = inputs.citationConfidence?.[label];
+    const hasConfidence = typeof confidenceScore === "number" && Number.isFinite(confidenceScore);
     return (
       <SourceSpanPopover
         source={source}
@@ -717,8 +718,10 @@ function renderCitationChip(
             onClick={() => inputs.onCitationClick?.(source)}
             variant="inline"
           />
-          {confidenceScore !== undefined && (
+          {hasConfidence ? (
             <CitationConfidence score={confidenceScore} className="ml-0.5" />
+          ) : (
+            <span className="ml-1 text-xs text-muted-foreground">Support unavailable</span>
           )}
         </span>
       </SourceSpanPopover>

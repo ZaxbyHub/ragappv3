@@ -29,6 +29,7 @@ import {
 import { useThemeStore } from "@/stores/useThemeStore";
 import { useNavigationGuardStore } from "@/stores/useNavigationGuardStore";
 import { unifiedSearch } from "@/lib/api/search";
+import SearchPage from "@/pages/SearchPage";
 import { toast } from "sonner";
 import {
   loadShortcutBindings,
@@ -62,7 +63,8 @@ const toastMock = vi.hoisted(() => ({
   error: vi.fn(),
 }));
 
-vi.mock("@/lib/api/search", () => ({
+vi.mock("@/lib/api/search", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api/search")>(),
   unifiedSearch: searchMock.unifiedSearch,
 }));
 
@@ -179,7 +181,12 @@ describe("issue #775 — palette action wiring", () => {
           type: "document",
           id: 5,
           title: "Alpha Report",
-          snippet: "snippet",
+          snippet: "Alphabet<mark>ical</mark> <em>notes</em>",
+          snippet_segments: [
+            { text: "Alphabet", highlighted: false },
+            { text: "ical", highlighted: true },
+            { text: " <em>notes</em>", highlighted: false },
+          ],
           vault_id: 1,
           url_hint: "/documents/5",
           score: 1,
@@ -193,10 +200,42 @@ describe("issue #775 — palette action wiring", () => {
     fireEvent.change(input, { target: { value: "alpha" } });
 
     const hit = await waitFor(() => screen.getByRole("button", { name: /alpha report/i }));
+    expect(hit.querySelector("mark")).toHaveTextContent("ical");
+    expect(hit).toHaveTextContent("Alphabetical <em>notes</em>");
+    expect(hit.querySelector("em")).toBeNull();
     fireEvent.click(hit);
 
     await waitFor(() => expect(path()).toBe("/documents/5"));
     await waitFor(() => expect(screen.queryByLabelText("Search commands")).toBeNull());
+  });
+
+  it("the search page highlights a partial word without rendering document markup", async () => {
+    searchMock.unifiedSearch.mockResolvedValue({
+      results: [{
+        type: "document",
+        id: 5,
+        title: "Alpha Report",
+        snippet: "Alphabet<mark>ical</mark> <em>notes</em>",
+        snippet_segments: [
+          { text: "Alphabet", highlighted: false },
+          { text: "ical", highlighted: true },
+          { text: " <em>notes</em>", highlighted: false },
+        ],
+        vault_id: 1,
+        url_hint: "/documents/5",
+        score: 1,
+      }],
+    });
+    const { container } = render(
+      <MemoryRouter initialEntries={["/search?q=alpha"]}>
+        <SearchPage />
+      </MemoryRouter>,
+    );
+    await screen.findByText("Alpha Report");
+    const mark = container.querySelector("mark");
+    expect(mark).toHaveTextContent("ical");
+    expect(mark?.parentElement).toHaveTextContent("Alphabetical <em>notes</em>");
+    expect(container.querySelector("em")).toBeNull();
   });
 
   it("a declined unsaved-changes guard blocks palette navigation (route unchanged)", () => {

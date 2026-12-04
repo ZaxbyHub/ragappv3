@@ -24,7 +24,11 @@ from app.api.deps import (
     get_vector_store,
     require_model_ready,
 )
-from app.api.routes.documents import _build_files_fts_query, search_documents
+from app.api.routes.documents import (
+    SnippetSegment,
+    _build_files_fts_query,
+    search_documents,
+)
 from app.config import settings
 from app.limiter import limiter
 from app.services.document_retrieval import (
@@ -422,6 +426,7 @@ class UnifiedSearchResult(BaseModel):
     id: int
     title: str
     snippet: str
+    snippet_segments: Optional[List[SnippetSegment]] = None
     vault_id: int
     url_hint: str
     score: float
@@ -562,6 +567,7 @@ async def unified_search(
                     id=hit.id,
                     title=hit.file_name,
                     snippet=hit.excerpt,
+                    snippet_segments=hit.excerpt_segments,
                     vault_id=hit.vault_id,
                     url_hint=f"/documents/{hit.id}",
                     score=float(hit.score),

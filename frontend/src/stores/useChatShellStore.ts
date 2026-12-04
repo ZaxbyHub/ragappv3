@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { getMaxRightPaneWidth, isWideEvidenceViewport } from "./evidenceViewport";
 import type { Source } from "@/lib/api";
 
 const PINNED_SESSIONS_KEY = "ragapp_pinned_sessions";
@@ -12,6 +13,7 @@ interface ChatShellState {
   sessionRailAutoCollapsed: boolean;
   rightPaneOpen: boolean;
   rightPaneWidth: number;
+  rightPaneUserPreference: boolean | null;
   sessionRailWidth: number;
   activeSessionId: string | null;
   activeSessionTitle: string | null;
@@ -33,6 +35,8 @@ interface ChatShellState {
   setEvidenceSheetOpen: (open: boolean) => void;
   toggleSessionRail: () => void;
   toggleRightPane: () => void;
+  /** Apply an intentional user choice and persist it across viewports. */
+  setRightPaneOpenByUser: (open: boolean) => void;
   setRightPaneWidth: (width: number) => void;
   setSessionRailWidth: (width: number) => void;
   setActiveSessionId: (id: string | null) => void;
@@ -62,7 +66,35 @@ interface ChatShellState {
 
 const DEFAULT_RIGHT_PANE_WIDTH = 400;
 const MIN_RIGHT_PANE_WIDTH = 320;
-const MAX_RIGHT_PANE_WIDTH = 600;
+const MAX_WIDE_RIGHT_PANE_WIDTH = 1200;
+const RIGHT_PANE_PREFERENCE_KEY = "ragapp_right_pane_open";
+const loadRightPanePreference = (): boolean | null => {
+  if (typeof window === "undefined") return null;
+  try {
+    const stored = window.localStorage.getItem(RIGHT_PANE_PREFERENCE_KEY);
+    if (stored === "true") return true;
+    if (stored === "false") return false;
+  } catch {
+    // Storage may be unavailable; use the responsive default.
+  }
+  return null;
+};
+
+const persistRightPanePreference = (open: boolean): void => {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(RIGHT_PANE_PREFERENCE_KEY, String(open));
+  } catch {
+    // Keep the in-memory choice even when browser storage is unavailable.
+  }
+};
+
+const getDefaultRightPaneWidth = (): number => {
+  if (typeof window === "undefined" || !isWideEvidenceViewport()) {
+    return DEFAULT_RIGHT_PANE_WIDTH;
+  }
+  return Math.min(MAX_WIDE_RIGHT_PANE_WIDTH, Math.round(window.innerWidth * 0.3));
+};
 
 const MIN_SESSION_RAIL_WIDTH = 240;
 const MAX_SESSION_RAIL_WIDTH = 400;
@@ -124,8 +156,9 @@ const isDesktopViewport = () => {
 export const useChatShellStore = create<ChatShellState>((set, get) => ({
   sessionRailOpen: isDesktopViewport(),
   sessionRailAutoCollapsed: false,
-  rightPaneOpen: false,
-  rightPaneWidth: DEFAULT_RIGHT_PANE_WIDTH,
+  rightPaneOpen: loadRightPanePreference() ?? isWideEvidenceViewport(),
+  rightPaneUserPreference: loadRightPanePreference(),
+  rightPaneWidth: getDefaultRightPaneWidth(),
   sessionRailWidth: DEFAULT_SESSION_RAIL_WIDTH,
   activeSessionId: null,
   activeSessionTitle: null,
@@ -142,10 +175,16 @@ export const useChatShellStore = create<ChatShellState>((set, get) => ({
   toggleSessionRail: () =>
     set((state) => ({ sessionRailOpen: !state.sessionRailOpen, sessionRailAutoCollapsed: false })),
   toggleRightPane: () => {
-    if (get().rightPaneOpen) get().closeRightPane();
-    else get().openRightPane();
+    get().setRightPaneOpenByUser(!get().rightPaneOpen);
   },
-  setRightPaneWidth: (width) => set({ rightPaneWidth: Math.max(MIN_RIGHT_PANE_WIDTH, Math.min(MAX_RIGHT_PANE_WIDTH, width)) }),
+  setRightPaneOpenByUser: (open) => {
+    if (open) get().openRightPane();
+    else get().closeRightPane();
+    persistRightPanePreference(open);
+    set({ rightPaneUserPreference: open });
+  },
+  setRightPaneWidth: (width) =>
+    set({ rightPaneWidth: Math.max(MIN_RIGHT_PANE_WIDTH, Math.min(getMaxRightPaneWidth(), width)) }),
   setSessionRailWidth: (width) => set({ sessionRailWidth: Math.max(MIN_SESSION_RAIL_WIDTH, Math.min(MAX_SESSION_RAIL_WIDTH, width)) }),
   setActiveSessionId: (id) => set({ activeSessionId: id }),
   setActiveSessionTitle: (title) => set({ activeSessionTitle: title }),

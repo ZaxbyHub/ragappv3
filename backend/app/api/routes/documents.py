@@ -13,6 +13,7 @@ import logging
 import mimetypes
 import os
 import sqlite3
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Sequence
@@ -1922,6 +1923,79 @@ def _safe_get(row, key: str, default=None):
         return default
 
 
+class SnippetSegment(BaseModel):
+    """A text fragment whose highlight state is separate from document data."""
+
+    text: str
+    highlighted: bool = False
+
+
+def _snippet_segments(
+    marked_text: Optional[str],
+    marker_start: str,
+    marker_end: str,
+    fallback_text: str,
+) -> List[SnippetSegment]:
+    """Parse the query-unique FTS markers into typed text segments."""
+    if not marked_text:
+        return [SnippetSegment(text=fallback_text)] if fallback_text else []
+    if not marker_start or not marker_end:
+        return [SnippetSegment(text=fallback_text)] if fallback_text else []
+
+    segments: List[SnippetSegment] = []
+    cursor = 0
+    while cursor < len(marked_text):
+        start = marked_text.find(marker_start, cursor)
+        end = marked_text.find(marker_end, cursor)
+        if start < 0 and end < 0:
+            segments.append(SnippetSegment(text=marked_text[cursor:]))
+            break
+        next_start = marked_text.find(marker_start, start + len(marker_start)) if start >= 0 else -1
+        if start < 0 or end < 0 or end < start or (0 <= next_start < end):
+            return [SnippetSegment(text=fallback_text)] if fallback_text else []
+        if start > cursor:
+            segments.append(SnippetSegment(text=marked_text[cursor:start]))
+        content_start = start + len(marker_start)
+        segments.append(
+            SnippetSegment(
+                text=marked_text[content_start:end],
+                highlighted=True,
+            )
+        )
+        cursor = end + len(marker_end)
+    return segments
+
+
+def _truncate_snippet_segments(
+    segments: List[SnippetSegment], max_legacy_chars: int
+) -> List[SnippetSegment]:
+    """Keep typed and legacy excerpts within the existing serialized cap."""
+    remaining = max_legacy_chars
+    truncated: List[SnippetSegment] = []
+    for segment in segments:
+        overhead = 13 if segment.highlighted else 0  # <mark> + </mark>
+        text_limit = remaining - overhead
+        if text_limit <= 0:
+            break
+        text = segment.text[:text_limit]
+        if text:
+            truncated.append(
+                SnippetSegment(text=text, highlighted=segment.highlighted)
+            )
+            remaining -= len(text) + overhead
+        if len(text) < len(segment.text):
+            break
+    return truncated
+
+
+def _legacy_excerpt(segments: List[SnippetSegment]) -> str:
+    """Serialize the legacy text field with its original highlight delimiters."""
+    return "".join(
+        "".join(("<mark>", segment.text, "</mark>")) if segment.highlighted else segment.text
+        for segment in segments
+    )
+
+
 class DocumentSearchResult(BaseModel):
     """A single ranked document-search hit (Issue #396)."""
 
@@ -1930,7 +2004,8 @@ class DocumentSearchResult(BaseModel):
     vault_id: int
     status: str
     score: float  # Normalized bm25 relevance (lower bm25 = better; negated for display)
-    excerpt: str  # Matched snippet with <mark> highlights (or fallback window)
+    excerpt: str  # Legacy marked snippet; new clients should render excerpt_segments.
+    excerpt_segments: List[SnippetSegment] = Field(default_factory=list)
     match_type: str  # "body" | "metadata" | "filename"
 
 
@@ -2029,17 +2104,12 @@ async def search_documents(
         5: "length(CAST(f.email_sender AS BLOB))",
     }
 
+    marker_nonce = uuid.uuid4().hex
+    marker_start = f"[[ZCODE_HL_{marker_nonce}_START]]"
+    marker_end = f"[[ZCODE_HL_{marker_nonce}_END]]"
+
     def _meta_snippet(col: int) -> str:
-        call = (
-            f"snippet(files_search_fts, {col}, '<mark>', '</mark>', '…', "
-            f"{_SNIPPET_TOKENS})"
-        )
-        # Issue #1005: email_subject/email_sender are stored uncapped from
-        # mail headers, so their metadata snippets sit behind the same
-        # NUL-proof length guard as the content arm (issue #1002) — an
-        # oversized column skips snippet() entirely instead of costing
-        # seconds per matched row. The guard strings are literals so the
-        # k7 census can bind them to these columns.
+        call = f"snippet(files_search_fts, {col}, ?1, ?2, '…', {_SNIPPET_TOKENS})"
         guard = _META_SNIPPET_LENGTH_GUARDS.get(col)
         if guard is None:
             return call
@@ -2047,22 +2117,18 @@ async def search_documents(
             f"CASE WHEN {guard} <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)} THEN {call} END"
         )
 
-    # files_search_fts columns in excerpt-priority order:
-    # 4=email_subject, 5=email_sender, 1=file_type, 3=source,
-    # 6=document_date, 0=file_name. A per-column snippet contains '<mark>'
-    # only when THAT column matched, so
-    # NULLIF(snippet, replace(snippet, '<mark>', '')) passes through exactly
-    # the snippets with a hit — the first matching column wins regardless of
-    # its priority position (a sender-only hit no longer loses to a
-    # non-matching, higher-priority subject). The trailing COALESCE layer
-    # keeps the old first-non-empty-column fallback for rows where no
-    # snippet-able column carries a mark.
-    _meta_snippets = [_meta_snippet(col) for col in (4, 5, 1, 3, 6, 0)]
-    _meta_excerpt_expr = (
+    _meta_protocol_snippets = [
+        _meta_snippet(col)
+        for col in (4, 5, 1, 3, 6, 0)
+    ]
+    _meta_protocol_expr = (
         "COALESCE(\n"
         + ",\n".join(
-            [f"NULLIF({s}, replace({s}, '<mark>', ''))" for s in _meta_snippets]
-            + [f"NULLIF({s}, '')" for s in _meta_snippets]
+            [
+                f"NULLIF({snippet}, replace({snippet}, ?1, ''))"
+                for snippet in _meta_protocol_snippets
+            ]
+            + [f"NULLIF({snippet}, '')" for snippet in _meta_protocol_snippets]
         )
         + ")"
     )
@@ -2073,9 +2139,9 @@ async def search_documents(
                substr(f.parsed_text, 1, 600) AS parsed_text,
                bm25(files_content_fts) AS rank,
                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}
-                    THEN snippet(files_content_fts, 0, '<mark>', '</mark>', '…',
+                    THEN snippet(files_content_fts, 0, ?1, ?2, '…',
                                  {_SNIPPET_TOKENS})
-               END AS excerpt_raw,
+               END AS excerpt_structured_raw,
                1 AS type_priority
         FROM files_content_fts
         JOIN files f ON f.id = files_content_fts.rowid
@@ -2085,7 +2151,7 @@ async def search_documents(
         SELECT f.id, f.file_name, f.vault_id, f.status,
                substr(f.parsed_text, 1, 600) AS parsed_text,
                bm25(files_search_fts) AS rank,
-               {_meta_excerpt_expr} AS excerpt_raw,
+               {_meta_protocol_expr} AS excerpt_structured_raw,
                2 AS type_priority
         FROM files_search_fts
         JOIN files f ON f.id = files_search_fts.rowid
@@ -2094,32 +2160,36 @@ async def search_documents(
         UNION ALL
         SELECT f.id, f.file_name, f.vault_id, f.status,
                substr(f.parsed_text, 1, 600) AS parsed_text,
-               0.0 AS rank, NULL AS excerpt_raw,
+               0.0 AS rank,
+               NULL AS excerpt_structured_raw,
                3 AS type_priority
         FROM files f
         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\'
           AND {vault_clause_name}
     ),
     ranked AS (
-        SELECT id, file_name, vault_id, status, rank, excerpt_raw, parsed_text, type_priority,
+        SELECT id, file_name, vault_id, status, rank,
+               excerpt_structured_raw, parsed_text, type_priority,
                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn
         FROM raw_matches
     ),
     deduped AS (
-        SELECT id, file_name, vault_id, status, rank, excerpt_raw, parsed_text, type_priority
+        SELECT id, file_name, vault_id, status, rank,
+               excerpt_structured_raw, parsed_text, type_priority
         FROM ranked WHERE rn = 1
     ),
     full_count AS (
         SELECT COUNT(*) AS n FROM deduped
     )
-    SELECT d.id, d.file_name, d.vault_id, d.status, d.rank, d.excerpt_raw,
+    SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,
+           d.excerpt_structured_raw,
            d.parsed_text, d.type_priority, fc.n AS total_count
     FROM deduped d, full_count fc
     ORDER BY d.type_priority ASC, d.rank ASC
     LIMIT ? OFFSET ?
     """
 
-    base_params = [
+    count_params = [
         fts_query,
         *vault_params,
         fts_query,
@@ -2127,6 +2197,7 @@ async def search_documents(
         like_query,
         *vault_params,
     ]
+    base_params = [marker_start, marker_end, *count_params]
     cursor = await asyncio.to_thread(
         conn.execute,
         ranked_sql,
@@ -2158,7 +2229,7 @@ async def search_documents(
         SELECT COUNT(*) FROM raw_matches
         """
         count_cursor = await asyncio.to_thread(
-            conn.execute, count_only_sql, base_params
+            conn.execute, count_only_sql, count_params
         )
         total = int((await asyncio.to_thread(count_cursor.fetchone))[0])
 
@@ -2167,17 +2238,19 @@ async def search_documents(
         match_type = {1: "body", 2: "metadata", 3: "filename"}.get(
             int(row["type_priority"]), "body"
         )
-        excerpt_raw = row["excerpt_raw"]
-        # Excerpt finalization: FTS snippet (match-centered, <mark>-highlighted)
-        # → parsed_text window → filename. The parsed_text/filename fallbacks
-        # only fire when no snippet survived the COALESCE (C22: fallback must
-        # not mask a matched snippet).
-        if isinstance(excerpt_raw, str) and excerpt_raw.strip():
-            excerpt = excerpt_raw[:300]
-        elif row["parsed_text"]:
-            excerpt = str(row["parsed_text"])[:200]
+        if row["parsed_text"]:
+            excerpt_fallback = str(row["parsed_text"])[:200]
         else:
-            excerpt = row["file_name"]
+            excerpt_fallback = row["file_name"]
+        structured_raw = row["excerpt_structured_raw"]
+        excerpt_segments = _snippet_segments(
+            structured_raw if isinstance(structured_raw, str) else None,
+            marker_start,
+            marker_end,
+            excerpt_fallback,
+        )
+        excerpt_segments = _truncate_snippet_segments(excerpt_segments, 300)
+        excerpt = _legacy_excerpt(excerpt_segments)
         # Normalize score: negate bm25 so higher = better for display.
         score = -float(row["rank"]) if row["rank"] is not None else 0.0
         results.append(
@@ -2188,6 +2261,7 @@ async def search_documents(
                 status=row["status"],
                 score=score,
                 excerpt=excerpt,
+                excerpt_segments=excerpt_segments,
                 match_type=match_type,
             )
         )

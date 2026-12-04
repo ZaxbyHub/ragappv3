@@ -180,7 +180,7 @@ describe("SC-009 Citation confidence indicators", () => {
     expect(dots[0]).toHaveClass("bg-warning");
   });
 
-  it("renders a low-overlap (red) dot for score < 0.4", () => {
+  it("renders neutral low support for scores below 0.4", () => {
     render(
       <MarkdownMessage
         content="Per [S1], revenue grew."
@@ -189,10 +189,9 @@ describe("SC-009 Citation confidence indicators", () => {
       />
     );
 
-    // At least one red dot should be present
     const dots = screen.getAllByRole("img", { name: "25% textual overlap" });
-    expect(dots.length).toBeGreaterThanOrEqual(1);
-    expect(dots[0]).toHaveClass("bg-destructive");
+    expect(dots[0]).toHaveClass("bg-muted-foreground");
+    expect(screen.getAllByText("low support")[0]).toBeVisible();
   });
 
   it("shows the overlap indicator in the popover header when present", async () => {

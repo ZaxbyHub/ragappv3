@@ -7,7 +7,7 @@ interface CitationConfidenceProps {
    * Textual-overlap score between 0 and 1.
    * - >= 0.7 → green (high overlap)
    * - >= 0.4 → amber (medium overlap)
-   * - < 0.4 → red (low overlap)
+   * - < 0.4 → muted (low overlap)
    * - undefined/null → no indicator rendered
    */
   score?: number;
@@ -24,7 +24,7 @@ const CONFIDENCE_THRESHOLDS = {
 const CONFIDENCE_COLORS = {
   high: "bg-success",
   medium: "bg-warning",
-  low: "bg-destructive",
+  low: "bg-muted-foreground",
 } as const;
 
 const OVERLAP_DESCRIPTION =
@@ -51,20 +51,19 @@ export function CitationConfidence({ score, label, className }: CitationConfiden
   const accessibleLabel = label ?? `${Math.round(score * 100)}% textual overlap`;
 
   return (
-    <span
-      className={cn(
-        "inline-block h-2 w-2 shrink-0 rounded-full",
-        colorClass,
-        className
-      )}
-      title={`${accessibleLabel} — ${OVERLAP_DESCRIPTION}`}
-      aria-label={accessibleLabel}
-      aria-describedby={descriptionId}
-      role="img"
-    >
-      <span id={descriptionId} className="sr-only">
-        {OVERLAP_DESCRIPTION}
+    <span className="inline-flex items-center gap-1">
+      <span
+        className={cn("inline-block h-2 w-2 shrink-0 rounded-full", colorClass, className)}
+        title={`${accessibleLabel} — ${OVERLAP_DESCRIPTION}`}
+        aria-label={accessibleLabel}
+        aria-describedby={descriptionId}
+        role="img"
+      >
+        <span id={descriptionId} className="sr-only">
+          {OVERLAP_DESCRIPTION}
+        </span>
       </span>
+      <span className="text-xs text-muted-foreground">{level} support</span>
     </span>
   );
 }

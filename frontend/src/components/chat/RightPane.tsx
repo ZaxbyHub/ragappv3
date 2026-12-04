@@ -622,7 +622,7 @@ function SourcePreview({ source, query, onJumpToAnswer }: SourcePreviewProps) {
           {documentError && (
             <span className="text-warning">{documentError}</span>
           )}
-          {source.snippet && (
+          {source.snippet && contextText && !supportSpanRange && (
             <span className="min-w-0 flex-1 truncate italic">
               {source.snippet}
             </span>
