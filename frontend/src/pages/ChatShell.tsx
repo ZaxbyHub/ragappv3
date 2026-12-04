@@ -643,7 +643,12 @@ export default function ChatShell() {
         open={mobileSheetOpen && isMobile}
         onOpenChange={(open) => !open && setMobileSheetOpen(false)}
       >
-        <SheetContent side="left" className="w-[280px] p-0 md:hidden" aria-describedby="chat-sessions-desc">
+        <SheetContent
+          side="left"
+          className="w-[280px] p-0 md:hidden"
+          aria-labelledby="chat-sessions-title"
+          aria-describedby="chat-sessions-desc"
+        >
           <SheetHeader className="sr-only">
             <SheetTitle id="chat-sessions-title">Chat Sessions</SheetTitle>
             <SheetDescription id="chat-sessions-desc">Navigate between chat sessions</SheetDescription>
@@ -785,6 +790,10 @@ export default function ChatShell() {
                animation duration (animation-duration, also variant-set) is
                untouched. */
             style={{ transitionDuration: "200ms" }}
+            /* The SheetTitle below overrides its id, so Radix's own
+               aria-labelledby (which targets its generated titleId) dangles;
+               point it at the real id. */
+            aria-labelledby="evidence-sources-title"
             aria-describedby="evidence-sources-desc"
             onEscapeKeyDown={(event) => {
               // PRODUCT-ENH-10 via the Radix close path: DismissableLayer

@@ -127,6 +127,21 @@ async function measureComposerUncovered(page: Page): Promise<boolean | null> {
   });
 }
 
+  // Same dangling-IDREF class on the mobile sessions sheet: its SheetTitle
+  // overrides the id, so Radix's own aria-labelledby points nowhere unless
+  // ChatShell names the real title id.
+  test("mobile sessions sheet exposes a resolved accessible name and description", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginAndSelectVault(page);
+    await page.getByRole("button", { name: "Show sessions" }).click();
+
+    const sheet = page.locator('[aria-describedby~="chat-sessions-desc"]');
+    await expect(sheet).toBeVisible({ timeout: 10_000 });
+    await expect(sheet).toHaveRole("dialog");
+    await expect(sheet).toHaveAccessibleName("Chat Sessions");
+    await expect(sheet).toHaveAccessibleDescription("Navigate between chat sessions");
+  });
+
 test.describe("k08 evidence sheet snap (issue #771)", () => {
   // #1060 AC1 — WHEN the frontend lock resolves @radix-ui/react-dialog to
   // 1.3.1 or later THE SYSTEM SHALL render the chat evidence sheet after
@@ -135,8 +150,8 @@ test.describe("k08 evidence sheet snap (issue #771)", () => {
   // (SHEET_SELECTOR above). This check pins the rendered contract the
   // upgrade must keep on the real primitive (the jsdom tier mocks the
   // Sheet, so this browser path is the only real-Radix coverage):
-  //   - dialog semantics (role=dialog, describedby word-list contains the
-  //     evidence-sources-desc id),
+  //   - dialog semantics (role=dialog, accessible name "Evidence" and the
+  //     accessible description resolve),
   //   - the content the citation chip promises (Evidence heading, the
   //     "Sources (1)" tab),
   //   - PRODUCT-ENH-10 (issue #508) focus return: after Escape closes the
@@ -149,10 +164,13 @@ test.describe("k08 evidence sheet snap (issue #771)", () => {
     await openEvidenceSheet(page);
 
     const sheet = page.locator(SHEET_SELECTOR);
-    // Dialog semantics: role=dialog and the description id survives the
-    // 1.2+ multi-describedby composition (word, not exact, match).
+    // Dialog semantics: role=dialog with a RESOLVED accessible name and
+    // description. SHEET_SELECTOR already requires the describedby word, so
+    // asserting the attribute again could never fail; the accessible-name /
+    // accessible-description computations fail when the IDREF dangles.
     await expect(sheet).toHaveRole("dialog");
-    await expect(sheet).toHaveAttribute("aria-describedby", /evidence-sources-desc/);
+    await expect(sheet).toHaveAccessibleName("Evidence");
+    await expect(sheet).toHaveAccessibleDescription("View retrieved evidence and source documents");
     // Content: the sheet's Evidence heading and the Sources tab with the
     // single stub source.
     await expect(sheet.getByRole("heading", { name: "Evidence" }).first()).toBeVisible();

@@ -1079,6 +1079,12 @@ describe("Evidence drawer non-modality + Escape focus restore (issue #508 WU-12)
     expect(document.activeElement).toBe(composer);
   });
 
+  // NOTE (#1060): this drives the window-level Escape handler directly. On the
+  // mobile (Radix Sheet) path real Radix consumes Escape at document-capture
+  // and calls the sheet's own onEscapeKeyDown instead; that path is covered by
+  // the onEscapeKeyDown test below and, against the real primitive, by
+  // frontend/e2e/k08-evidence-sheet-snap.spec.ts (the mocked Sheet here does
+  // not model that consumption).
   it("Escape closes the pane and restores focus to the citation chip anchor", async () => {
     matchMediaMatches = true;
     mockStoreState.rightPaneOpen = true;
