@@ -24,6 +24,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import conftest as _gates
 from app.services.vector_store import VectorStore
 
 ROW_COUNT = 60
@@ -52,6 +53,13 @@ async def test_real_table_primary_query_finds_sentinel_beyond_fallback_window(
     store = VectorStore.__new__(VectorStore)
     store.table = table
 
+    # Flush foreign garbage BEFORE the capture window (issue #1226): earlier
+    # tests on the same xdist worker can leave un-awaited coroutines in
+    # reference cycles, and finalizing them inside the block below would
+    # attribute their warnings to this test. The collect is deliberately NOT
+    # inside a catch_warnings block, so a real (non-mock) leaked coroutine
+    # finalized here still reaches the #565 session gate in conftest.py.
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         result = await store.has_parent_window_text_sample()
@@ -59,10 +67,14 @@ async def test_real_table_primary_query_finds_sentinel_beyond_fallback_window(
         gc.collect()
 
     assert result is True
+    # Deny-list, not allow-list (issue #1226): every never-awaited coroutine
+    # counts EXCEPT ``AsyncMockMixin._execute_mock_call`` mock garbage, the
+    # same exemption the #565 session gate applies
+    # (conftest.never_awaited_warning_match). No lancedb qualname is named,
+    # so a lancedb rename cannot make this assertion vacuous.
     never_awaited = [
         w
         for w in caught
-        if issubclass(w.category, RuntimeWarning)
-        and "never awaited" in str(w.message)
+        if _gates.never_awaited_warning_match(w.category, w.message)
     ]
     assert not never_awaited, [str(w.message) for w in never_awaited]
