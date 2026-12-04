@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { SearchSnippet } from "@/components/shared/SearchSnippet";
 import {
   Dialog,
   DialogContent,
@@ -612,7 +613,13 @@ export function CommandPalette({ draftRoomVisible: draftRoomOverride }: CommandP
                       className="flex w-full flex-col items-start rounded-sm px-3 py-2 text-left text-sm hover:bg-muted/50 focus-visible:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <span className="w-full truncate">{result.title}</span>
-                      {result.snippet ? <span className="w-full truncate text-xs text-muted-foreground">{result.snippet}</span> : null}
+                      {result.snippet ? (
+                        <span className="w-full truncate text-xs text-muted-foreground">
+                          {result.type === "document" ? (
+                            <SearchSnippet text={result.snippet} segments={result.snippet_segments} />
+                          ) : result.snippet}
+                        </span>
+                      ) : null}
                     </button>
                   </li>
                 ))}

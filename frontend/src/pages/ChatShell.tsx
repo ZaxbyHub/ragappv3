@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 import { getChatSession } from "@/lib/api";
 import { mapSessionMessage } from "@/lib/chatMessageMapper";
 import { useChatShellStore } from "@/stores/useChatShellStore";
+import { getMaxRightPaneWidth, isWideEvidenceViewport } from "@/stores/evidenceViewport";
 import { useChatMessages, useChatStore, type Message } from "@/stores/useChatStore";
 import { useChatModeStore } from "@/stores/useChatModeStore";
 import { useTestMode } from "@/fixtures/TestModeContext";
@@ -42,6 +43,60 @@ function useIsMobile(breakpoint = 768) {
   return isMobile;
 }
 
+// Store transitions must be observed synchronously: React may batch the entire stream.
+type ChatSnapshot = ReturnType<typeof useChatStore.getState>;
+type PendingPreview = {
+  id: string;
+  session: string | null;
+  turnId: string | undefined;
+  selectedSource: ReturnType<typeof useChatShellStore.getState>["selectedEvidenceSource"];
+  selectedMessage: string | null;
+  selectedTab: ReturnType<typeof useChatShellStore.getState>["activeRightTab"];
+};
+function createPreviewObserver() {
+  let pendingPreview: PendingPreview | null = null;
+  return (state: ChatSnapshot) => {
+    if (pendingPreview && pendingPreview.session !== state.activeChatId) pendingPreview = null;
+    if (state.isStreaming) {
+      const id = state.streamingMessageId;
+      if (!id) return;
+      const turnId = state.messagesById[id]?.turnId;
+      if (pendingPreview?.id === id && pendingPreview.session === state.activeChatId) return;
+      if (turnId && pendingPreview?.turnId === turnId && pendingPreview.session === state.activeChatId) {
+        pendingPreview.id = id;
+        return;
+      }
+      const shell = useChatShellStore.getState();
+      pendingPreview = {
+        id, turnId, session: state.activeChatId,
+        selectedSource: shell.selectedEvidenceSource,
+        selectedMessage: shell.selectedEvidenceMessageId,
+        selectedTab: shell.activeRightTab,
+      };
+      return;
+    }
+    const pending = pendingPreview;
+    if (!pending) return;
+    const completed = state.messagesById[pending.id] ?? (pending.turnId
+      ? state.messageIds.map((id) => state.messagesById[id]).find((message) => message?.role === "assistant" && message.turnId === pending.turnId)
+      : undefined);
+    if (completed?.role !== "assistant" || completed.status !== "complete" || !completed.sources?.[0]) {
+      pendingPreview = null;
+      return;
+    }
+    pendingPreview = null;
+    const shell = useChatShellStore.getState();
+    if (!isWideEvidenceViewport() || !shell.rightPaneOpen ||
+        shell.selectedEvidenceSource !== pending.selectedSource ||
+        shell.selectedEvidenceMessageId !== pending.selectedMessage ||
+        shell.activeRightTab !== pending.selectedTab) return;
+    shell.setSelectedEvidenceSource(completed.sources[0]);
+    shell.setSelectedEvidenceMessageId(completed.id);
+    shell.setActiveRightTab("preview");
+    shell.openRightPane();
+  };
+}
+
 export default function ChatShell() {
   const testMode = useTestMode();
   const { sessionId } = useParams<{ sessionId?: string }>();
@@ -58,6 +113,7 @@ export default function ChatShell() {
     setSessionRailWidth,
     setActiveSessionId,
     closeRightPane,
+    setRightPaneOpenByUser,
     evidenceReturnFocusId,
     setEvidenceSheetOpen,
   } = useChatShellStore();
@@ -178,6 +234,38 @@ export default function ChatShell() {
   // chip to return to (issue #508 / PRODUCT-ENH-10).
   const rightPaneToggleRef = useRef<HTMLButtonElement>(null);
   const messages = useChatMessages();
+  const [maxRightPaneWidth, setMaxRightPaneWidth] = useState(getMaxRightPaneWidth);
+  useEffect(() => {
+    if (typeof useChatStore.subscribe !== "function" || typeof useChatStore.getState !== "function") return;
+    const observePreview = createPreviewObserver();
+    const unsubscribe = useChatStore.subscribe(observePreview);
+    observePreview(useChatStore.getState());
+    return unsubscribe;
+  }, []);
+  useEffect(() => {
+    let wasWide = isWideEvidenceViewport();
+    const clampWidth = () => {
+      const wide = isWideEvidenceViewport();
+      const maxWidth = getMaxRightPaneWidth();
+      setMaxRightPaneWidth(maxWidth);
+      const {
+        rightPaneWidth, rightPaneUserPreference, setRightPaneWidth: clamp,
+        openRightPane: open, closeRightPane: close,
+      } = useChatShellStore.getState();
+      if (wide !== wasWide && rightPaneUserPreference == null) {
+        if (wide) {
+          clamp(Math.round(window.innerWidth * 0.3));
+          open();
+        } else {
+          close();
+        }
+      }
+      wasWide = wide;
+      if (rightPaneWidth > maxWidth) clamp(rightPaneWidth);
+    };
+    window.addEventListener("resize", clampWidth);
+    return () => window.removeEventListener("resize", clampWidth);
+  }, []);
   // Mobile Sheet uses its own state, toggled by the same button
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   type ResizeCleanup = (commitPending: boolean) => void;
@@ -457,7 +545,8 @@ export default function ChatShell() {
   // stands down whenever the Radix sheet is mounted — the sheet must
   // close and restore focus itself; issue #1060).
   const closePaneAndRestoreFocus = useCallback(() => {
-    closeRightPane();
+    if (setRightPaneOpenByUser) setRightPaneOpenByUser(false);
+    else closeRightPane();
     requestAnimationFrame(() => {
       const chip = evidenceReturnFocusId
         ? document.querySelector(`[data-citation-chip-message="${evidenceReturnFocusId}"]`)
@@ -468,7 +557,7 @@ export default function ChatShell() {
         rightPaneToggleRef.current?.focus();
       }
     });
-  }, [closeRightPane, evidenceReturnFocusId]);
+  }, [closeRightPane, evidenceReturnFocusId, setRightPaneOpenByUser]);
 
   useEffect(() => {
     if (!rightPaneOpen) return;
@@ -490,7 +579,7 @@ export default function ChatShell() {
     beginResizeGesture(
       "mouse",
       startWidth,
-      (clientX) => Math.max(320, Math.min(600, startWidth + startX - clientX)),
+      (clientX) => Math.max(320, Math.min(getMaxRightPaneWidth(), startWidth + startX - clientX)),
       setRightPaneWidth
     );
   };
@@ -572,7 +661,7 @@ export default function ChatShell() {
     beginResizeGesture(
       "touch",
       startWidth,
-      (clientX) => Math.max(320, Math.min(600, startWidth + startX - clientX)),
+      (clientX) => Math.max(320, Math.min(getMaxRightPaneWidth(), startWidth + startX - clientX)),
       setRightPaneWidth
     );
   };
@@ -770,7 +859,7 @@ export default function ChatShell() {
             aria-label="Resize details panel"
             aria-orientation="vertical"
             aria-valuemin={320}
-            aria-valuemax={600}
+            aria-valuemax={maxRightPaneWidth}
             aria-valuenow={rightPaneWidth}
             tabIndex={0}
           />
@@ -786,7 +875,16 @@ export default function ChatShell() {
           (PRODUCT-ENH-10): no overlay, no focus trap — composer and transcript
           stay interactive while the evidence drawer is open. */}
       {isBelowLg && (
-        <Sheet modal={false} open={rightPaneOpen} onOpenChange={(open) => !open && closeRightPane()}>
+        <Sheet
+          modal={false}
+          open={rightPaneOpen}
+          onOpenChange={(open) => {
+            if (!open) {
+              if (setRightPaneOpenByUser) setRightPaneOpenByUser(false);
+              else closeRightPane();
+            }
+          }}
+        >
           {/* Review PRR-002: scroll lives on the inner region so SheetContent's
               built-in close stays pinned; the duplicated custom close was
               removed (the built-in control remains the single close). */}

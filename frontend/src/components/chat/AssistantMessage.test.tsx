@@ -65,6 +65,30 @@ const createSource = (overrides: Partial<Source> = {}): Source => ({
   ...overrides,
 });
 
+describe("grounding summary", () => {
+  it("reports the number of rendered citation chips", () => {
+    const sources = [
+      createSource({ id: "a", source_label: "S1" }),
+      createSource({ id: "b", source_label: "S2" }),
+    ];
+    render(<AssistantMessage message={createMessage({ content: "First [S1] and second [S2].", sources })} />);
+    const chips = screen.getAllByRole("button", { name: /Source S[12]/i })
+      .filter((chip) => chip.closest("[data-citation-chip-message]"));
+    expect(screen.getByTestId("answer-grounding-strip").getAttribute("data-citation-count")).toBe(String(chips.length));
+    expect(chips).toHaveLength(2);
+  });
+
+  it("identifies an uncited completed answer", () => {
+    render(<AssistantMessage message={createMessage()} />);
+    expect(screen.getByTestId("answer-not-grounded")).toBeTruthy();
+  });
+
+  it("does not label a failed answer as ungrounded", () => {
+    render(<AssistantMessage message={createMessage({ status: "failed" })} />);
+    expect(screen.queryByTestId("answer-not-grounded")).toBeNull();
+  });
+});
+
 // =============================================================================
 // parseCitations TESTS
 // =============================================================================
@@ -384,7 +408,7 @@ describe("AssistantMessage - Citations and Sources", () => {
     fireEvent.click(citationChips[0]);
 
     expect(mockSetSelectedEvidenceSource).toHaveBeenCalledWith(sources[0]);
-    expect(mockSetActiveRightTab).toHaveBeenCalledWith("evidence");
+    expect(mockSetActiveRightTab).toHaveBeenCalledWith("preview");
     expect(mockOpenRightPane).toHaveBeenCalled();
   });
 

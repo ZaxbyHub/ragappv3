@@ -52,6 +52,61 @@ const VIEWPORTS = [
   { width: 390, height: 844 },
 ] as const;
 
+test("search and the cold command palette show one safe highlight and open the exact result", async ({ page }) => {
+  await page.route("**/api/search/unified?**", (route) =>
+    route.fulfill({
+      json: {
+        results: [{
+          type: "document",
+          id: 1,
+          title: "Coolant manual",
+          snippet: "Recircu<mark>lation</mark> interval <mark>note</mark>",
+          snippet_segments: [
+            { text: "Recircu", highlighted: false },
+            { text: "lation", highlighted: true },
+            { text: " interval <mark>note</mark>", highlighted: false },
+          ],
+          vault_id: 1,
+          url_hint: "/documents/1",
+          score: 1,
+        }, {
+          type: "document",
+          id: 2,
+          title: "Coolant manual",
+          snippet: "Different edition",
+          vault_id: 1,
+          url_hint: "/documents/2",
+          score: 0.5,
+        }],
+      },
+    }),
+  );
+  await login(page);
+  await page.goto("/search?q=coolant");
+  const pageHighlight = page.locator("mark").filter({ hasText: "lation" });
+  await expect(pageHighlight).toHaveCount(1);
+  await expect(page.locator("mark")).toHaveCount(1);
+  await expect(pageHighlight.locator("..")).toHaveText("Recirculation interval <mark>note</mark>");
+  await expect(page.locator("em")).toHaveCount(0);
+
+  await page.locator("body").press("Control+k");
+  const dialog = page.getByRole("dialog", { name: "Command palette" });
+  const input = dialog.getByRole("textbox", { name: "Search commands" });
+  await expect(input).toBeFocused();
+  await page.keyboard.type("coolant");
+  const result = dialog.getByRole("button", { name: /Coolant manual/i })
+    .filter({ hasText: "Recirculation interval" });
+  await expect(result.locator("mark")).toHaveCount(1);
+  await expect(result.locator("mark")).toHaveText("lation");
+  await expect(result.locator("mark").locator("..")).toHaveText("Recirculation interval <mark>note</mark>");
+  await expect(result.locator("em")).toHaveCount(0);
+  await page.keyboard.press("Tab");
+  await expect(result).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/documents\/1$/);
+  await expect(dialog).toBeHidden();
+});
+
 test.describe("command palette close button (issue #1254 U-16)", () => {
   for (const viewport of VIEWPORTS) {
     test(`close button does not overlap the search input at ${viewport.width}x${viewport.height}`, async ({

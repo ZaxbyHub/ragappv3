@@ -1257,6 +1257,7 @@ describe("useSendMessage", () => {
       // The assistant message surfaces the empty response instead of success.
       const assistant = useChatStore.getState().messagesById[streamingId!];
       expect(assistant?.error).toBe("The model returned an empty response. Try again.");
+      expect(assistant?.status).toBe("failed");
       expect(assistant?.saveState).not.toBe("saved");
     });
 

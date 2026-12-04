@@ -47,11 +47,11 @@ export function getRelevanceLabel(score: number, scoreType?: ScoreType): Relevan
     if (score <= 0.56) return { text: "Highly Relevant", color: "text-success" };
     if (score <= 0.67) return { text: "Relevant", color: "text-success-subdued" };
     if (score <= 0.77) return { text: "Related", color: "text-warning" };
-    return { text: "Tangential", color: "text-destructive" };
+    return { text: "Tangential", color: "text-muted-foreground" };
   }
   // Rerank: sigmoid(logit), 0-1, higher=better
   if (score >= 0.7) return { text: "Highly Relevant", color: "text-success" };
   if (score >= 0.4) return { text: "Relevant", color: "text-success-subdued" };
   if (score >= 0.2) return { text: "Related", color: "text-warning" };
-  return { text: "Tangential", color: "text-destructive" };
+  return { text: "Tangential", color: "text-muted-foreground" };
 }
