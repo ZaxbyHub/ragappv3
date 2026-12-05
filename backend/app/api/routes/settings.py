@@ -2591,7 +2591,11 @@ async def test_curator_connection(
     the client; errors are surfaced in the body so the UI can render
     them inline.
     """
-    from app.services.curator_ssrf import CuratorURLBlocked, assert_curator_url_safe
+    from app.services.curator_ssrf import (
+        CuratorURLBlocked,
+        assert_curator_url_safe,
+        local_curator_opt_in_enabled,
+    )
 
     url = (body.url if body and body.url is not None else settings.wiki_llm_curator_url) or ""
     model = (
@@ -2606,9 +2610,10 @@ async def test_curator_connection(
             "error": "Curator URL and model are required.",
         }
 
-    # SSRF guard.
+    # SSRF guard. It resolves DNS (blocking getaddrinfo), so it runs off the
+    # event loop (issue #1251).
     try:
-        assert_curator_url_safe(url)
+        await asyncio.to_thread(assert_curator_url_safe, url)
     except CuratorURLBlocked as e:
         return {
             "ok": False,
@@ -2652,7 +2657,8 @@ async def test_curator_connection(
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=False,
-            transport=SSRFSafeTransport(),
+            # Same ALLOW_LOCAL_CURATOR opt-in as the guard above (issue #1251).
+            transport=SSRFSafeTransport(opt_in_enabled=local_curator_opt_in_enabled),
         ) as client:
             resp = await client.post(endpoint, json=payload)
         latency_ms = int((_time.monotonic() - started) * 1000)

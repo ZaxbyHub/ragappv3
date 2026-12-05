@@ -2,7 +2,8 @@
 
 This module provides a shared URL safety validator that can be used by
 multiple services. The validator blocks private/loopback/link-local/
-multicast/reserved/unspecified IP addresses by default, but offers an
+multicast/reserved/unspecified and shared-address-space (100.64.0.0/10,
+CGNAT) IP addresses by default, but offers an
 env var opt-in for local development scenarios.
 
 Common patterns:
@@ -48,13 +49,25 @@ def _local_services_opt_in_enabled() -> bool:
     return bool(_settings.allow_local_services)
 
 
+# RFC 6598 shared address space (carrier-grade NAT). Python's ipaddress does
+# not classify it under any of the is_* flags below, so it is checked
+# explicitly (issue #1251). Overlay networks such as Tailscale hand out
+# addresses from this range.
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_blocked_address(ip: str) -> bool:
-    """Return True for private / loopback / link-local / multicast / reserved / unspecified IPs."""
+    """Return True for private / loopback / link-local / multicast / reserved /
+    unspecified / RFC 6598 shared-address-space (CGNAT) IPs."""
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
         # Unresolvable bytes — treat as blocked rather than fail-open.
         return True
+    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) inherits its IPv4
+    # classification from ipaddress's is_* flags, so the shared-space check
+    # follows the mapped form too.
+    v4 = addr if addr.version == 4 else addr.ipv4_mapped
     return (
         addr.is_private
         or addr.is_loopback
@@ -62,6 +75,7 @@ def _is_blocked_address(ip: str) -> bool:
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
+        or (v4 is not None and v4 in _SHARED_ADDRESS_SPACE)
     )
 
 
@@ -73,8 +87,9 @@ def assert_url_safe(url: str) -> None:
         javascript:) are denied unconditionally.
       - URL may not include credentials (``user:pass@``).
       - The hostname must resolve. If any resolved address is private /
-        loopback / link-local / multicast / reserved / unspecified, the
-        URL is denied unless ``ALLOW_LOCAL_SERVICES=1`` is set.
+        loopback / link-local / multicast / reserved / unspecified /
+        shared address space (100.64.0.0/10, CGNAT), the URL is denied
+        unless ``ALLOW_LOCAL_SERVICES=1`` is set.
       - Empty URL is rejected.
 
     The caller is expected to also pass ``follow_redirects=False`` to its
