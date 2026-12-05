@@ -1770,6 +1770,14 @@ _INSTANT_CLIENT_FIELDS = (
     "lm_studio_ttl",
     "lm_studio_context_length",
 )
+# Settings whose change must reach the running multimodal enrichment client.
+_MULTIMODAL_CLIENT_FIELDS = (
+    "multimodal_chat_url",
+    "multimodal_model",
+    "multimodal_timeout_seconds",
+    "multimodal_concurrency",
+    "multimodal_mode",
+)
 # In unified topology the Instant lane runs on the Thinking pair and control.
 _UNIFIED_INSTANT_CLIENT_FIELDS = (
     "ollama_chat_url",
@@ -1955,12 +1963,17 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
     ):
         background_processor.set_llm_client(_effective_ingestion_client())
     mm_client = getattr(app.state, "multimodal_client", None)
-    if mm_client is not None and (
-        update.multimodal_chat_url is not None or update.multimodal_model is not None
-    ):
+    if mm_client is not None and _update_touches(update, _MULTIMODAL_CLIENT_FIELDS):
+        # Issue #1249: timeout, concurrency and mode reach the live
+        # enrichment client too, not only URL and model. Query-time vision
+        # builds a fresh client per request from live settings, so it needs
+        # no rebind.
         mm_client.reconfigure(
             base_url=settings.multimodal_chat_url,
             model=settings.multimodal_model,
+            timeout=settings.multimodal_timeout_seconds,
+            concurrency=settings.multimodal_concurrency,
+            logical_mode=settings.multimodal_mode or "thinking",
         )
 
 

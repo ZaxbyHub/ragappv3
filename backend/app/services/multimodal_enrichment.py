@@ -137,12 +137,63 @@ class MultimodalProviderClient:
         self.purpose = purpose
         self._client: Optional[httpx.AsyncClient] = None
         self._semaphore = asyncio.Semaphore(self.concurrency)
+        # Transport rebuild on a live timeout/concurrency change (issue
+        # #1249). reconfigure() runs on the settings threadpool, so it only
+        # bumps _config_gen; the pool swap itself happens on the event loop
+        # that serves requests (_acquire_client), which therefore never races
+        # a request's lease and needs no cross-loop handoff (unlike
+        # LLMClient._retire_client, issue #1246, whose reconfigure swaps the
+        # pool from the caller's thread). A stale pool stays referenced as
+        # _client until that swap or close(), so it is never dropped unclosed.
+        self._config_gen = 0
+        self._client_gen = 0
+        # Requests in flight per pool; a retired pool is closed when its last
+        # request ends. Event-loop-only state.
+        self._inflight: dict[httpx.AsyncClient, int] = {}
+        self._pending_close: set[httpx.AsyncClient] = set()
+        # Strong references so a close task is not garbage-collected mid-run.
+        self._close_tasks: set[asyncio.Task] = set()
+        # Set by close(), cleared by an explicit start(): a request arriving
+        # while (or after) close() runs must not build a pool nobody closes.
+        self._closed = False
 
-    def reconfigure(self, *, base_url: Optional[str] = None, model: Optional[str] = None) -> None:
+    def reconfigure(
+        self,
+        *,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: Optional[float] = None,
+        concurrency: Optional[int] = None,
+        logical_mode: Optional[str] = None,
+    ) -> None:
+        """Hot-update the client in place; ``None`` leaves a field unchanged.
+
+        URL, model and mode are read per request. A timeout or concurrency
+        change marks the transport stale, so the next request rebuilds it with
+        the new timeout and pool limits; a concurrency change also installs a
+        new semaphore (requests already inside release the old one). Requests
+        already WAITING on the old semaphore stay gated by it until they get
+        in; they then run on the rebuilt pool, whose httpx limits carry the
+        new concurrency, so the transient overshoot is bounded.
+        """
         if base_url is not None:
             self.base_url = base_url
         if model is not None:
             self.model = model
+        if logical_mode is not None:
+            self.logical_mode = logical_mode
+        stale = False
+        if timeout is not None and timeout != self.timeout:
+            self.timeout = timeout
+            stale = True
+        if concurrency is not None and concurrency != self.concurrency:
+            self.concurrency = concurrency
+            self._semaphore = asyncio.Semaphore(concurrency)
+            stale = True
+        if stale:
+            # Bumped last: a pool built concurrently from the old values is
+            # recorded under the old generation and rebuilt again.
+            self._config_gen += 1
 
     def _assert_policy(self) -> None:
         """Re-verify the authorizing gates immediately before a provider call.
@@ -177,19 +228,83 @@ class MultimodalProviderClient:
             raise MultimodalProviderError(ERR_POLICY, retryable=False, message=str(exc)) from exc
 
     async def start(self) -> None:
+        self._closed = False
         if self._client is not None:
             return
+        self._build_client()
+
+    def _build_client(self) -> httpx.AsyncClient:
+        # Generation first, values after: see reconfigure().
+        self._client_gen = self._config_gen
         limits = httpx.Limits(max_connections=self.concurrency, max_keepalive_connections=self.concurrency)
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
             follow_redirects=False,
             transport=SSRFSafeTransport(transport=httpx.AsyncHTTPTransport(limits=limits)),
         )
+        return self._client
+
+    def _acquire_client(self) -> httpx.AsyncClient:
+        """Return the live pool with one request lease taken on it.
+
+        Rebuilds a pool made stale by :meth:`reconfigure` first. Synchronous
+        (no await), so a retire decision always sees every lease. Pair every
+        call with :meth:`_release_client` in a ``finally``.
+        """
+        if self._closed:
+            raise MultimodalProviderError(
+                ERR_NETWORK, retryable=True, message="multimodal client closed"
+            )
+        client = self._client
+        if client is not None and self._client_gen != self._config_gen:
+            self._client = None
+            self._retire_client(client)
+            client = None
+        if client is None:
+            client = self._build_client()
+        self._inflight[client] = self._inflight.get(client, 0) + 1
+        return client
+
+    def _release_client(self, client: httpx.AsyncClient) -> None:
+        """Drop a request lease; close the pool if it was retired meanwhile."""
+        remaining = self._inflight.get(client, 0) - 1
+        if remaining > 0:
+            self._inflight[client] = remaining
+            return
+        self._inflight.pop(client, None)
+        if client in self._pending_close:
+            self._pending_close.discard(client)
+            self._spawn_close(client)
+
+    def _retire_client(self, client: httpx.AsyncClient) -> None:
+        """Close a stale pool now, or when its last request ends (event loop only)."""
+        if self._inflight.get(client):
+            self._pending_close.add(client)
+        else:
+            self._spawn_close(client)
+
+    def _spawn_close(self, client: httpx.AsyncClient) -> None:
+        task = asyncio.get_running_loop().create_task(_close_quietly(client))
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
 
     async def close(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        """Close every pool (idempotent), including retired ones still in use.
+
+        The client stays closed (requests raise a retryable
+        ``MultimodalProviderError``) until an explicit :meth:`start`; each
+        pool is detached before its close is awaited, so a request racing
+        this method can neither reuse a closing pool nor leave a new one
+        behind.
+        """
+        self._closed = True
+        client, self._client = self._client, None
+        while self._pending_close:
+            await _close_quietly(self._pending_close.pop())
+        if self._close_tasks:
+            await asyncio.gather(*list(self._close_tasks), return_exceptions=True)
+        if client is not None:
+            await client.aclose()
 
     async def chat_multimodal(self, messages: list[dict[str, Any]], max_tokens: int = 1024) -> str:
         """Send a multimodal chat payload; enforce policy immediately before the call.
@@ -197,8 +312,6 @@ class MultimodalProviderClient:
         Raises :class:`MultimodalProviderError` with retryable classification.
         """
         self._assert_policy()
-        if self._client is None:
-            await self.start()
         url = self.base_url.rstrip("/") + "/v1/chat/completions"
         payload = {
             "model": self.model,
@@ -227,18 +340,21 @@ class MultimodalProviderClient:
                 ERR_ASSET_OVERSIZE, retryable=False, message="payload exceeds total byte cap"
             )
         async with self._semaphore:
+            client = self._acquire_client()
             try:
                 _corr = _correlation_headers()
                 if _corr:
-                    resp = await self._client.post(
+                    resp = await client.post(
                         url, json=payload, headers=_corr
                     )
                 else:
-                    resp = await self._client.post(url, json=payload)
+                    resp = await client.post(url, json=payload)
             except httpx.TimeoutException as exc:
                 raise MultimodalProviderError(ERR_TIMEOUT, retryable=True) from exc
             except httpx.RequestError as exc:
                 raise MultimodalProviderError(ERR_NETWORK, retryable=True) from exc
+            finally:
+                self._release_client(client)
 
         # Provider must not return 30x (follow_redirects=False): accept a direct
         # response only, so the payload can never hop to an un-allowlisted origin.
@@ -257,6 +373,14 @@ class MultimodalProviderClient:
         if not isinstance(content, str):
             raise MultimodalProviderError(ERR_SCHEMA, retryable=False)
         return content
+
+
+async def _close_quietly(client: httpx.AsyncClient) -> None:
+    """Best-effort close of a retired pool; a failure is logged, never raised."""
+    try:
+        await client.aclose()
+    except Exception as exc:  # noqa: BLE001 — best-effort pool close
+        logger.debug("Retired multimodal transport close failed: %s", type(exc).__name__)
 
 
 def build_proxy_text(*, raw_evidence: str, kind: str, description: str, retrieval_aids: list[str]) -> str:
@@ -379,6 +503,23 @@ class ArtifactEnrichmentService:
                 retryable_count += 1
             elif isinstance(result, dict) and result.get("outcome") == "in_progress":
                 in_progress_count += 1
+            elif isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                # Issue #1249: gather(return_exceptions=True) hands back an
+                # escaped task exception instead of raising it. Log it and
+                # count the atom retryable so the worker schedules its bounded
+                # in-run retry instead of waiting for a restart. A cancelled
+                # task is left uncounted (unchanged): cancellation is a
+                # shutdown/supersession signal, not a provider outcome, and
+                # re-raising here would discard the proxy records of atoms
+                # this run already committed SUCCEEDED.
+                logger.warning(
+                    "Multimodal enrichment task raised file=%s: %s",
+                    file_id,
+                    type(result).__name__,
+                )
+                retryable_count += 1
         return {
             "proxy_records": proxy_records,
             "retryable": retryable_count,
@@ -556,22 +697,51 @@ class ArtifactEnrichmentService:
             return {"atom_id": atom_id, "outcome": "retryable", "code": ERR_NETWORK}
 
         # Persist derived + succeed (short claim). Reject stale fingerprint.
-        async with self.pool.connection_async() as conn:
-            ok = st.complete_atom_stage(
-                conn, file_id=file_id, generation_hash=generation_hash, atom_pk=atom_pk,
-                stage=st.ENRICH_STAGE, input_fingerprint=input_fingerprint,
-                status=st.SUCCEEDED, attempts=1,
-            )
-            if ok:
-                st.upsert_derived(
-                    conn, file_id=file_id, generation_hash=generation_hash, atom_id=atom_id,
-                    input_fingerprint=input_fingerprint, description=description,
-                    retrieval_aids=aids, prompt_version=settings.multimodal_prompt_version,
-                    schema_version=settings.multimodal_schema_version,
-                    impl_version=settings.multimodal_impl_version,
-                    provider_snapshot=snapshot,
+        try:
+            async with self.pool.connection_async() as conn:
+                ok = st.complete_atom_stage(
+                    conn, file_id=file_id, generation_hash=generation_hash, atom_pk=atom_pk,
+                    stage=st.ENRICH_STAGE, input_fingerprint=input_fingerprint,
+                    status=st.SUCCEEDED, attempts=1,
                 )
-            conn.commit()
+                if ok:
+                    st.upsert_derived(
+                        conn, file_id=file_id, generation_hash=generation_hash, atom_id=atom_id,
+                        input_fingerprint=input_fingerprint, description=description,
+                        retrieval_aids=aids, prompt_version=settings.multimodal_prompt_version,
+                        schema_version=settings.multimodal_schema_version,
+                        impl_version=settings.multimodal_impl_version,
+                        provider_snapshot=snapshot,
+                    )
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001 — settle the claimed stage
+            # Issue #1249: a persist failure (e.g. "database is locked") after
+            # the claim must not strand the stage in RUNNING until the next
+            # startup. The pool rolls back the dirty connection on release,
+            # so _fail's own fresh connection does not wait on this one. If
+            # _fail itself raises (the database is still unwritable), the
+            # stage stays RUNNING: enrich_atoms counts the escaped exception
+            # retryable and startup recovery reclaims the stage; no further
+            # retry is attempted here.
+            logger.warning(
+                "Multimodal enrichment persist failed atom=%s: %s", atom_id, type(exc).__name__
+            )
+            await asyncio.to_thread(
+                self._fail, atom_pk, file_id, generation_hash, input_fingerprint, ERR_NETWORK, True
+            )
+            # The provider call already happened: audit it like the other
+            # post-transmission failure branches.
+            await asyncio.to_thread(
+                self._audit,
+                vault_id,
+                file_id,
+                atom_id,
+                atom.get("asset_id"),
+                "attempted_external_transmission",
+                snapshot,
+                "failed",
+            )
+            return {"atom_id": atom_id, "outcome": "retryable", "code": ERR_NETWORK}
 
         if not ok:
             # Stale completion (issue #513 W18 / RC-11b): a newer generation

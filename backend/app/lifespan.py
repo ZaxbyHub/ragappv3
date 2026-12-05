@@ -1665,6 +1665,10 @@ async def lifespan(app: FastAPI):
         _client = getattr(app.state, _client_attr, None)
         if _client is not None:
             await _stop_stage(f"{_client_attr} close", _client.close)
+    # Issue #1249: the multimodal enrichment client owns its own httpx pool.
+    mm = getattr(app.state, "multimodal_client", None)
+    if mm is not None:
+        await _stop_stage("multimodal_client close", mm.close)
     for _service_attr in ("embedding_service", "reranking_service"):
         _service = getattr(app.state, _service_attr, None)
         if _service is not None:
