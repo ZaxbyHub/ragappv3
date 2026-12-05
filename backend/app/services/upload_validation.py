@@ -278,6 +278,17 @@ def secure_filename(filename: str) -> str:
 #: a client-supplied path in an upload filename is hostile, not content.
 _TITLE_SEPARATOR_RE = re.compile("[/\\\\]")
 
+#: A leading ``X:`` that ``ntpath`` would parse as a drive prefix. Windows'
+#: ``os.path.basename`` (ntpath) strips it first, so ``"Q: the essence"``
+#: silently loses its ``Q`` (issue #915: export filenames dropped title text
+#: before the colon on Windows hosts). Folded to the bare letter — the same
+#: shape ``secure_filename``'s character whitelist already produces on POSIX
+#: (it drops the colon), so the sanitized name is byte-identical on both
+#: ``os.path`` implementations. Only a SINGLE letter followed by a colon at
+#: position 0 matches: ntpath treats exactly that shape as a drive, and any
+#: other colon (``"Note: plan"``) already survives ``basename`` on both.
+_DRIVE_PREFIX_RE = re.compile(r"^([A-Za-z]):")
+
 
 def fold_title_separators(text: str) -> str:
     r"""Rewrite title/path separators to underscores before sanitizing.
@@ -288,5 +299,15 @@ def fold_title_separators(text: str) -> str:
     title the separator is content, not a path, so it is rewritten to an
     underscore before sanitizing; the ASCII-safe name itself is unchanged for
     pure-ASCII separator-free titles.
+
+    A title starting with a drive-like ``X:`` prefix is folded to the bare
+    letter as well (issue #915): on Windows, ``ntpath.basename`` eats the
+    prefix itself, so ``Q: the essence`` exported as ``_the_essence-...``
+    instead of the POSIX ``Q_the_essence-...``. After the fold neither
+    ``os.path`` implementation sees a drive, and the sanitized name — and the
+    ``fold_title_separators`` output reused for the ``filename*`` header
+    parameter — is identical on both. Titles without a leading ``X:`` are
+    byte-identical to the pre-fold behavior.
     """
-    return _TITLE_SEPARATOR_RE.sub("_", text)
+    folded = _TITLE_SEPARATOR_RE.sub("_", text)
+    return _DRIVE_PREFIX_RE.sub(r"\1", folded)
