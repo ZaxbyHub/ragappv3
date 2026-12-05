@@ -20,7 +20,10 @@ from unittest.mock import patch
 import pytest
 
 from app.services import llm_client as llm_client_module
-from app.services.circuit_breaker import CircuitBreakerState
+from app.services.circuit_breaker import (
+    CircuitBreakerState,
+    CircuitBreakerTrialInFlight,
+)
 from app.services.llm_client import LLMClient, LLMError, ReasoningDelta
 
 
@@ -150,8 +153,8 @@ async def test_trickling_stream_is_bounded_by_total_deadline(monkeypatch):
     # Neither charged nor credited: still HALF_OPEN, and the trial slot this
     # stream held is released so the next caller can probe.
     assert breaker.current_state is CircuitBreakerState.HALF_OPEN
-    assert breaker._half_open_trial is False
-    assert await breaker.acquire_trial_or_raise() is True
+    admission = breaker.acquire()
+    breaker.finish(admission)
 
 
 async def test_keepalive_only_stall_is_bounded_by_total_deadline(monkeypatch):
@@ -214,7 +217,32 @@ async def test_aclose_mid_stream_releases_trial_and_lease():
     stream = client.chat_completion_stream([{"role": "user", "content": "q"}])
     assert await stream.__anext__() == "0"
     await stream.aclose()
-    assert breaker._half_open_trial is False
+    admission = breaker.acquire()
+    breaker.finish(admission)
+    assert client._inflight == {}
+
+
+async def test_rebind_preserves_an_active_half_open_stream_until_close():
+    async def source() -> AsyncIterator[str]:
+        for line in _event({"choices": [{"delta": {"content": "first"}}]}):
+            yield line
+        yield "data: [DONE]"
+
+    client = _client(source)
+    breaker = client._circuit_breaker
+    breaker._transition_to_half_open()
+    stream = client.chat_completion_stream([{"role": "user", "content": "q"}])
+    try:
+        assert await anext(stream) == "first"
+        await asyncio.to_thread(client.reconfigure, model="new-model")
+        assert client.model == "new-model"
+        with pytest.raises(CircuitBreakerTrialInFlight):
+            breaker.acquire()
+    finally:
+        await stream.aclose()
+
+    assert breaker.current_state is CircuitBreakerState.CLOSED
+    assert breaker.fail_counter == 0
     assert client._inflight == {}
 
 

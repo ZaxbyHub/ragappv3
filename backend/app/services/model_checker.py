@@ -24,6 +24,7 @@ from app.config import settings
 from app.services.circuit_breaker import (
     BreakerNeutralError,
     CircuitBreakerError,
+    CircuitBreakerTrialInFlight,
     is_outage_status,
     model_checker_cb,
 )
@@ -321,7 +322,9 @@ class ModelChecker:
         values may carry an Authorization header (keyed remote providers)
         that the persisted-settings checks must not assume.
         """
-        result = await self._check_model_availability(client, base_url, model_name)
+        result = await self._check_model_availability(
+            client, base_url, model_name, defer_busy=False
+        )
         if result.get("available"):
             return {"status": "ok", "detail": "the model is available"}
         if isinstance(result, _ProbeFailureResult):
@@ -340,6 +343,8 @@ class ModelChecker:
         base_url: str,
         model_name: str,
         headers: Optional[Dict[str, str]] = None,
+        *,
+        defer_busy: bool = True,
     ) -> Dict[str, Any]:
         """
         Check if a model is available at the given endpoint, trying each API
@@ -357,6 +362,8 @@ class ModelChecker:
             Dictionary with 'available' (bool) and 'error' (str or None);
             an empty URL/model pair short-circuits to status 'not_configured'
             (issue #570 — distinct from unreachable, and never probed).
+            Health probes report 'deferred' while another probe owns the
+            shared host's half-open trial.
         """
         if not base_url or not model_name:
             return {
@@ -433,6 +440,8 @@ class ModelChecker:
                 # side of the breaker (issue #717 review).
                 result = e.result
             except CircuitBreakerError as e:
+                if defer_busy and isinstance(e, CircuitBreakerTrialInFlight):
+                    return {"available": False, "status": "deferred", "error": None}
                 # A tripped breaker means the host has failed consecutively;
                 # treat it as "this dialect unusable, try the next" so an
                 # open breaker never wedges the whole chain.
