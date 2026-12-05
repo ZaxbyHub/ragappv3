@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 from contextlib import suppress
 from datetime import datetime
 from email.header import decode_header
@@ -729,9 +730,9 @@ class EmailIngestionService:
         upload_dir.mkdir(parents=True, exist_ok=True)
 
         final_path = upload_dir / f"email_{uuid4().hex}{ext}"
-        staged = temp_sibling(final_path)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(staged, flags, 0o600)
+        fd, staged = tempfile.mkstemp(
+            prefix=".", suffix=temp_sibling(final_path).name, dir=upload_dir
+        )
         try:
             try:
                 data = memoryview(part.get_payload(decode=True) or b"")

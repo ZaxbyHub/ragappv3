@@ -74,6 +74,9 @@ class RecordingBackgroundProcessor:
     def __init__(self):
         self.enqueued = []
 
+    async def check_enqueue_maintenance(self):
+        pass
+
     async def enqueue(self, file_path, source=None, email_subject=None,
                       email_sender=None, vault_id=None):
         self.enqueued.append({
@@ -83,6 +86,7 @@ class RecordingBackgroundProcessor:
             "email_sender": email_sender,
             "vault_id": vault_id,
         })
+        return True
 
 
 class RealContractIMAPClient:
@@ -92,7 +96,7 @@ class RealContractIMAPClient:
       result object);
     - ``login``/``select``/``logout`` return ``aioimaplib.Response(result,
       lines)`` namedtuples;
-    - ``fetch`` returns a real-shaped ``Response`` whose ``lines`` is a flat
+    - UID FETCH returns a real-shaped ``Response`` whose ``lines`` is a flat
       ``List[bytes]``: metadata line(s), the literal payload bytes, closing
       line.
     """
@@ -116,28 +120,28 @@ class RealContractIMAPClient:
         self.selected_mailbox = mailbox
         return aioimaplib.Response("OK", [b"1 EXISTS"])
 
-    async def search(self, *args, **kwargs):
+    async def uid_search(self, *args, **kwargs):
         self.search_calls.append((args, kwargs))
         return aioimaplib.Response("OK", [b""])
 
-    async def fetch(self, uid, message_parts):
+    async def uid(self, command, uid, message_parts, *args):
+        if command == "STORE":
+            return aioimaplib.Response("OK", [b"STORE completed"])
+        assert command == "FETCH"
         self.fetch_calls.append((uid, message_parts))
         if message_parts == "(RFC822.SIZE)":
             return aioimaplib.Response(
                 "OK", [f"{uid} (UID {uid} RFC822.SIZE {len(self.raw_email)})".encode()]
             )
-        if message_parts == "(RFC822)":
+        if message_parts == "(BODY.PEEK[])":
             # Real protocol shape for a full-message fetch: untagged FETCH
             # response line with a {N} literal announcement, the N literal
             # message bytes, then the closing parenthesis.
-            opening = f"* {uid} FETCH (UID {uid} RFC822 {{{len(self.raw_email)}}}"
+            opening = f"* {uid} FETCH (UID {uid} BODY[] {{{len(self.raw_email)}}}"
             return aioimaplib.Response(
                 "OK", [opening.encode(), self.raw_email, b")"]
             )
         return aioimaplib.Response("OK", [])
-
-    async def store(self, uid, *args):
-        return aioimaplib.Response("OK", [b"STORE completed"])
 
     async def logout(self):
         self.logged_out = True
