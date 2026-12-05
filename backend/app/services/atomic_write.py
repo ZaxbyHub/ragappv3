@@ -1,22 +1,17 @@
 """Canonical temp-sibling helpers for writes into FileWatcher-scanned directories.
 
-Every producer covered by this change (document upload, draft-promotion
-input/revision copy, and startup ``migrate_uploads``) that places bytes at a
-final path inside a directory ``FileWatcher._find_new_files`` scans (each
-vault's uploads directory and the optional library directory) writes to a temp
-sibling first and ``os.replace``s it onto the final path only after the bytes
-are complete and validated — the same contract as
+Document uploads, draft-promotion input/revision copies, email attachments,
+and startup ``migrate_uploads`` stage files beside their final path in a directory
+that ``FileWatcher._find_new_files`` scans. Each producer calls ``os.replace``
+after the bytes are complete and validated — the same visibility boundary as
 ``DraftInputStorage.stage_upload`` and ``artifact_store._atomic_write_bytes``.
 A kill mid-write then leaves a canonical temp artifact instead of a truncated
 document, and ``FileWatcher`` skips canonical temp artifacts by shape
 (issue #786).
 
-This module deliberately matches ONLY the exact shape it generates:
-``.{name}.{32-hex-uuid}.part``. Other in-repo temp producers in watched
-directories are NOT matched and keep their pre-existing scan behavior — the
-email poller's ``email_<random><ext>`` mkstemp attachments (email_service.py;
-out of this issue's named scope) are the known example. ``artifact_store``'s
-``.tmp-asset-*`` files live in non-scanned directories.
+This module matches only the shape it generates:
+``.{name}.{32-hex-uuid}.part``. The ``.tmp-asset-*`` files created by
+``artifact_store`` live in directories outside the watcher scan.
 """
 
 from __future__ import annotations

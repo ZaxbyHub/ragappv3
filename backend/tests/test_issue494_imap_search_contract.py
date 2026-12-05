@@ -25,7 +25,8 @@ Checks:
   ``email_service._poll_once`` and ``routes._get_unseen_count``; the
   recorded args are then serialized through the REAL aioimaplib protocol
   (``IMAP4ClientProtocol.search`` with a capture stand-in for execute) and
-  the exact wire line must be ``<tag> SEARCH UNSEEN``.
+  the wire lines must be ``<tag> UID SEARCH UNSEEN`` for polling and
+  ``<tag> SEARCH UNSEEN`` for the status count.
 - AC21: with real-shaped ``Response('OK', ...)`` results for
   greeting/login/select and ``Response('OK', [b'1 2 3'])`` for search,
   ``_get_unseen_count`` must return 3.
@@ -33,11 +34,14 @@ Checks:
 
 import asyncio
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
+from email.message import EmailMessage
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -70,12 +74,14 @@ except ImportError:
     sys.modules['unstructured.partition.auto'] = _unstructured.partition.auto
 
 import aioimaplib  # noqa: E402
-import pytest  # noqa: E402
 from pydantic import SecretStr  # noqa: E402
 
 from app.config import Settings  # noqa: E402
 from app.models.database import SQLiteConnectionPool  # noqa: E402
+from app.services.background_tasks import BackgroundProcessor  # noqa: E402
+from app.services.document_processor import DocumentProcessingError  # noqa: E402
 from app.services.email_service import EmailIngestionService  # noqa: E402
+from app.services.upload_path import UploadPathProvider  # noqa: E402
 
 
 class RecordingIMAPClient:
@@ -88,6 +94,7 @@ class RecordingIMAPClient:
     def __init__(self, search_lines=(b"",)):
         self.search_lines = list(search_lines)
         self.search_calls = []
+        self.uid_search_calls = []
         self.login_called = False
         self.selected_mailbox = None
         self.logged_out = False
@@ -105,6 +112,10 @@ class RecordingIMAPClient:
 
     async def search(self, *args, **kwargs):
         self.search_calls.append((args, kwargs))
+        return aioimaplib.Response("OK", self.search_lines)
+
+    async def uid_search(self, *args, **kwargs):
+        self.uid_search_calls.append((args, kwargs))
         return aioimaplib.Response("OK", self.search_lines)
 
     async def logout(self):
@@ -143,9 +154,7 @@ class TestSearchCommandContract(_EmailHarness):
     """AC20 — DISCRIMINATING: SEARCH must be criteria-only with charset=None."""
 
     async def test_ac20_search_invoked_as_criteria_only_charset_none(self):
-        """Both production call sites must issue SEARCH ('UNSEEN', charset=None),
-        and the real aioimaplib protocol must serialize that as exactly
-        ``<tag> SEARCH UNSEEN``."""
+        """Both SEARCH variants must send only the UNSEEN criterion."""
         self._make_service()
         try:
             # ── Call site 1: EmailIngestionService._poll_once ─────────────
@@ -156,8 +165,8 @@ class TestSearchCommandContract(_EmailHarness):
             ):
                 await self.service._poll_once()
             service_call = (
-                service_fake.search_calls[0]
-                if service_fake.search_calls else None
+                service_fake.uid_search_calls[0]
+                if service_fake.uid_search_calls else None
             )
 
             # ── Call site 2: routes/email.py _get_unseen_count ────────────
@@ -201,11 +210,12 @@ class TestSearchCommandContract(_EmailHarness):
                 )
 
             # ── Wire serialization via the REAL aioimaplib protocol ──────
-            await self._assert_wire_line_is_criteria_only(service_call)
+            await self._assert_wire_line_is_criteria_only(service_call, by_uid=True)
+            await self._assert_wire_line_is_criteria_only(routes_call, by_uid=False)
         finally:
             self._teardown_service()
 
-    async def _assert_wire_line_is_criteria_only(self, call):
+    async def _assert_wire_line_is_criteria_only(self, call, *, by_uid):
         """Serialize the recorded production args with the real protocol.
 
         ``IMAP4ClientProtocol.search`` builds the Command exactly as the
@@ -224,15 +234,16 @@ class TestSearchCommandContract(_EmailHarness):
             return aioimaplib.Response("OK", [b""])
 
         protocol.execute = capture_execute
-        await protocol.search(*args, charset=charset)
+        await protocol.search(*args, charset=charset, by_uid=by_uid)
 
         command = captured[0]
         wire_line = str(command)
+        expected = "UID SEARCH UNSEEN" if by_uid else "SEARCH UNSEEN"
         self.assertEqual(
             wire_line,
-            f"{command.tag} SEARCH UNSEEN",
-            f"the real aioimaplib serialization of the production SEARCH "
-            f"call must be '<tag> SEARCH UNSEEN'; got {wire_line!r} "
+            f"{command.tag} {expected}",
+            f"the real aioimaplib serialization of the production call "
+            f"must be '<tag> {expected}'; got {wire_line!r} "
             f"(a positional None criterion or a non-None charset corrupts "
             f"the command)",
         )
@@ -277,20 +288,8 @@ class TestLogoutAbortFailurePath(_EmailHarness):
     logout() raises ``aioimaplib.Abort`` — the real aioimaplib failure
     shape when the connection never reached NONAUTH (locked 2.0.3 raises
     ``Abort("command LOGOUT illegal in state STARTED")``; wheel-verified).
-    The documented contract of ``_get_unseen_count`` is "-1 if connection
-    fails". The product currently catches only (asyncio.TimeoutError,
-    OSError, ConnectionError) around both the body and the logout finally
-    (app/api/routes/email.py), so the Abort propagates to the bare status
-    route — owned by open #797 AC4; xfail(strict) until #797 lands."""
-
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "#745 AC6 rebuilds the fake faithfully; the product fix (catch "
-            "aioimaplib.Abort around logout in _get_unseen_count) is owned "
-            "by open #797 AC4 — remove this marker when #797 lands"
-        ),
-    )
+    The status helper returns -1 when the connection fails, even if logout aborts.
+    """
     async def test_unseen_count_returns_minus_one_when_logout_aborts(self):
         self._make_service()
         try:
@@ -309,12 +308,195 @@ class TestLogoutAbortFailurePath(_EmailHarness):
                     )
 
             fake = GreetingTimeoutLogoutAbortClient()
+            fake.protocol = SimpleNamespace(transport=Mock())
             with (
                 patch.object(aioimaplib, "IMAP4_SSL", return_value=fake),
                 patch.object(aioimaplib, "IMAP4", return_value=fake),
             ):
                 outcome = await _get_unseen_count(self.service)
             self.assertEqual(outcome, -1)
+            fake.protocol.transport.close.assert_called_once_with()
+        finally:
+            self._teardown_service()
+
+
+class TestConnectionAttemptCleanup(_EmailHarness):
+    async def test_greeting_failure_closes_transport_before_retry(self):
+        self._make_service()
+        try:
+            failed = RecordingIMAPClient()
+            failed.protocol = SimpleNamespace(transport=Mock())
+            failed.wait_hello_from_server = AsyncMock(side_effect=TimeoutError)
+            succeeded = RecordingIMAPClient()
+
+            def open_connection(*args, **kwargs):
+                if not failed.wait_hello_from_server.await_count:
+                    return failed
+                failed.protocol.transport.close.assert_called_once_with()
+                return succeeded
+
+            async def elapsed_backoff(awaitable, timeout):
+                awaitable.close()
+                raise TimeoutError
+
+            with (
+                patch.object(aioimaplib, "IMAP4_SSL", side_effect=open_connection),
+                patch("app.services.email_service.asyncio.wait_for", side_effect=elapsed_backoff),
+            ):
+                self.assertIs(await self.service._connect_with_backoff(), succeeded)
+                self.assertTrue(succeeded.login_called)
+        finally:
+            self._teardown_service()
+
+    async def test_cancellation_cancels_pending_client_setup(self):
+        self._make_service()
+        client_setup = asyncio.create_task(asyncio.Event().wait())
+        try:
+            client = RecordingIMAPClient()
+            client._client_task = client_setup
+            client.protocol = SimpleNamespace(transport=Mock())
+            greeting_started = asyncio.Event()
+
+            async def wait_without_greeting():
+                greeting_started.set()
+                await asyncio.Event().wait()
+
+            client.wait_hello_from_server = wait_without_greeting
+            with patch.object(aioimaplib, "IMAP4_SSL", return_value=client):
+                poller = asyncio.create_task(self.service._connect_with_backoff())
+                try:
+                    await asyncio.wait_for(greeting_started.wait(), 1)
+                finally:
+                    poller.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(poller, 1)
+            self.assertTrue(client_setup.cancelled())
+            client.protocol.transport.close.assert_called_once_with()
+        finally:
+            client_setup.cancel()
+            await asyncio.gather(client_setup, return_exceptions=True)
+            self._teardown_service()
+
+
+class EmailUIDClient(RecordingIMAPClient):
+    def __init__(self, subject="[Test Vault] Filing"):
+        super().__init__()
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg.set_content("A document")
+        msg.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename="report.pdf")
+        self.raw = msg.as_bytes()
+        self.stores = []
+
+    async def uid(self, command, uid, *args):
+        if command == "STORE":
+            self.stores.append((uid, *args))
+            return aioimaplib.Response("OK", [b"STORE completed"])
+        if command != "FETCH":
+            raise AssertionError(command)
+        if args == ("(RFC822.SIZE)",):
+            return aioimaplib.Response("OK", [f"1 FETCH (UID {uid} RFC822.SIZE {len(self.raw)})".encode()])
+        if args == ("(BODY.PEEK[])",):
+            return aioimaplib.Response(
+                "OK", [f"1 FETCH (UID {uid} BODY[] {{{len(self.raw)}}}".encode(), self.raw, b")"]
+            )
+        raise AssertionError(args)
+
+
+class TestEmailPollDispositions(_EmailHarness):
+    def setUp(self):
+        self._make_service()
+        self.addCleanup(self._teardown_service)
+
+    async def test_policy_rejects_are_acknowledged_without_queueing(self):
+        for subject in ("No tag", "[Missing Vault] Filing"):
+            with self.subTest(subject=subject):
+                client = EmailUIDClient(subject)
+                with self.assertRaises(ValueError):
+                    await self.service._process_email(client, "71")
+                self.assertEqual(client.stores, [("71", "+FLAGS", "\\Seen")])
+        self.service.background_processor.enqueue.assert_not_awaited()
+
+    async def test_database_failure_does_not_acknowledge_mail(self):
+        client = EmailUIDClient()
+        self.service._resolve_vault_id = AsyncMock(side_effect=sqlite3.OperationalError("busy"))
+        with self.assertRaises(sqlite3.OperationalError):
+            await self.service._process_email(client, "71")
+        self.assertEqual(client.stores, [])
+        self.service.background_processor.enqueue.assert_not_awaited()
+
+    async def test_permanent_auth_failure_stops_polling_after_one_attempt(self):
+        client = RecordingIMAPClient()
+        client.login = AsyncMock(return_value=aioimaplib.Response("NO", [b"Rejected"]))
+        self.service._running = True
+        with patch.object(aioimaplib, "IMAP4_SSL", return_value=client) as connect:
+            await asyncio.wait_for(self.service._polling_loop(), timeout=1)
+        self.assertFalse(self.service._running)
+        connect.assert_called_once()
+        client.login.assert_awaited_once()
+
+    async def test_transport_timeout_stops_processing_the_current_uid_list(self):
+        client = RecordingIMAPClient(search_lines=[b"71 72"])
+        self.service._connect_with_backoff = AsyncMock(return_value=client)
+        self.service._process_email = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await self.service._poll_once()
+        self.service._process_email.assert_awaited_once_with(client, "71")
+        self.assertTrue(client.logged_out)
+
+    async def test_active_maintenance_leaves_mail_unread_without_publishing(self):
+        client = EmailUIDClient()
+        processor = BackgroundProcessor.__new__(BackgroundProcessor)
+        processor.maintenance_service = SimpleNamespace(
+            get_flag_cached=lambda: SimpleNamespace(enabled=True)
+        )
+        processor.enqueue = AsyncMock(side_effect=DocumentProcessingError("Maintenance mode"))
+        self.service.background_processor = processor
+        self.service._resolve_vault_id = AsyncMock(return_value=1)
+        uploads = Path(self.temp_dir) / "mail-test"
+        with patch.object(UploadPathProvider, "get_upload_dir", return_value=uploads):
+            with self.assertRaises(DocumentProcessingError):
+                await self.service._process_email(client, "71")
+        self.assertFalse(uploads.exists())
+        processor.enqueue.assert_not_awaited()
+        self.assertEqual(client.stores, [])
+
+    async def test_maintenance_transition_retains_already_published_file(self):
+        client = EmailUIDClient()
+        processor = BackgroundProcessor.__new__(BackgroundProcessor)
+        processor.maintenance_service = SimpleNamespace(
+            get_flag_cached=Mock(side_effect=[SimpleNamespace(enabled=False), SimpleNamespace(enabled=True)])
+        )
+
+        self.service.background_processor = processor
+        self.service._resolve_vault_id = AsyncMock(return_value=1)
+        uploads = Path(self.temp_dir) / "mail-test"
+        with patch.object(UploadPathProvider, "get_upload_dir", return_value=uploads):
+            with self.assertRaises(DocumentProcessingError):
+                await self.service._process_email(client, "71")
+        self.assertEqual([path.read_bytes() for path in uploads.iterdir()], [b"%PDF"])
+        self.assertEqual(client.stores, [])
+
+
+class TestUIDAcknowledgementTimeout(_EmailHarness):
+    async def test_silent_uid_store_times_out_without_retrying_the_connection(self):
+        self._make_service()
+        try:
+            async def no_response(*args):
+                await asyncio.Event().wait()
+
+            client = type("SilentIMAPClient", (), {})()
+            client.uid = AsyncMock(side_effect=no_response)
+
+            async def check_acknowledgement():
+                with self.assertRaises(TimeoutError):
+                    await self.service._mark_seen(client, "71")
+
+            # A missing command deadline would trip the outer watchdog instead
+            # of returning from the inner assertion.
+            with patch("app.services.email_service._IMAP_COMMAND_TIMEOUT", 0, create=True):
+                await asyncio.wait_for(check_acknowledgement(), timeout=1)
+            client.uid.assert_awaited_once_with("STORE", "71", "+FLAGS", "\\Seen")
         finally:
             self._teardown_service()
 

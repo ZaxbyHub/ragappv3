@@ -66,8 +66,9 @@ This feature is ideal for:
 
 1. **IMAP Polling** (every 30-60 seconds)
    - Connects to IMAP server using SSL
-   - Searches for `UNSEEN` emails
-   - Implements exponential backoff on connection failures (5s → 15s → 30s → 60s)
+   - Searches for `UNSEEN` emails by stable IMAP UID
+   - Retries after 5s, 15s, 30s, and 60s waits, then returns to the polling interval after exhaustion
+   - Stops on rejected credentials so an operator can correct the configuration
 
 2. **Email Validation**
    - Checks email size (max 50MB)
@@ -87,7 +88,7 @@ This feature is ideal for:
     - Raises ValueError if vault not found or no tag present — email is rejected
 
 5. **Background Processing**
-    - Saves attachments to vault-specific upload directory based on target vault
+   - Publishes complete attachment files in the destination vault's upload directory
    - Enqueues documents to `BackgroundProcessor`
    - Standard processing pipeline: parse → chunk → embed → vector store
    - Tracks metadata: `source='email'`, `email_subject`, `email_sender`
@@ -96,7 +97,28 @@ This feature is ideal for:
    - Continues processing next email if one fails
    - Logs errors with sanitized values (prevents log injection)
    - Implements automatic retry with backoff
-   - Tracks failed processing in database for troubleshooting
+   - Reports attachment-processing failures in storage and logs failures from the poll or queue
+
+The poller reads message bodies without setting the IMAP Seen flag. After every
+eligible attachment is accepted by the queue, the poller asks IMAP to mark the
+message as read. It also acknowledges oversized messages, invalid vault
+routing, and messages with no eligible attachments. In each case, the server
+sets Seen upon successful acknowledgement. Fetch, write, queue, and
+acknowledgement failures can leave a message unread for a later poll.
+Missing or malformed FETCH replies can recur until the server responds with
+valid metadata or a valid message. The poller keeps the message unread so a
+temporary response failure does not discard it.
+
+Queue acceptance and the IMAP acknowledgement are separate operations. A retry
+after partial enqueue or a failed acknowledgement can enqueue an attachment
+again. The queue may fall back to in-memory processing, so a restart can lose
+accepted in-memory work. The file watcher can also discover complete files
+in a vault's upload directory independently of the mail poll.
+Email ingestion checks the maintenance gate before saving each attachment.
+If maintenance is already enabled and the check sees it, the poller leaves the
+mail unread without publishing a file. The enqueue operation checks the flag
+again. If it changes after publishing or queue ownership is uncertain, the
+poller preserves the file because the watcher or a queue job may already own it.
 
 ---
 
@@ -566,12 +588,8 @@ Note: Only [Engineering] is used; #marketing and #sales are ignored
 
 ```
 Subject: Important Meeting Notes
-Vaults in database:
-  - Engineering (id=2)
-  - Marketing (id=4)
-  - Default (id=1)
 
-Result: Document → Default vault (id=1)
+Result: Email rejected because the subject has no vault tag.
 ```
 
 ### Creating Vaults
@@ -695,7 +713,7 @@ subject = "Valid text ERROR: Fake error message More valid text"
 **IMAP Authentication:**
 - Uses username/password stored in `IMAP_PASSWORD` (SecretStr)
 - Never logs passwords
-- Fails authentication after 5+ connection attempts (permanent error)
+- Stops polling immediately if the server rejects the credentials. Connection failures follow the retry schedule.
 
 **API Authentication (Status Endpoint):**
 - Requires Bearer token: `Authorization: Bearer <admin_secret_token>`
@@ -721,7 +739,7 @@ subject = "Valid text ERROR: Fake error message More valid text"
 **Metadata stored:**
 - Email sender (from `From:` header)
 - Email subject (decoded and sanitized)
-- Original filename (sanitized)
+- Generated attachment filename with the mapped MIME extension. Allowed custom MIME types without a mapping use `.bin`.
 - Processing timestamp
 
 **Not stored:**
@@ -1388,9 +1406,9 @@ Response: "Based on the sprint notes, the action items are..."
 
 ---
 
-### Example 6: Incorrect Tag Format (Fallback to Default)
+### Example 6: Missing Vault Tag
 
-**Scenario:** User sends email without vault tag or with incorrect format.
+**Scenario:** A message arrives without a vault tag in its subject.
 
 **Email:**
 ```
@@ -1404,7 +1422,7 @@ Attachments:
 
 **Result:**
 - Email rejected: vault tag must resolve to an existing vault
-- Log: `"ValueError: Vault tag not found - email rejected"`
+- Example log: `Error processing email UID 42: Email has no vault tag. Configure a [VaultName] subject prefix or reject the email.`
 
 **Correction:** User should use correct tag format:
 ```

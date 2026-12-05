@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from app.api.deps import get_email_service, get_settings
 from app.config import Settings
 from app.security import require_scope
-from app.services.email_service import EmailIngestionService
+from app.services.email_service import EmailIngestionService, close_imap_transport
 
 router = APIRouter()
 
@@ -91,7 +91,7 @@ async def _get_unseen_count(
         uids = response.lines[0].split() if response.lines else []
         return len(uids)
 
-    except (asyncio.TimeoutError, OSError, ConnectionError) as e:
+    except (OSError, aioimaplib.AioImapException) as e:
         # Log but don't fail the entire status endpoint
         import logging
         logger = logging.getLogger(__name__)
@@ -101,9 +101,11 @@ async def _get_unseen_count(
         if imap_client:
             try:
                 await imap_client.logout()
-            except (asyncio.TimeoutError, OSError, ConnectionError):
+            except (OSError, aioimaplib.AioImapException):
                 # Ignore logout errors
                 pass
+            finally:
+                await close_imap_transport(imap_client)
 
 
 def _get_today_stats(pool) -> tuple[int, int]:

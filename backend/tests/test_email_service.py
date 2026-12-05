@@ -77,6 +77,9 @@ class FakeBackgroundProcessor:
     def __init__(self):
         self.enqueued = []
 
+    async def check_enqueue_maintenance(self):
+        pass
+
     async def enqueue(self, file_path, source=None, email_subject=None, email_sender=None, vault_id=None):
         self.enqueued.append({
             'file_path': file_path,
@@ -85,6 +88,7 @@ class FakeBackgroundProcessor:
             'email_sender': email_sender,
             'vault_id': vault_id,
         })
+        return True
 
 
 class FakeIMAPClient:
@@ -124,6 +128,16 @@ class FakeIMAPClient:
         uids = ' '.join(self.emails.keys()).encode()
         return aioimaplib.Response('OK', [uids])
 
+    async def uid_search(self, *criteria, charset='utf-8'):
+        return await self.search(*criteria, charset=charset)
+
+    async def uid(self, command, uid, *args):
+        if command == 'FETCH':
+            return await self.fetch(uid, *args)
+        if command == 'STORE':
+            return await self.store(uid, *args)
+        raise AssertionError(f'Unexpected UID command: {command}')
+
     async def fetch(self, uid, message_parts):
         if uid in self.emails:
             email_data = self.emails[uid]
@@ -133,12 +147,13 @@ class FakeIMAPClient:
                     'OK',
                     [f'{uid} FETCH (UID {uid} RFC822.SIZE {size})'.encode()]
                 )
-            elif 'RFC822' in message_parts:
+            elif message_parts in ('(RFC822)', '(BODY.PEEK[])'):
                 # Real protocol shape: metadata line with a {N} literal
                 # announcement, the N literal bytes, the closing line, then
                 # the tagged status line.
                 content = email_data['content']
-                opening = f'{uid} FETCH (UID {uid} RFC822 {{{len(content)}}}'
+                item = 'BODY[]' if message_parts == '(BODY.PEEK[])' else 'RFC822'
+                opening = f'{uid} FETCH (UID {uid} {item} {{{len(content)}}}'
                 return aioimaplib.Response(
                     'OK',
                     [opening.encode(), content, b')', b'a1 OK Fetch completed']
@@ -608,7 +623,7 @@ class TestIMAPConnection(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Exception) as ctx:
                 await self.service._connect_with_backoff()
             self.assertIn("IMAP connection failed after", str(ctx.exception))
-            self.assertEqual(attempt_count, 4)  # 5s -> 15s -> 45s -> 60s (max)
+            self.assertEqual(attempt_count, 5)  # Initial attempt plus the four backoff waits.
 
     @patch('app.services.email_service.asyncio.wait_for', side_effect=asyncio.TimeoutError())
     async def test_connect_with_backoff_gives_up_after_max_retries(self, mock_wait_for):
@@ -634,7 +649,7 @@ class TestIMAPConnection(unittest.IsolatedAsyncioTestCase):
         with patch('app.services.email_service.aioimaplib.IMAP4_SSL', side_effect=mock_imap_connection):
             # Set stop event to interrupt
             self.service._stop_event.set()
-            with self.assertRaises(Exception) as ctx:
+            with self.assertRaises(asyncio.CancelledError) as ctx:
                 await self.service._connect_with_backoff()
             self.assertIn("stopped during connection", str(ctx.exception))
 

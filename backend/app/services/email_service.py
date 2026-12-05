@@ -12,18 +12,23 @@ import email.policy
 import logging
 import os
 import re
+import sqlite3
 import tempfile
+from contextlib import suppress
 from datetime import datetime
 from email.header import decode_header
 from email.message import EmailMessage
 from typing import Optional, Sequence, Union
+from uuid import uuid4
 
 import aioimaplib
 import bleach
 
 from app.config import Settings
 from app.models.database import SQLiteConnectionPool
+from app.services.atomic_write import temp_sibling
 from app.services.background_tasks import BackgroundProcessor
+from app.services.document_processor import DocumentProcessingError
 from app.services.upload_path import UploadPathProvider
 
 logger = logging.getLogger(__name__)
@@ -40,13 +45,40 @@ MAX_ATTACHMENTS_PER_EMAIL = 10
 # Literal size hint at the end of an untagged FETCH metadata line, e.g.
 # b"7 FETCH (UID 7 RFC822 {1234}" announces a 1234-byte literal (RFC 3501).
 _FETCH_LITERAL_HINT_RE = re.compile(rb'\{(\d+)\}$')
+_CONNECT_BACKOFF_SECONDS = (5, 15, 30, 60)
+_IMAP_COMMAND_TIMEOUT = 30
+
+
+class _IMAPAuthenticationError(Exception):
+    """The poller needs corrected credentials before it can resume."""
+
+
+class _EmailVaultRoutingError(ValueError):
+    """A message has no valid route to a vault."""
+
+
+async def close_imap_transport(client: aioimaplib.IMAP4) -> None:
+    """Finish local connection cleanup even when an IMAP LOGOUT cannot complete."""
+    # aioimaplib starts the transport setup before wait_hello_from_server()
+    # and provides no public method to cancel setup or close the TCP stream.
+    connection = getattr(client, "_client_task", None)
+    try:
+        if connection is not None:
+            if not connection.done():
+                connection.cancel()
+            await asyncio.gather(connection, return_exceptions=True)
+    finally:
+        transport = getattr(getattr(client, "protocol", None), "transport", None)
+        if transport is not None:
+            with suppress(OSError, RuntimeError):
+                transport.close()
 
 
 def _extract_rfc822_literal(lines: Sequence[bytes]) -> Optional[bytes]:
     """
     Extract the RFC822 literal payload from aioimaplib fetch response lines.
 
-    aioimaplib 2.0.1's fetch() returns ``Response(result, lines)`` where
+    An aioimaplib fetch returns ``Response(result, lines)``, where
     ``lines`` is a flat list of bytes entries: the untagged FETCH metadata
     line(s) (a line announcing a literal ends with a ``{N}`` size hint),
     then the N literal message bytes, then a closing ``)`` line and the
@@ -54,7 +86,7 @@ def _extract_rfc822_literal(lines: Sequence[bytes]) -> Optional[bytes]:
     metadata line, with a length matching the announced size.
 
     Args:
-        lines: Response.lines from an (RFC822) fetch
+        lines: Response.lines from a whole-message fetch
 
     Returns:
         The literal message bytes, or None if no literal payload is present
@@ -234,7 +266,11 @@ class EmailIngestionService:
             except asyncio.CancelledError:
                 logger.info("Polling loop cancelled")
                 break
-            except (OSError, RuntimeError, ConnectionError) as e:
+            except _IMAPAuthenticationError as e:
+                self._last_error = str(e)
+                logger.error("%s", e)
+                break
+            except (OSError, RuntimeError, aioimaplib.AioImapException) as e:
                 self._last_error = str(e)
                 logger.error(f"Error during email polling: {e}", exc_info=True)
             except Exception as e:
@@ -276,14 +312,14 @@ class EmailIngestionService:
             imap_client = await self._connect_with_backoff()
 
             # Select mailbox
-            await imap_client.select(self.settings.imap_mailbox)
+            selected = await imap_client.select(self.settings.imap_mailbox)
+            if selected.result != 'OK':
+                raise OSError("Could not select the configured IMAP mailbox")
             logger.debug(f"Selected mailbox: {self.settings.imap_mailbox}")
 
-            # Search for UNSEEN emails. aioimaplib 2.0.1's search() takes
-            # criteria positionally with a keyword-only charset; passing
-            # charset=None keeps the wire command a plain "SEARCH UNSEEN"
-            # (the default charset='utf-8' would prefix "CHARSET utf-8").
-            response = await imap_client.search('UNSEEN', charset=None)
+            # Use stable UIDs because an expunge can renumber messages
+            # between queue acceptance and acknowledging the email.
+            response = await imap_client.uid_search('UNSEEN', charset=None)
             if response.result != 'OK':
                 logger.warning(f"IMAP search failed: {response.result}")
                 return
@@ -296,14 +332,16 @@ class EmailIngestionService:
                 uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
                 try:
                     await self._process_email(imap_client, uid_str)
-                except (OSError, RuntimeError, ValueError) as e:
+                except (ConnectionError, TimeoutError, aioimaplib.AioImapException):
+                    raise  # Reconnect before attempting any later UIDs.
+                except (OSError, RuntimeError, ValueError, sqlite3.Error, DocumentProcessingError) as e:
                     logger.error(f"Error processing email UID {uid_str}: {e}", exc_info=True)
                     # Continue to next email even if one fails
 
             # Update last poll time on successful completion
             self._last_poll_time = datetime.now()
 
-        except (OSError, RuntimeError, ConnectionError) as e:
+        except (OSError, RuntimeError, aioimaplib.AioImapException) as e:
             logger.error(f"Error during poll iteration: {e}", exc_info=True)
             raise
         finally:
@@ -311,30 +349,29 @@ class EmailIngestionService:
                 try:
                     await imap_client.logout()
                     logger.debug("IMAP connection closed")
-                except (OSError, ConnectionError) as e:
+                except (OSError, aioimaplib.AioImapException) as e:
                     logger.warning(f"Error closing IMAP connection: {e}")
+                finally:
+                    await close_imap_transport(imap_client)
 
     async def _connect_with_backoff(self) -> Union[aioimaplib.IMAP4_SSL, aioimaplib.IMAP4]:
         """
         Connect to IMAP server with exponential backoff.
 
-        Implements exponential backoff: 5s → 15s → 30s → 60s (max)
-        Handles authentication errors specially (logs and raises).
+        Retries after waits of 5, 15, 30 and 60 seconds.
+        Authentication errors are permanent and propagate immediately.
 
         Returns:
             Connected aioimaplib.IMAP4_SSL client
 
         Raises:
-            Exception: If connection fails after all retries or auth fails
+            ConnectionError: If retry attempts are exhausted.
+            asyncio.CancelledError: If polling stops during backoff.
+            _IMAPAuthenticationError: If the credentials are rejected.
         """
-        max_delay = 60
-        delay = 5
-        attempts = 0
-
-        while not self._stop_event.is_set():
-            attempts += 1
-            # Track current backoff delay for status endpoint
-            self._current_backoff_delay = delay if attempts > 1 else None
+        for attempts, delay in enumerate((*_CONNECT_BACKOFF_SECONDS, None), start=1):
+            if self._stop_event.is_set():
+                break
             try:
                 logger.debug(
                     f"Connecting to IMAP server {self.settings.imap_host}:"
@@ -345,64 +382,71 @@ class EmailIngestionService:
                     imap_client = aioimaplib.IMAP4_SSL(
                         host=self.settings.imap_host,
                         port=self.settings.imap_port,
-                        timeout=30
+                        timeout=_IMAP_COMMAND_TIMEOUT
                     )
                 else:
                     imap_client = aioimaplib.IMAP4(
                         host=self.settings.imap_host,
                         port=self.settings.imap_port,
-                        timeout=30
+                        timeout=_IMAP_COMMAND_TIMEOUT
                     )
 
-                # Authenticate (never log password).
-                # aioimaplib 2.0.1 contract: wait_hello_from_server() returns
-                # None on success; a failed greeting surfaces as
-                # asyncio.TimeoutError / an aioimaplib error, which the
-                # backoff handling below already catches.
-                await imap_client.wait_hello_from_server()
-
-                result, _ = await imap_client.login(
-                    self.settings.imap_username,
-                    self.settings.imap_password.get_secret_value()
-                )
-                if result != 'OK':
-                    # Auth error is permanent, don't retry with backoff
-                    error_msg = "IMAP authentication failed: check username/password"
-                    logger.error(error_msg)
-                    raise Exception(error_msg)
+                try:
+                    await imap_client.wait_hello_from_server()
+                    result, _ = await imap_client.login(
+                        self.settings.imap_username,
+                        self.settings.imap_password.get_secret_value(),
+                    )
+                    if result != 'OK':
+                        raise _IMAPAuthenticationError(
+                            "IMAP authentication failed: check username/password"
+                        )
+                except BaseException:
+                    # The poller owns the client only after a successful login.
+                    await close_imap_transport(imap_client)
+                    raise
 
                 logger.info(f"IMAP connection established after {attempts} attempt(s)")
                 # Clear backoff delay on successful connection
                 self._current_backoff_delay = None
                 return imap_client
 
-            except (OSError, ConnectionError, RuntimeError, TimeoutError) as e:
+            except (OSError, RuntimeError, aioimaplib.AioImapException) as e:
                 if "authentication" in str(e).lower():
-                    # Auth errors are permanent, don't retry
-                    raise
-
+                    raise _IMAPAuthenticationError(
+                        "IMAP authentication failed: check username/password"
+                    ) from e
+                if delay is None:
+                    raise ConnectionError(f"IMAP connection failed after {attempts} attempts") from e
                 logger.warning(
-                    f"IMAP connection attempt {attempts} failed: {e}, "
-                    f"retrying in {delay}s..."
+                    "IMAP connection attempt %d failed (%s). Backoff %ds.",
+                    attempts, type(e).__name__, delay,
                 )
-
-                if delay >= max_delay:
-                    # Max delay reached, give up
-                    error_msg = f"IMAP connection failed after {attempts} attempts"
-                    logger.error(error_msg)
-                    raise Exception(error_msg)
-
-                # Wait for backoff delay or shutdown
+                self._current_backoff_delay = delay
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
+                finally:
+                    self._current_backoff_delay = None
 
-                # Exponential backoff: 5s → 15s → 30s → 60s (max)
-                delay = min(delay * 3, max_delay)
+        raise asyncio.CancelledError("Email ingestion service stopped during connection attempt")
 
-        # Stop event was set
-        raise Exception("Email ingestion service stopped during connection attempt")
+    async def _mark_seen(self, imap_client, uid: str, message_kind: str = "email") -> None:
+        """Acknowledge one UID, retrying tagged rejections and propagating transport failures."""
+        for attempt in range(3):
+            try:
+                # aioimaplib's UID STORE path does not apply the client timeout.
+                async with asyncio.timeout(_IMAP_COMMAND_TIMEOUT):
+                    response = await imap_client.uid('STORE', uid, '+FLAGS', '\\Seen')
+                if response.result != 'OK':
+                    raise OSError(f"IMAP STORE returned {response.result}")
+                return
+            except (ConnectionError, TimeoutError, aioimaplib.AioImapException):
+                raise
+            except OSError as e:
+                if attempt == 2:
+                    raise OSError(f"Failed to mark {message_kind} UID {uid} as Seen after retries") from e
 
     async def _process_email(self, imap_client: aioimaplib.IMAP4_SSL, uid: str) -> None:
         """
@@ -410,7 +454,7 @@ class EmailIngestionService:
 
         Fetches email content, parses with email.message_from_bytes(),
         extracts subject and sender, resolves vault from subject tag,
-        extracts and validates attachments, saves to temp files,
+        extracts and validates attachments, publishes complete files,
         and queues via background_processor.enqueue().
 
         Args:
@@ -421,7 +465,7 @@ class EmailIngestionService:
             Exception: If email processing fails
         """
         # Check email size before fetching to prevent DoS
-        response = await imap_client.fetch(uid, '(RFC822.SIZE)')
+        response = await imap_client.uid('FETCH', uid, '(RFC822.SIZE)')
         if response.result != 'OK' or not response.lines:
             logger.warning(f"Failed to fetch email size for UID {uid}")
             return
@@ -434,37 +478,23 @@ class EmailIngestionService:
                 size_match = re.search(rb'RFC822\.SIZE (\d+)', line)
                 if size_match:
                     break
-        if size_match:
-            email_size = int(size_match.group(1))
-            if email_size > MAX_EMAIL_SIZE:
-                size_mb = email_size / (1024 * 1024)
-                max_mb = MAX_EMAIL_SIZE / (1024 * 1024)
-                logger.warning(
-                    f"Email UID {uid} too large ({size_mb:.2f}MB > {max_mb:.2f}MB), skipping"
-                )
-                # Mark the oversized email as \Seen so it is excluded from
-                # subsequent UNSEEN searches. The normal processing path gets
-                # an implicit \Seen from the (RFC822) body fetch (RFC 3501),
-                # but we return before that fetch, so we must set the flag
-                # explicitly here -- otherwise the poller re-selects and
-                # re-skips this email on every cycle indefinitely.
-                for attempt in range(3):
-                    try:
-                        await imap_client.store(uid, '+FLAGS', '\\Seen')
-                        break
-                    except Exception as e:
-                        if attempt < 2:
-                            continue
-                        logger.warning(
-                            f"Failed to mark oversized email UID {self._sanitize_log_value(uid)} as Seen: {e}"
-                        )
-                        raise OSError(
-                            f"Failed to mark oversized email UID {uid} as Seen after retries"
-                        ) from e
-                return
+        if not size_match:
+            logger.warning("No IMAP size returned for email UID %s", uid)
+            return
 
-        # Fetch email content
-        response = await imap_client.fetch(uid, '(RFC822)')
+        email_size = int(size_match.group(1))
+        if email_size > MAX_EMAIL_SIZE:
+            size_mb = email_size / (1024 * 1024)
+            max_mb = MAX_EMAIL_SIZE / (1024 * 1024)
+            logger.warning(
+                f"Email UID {uid} too large ({size_mb:.2f}MB > {max_mb:.2f}MB), skipping"
+            )
+            # A size policy rejection is terminal and should not be re-polled.
+            await self._mark_seen(imap_client, uid, "oversized email")
+            return
+
+        # PEEK leaves the message unread until policy or enqueue resolves it.
+        response = await imap_client.uid('FETCH', uid, '(BODY.PEEK[])')
         if response.result != 'OK' or not response.lines:
             logger.warning(f"Failed to fetch email UID {uid}")
             return
@@ -494,7 +524,11 @@ class EmailIngestionService:
 
         # Extract vault name from subject tag [VaultName] or #vaultname
         vault_name = self._extract_vault_name(subject)
-        vault_id = await self._resolve_vault_id(vault_name)
+        try:
+            vault_id = await self._resolve_vault_id(vault_name)
+        except _EmailVaultRoutingError:
+            await self._mark_seen(imap_client, uid)
+            raise
         logger.debug(f"Resolved vault_id={vault_id} for vault_name={self._sanitize_log_value(vault_name)}")
 
         # Extract and process attachments
@@ -518,22 +552,23 @@ class EmailIngestionService:
                 logger.debug(f"Skipping attachment: {reason}")
                 continue
 
-            # Save attachment to temp file
-            file_path = await self._save_attachment(part, vault_id)
+            if self.background_processor is None:
+                raise RuntimeError("Email ingestion queue is unavailable")
 
-            # Enqueue for processing
-            if self.background_processor is not None:
-                await self.background_processor.enqueue(
-                    file_path=file_path,
-                    source='email',
-                    email_subject=subject,
-                    email_sender=sender,
-                    vault_id=vault_id,
-                )
-            else:
-                logger.warning("background_processor is None — skipping enqueue for file: %s", file_path)
+            # An already-active maintenance gate should leave no published
+            # file. Enqueue checks again because the flag may change.
+            await self.background_processor.check_enqueue_maintenance()
+            file_path = await self._save_attachment(part, vault_id)
+            accepted = await self.background_processor.enqueue(
+                file_path=file_path,
+                source='email',
+                email_subject=subject,
+                email_sender=sender,
+                vault_id=vault_id,
+            )
+            if not accepted:
+                raise OSError("Email attachment was not accepted by the queue")
             processed_attachments += 1
-            logger.info(f"Enqueued attachment for processing: {file_path}")
 
         if processed_attachments == 0:
             # issue #982 Family B: the From address is user-derived PII —
@@ -556,6 +591,7 @@ class EmailIngestionService:
                 "Processed attachments from email from %s",
                 self._sanitize_log_value(sender),
             )
+        await self._mark_seen(imap_client, uid)
 
     def _sanitize_log_value(self, value: str) -> str:
         """
@@ -649,31 +685,20 @@ class EmailIngestionService:
 
     async def _save_attachment(self, part, vault_id: int) -> str:
         """
-        Save attachment to a temporary file in vault-specific uploads directory.
+        Save attachment to the vault-specific uploads directory.
 
-        Uses tempfile.mkstemp() in vault-specific upload dir with appropriate
-        extension based on filename.
+        Publish only complete files with an extension derived from MIME type.
 
         Args:
             part: Email message part (attachment)
             vault_id: Target vault ID for upload directory
 
         Returns:
-            Path to the saved temp file
+            Path to the saved attachment
 
         Raises:
-            Exception: If saving fails
+            OSError: If saving fails
         """
-        # Get filename and sanitize to prevent path traversal
-        filename = part.get_filename()
-        if not filename:
-            # Generate a filename with timestamp
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"email_attachment_{timestamp}.dat"
-        else:
-            # Sanitize filename to prevent path traversal attacks
-            filename = self._sanitize_filename(filename)
-
         # Determine file extension
         content_type = part.get_content_type()
         ext_map = {
@@ -681,6 +706,9 @@ class EmailIngestionService:
             'text/plain': '.txt',
             'text/markdown': '.md',
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+            'application/vnd.ms-excel': '.xls',
             'text/csv': '.csv',
             'application/json': '.json',
             'application/sql': '.sql',
@@ -701,41 +729,28 @@ class EmailIngestionService:
         # Ensure uploads directory exists
         upload_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create temp file
-        fd, temp_path = tempfile.mkstemp(
-            prefix="email_",
-            suffix=ext,
-            dir=upload_dir
+        final_path = upload_dir / f"email_{uuid4().hex}{ext}"
+        fd, staged = tempfile.mkstemp(
+            prefix=".", suffix=temp_sibling(final_path).name, dir=upload_dir
         )
-
         try:
-            # Write attachment content
-            payload = part.get_payload(decode=True)
-            if payload:
-                os.write(fd, payload)
-
-            logger.debug(f"Saved attachment to: {temp_path}")
-            return temp_path
-        except (OSError, RuntimeError, ValueError) as e:
-            # Clean up temp file on error
             try:
-                try:
-                    os.close(fd)
-                except (OSError, FileNotFoundError):
-                    pass
-                try:
-                    os.unlink(temp_path)
-                except (OSError, FileNotFoundError):
-                    pass
+                data = memoryview(part.get_payload(decode=True) or b"")
+                while data:
+                    written = os.write(fd, data)
+                    if written == 0:
+                        raise OSError("Attachment write made no progress")
+                    data = data[written:]
             finally:
-                fd = None  # sentinel — ALWAYS set, even if cleanup raises
-            raise Exception(f"Failed to save attachment: {e}")
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except (OSError, FileNotFoundError):
-                    pass
+                os.close(fd)
+            os.replace(staged, final_path)
+        except (OSError, RuntimeError, ValueError) as e:
+            with suppress(OSError):
+                os.unlink(staged)
+            raise OSError(f"Failed to save attachment: {e}") from e
+
+        logger.debug("Saved attachment to: %s", final_path)
+        return str(final_path)
 
     async def _resolve_vault_id(self, vault_name: Optional[str]) -> int:
         """
@@ -744,7 +759,7 @@ class EmailIngestionService:
         Raises ValueError if vault_name is None or vault is not found.
         """
         if vault_name is None:
-            raise ValueError(
+            raise _EmailVaultRoutingError(
                 "Email has no vault tag. Configure a [VaultName] subject prefix or reject the email."
             )
 
@@ -767,7 +782,7 @@ class EmailIngestionService:
                 f"Email references vault '{self._sanitize_log_value(vault_name)}'"
                 f" which does not exist in the database. Rejecting email."
             )
-            raise ValueError(
+            raise _EmailVaultRoutingError(
                 f"Email references vault which does not exist in the database "
                 f"(name_len={len(vault_name) if vault_name else 0}). Rejecting email."
             )

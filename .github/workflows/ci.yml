@@ -190,6 +190,9 @@ jobs:
       - name: Setup docs truth check
         run: python scripts/check_g06_setup_docs.py --check all
 
+      - name: Email ingestion docs truth check
+        run: python scripts/check_p01_email_docs.py
+
       - name: Settings consumers check
         run: python scripts/check_settings_consumers.py
 
