@@ -155,4 +155,4 @@ CHECK_CONFIG: true
 - Verify documentation was checked, not just production code
 - Verify test files asserting old behavior were updated or deleted
 - Verify configuration and environment files were swept
-- Any remaining reference must be accompanied by a code comment with a GitHub issue reference
+- If a reference survives the sweep, trace it and complete the removal before approval.

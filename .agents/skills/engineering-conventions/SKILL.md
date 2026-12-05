@@ -22,10 +22,10 @@ file you are editing over anything summarized here.
 - All connections come from `SQLiteConnectionPool` with **`PRAGMA foreign_keys = ON`** — rely on `ON DELETE CASCADE`. Schema is the `SCHEMA` constant; migrations are idempotent `migrate_add_*` functions registered in `run_migrations`.
 - SQLite is sync; wrap blocking calls in `await asyncio.to_thread(...)`. Atomic multi-statement writes use `BEGIN IMMEDIATE` (clear any dangling tx with `if conn.in_transaction: conn.rollback()` first).
 - Authorize via `await evaluate(user, "vault", vault_id, action)`; scope every user-data query by vault.
-- **`evaluate_policy` vs `_evaluate_policy`**: There are two variants. `_evaluate_policy(db, principal, resource_type, resource_id, action)` accepts an injected DB connection — use this in FastAPI dependency chains. `evaluate_policy(principal, resource_type, resource_id, action)` opens its own pool connection — legacy backward-compatibility variant. `require_vault_permission` at `backend/app/api/deps.py:476` still uses the standalone variant, which doubles per-request connection consumption under load. When adding new auth dependencies, prefer the DI-injected `get_evaluate_policy`.
+- **Policy evaluation**: In `backend/app/api/deps.py`, `require_vault_permission` gets the request connection from `Depends(get_db)` and passes it to `get_evaluate_policy(db)`. The resulting evaluator uses that connection for its checks. The standalone `evaluate_policy` helper checks out its own connection for callers without a request connection.
 
 **Frontend (`frontend/src/`)**
-- Single axios client in `lib/api.ts` (`VITE_API_URL`, Bearer + CSRF interceptors). Prefer options-object function signatures. IDs are typed as declared in `api.ts` (`Document.id` is a `string`).
+- The shared Axios client in `frontend/src/lib/api/core.ts` owns `VITE_API_URL`, Bearer authentication and CSRF interceptors. Use the public exports in `frontend/src/lib/api/index.ts`. Prefer options-object function signatures and preserve the IDs declared by each API type.
 - Pages are slim orchestrators composing local hooks + feature components (the DocumentsPage pattern). State via Zustand. Routes are lazy + `ProtectedRoute` + `MainAppShell`.
 - `strict` TS, zero-warning lint (`eslint src --max-warnings 0`). Scripts: `typecheck`, `lint`, `test` (`vitest run`), `build`.
 

@@ -17,4 +17,4 @@ unless preselected, and do not modify source files.
 
 For installation and the v7 source provenance, see
 `docs/engineering/conventions.md` (RAGAPPv3 conventions) and
-`.opencode/skills/codebase-review-swarm/INSTALL.md`.
+`.opencode/skills/codebase-review-swarm/INSTALL.md`. The `.opencode/skills/codebase-review-swarm/references/full-v7-source-prompt.md` preserves the v7 source prompt.

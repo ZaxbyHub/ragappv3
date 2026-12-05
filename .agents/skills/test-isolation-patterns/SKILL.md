@@ -58,12 +58,17 @@ def reset_module_state():
 
 ```python
 def test_something(self):
-    pool = SimpleConnectionPool(self.db_path, max_size=2)
-    # override the get_pool factory
-    app.dependency_overrides[get_pool] = lambda: pool
+    pool = SQLiteConnectionPool(self.db_path, max_size=2)
+    def get_test_db():
+        with pool.connection() as connection:
+            yield connection
+
+    app.dependency_overrides[get_db] = get_test_db
     try:
-        # ... test body ...
+        # Exercise the route with the test database.
+        ...
     finally:
+        app.dependency_overrides.pop(get_db, None)
         pool.close_all()
 ```
 

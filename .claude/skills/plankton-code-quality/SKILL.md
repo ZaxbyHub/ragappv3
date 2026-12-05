@@ -8,6 +8,8 @@ origin: community
 
 Plankton（作者：@alxfazio）的集成参考，这是一个用于 Claude Code 的编写时代码质量强制执行系统。Plankton 通过 PostToolUse 钩子在每次文件编辑时运行格式化程序和 linter，然后生成 Claude 子进程来修复代理未捕获的违规。
 
+在 RAGAPPv3 中，使用仓库的 `ci-compatibility-audit` 技能和 CI 命令。以下内容是外部 Plankton 项目的参考。
+
 ## 何时使用
 
 * 你希望每次文件编辑时都自动格式化和检查（不仅仅是提交时）
@@ -66,7 +68,7 @@ LLM 会修改 `.ruff.toml` 或 `biome.json` 来禁用规则，而不是修复代
 Bash 上的 PreToolUse 钩子会阻止遗留包管理器：
 
 * `pip`, `pip3`, `poetry`, `pipenv` → 被阻止（使用 `uv`）
-* `npm`, `yarn`, `pnpm` → 被阻止（使用 `bun`）
+* RAGAPPv3 前端使用 `npm`。
 * 允许的例外：`npm audit`, `npm view`, `npm publish`
 
 ## 设置

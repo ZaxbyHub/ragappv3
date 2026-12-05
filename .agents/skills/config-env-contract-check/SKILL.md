@@ -18,7 +18,7 @@ Check these files when present:
 - `frontend/Dockerfile`
 - `backend/app/config.py`
 - `backend/app/api/routes/settings.py`
-- `frontend/src/lib/api.ts`
+- `frontend/src/lib/api/core.ts`
 - `frontend/src/lib/paths.ts`
 - `frontend/vite.config.ts`
 - `frontend/vite.paths.ts`

@@ -12,7 +12,7 @@ description: >
 # Subprocess Safety (Python)
 
 RAGAPPv3 is Python/FastAPI + npm. The only subprocesses are Python-side and
-light — e.g. the git calls in `scripts/check_pr_scope_drift.py`. There is **no**
+light — e.g. the git calls in `scripts/check_g06_setup_docs.py`. There is **no**
 Bun, Node `child_process`, or `.cmd` shim concern here. Keep it simple and safe.
 
 ## When to use this skill
@@ -23,7 +23,7 @@ You are adding, modifying, or reviewing any call to:
 
 ## Canonical shape (sync)
 
-This mirrors the existing in-repo pattern (`scripts/check_pr_scope_drift.py`):
+This mirrors the existing in-repo pattern (`scripts/check_g06_setup_docs.py`):
 
 ```python
 import subprocess

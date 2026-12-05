@@ -59,6 +59,7 @@ class WhitelistLimiter(Limiter):
     def _check_request_limit(self, request, endpoint_func, in_middleware=True):
         key = request.headers.get("X-API-Key")
         if key and hmac.compare_digest(key, settings.health_check_api_key):
+            request.state.view_rate_limit = None  # consumed by the limit decorator
             return  # bypass rate limiting for whitelisted keys
         super()._check_request_limit(request, endpoint_func, in_middleware)
 
