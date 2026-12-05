@@ -104,6 +104,17 @@ class _ResolverRecorder:
         return {h for h, _ in self.calls}
 
 
+@pytest.fixture(autouse=True)
+def _fresh_curator_breakers():
+    """Isolate the module-level curator breaker registry per test, as the
+    sibling curator suites do (test_o05b, test_o05c)."""
+    from app.services import wiki_curator_client as wcc
+
+    wcc._reset_shared_breakers()
+    yield
+    wcc._reset_shared_breakers()
+
+
 @pytest.fixture
 def resolver(monkeypatch):
     def _install(mapping: dict[str, str]) -> _ResolverRecorder:

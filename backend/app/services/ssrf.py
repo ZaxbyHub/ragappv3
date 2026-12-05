@@ -2,7 +2,8 @@
 
 This module provides a shared URL safety validator that can be used by
 multiple services. The validator blocks private/loopback/link-local/
-multicast/reserved/unspecified IP addresses by default, but offers an
+multicast/reserved/unspecified and shared-address-space (100.64.0.0/10,
+CGNAT) IP addresses by default, but offers an
 env var opt-in for local development scenarios.
 
 Common patterns:
@@ -86,8 +87,9 @@ def assert_url_safe(url: str) -> None:
         javascript:) are denied unconditionally.
       - URL may not include credentials (``user:pass@``).
       - The hostname must resolve. If any resolved address is private /
-        loopback / link-local / multicast / reserved / unspecified, the
-        URL is denied unless ``ALLOW_LOCAL_SERVICES=1`` is set.
+        loopback / link-local / multicast / reserved / unspecified /
+        shared address space (100.64.0.0/10, CGNAT), the URL is denied
+        unless ``ALLOW_LOCAL_SERVICES=1`` is set.
       - Empty URL is rejected.
 
     The caller is expected to also pass ``follow_redirects=False`` to its

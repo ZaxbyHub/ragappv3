@@ -48,11 +48,6 @@ def local_curator_opt_in_enabled() -> bool:
     return bool(_settings.allow_local_curator)
 
 
-# Backward-compatible alias for existing imports (issue #1251 made the
-# predicate public so the curator's SSRFSafeTransport can share it).
-_local_opt_in_enabled = local_curator_opt_in_enabled
-
-
 def assert_curator_url_safe(url: str) -> None:
     """Validate a curator URL and raise ``CuratorURLBlocked`` on rejection.
 
