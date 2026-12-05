@@ -1,6 +1,6 @@
 ---
 name: authz-bridging-exceptions
-description: "Preserve auth errors and correctly await async policy test overrides in request authentication. Use when editing a JWT/service-account bridge or overriding get_evaluate_policy."
+description: "Preserve auth errors and correctly await active-user test overrides in the JWT/service-account authentication bridge."
 disable-model-invocation: true
 generated_at: 2026-07-02T22:30:00Z
 ---
@@ -9,7 +9,7 @@ generated_at: 2026-07-02T22:30:00Z
 
 When one auth dependency can try another credential mechanism, handle only the specific missing-credentials condition the fallback expects. Propagate authorization denials and operational errors to the caller. Keep that error handling separate from resolving test overrides.
 
-## Resolving an async policy override
+## Resolving an active-user override
 
 In `get_current_user_or_service_account`, invoke the user override and apply `inspect.iscoroutine` to its result. Calling an async function produces the coroutine object to await. FastAPI resolves `get_evaluate_policy` through ordinary dependency injection.
 

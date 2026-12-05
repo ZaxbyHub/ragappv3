@@ -44,6 +44,8 @@ def test_isolation_guides_use_the_fastapi_db_override(skill):
     guide = (ROOT / ".agents/skills" / skill / "SKILL.md").read_text(encoding="utf-8")
     assert "app.dependency_overrides[get_db]" in guide
     assert "exports " + chr(96) + "dependency_overrides" not in guide
+    assert "SimpleConnectionPool(self.db_path)" in guide
+    assert guide.index("connection.rollback()") < guide.index("pool.release_connection(connection)")
 
 
 def test_vault_permission_guide_guard_rejects_a_reworded_standalone_claim(tmp_path):
