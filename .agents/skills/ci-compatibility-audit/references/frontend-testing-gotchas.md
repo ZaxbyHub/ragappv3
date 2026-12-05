@@ -94,33 +94,7 @@ the factory (as above) rather than a top-level `import React`.
 
 ## 5. `window.matchMedia`, `vi.stubEnv` ordering, and the renderer-mock anti-pattern
 
-**`window.matchMedia` is not in jsdom.** Any component that transitively
-imports `useThemeStore` will crash with `window.matchMedia is not a function`
-because that store calls `matchMedia` at module-load time. The global
-`frontend/src/test/setup.ts` does NOT stub it. For import-time users, install
-the stub before the affected module is imported: put a broad stub in
-`frontend/src/test/setup.ts`, or use a top-level stub followed by a dynamic
-import in the test. A `beforeAll` stub is only safe when the affected component
-is imported after the hook runs; it is too late for static imports.
-
-```tsx
-if (!window.matchMedia) {
-  Object.defineProperty(window, "matchMedia", {
-    writable: true,
-    value: (query: string) => ({
-      matches: false, media: query, onchange: null,
-      addEventListener: () => {}, removeEventListener: () => {},
-      addListener: () => {}, removeListener: () => {},
-      dispatchEvent: () => false,
-    }),
-  });
-}
-
-const { default: NavigationRail } = await import("@/components/layout/NavigationRail");
-```
-
-Affected: `NavigationRail`, `PageShell`, and anything that renders the app
-shell — because `NavigationRail` imports `useThemeStore` directly.
+`frontend/src/test/setup.ts` stubs `window.matchMedia` before test modules load. Tests that exercise a specific media-query result should override the stub before importing modules that call it during initialization. Use a dynamic import for those modules and restore the override after the test.
 
 **`vi.stubEnv` must be at the top level (module scope), before any `import()`.**
 Vite replaces `import.meta.env.*` at module-evaluation time. Calling

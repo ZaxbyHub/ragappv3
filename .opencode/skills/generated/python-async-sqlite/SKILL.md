@@ -169,7 +169,7 @@ When using `SQLiteConnectionPool` or similar pool implementations:
 |-------|-------|-----|
 | "coroutine object has no attribute 'fetchone'" | Async function passed to to_thread | Make the function synchronous |
 | "SQLite objects created in a thread can only be used in that same thread" | Cursor split across to_thread calls | Consolidate into single lambda |
-| "database is locked" | Multiple threads accessing connection without check_same_thread=False | Add check_same_thread=False |
+| "database is locked" | Another transaction holds a conflicting lock | Keep write transactions short, release them promptly, and verify the configured busy timeout |
 | Partial transaction state after exception | Rollback not handled inside lambda | Move rollback into named function |
 
 ## Delegation Template

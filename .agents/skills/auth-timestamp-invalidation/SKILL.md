@@ -7,16 +7,9 @@ generated_at: 2026-07-02T22:30:00Z
 
 # auth-timestamp-invalidation
 
-When a refresh token is reused (theft signal) or a user changes their password,
-outstanding access tokens must be invalidated. The mechanism is a per-user
-`password_changed_at` (or `refresh_reuse_detected_at`) epoch column:
+Password changes and administrator resets advance the per-user `password_changed_at` epoch. Access tokens carry an integer-second `iat`. Validation truncates the epoch with `int()` and rejects tokens issued in earlier seconds. An issuance time equal to the resulting second is accepted.
 
-- Token issuance: `iat = password_changed_at` (or now)
-- Token validation: `if iat < password_changed_at: reject`
-
-The pattern requires that the token's `iat` (issued-at) is checked against the
-user's stored epoch. This is the same mechanism used by Stripe and many other
-auth systems.
+Refresh-token rotation and reuse checks follow a separate refresh-session policy in `backend/app/api/routes/auth.py`. For the password epoch contract, see the active-user resolver in `backend/app/api/deps.py`.
 
 ## The pattern (this repo's FR-007)
 
@@ -45,7 +38,7 @@ def validate_access_token(token: str, db: sqlite3.Connection) -> dict:
     payload = decode_access_token(token)
     user = get_user_by_id(payload["sub"], db)
     pwd_epoch = user.get("password_changed_at", 0) or 0
-    if pwd_epoch > 0 and payload.get("iat", 0) < pwd_epoch:
+    if pwd_epoch > 0 and payload.get("iat", 0) < int(pwd_epoch):
         # Bust cache, return 401
         invalidate_active_user_cache(user["id"])
         raise HTTPException(
@@ -57,9 +50,8 @@ def validate_access_token(token: str, db: sqlite3.Connection) -> dict:
 
 ## When to apply
 
-- After implementing password change endpoint (`POST /auth/change-password`).
-- After implementing admin password reset (`POST /users/{id}/reset-password`).
-- After implementing refresh token reuse detection (`get_rotate_refresh_token_block`).
+- After implementing password change endpoint (`POST /api/auth/change-password`).
+- After implementing admin password reset (`PATCH /api/users/{user_id}/password`).
 - After any user-event that should invalidate outstanding access tokens.
 
 ## Anti-patterns to avoid

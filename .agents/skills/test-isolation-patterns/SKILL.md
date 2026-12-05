@@ -57,13 +57,30 @@ def reset_module_state():
 ### Pattern 2: Per-test pool creation
 
 ```python
+import sqlite3
+
+
 def test_something(self):
-    pool = SimpleConnectionPool(self.db_path, max_size=2)
-    # override the get_pool factory
-    app.dependency_overrides[get_pool] = lambda: pool
+    pool = SimpleConnectionPool(self.db_path)
+
+    def get_test_db():
+        connection = pool.get_connection()
+        try:
+            yield connection
+        finally:
+            try:
+                connection.rollback()
+            except sqlite3.Error:
+                connection.close()
+                raise
+            pool.release_connection(connection)
+
+    app.dependency_overrides[get_db] = get_test_db
     try:
-        # ... test body ...
+        # Exercise the route with the test database.
+        ...
     finally:
+        app.dependency_overrides.pop(get_db, None)
         pool.close_all()
 ```
 
