@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -62,7 +62,10 @@ class SSRFSafeTransport(httpx.AsyncBaseTransport):
 
     Pass an instance to ``httpx.AsyncClient(transport=SSRFSafeTransport())``.
     Honors the same ``ALLOW_LOCAL_SERVICES`` opt-in as the guard so local-dev
-    configurations are not broken.
+    configurations are not broken. A caller whose upfront guard uses a
+    different opt-in passes that predicate as ``opt_in_enabled`` (the curator
+    passes ``local_curator_opt_in_enabled``) so guard and transport agree
+    without widening the general opt-in (issue #1251).
 
     To preserve caller-configured connection-pool ``limits`` (or any other
     ``httpx.AsyncHTTPTransport`` option), construct the wrapped transport
@@ -72,8 +75,17 @@ class SSRFSafeTransport(httpx.AsyncBaseTransport):
     ``SSRFSafeTransport(transport=httpx.AsyncHTTPTransport(limits=limits))``.
     """
 
-    def __init__(self, transport: Optional[httpx.AsyncHTTPTransport] = None):
+    def __init__(
+        self,
+        transport: Optional[httpx.AsyncHTTPTransport] = None,
+        *,
+        opt_in_enabled: Optional[Callable[[], bool]] = None,
+    ):
         self._transport = transport or httpx.AsyncHTTPTransport()
+        # Zero-arg predicate evaluated at request time so a flipped env var
+        # takes effect on the next request, like the guard. None means the
+        # module-level ALLOW_LOCAL_SERVICES predicate, looked up per request.
+        self._opt_in_enabled = opt_in_enabled
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         parsed = urlparse(str(request.url))
@@ -118,7 +130,8 @@ class SSRFSafeTransport(httpx.AsyncBaseTransport):
                     f"URL host {host!r} did not resolve at request time."
                 )
             blocked = [ip for ip in candidates if _is_blocked_address(ip)]
-            if blocked and not _local_services_opt_in_enabled():
+            opt_in_enabled = self._opt_in_enabled or _local_services_opt_in_enabled
+            if blocked and not opt_in_enabled():
                 raise URLBlocked(
                     f"URL host {host!r} resolves to a private / loopback / "
                     f"link-local address."

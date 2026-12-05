@@ -31,7 +31,7 @@ _LOCAL_OPT_IN_HINT = (
 )
 
 
-def _local_opt_in_enabled() -> bool:
+def local_curator_opt_in_enabled() -> bool:
     """Read the ALLOW_LOCAL_CURATOR opt-in at call time.
 
     Precedence (issue #726, T1-02-K-12): a key PRESENT in the process
@@ -48,6 +48,11 @@ def _local_opt_in_enabled() -> bool:
     return bool(_settings.allow_local_curator)
 
 
+# Backward-compatible alias for existing imports (issue #1251 made the
+# predicate public so the curator's SSRFSafeTransport can share it).
+_local_opt_in_enabled = local_curator_opt_in_enabled
+
+
 def assert_curator_url_safe(url: str) -> None:
     """Validate a curator URL and raise ``CuratorURLBlocked`` on rejection.
 
@@ -59,7 +64,7 @@ def assert_curator_url_safe(url: str) -> None:
     _check_url(
         url,
         blocked_exc=CuratorURLBlocked,
-        opt_in_enabled=_local_opt_in_enabled,
+        opt_in_enabled=local_curator_opt_in_enabled,
         opt_in_hint=_LOCAL_OPT_IN_HINT,
         label="Curator URL",
     )
