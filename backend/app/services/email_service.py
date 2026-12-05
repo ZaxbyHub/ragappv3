@@ -56,6 +56,23 @@ class _EmailVaultRoutingError(ValueError):
     """A message has no valid route to a vault."""
 
 
+async def close_imap_transport(client: aioimaplib.IMAP4) -> None:
+    """Finish local connection cleanup even when an IMAP LOGOUT cannot complete."""
+    # aioimaplib starts the transport setup before wait_hello_from_server()
+    # and provides no public method to cancel setup or close the TCP stream.
+    connection = getattr(client, "_client_task", None)
+    try:
+        if connection is not None:
+            if not connection.done():
+                connection.cancel()
+            await asyncio.gather(connection, return_exceptions=True)
+    finally:
+        transport = getattr(getattr(client, "protocol", None), "transport", None)
+        if transport is not None:
+            with suppress(OSError, RuntimeError):
+                transport.close()
+
+
 def _extract_rfc822_literal(lines: Sequence[bytes]) -> Optional[bytes]:
     """
     Extract the RFC822 literal payload from aioimaplib fetch response lines.
@@ -333,6 +350,8 @@ class EmailIngestionService:
                     logger.debug("IMAP connection closed")
                 except (OSError, aioimaplib.AioImapException) as e:
                     logger.warning(f"Error closing IMAP connection: {e}")
+                finally:
+                    await close_imap_transport(imap_client)
 
     async def _connect_with_backoff(self) -> Union[aioimaplib.IMAP4_SSL, aioimaplib.IMAP4]:
         """
@@ -371,21 +390,20 @@ class EmailIngestionService:
                         timeout=_IMAP_COMMAND_TIMEOUT
                     )
 
-                # Authenticate (never log password).
-                # aioimaplib contract: wait_hello_from_server() returns
-                # None on success; a failed greeting surfaces as
-                # asyncio.TimeoutError / an aioimaplib error, which the
-                # backoff handling below already catches.
-                await imap_client.wait_hello_from_server()
-
-                result, _ = await imap_client.login(
-                    self.settings.imap_username,
-                    self.settings.imap_password.get_secret_value()
-                )
-                if result != 'OK':
-                    raise _IMAPAuthenticationError(
-                        "IMAP authentication failed: check username/password"
+                try:
+                    await imap_client.wait_hello_from_server()
+                    result, _ = await imap_client.login(
+                        self.settings.imap_username,
+                        self.settings.imap_password.get_secret_value(),
                     )
+                    if result != 'OK':
+                        raise _IMAPAuthenticationError(
+                            "IMAP authentication failed: check username/password"
+                        )
+                except BaseException:
+                    # The poller owns the client only after a successful login.
+                    await close_imap_transport(imap_client)
+                    raise
 
                 logger.info(f"IMAP connection established after {attempts} attempt(s)")
                 # Clear backoff delay on successful connection

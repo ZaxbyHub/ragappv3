@@ -38,7 +38,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -302,13 +303,73 @@ class TestLogoutAbortFailurePath(_EmailHarness):
                     )
 
             fake = GreetingTimeoutLogoutAbortClient()
+            fake.protocol = SimpleNamespace(transport=Mock())
             with (
                 patch.object(aioimaplib, "IMAP4_SSL", return_value=fake),
                 patch.object(aioimaplib, "IMAP4", return_value=fake),
             ):
                 outcome = await _get_unseen_count(self.service)
             self.assertEqual(outcome, -1)
+            fake.protocol.transport.close.assert_called_once_with()
         finally:
+            self._teardown_service()
+
+
+class TestConnectionAttemptCleanup(_EmailHarness):
+    async def test_greeting_failure_closes_transport_before_retry(self):
+        self._make_service()
+        try:
+            failed = RecordingIMAPClient()
+            failed.protocol = SimpleNamespace(transport=Mock())
+            failed.wait_hello_from_server = AsyncMock(side_effect=TimeoutError)
+            succeeded = RecordingIMAPClient()
+
+            def open_connection(*args, **kwargs):
+                if not failed.wait_hello_from_server.await_count:
+                    return failed
+                failed.protocol.transport.close.assert_called_once_with()
+                return succeeded
+
+            async def elapsed_backoff(awaitable, timeout):
+                awaitable.close()
+                raise TimeoutError
+
+            with (
+                patch.object(aioimaplib, "IMAP4_SSL", side_effect=open_connection),
+                patch("app.services.email_service.asyncio.wait_for", side_effect=elapsed_backoff),
+            ):
+                self.assertIs(await self.service._connect_with_backoff(), succeeded)
+                self.assertTrue(succeeded.login_called)
+        finally:
+            self._teardown_service()
+
+    async def test_cancellation_cancels_pending_client_setup(self):
+        self._make_service()
+        client_setup = asyncio.create_task(asyncio.Event().wait())
+        try:
+            client = RecordingIMAPClient()
+            client._client_task = client_setup
+            client.protocol = SimpleNamespace(transport=Mock())
+            greeting_started = asyncio.Event()
+
+            async def wait_without_greeting():
+                greeting_started.set()
+                await asyncio.Event().wait()
+
+            client.wait_hello_from_server = wait_without_greeting
+            with patch.object(aioimaplib, "IMAP4_SSL", return_value=client):
+                poller = asyncio.create_task(self.service._connect_with_backoff())
+                try:
+                    await asyncio.wait_for(greeting_started.wait(), 1)
+                finally:
+                    poller.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(poller, 1)
+            self.assertTrue(client_setup.cancelled())
+            client.protocol.transport.close.assert_called_once_with()
+        finally:
+            client_setup.cancel()
+            await asyncio.gather(client_setup, return_exceptions=True)
             self._teardown_service()
 
 
