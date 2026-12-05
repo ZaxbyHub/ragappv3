@@ -11,15 +11,11 @@ When one auth dependency can try another credential mechanism, handle only the s
 
 ## Resolving an async policy override
 
-A policy factory returns a callable. Invoke the factory before checking whether its result is awaitable. After resolving the factory result, call the evaluator with its normal arguments and resolve that result as needed. An async function is a callable; calling it produces a coroutine object.
+In `get_current_user_or_service_account`, invoke the user override and apply `inspect.iscoroutine` to its result. Calling an async function produces the coroutine object to await. FastAPI resolves `get_evaluate_policy` through ordinary dependency injection.
 
 ```python
-evaluate = evaluate_override()
-if inspect.isawaitable(evaluate):
-    evaluate = await evaluate
-allowed = evaluate(user, "vault", vault_id, "read")
-if inspect.isawaitable(allowed):
-    allowed = await allowed
+result = user_override()
+user = await result if inspect.iscoroutine(result) else result
 ```
 
 An override used in a denial test should return the same callable shape as the real dependency. Assert the denied response and verify the fallback was not invoked after an authorization error.
@@ -29,7 +25,7 @@ An override used in a denial test should return the same callable shape as the r
 - Chat streaming authenticates through `get_stream_auth` in `chat.py`. Override that dependency for route-level chat stream tests.
 - The wiki event stream resolves the active user through `_resolve_active_user` in `wiki_events_stream`. It completes auth and permission checks before opening the event stream.
 
-For tests of the injected policy factory itself, use `get_evaluate_policy` and the existing cases in `backend/tests/test_auth_override_async_path.py`.
+For the credential bridge, the cases in `backend/tests/test_auth_override_async_path.py` override `get_current_active_user` and exercise the authorization decision with the resolved user.
 
 ## Connection to other skills
 

@@ -28,7 +28,7 @@ If the header is malformed or missing required fields, report the error and stop
 ## Step 1 — Repo Readiness
 
 1. Check git working tree status. If dirty and `allow_dirty` is false, warn the user and ask whether to proceed. Do NOT proceed automatically.
-2. If `update_main` is true and the tree is clean, resolve the default branch from `git symbolic-ref --short refs/remotes/origin/HEAD` (this repository uses `origin/master`). If the ref is unavailable, refresh it with `git remote set-head origin --auto` and resolve it again. If a branch switch is needed, report the current branch and wait for explicit approval before switching. Fetch the resolved branch from `origin` and fast-forward its local branch to the fetched remote-tracking ref. If resolution or the fast-forward fails, report the error and ask before proceeding.
+2. If `update_main` is true and the tree is clean, run `git symbolic-ref --short refs/remotes/origin/HEAD`. It prints `origin/<name>` (currently `origin/master`). If the ref is unavailable, refresh it with `git remote set-head origin --auto` and resolve it again. Strip the `origin/` prefix to get `<name>`. If a branch switch is needed, report the current branch and wait for explicit approval before switching to `<name>`. Run `git fetch origin <name>` followed by `git merge --ff-only origin/<name>`. If resolution, fetch, or fast-forward fails, report the error and ask before proceeding.
 3. Record the current HEAD commit hash for the report.
 
 ## Step 2 — Scope Resolution

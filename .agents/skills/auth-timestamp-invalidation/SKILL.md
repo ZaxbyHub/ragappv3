@@ -7,7 +7,7 @@ generated_at: 2026-07-02T22:30:00Z
 
 # auth-timestamp-invalidation
 
-Password changes and administrator resets advance the per-user `password_changed_at` epoch. Access tokens carry their issuance time. Validation checks that time against the stored epoch and rejects older tokens with the same precision used by the application.
+Password changes and administrator resets advance the per-user `password_changed_at` epoch. Access tokens carry an integer-second `iat`. Validation truncates the epoch with `int()` and rejects tokens issued in earlier seconds. An issuance time equal to the resulting second is accepted.
 
 Refresh-token rotation and reuse checks follow a separate refresh-session policy in `backend/app/api/routes/auth.py`. For the password epoch contract, see the active-user resolver in `backend/app/api/deps.py`.
 

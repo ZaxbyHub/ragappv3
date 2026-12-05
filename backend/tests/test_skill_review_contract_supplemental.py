@@ -28,18 +28,15 @@ def test_runner_guide_keeps_supported_cli_entry_points():
         assert obsolete not in guide
 
 
-def test_auth_guide_awaits_results_after_calling_the_policy_factory():
+def test_auth_guide_checks_the_called_override_result_for_a_coroutine():
     skill = ROOT / ".agents/skills/authz-bridging-exceptions/SKILL.md"
     guide = skill.read_text(encoding="utf-8")
     example = guide.split("```python", maxsplit=1)[1].split("```", maxsplit=1)[0]
     statements = ast.parse(example).body
     assert isinstance(statements[0], ast.Assign)
-    assert ast.unparse(statements[0].value) == "evaluate_override()"
-    for position, name in ((1, "evaluate"), (3, "allowed")):
-        statement = statements[position]
-        assert isinstance(statement, ast.If)
-        assert ast.unparse(statement.test) == f"inspect.isawaitable({name})"
-        assert ast.unparse(statement.body[0]) == f"{name} = await {name}"
+    assert ast.unparse(statements[0]) == "result = user_override()"
+    assert isinstance(statements[1], ast.Assign)
+    assert ast.unparse(statements[1].value) == "await result if inspect.iscoroutine(result) else result"
 
 
 @pytest.mark.parametrize("skill", ["module-test-isolation", "test-isolation-patterns"])
@@ -47,6 +44,23 @@ def test_isolation_guides_use_the_fastapi_db_override(skill):
     guide = (ROOT / ".agents/skills" / skill / "SKILL.md").read_text(encoding="utf-8")
     assert "app.dependency_overrides[get_db]" in guide
     assert "exports " + chr(96) + "dependency_overrides" not in guide
+
+
+def test_vault_permission_guide_guard_rejects_a_reworded_standalone_claim(tmp_path):
+    path = Path(".agents/skills/engineering-conventions/SKILL.md")
+    guide = tmp_path / path
+    guide.parent.mkdir(parents=True)
+    guard = runpy.run_path(str(ROOT / "scripts/check_p04_conventions_skill.py"))["main"]
+    current = (ROOT / path).read_text(encoding="utf-8")
+    original = "gets the request connection from `Depends(get_db)` and passes it to `get_evaluate_policy(db)`"
+    assert original in current
+    guide.write_text(
+        current.replace(original, "checks out a separate connection for policy evaluation"),
+        encoding="utf-8",
+    )
+    assert guard(tmp_path) == 1
+    guide.write_text(current, encoding="utf-8")
+    assert guard(tmp_path) == 0
 
 
 def test_review_initializer_rejects_a_multi_extension_device_alias():
