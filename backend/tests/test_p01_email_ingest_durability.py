@@ -71,6 +71,9 @@ class Processor:
         self.items = []
         self.failure = failure
 
+    async def check_enqueue_maintenance(self):
+        pass
+
     async def enqueue(self, **item):
         if self.failure:
             raise self.failure

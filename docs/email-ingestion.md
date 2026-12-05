@@ -103,13 +103,21 @@ The poller reads message bodies without setting the IMAP Seen flag. It marks
 a message as read after every eligible attachment is accepted by the queue.
 An oversized message, a message rejected for invalid vault routing, or a message
 with no eligible attachments is marked read as a terminal policy outcome.
-Temporary fetch, write, and queue failures leave a message unread for a later poll.
+Fetch, write, and queue failures leave a message unread for a later poll.
+Missing or malformed FETCH replies can recur until the server responds with
+valid metadata or a valid message. The poller keeps the message unread so a
+temporary response failure does not discard it.
 
 Queue acceptance and the IMAP acknowledgement are separate operations. A retry
 after partial enqueue or a failed acknowledgement can enqueue an attachment
 again. The queue may fall back to in-memory processing, so a restart can lose
 accepted in-memory work. The file watcher can also discover complete files
 in a vault's upload directory independently of the mail poll.
+Email ingestion checks the maintenance gate before saving each attachment.
+If maintenance is already enabled and the check sees it, the poller leaves the
+mail unread without publishing a file. The enqueue operation checks the flag
+again. If it changes after publishing or queue ownership is uncertain, the
+poller preserves the file because the watcher or a queue job may already own it.
 
 ---
 

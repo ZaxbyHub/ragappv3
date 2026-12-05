@@ -34,9 +34,11 @@ Checks:
 
 import asyncio
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
+from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -76,7 +78,10 @@ from pydantic import SecretStr  # noqa: E402
 
 from app.config import Settings  # noqa: E402
 from app.models.database import SQLiteConnectionPool  # noqa: E402
+from app.services.background_tasks import BackgroundProcessor  # noqa: E402
+from app.services.document_processor import DocumentProcessingError  # noqa: E402
 from app.services.email_service import EmailIngestionService  # noqa: E402
+from app.services.upload_path import UploadPathProvider  # noqa: E402
 
 
 class RecordingIMAPClient:
@@ -371,6 +376,106 @@ class TestConnectionAttemptCleanup(_EmailHarness):
             client_setup.cancel()
             await asyncio.gather(client_setup, return_exceptions=True)
             self._teardown_service()
+
+
+class EmailUIDClient(RecordingIMAPClient):
+    def __init__(self, subject="[Test Vault] Filing"):
+        super().__init__()
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg.set_content("A document")
+        msg.add_attachment(b"%PDF", maintype="application", subtype="pdf", filename="report.pdf")
+        self.raw = msg.as_bytes()
+        self.stores = []
+
+    async def uid(self, command, uid, *args):
+        if command == "STORE":
+            self.stores.append((uid, *args))
+            return aioimaplib.Response("OK", [b"STORE completed"])
+        if command != "FETCH":
+            raise AssertionError(command)
+        if args == ("(RFC822.SIZE)",):
+            return aioimaplib.Response("OK", [f"1 FETCH (UID {uid} RFC822.SIZE {len(self.raw)})".encode()])
+        if args == ("(BODY.PEEK[])",):
+            return aioimaplib.Response(
+                "OK", [f"1 FETCH (UID {uid} BODY[] {{{len(self.raw)}}}".encode(), self.raw, b")"]
+            )
+        raise AssertionError(args)
+
+
+class TestEmailPollDispositions(_EmailHarness):
+    def setUp(self):
+        self._make_service()
+        self.addCleanup(self._teardown_service)
+
+    async def test_policy_rejects_are_acknowledged_without_queueing(self):
+        for subject in ("No tag", "[Missing Vault] Filing"):
+            with self.subTest(subject=subject):
+                client = EmailUIDClient(subject)
+                with self.assertRaises(ValueError):
+                    await self.service._process_email(client, "71")
+                self.assertEqual(client.stores, [("71", "+FLAGS", "\\Seen")])
+        self.service.background_processor.enqueue.assert_not_awaited()
+
+    async def test_database_failure_does_not_acknowledge_mail(self):
+        client = EmailUIDClient()
+        self.service._resolve_vault_id = AsyncMock(side_effect=sqlite3.OperationalError("busy"))
+        with self.assertRaises(sqlite3.OperationalError):
+            await self.service._process_email(client, "71")
+        self.assertEqual(client.stores, [])
+        self.service.background_processor.enqueue.assert_not_awaited()
+
+    async def test_permanent_auth_failure_stops_polling_after_one_attempt(self):
+        client = RecordingIMAPClient()
+        client.login = AsyncMock(return_value=aioimaplib.Response("NO", [b"Rejected"]))
+        self.service._running = True
+        with patch.object(aioimaplib, "IMAP4_SSL", return_value=client) as connect:
+            await asyncio.wait_for(self.service._polling_loop(), timeout=1)
+        self.assertFalse(self.service._running)
+        connect.assert_called_once()
+        client.login.assert_awaited_once()
+
+    async def test_transport_timeout_stops_processing_the_current_uid_list(self):
+        client = RecordingIMAPClient(search_lines=[b"71 72"])
+        self.service._connect_with_backoff = AsyncMock(return_value=client)
+        self.service._process_email = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await self.service._poll_once()
+        self.service._process_email.assert_awaited_once_with(client, "71")
+        self.assertTrue(client.logged_out)
+
+    async def test_active_maintenance_leaves_mail_unread_without_publishing(self):
+        client = EmailUIDClient()
+        processor = BackgroundProcessor.__new__(BackgroundProcessor)
+        processor.maintenance_service = SimpleNamespace(
+            get_flag_cached=lambda: SimpleNamespace(enabled=True)
+        )
+        processor.enqueue = AsyncMock(side_effect=DocumentProcessingError("Maintenance mode"))
+        self.service.background_processor = processor
+        self.service._resolve_vault_id = AsyncMock(return_value=1)
+        uploads = Path(self.temp_dir) / "mail-test"
+        with patch.object(UploadPathProvider, "get_upload_dir", return_value=uploads):
+            with self.assertRaises(DocumentProcessingError):
+                await self.service._process_email(client, "71")
+        self.assertFalse(uploads.exists())
+        processor.enqueue.assert_not_awaited()
+        self.assertEqual(client.stores, [])
+
+    async def test_maintenance_transition_retains_already_published_file(self):
+        client = EmailUIDClient()
+        processor = BackgroundProcessor.__new__(BackgroundProcessor)
+        processor.maintenance_service = SimpleNamespace(
+            get_flag_cached=Mock(side_effect=[SimpleNamespace(enabled=False), SimpleNamespace(enabled=True)])
+        )
+
+        self.service.background_processor = processor
+        self.service._resolve_vault_id = AsyncMock(return_value=1)
+        uploads = Path(self.temp_dir) / "mail-test"
+        with patch.object(UploadPathProvider, "get_upload_dir", return_value=uploads):
+            with self.assertRaises(DocumentProcessingError):
+                await self.service._process_email(client, "71")
+        self.assertEqual([path.read_bytes() for path in uploads.iterdir()], [b"%PDF"])
+        self.assertEqual(client.stores, [])
 
 
 class TestUIDAcknowledgementTimeout(_EmailHarness):

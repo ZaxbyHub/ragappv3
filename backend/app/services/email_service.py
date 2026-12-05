@@ -554,6 +554,9 @@ class EmailIngestionService:
             if self.background_processor is None:
                 raise RuntimeError("Email ingestion queue is unavailable")
 
+            # An already-active maintenance gate should leave no published
+            # file. Enqueue checks again because the flag may change.
+            await self.background_processor.check_enqueue_maintenance()
             file_path = await self._save_attachment(part, vault_id)
             accepted = await self.background_processor.enqueue(
                 file_path=file_path,

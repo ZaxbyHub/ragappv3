@@ -3877,6 +3877,27 @@ class BackgroundProcessor:
         self._write_semaphore = None
         self._running = False
 
+    async def check_enqueue_maintenance(self) -> None:
+        """Reject ingestion during maintenance before a caller publishes a file."""
+        if not self.maintenance_service:
+            return
+        # Keep the pooled SQLite read off the event loop and use the TTL
+        # cache when available (older maintenance providers expose get_flag).
+        try:
+            read = (
+                getattr(self.maintenance_service, "get_flag_cached", None)
+                or self.maintenance_service.get_flag
+            )
+            flag = await asyncio.to_thread(read)
+        except Exception:
+            logger.warning(
+                "maintenance flag read failed during enqueue; failing open",
+                exc_info=True,
+            )
+            return
+        if flag and flag.enabled:
+            raise DocumentProcessingError("Maintenance mode prevents enqueueing")
+
     async def enqueue(
         self,
         file_path: str,
@@ -3950,31 +3971,13 @@ class BackgroundProcessor:
                     )
                     return False
 
-        if self.maintenance_service and not _maintenance_checked:
-            # Issue #549 C02 defect class (merged with #591's recovery
-            # reservations): the pooled SQLite read must stay off the event
-            # loop inside this async method, served from the short TTL cache
-            # (no per-call pooled checkout), and a read failure must fail
-            # open (WARNING) instead of raising out of enqueue.
+        if not _maintenance_checked:
             try:
-                # Prefer the TTL-cached read when the service provides it;
-                # fall back to the raw get_flag contract (older providers and
-                # test doubles implement only that).
-                read = (
-                    getattr(self.maintenance_service, "get_flag_cached", None)
-                    or self.maintenance_service.get_flag
-                )
-                flag = await asyncio.to_thread(read)
-            except Exception:
-                logger.warning(
-                    "maintenance flag read failed during enqueue; failing open",
-                    exc_info=True,
-                )
-                flag = None
-            if flag and flag.enabled:
+                await self.check_enqueue_maintenance()
+            except DocumentProcessingError:
                 if reservation_added:
                     await self._release_recovery_file(file_id)
-                raise DocumentProcessingError("Maintenance mode prevents enqueueing")
+                raise
         job_id: Optional[int] = None
         job_insert_suppressed = False
         insert_failed = False

@@ -77,6 +77,9 @@ class FakeBackgroundProcessor:
     def __init__(self):
         self.enqueued = []
 
+    async def check_enqueue_maintenance(self):
+        pass
+
     async def enqueue(self, file_path, source=None, email_subject=None, email_sender=None, vault_id=None):
         self.enqueued.append({
             'file_path': file_path,

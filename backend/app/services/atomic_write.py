@@ -3,7 +3,7 @@
 Document uploads, draft-promotion input/revision copies, email attachments,
 and startup ``migrate_uploads`` stage files beside their final path in a directory
 that ``FileWatcher._find_new_files`` scans. Each producer calls ``os.replace``
-after the bytes are complete and validated — the same contract as
+after the bytes are complete and validated — the same visibility boundary as
 ``DraftInputStorage.stage_upload`` and ``artifact_store._atomic_write_bytes``.
 A kill mid-write then leaves a canonical temp artifact instead of a truncated
 document, and ``FileWatcher`` skips canonical temp artifacts by shape
