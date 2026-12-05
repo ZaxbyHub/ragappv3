@@ -91,7 +91,7 @@ async def _get_unseen_count(
         uids = response.lines[0].split() if response.lines else []
         return len(uids)
 
-    except (asyncio.TimeoutError, OSError, ConnectionError) as e:
+    except (OSError, aioimaplib.AioImapException) as e:
         # Log but don't fail the entire status endpoint
         import logging
         logger = logging.getLogger(__name__)
@@ -101,7 +101,7 @@ async def _get_unseen_count(
         if imap_client:
             try:
                 await imap_client.logout()
-            except (asyncio.TimeoutError, OSError, ConnectionError):
+            except (OSError, aioimaplib.AioImapException):
                 # Ignore logout errors
                 pass
 
