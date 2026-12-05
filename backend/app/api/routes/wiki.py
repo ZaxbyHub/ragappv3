@@ -905,6 +905,8 @@ async def run_wiki_lint(
     _csrf_token: str = Depends(csrf_protect),
 ):
     await _require_vault_write(evaluate, user, request.vault_id)
+    if not settings.wiki_lint_enabled:
+        raise HTTPException(status_code=503, detail="Wiki lint is disabled")
     # Issue #1117: bounded admission BEFORE any wait. Each admitted run
     # pins its pooled connection for the whole executor round-trip, so the
     # excess of a burst must be rejected here (503-family, retryable), not

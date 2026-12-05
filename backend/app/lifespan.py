@@ -260,7 +260,7 @@ def _validate_setting_value(key: str, value) -> bool:
         return False
 
 
-def _batch_validate_persisted(converted_pairs: dict) -> bool:
+def _batch_validate_persisted(converted_pairs: dict, *, log_failure: bool = True) -> bool:
     """Validate ALL persisted values as one merged candidate state.
 
     Cross-field model validators (chunk overlap vs size, jobs-lease
@@ -268,7 +268,7 @@ def _batch_validate_persisted(converted_pairs: dict) -> bool:
     against the not-yet-updated singleton, silently reverting one field of
     an operator-saved pair on restart (issue #698 feedback). Validating the
     merged candidate once makes a jointly-valid pair replay as a unit;
-    callers fall back to per-key replay when this returns False.
+    callers fall back to grouped replay when this returns False.
     """
     try:
         candidate = settings.model_dump(by_alias=True)
@@ -278,7 +278,11 @@ def _batch_validate_persisted(converted_pairs: dict) -> bool:
         type(settings).model_validate(candidate)
         return True
     except Exception:
-        logger.warning("Persisted settings rejected as a set; falling back to per-key replay")
+        if log_failure:
+            logger.warning(
+                "Persisted settings rejected as a set; falling back to per-key replay "
+                "for independent settings and grouped replay for coupled settings"
+            )
         return False
 
 
@@ -292,6 +296,45 @@ def _validation_key(key: str) -> str:
     """
     field_info = type(settings).model_fields.get(key)
     return (getattr(field_info, "alias", None) or key) if field_info else key
+
+
+# Connected components of Settings model validators with multiple persisted
+# members. Other validator inputs (for example document_parse_timeout and the
+# embedding probe dimensions) are environment-only and remain in the current
+# state used by validation. Keep this list aligned with Settings validators and
+# PERSISTED_FUNCTIONAL_FIELDS when either contract changes.
+_PERSISTED_VALIDATION_GROUPS = (
+    ("chunk_size_chars", "chunk_overlap_chars"),
+    (
+        "jobs_heartbeat_interval_seconds",
+        "jobs_lease_reclaim_timeout_seconds",
+        "jobs_stall_timeout_seconds",
+    ),
+)
+
+
+def _replay_persisted_groups(converted_pairs: dict) -> None:
+    """Apply each valid constraint group as a unit; skip an invalid group."""
+    group_for_key = {
+        key: group for group in _PERSISTED_VALIDATION_GROUPS for key in group
+    }
+    handled: set[str] = set()
+    for key in PERSISTED_FUNCTIONAL_FIELDS:
+        if key not in converted_pairs or key in handled:
+            continue
+        group = group_for_key.get(key, (key,))
+        candidate = {
+            name: converted_pairs[name] for name in group if name in converted_pairs
+        }
+        handled.update(candidate)
+        if _batch_validate_persisted(candidate, log_failure=False):
+            for name, value in candidate.items():
+                setattr(settings, name, value)
+        else:
+            # Names only: persisted values may contain secrets.
+            logger.warning(
+                "Persisted setting group failed validation: %s", ", ".join(candidate)
+            )
 
 
 def _load_persisted_settings(sqlite_path: str) -> None:
@@ -364,6 +407,8 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             "jobs_max_attempts",
             # Reindex stall watchdog budget (issue #1010)
             "jobs_stall_timeout_seconds",
+            "maintenance_mode",
+            "enable_model_validation",
             "reranking_enabled",
             "reranker_top_n",
             "initial_retrieval_top_k",
@@ -484,8 +529,8 @@ def _load_persisted_settings(sqlite_path: str) -> None:
         # boot defaults {2000,200}) because the first key is checked against
         # the not-yet-updated sibling — silently reverting one field of an
         # operator-saved pair on restart. When the merged set is rejected,
-        # fall back to the historical per-key behavior (warn + skip each
-        # offender individually).
+        # fall back to validating connected constraint groups as units and
+        # independent keys individually, warning and skipping invalid units.
         converted_pairs: dict = {}
         for key in PERSISTED_FUNCTIONAL_FIELDS:
             if key not in persisted:
@@ -533,16 +578,8 @@ def _load_persisted_settings(sqlite_path: str) -> None:
         if converted_pairs and _batch_validate_persisted(converted_pairs):
             for key, converted in converted_pairs.items():
                 setattr(settings, key, converted)
-        else:
-            for key in PERSISTED_FUNCTIONAL_FIELDS:
-                if key not in converted_pairs:
-                    continue
-                converted = converted_pairs[key]
-                try:
-                    if _validate_setting_value(key, converted):
-                        setattr(settings, key, converted)
-                except Exception:
-                    logger.warning("Failed to restore persisted setting %s", key)
+        elif converted_pairs:
+            _replay_persisted_groups(converted_pairs)
     except sqlite3.OperationalError:
         logger.debug(
             "Settings table not yet created; skipping persisted settings load (expected on first startup)"
