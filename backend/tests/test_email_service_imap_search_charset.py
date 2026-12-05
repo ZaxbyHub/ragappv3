@@ -2,14 +2,15 @@
 Unit tests for FR-007 / issue #494 EMAIL-003: IMAP SEARCH charset contract.
 
 Verifies that the IMAP search passes UNSEEN as the criteria with
-charset=None, matching the installed aioimaplib 2.0.1 signature
+charset=None, matching the CI-pinned aioimaplib 2.0.3 signature
 ``uid_search(*criteria, charset='utf-8')`` (charset is keyword-only and the
 default 'utf-8' prefixes the wire command with "CHARSET utf-8").
 
 History: the FR-007 fix changed ``search('UTF-8', 'UNSEEN')`` to
 ``search(None, 'UNSEEN')`` — a positional None that aioimaplib serializes
 as an EMPTY criterion (double space on the wire). Issue #494 Group 9
-corrected the form to ``uid_search('UNSEEN', charset=None)``.
+corrected the form to ``search('UNSEEN', charset=None)``. Issue #797
+uses the same charset form for UID SEARCH.
 """
 
 import asyncio
@@ -88,7 +89,7 @@ class FakeBackgroundProcessor:
 
 
 class TrackingIMAPClient:
-    """Fake IMAP client mirroring the installed aioimaplib 2.0.1 contracts
+    """Fake IMAP client mirroring the pinned aioimaplib 2.0.3 contracts
     (issue #494 Group 9): greeting returns None on success; commands return
     ``aioimaplib.Response(result, lines)`` namedtuples; ``uid_search`` takes
     criteria positionally with a keyword-only charset and records calls as
@@ -98,12 +99,10 @@ class TrackingIMAPClient:
     def __init__(self):
         self.selected_mailbox = None
         self.search_calls = []  # List of (criteria_tuple, charset) records
-        self.fetched_uids = []
         self.logged_out = False
-        self.emails = {}  # uid -> email data
 
     async def wait_hello_from_server(self):
-        return None  # aioimaplib 2.0.1 returns None on success
+        return None  # aioimaplib returns None on success
 
     async def login(self, username, password):
         return aioimaplib.Response('OK', [b'LOGIN completed'])
@@ -115,24 +114,7 @@ class TrackingIMAPClient:
     async def uid_search(self, *criteria, charset='utf-8'):
         """Track search calls for verification."""
         self.search_calls.append((criteria, charset))
-        uids = ' '.join(self.emails.keys()).encode()
-        return aioimaplib.Response('OK', [uids])
-
-    async def fetch(self, uid, message_parts):
-        if uid in self.emails:
-            email_data = self.emails[uid]
-            if 'RFC822.SIZE' in message_parts:
-                size = len(email_data['content'])
-                return aioimaplib.Response(
-                    'OK', [f'{uid} FETCH (UID {uid} RFC822.SIZE {size})'.encode()]
-                )
-            elif 'RFC822' in message_parts:
-                content = email_data['content']
-                opening = f'{uid} FETCH (UID {uid} RFC822 {{{len(content)}}}'
-                return aioimaplib.Response(
-                    'OK', [opening.encode(), content, b')']
-                )
-        return aioimaplib.Response('OK', [])
+        return aioimaplib.Response('OK', [b''])
 
     async def logout(self):
         self.logged_out = True
@@ -186,7 +168,7 @@ class TestIMAPSearchCharset(unittest.IsolatedAsyncioTestCase):
 
         This verifies the issue #494 EMAIL-003 contract:
         uid_search('UNSEEN', charset=None) — the keyword-only charset form of
-        the installed aioimaplib 2.0.1 signature — instead of the buggy
+        the CI-pinned aioimaplib 2.0.3 signature — instead of the buggy
         positional search(None, 'UNSEEN').
         """
         fake_imap = TrackingIMAPClient()
@@ -288,10 +270,10 @@ class TestIMAPSearchCharsetWithMock(unittest.IsolatedAsyncioTestCase):
         return SQLiteConnectionPool(db_path, max_size=2)
 
     async def test_search_called_with_exact_arguments(self):
-        """Test search() is called with criteria ('UNSEEN',) and charset=None.
+        """Test uid_search() is called with criteria ('UNSEEN',) and charset=None.
 
         Uses mock to assert the call arguments directly against the
-        installed aioimaplib 2.0.1 signature
+        CI-pinned aioimaplib 2.0.3 signature
         ``uid_search(*criteria, charset='utf-8')`` (issue #494 EMAIL-003).
         """
         fake_imap = AsyncMock()
@@ -327,7 +309,7 @@ class TestIMAPSearchCharsetWithMock(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_search_not_called_with_utf8_charset(self):
-        """Verify search() is never called with 'UTF-8' charset or a
+        """Verify uid_search() is never called with 'UTF-8' charset or a
         positional None criterion.
 
         This is a regression test ensuring the FR-007 bug (charset as a

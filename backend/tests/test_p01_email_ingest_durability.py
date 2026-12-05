@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from email.message import EmailMessage
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import SecretStr
 
@@ -178,16 +179,21 @@ class EmailIngestDurabilityTests(unittest.IsolatedAsyncioTestCase):
         class Client:
             async def wait_hello_from_server(self):
                 raise asyncio.TimeoutError()
-            async def logout(self):
-                raise aioimaplib.Abort("command LOGOUT illegal in state STARTED")
 
+        client = Client()
+        client.logout = AsyncMock(
+            side_effect=aioimaplib.Abort("command LOGOUT illegal in state STARTED")
+        )
+        client.protocol = SimpleNamespace(transport=Mock())
         service = type("Service", (), {"settings": self.settings})()
-        with patch.object(email_route.aioimaplib, "IMAP4_SSL", return_value=Client()):
+        with patch.object(email_route.aioimaplib, "IMAP4_SSL", return_value=client):
             try:
                 outcome = await email_route._get_unseen_count(service)
             except Exception as exc:  # make the captured failure comparable to the contract
                 outcome = type(exc).__name__
         self.assertEqual(outcome, -1)
+        client.logout.assert_awaited_once_with()
+        client.protocol.transport.close.assert_called_once_with()
 
     async def test_ac5_default_allowed_mimes_save_with_allowed_extensions(self):
         failures = []

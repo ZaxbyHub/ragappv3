@@ -85,6 +85,8 @@ Repository contract job:
 - `python scripts/check_test_collection_scope.py` — fails if a pytest test
   file (`test_*.py` / `*_test.py`) exists outside `backend/tests/`, where
   `pytest tests/` would never collect it (issue #563 / C11).
+- `python scripts/check_p01_email_docs.py` — checks that the no-tag email
+  example documents rejection by the vault-routing policy.
 - `python scripts/check_settings_consumers.py` — fails if a settings field
   loses its last consumer (an unwired setting), a consumer reads an unknown
   field, or the documented settings-consumer contract drifts (issue #662).
@@ -207,6 +209,7 @@ python scripts/check_runtime_contract.py
 python scripts/check_config_contract.py
 python scripts/check_double_hold_routes.py
 python scripts/check_g06_setup_docs.py --check all
+python scripts/check_p01_email_docs.py
 python scripts/check_settings_consumers.py
 python scripts/check_g02_connection_result_type.py
 python scripts/check_batch_mock_seq.py

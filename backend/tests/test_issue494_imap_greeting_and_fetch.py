@@ -90,7 +90,7 @@ class RecordingBackgroundProcessor:
 
 
 class RealContractIMAPClient:
-    """Fake IMAP client that mirrors the installed aioimaplib 2.0.1:
+    """Fake IMAP client that mirrors the CI-pinned aioimaplib 2.0.3:
 
     - ``wait_hello_from_server()`` returns None on success (no greeting
       result object);
@@ -189,7 +189,7 @@ class TestGreetingContract(_EmailHarness):
     """AC18 — DISCRIMINATING: a None greeting (real contract) must connect."""
 
     async def test_ac18_connect_completes_when_greeting_returns_none(self):
-        """wait_hello_from_server() -> None is SUCCESS in aioimaplib 2.0.1.
+        """wait_hello_from_server() -> None is SUCCESS in aioimaplib 2.0.3.
 
         At the pre-fix base _connect_with_backoff compares the greeting to
         'OK' and raises "IMAP server greeting failed: None" before login.
@@ -224,7 +224,7 @@ class TestGreetingContract(_EmailHarness):
                     client,
                     fake,
                     "_connect_with_backoff must establish the connection "
-                    "when the greeting returns None (aioimaplib 2.0.1 "
+                    "when the greeting returns None (aioimaplib 2.0.3 "
                     "success contract)",
                 )
             self.assertTrue(

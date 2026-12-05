@@ -99,11 +99,12 @@ This feature is ideal for:
    - Implements automatic retry with backoff
    - Reports attachment-processing failures in storage and logs failures from the poll or queue
 
-The poller reads message bodies without setting the IMAP Seen flag. It marks
-a message as read after every eligible attachment is accepted by the queue.
-An oversized message, a message rejected for invalid vault routing, or a message
-with no eligible attachments is marked read as a terminal policy outcome.
-Fetch, write, and queue failures leave a message unread for a later poll.
+The poller reads message bodies without setting the IMAP Seen flag. After every
+eligible attachment is accepted by the queue, the poller asks IMAP to mark the
+message as read. It also acknowledges oversized messages, invalid vault
+routing, and messages with no eligible attachments. In each case, the server
+sets Seen upon successful acknowledgement. Fetch, write, queue, and
+acknowledgement failures can leave a message unread for a later poll.
 Missing or malformed FETCH replies can recur until the server responds with
 valid metadata or a valid message. The poller keeps the message unread so a
 temporary response failure does not discard it.
@@ -712,7 +713,7 @@ subject = "Valid text ERROR: Fake error message More valid text"
 **IMAP Authentication:**
 - Uses username/password stored in `IMAP_PASSWORD` (SecretStr)
 - Never logs passwords
-- Fails authentication after 5+ connection attempts (permanent error)
+- Stops polling immediately if the server rejects the credentials. Connection failures follow the retry schedule.
 
 **API Authentication (Status Endpoint):**
 - Requires Bearer token: `Authorization: Bearer <admin_secret_token>`
@@ -738,7 +739,7 @@ subject = "Valid text ERROR: Fake error message More valid text"
 **Metadata stored:**
 - Email sender (from `From:` header)
 - Email subject (decoded and sanitized)
-- Generated attachment filename with a suffix based on its accepted MIME type
+- Generated attachment filename with the mapped MIME extension. Allowed custom MIME types without a mapping use `.bin`.
 - Processing timestamp
 
 **Not stored:**
@@ -1405,9 +1406,9 @@ Response: "Based on the sprint notes, the action items are..."
 
 ---
 
-### Example 6: Incorrect Tag Format (Fallback to Default)
+### Example 6: Missing Vault Tag
 
-**Scenario:** User sends email without vault tag or with incorrect format.
+**Scenario:** A message arrives without a vault tag in its subject.
 
 **Email:**
 ```
@@ -1421,7 +1422,7 @@ Attachments:
 
 **Result:**
 - Email rejected: vault tag must resolve to an existing vault
-- Log: `"ValueError: Vault tag not found - email rejected"`
+- Example log: `Error processing email UID 42: Email has no vault tag. Configure a [VaultName] subject prefix or reject the email.`
 
 **Correction:** User should use correct tag format:
 ```

@@ -433,7 +433,7 @@ class EmailIngestionService:
         raise asyncio.CancelledError("Email ingestion service stopped during connection attempt")
 
     async def _mark_seen(self, imap_client, uid: str, message_kind: str = "email") -> None:
-        """Acknowledge one UID, retrying both transport failures and tagged rejections."""
+        """Acknowledge one UID, retrying tagged rejections and propagating transport failures."""
         for attempt in range(3):
             try:
                 # aioimaplib's UID STORE path does not apply the client timeout.
@@ -454,7 +454,7 @@ class EmailIngestionService:
 
         Fetches email content, parses with email.message_from_bytes(),
         extracts subject and sender, resolves vault from subject tag,
-        extracts and validates attachments, saves to temp files,
+        extracts and validates attachments, publishes complete files,
         and queues via background_processor.enqueue().
 
         Args:
