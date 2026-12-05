@@ -8,6 +8,7 @@ artifact preservation, and the capability-probe legacy branches that keep
 the stub/MagicMock harnesses of existing suites green.
 """
 
+import ast
 import asyncio
 import inspect
 import sqlite3
@@ -1012,22 +1013,41 @@ def test_lifespan_wiring_source_pin():
 
 
 def test_settings_capture_precedes_apply_both_handlers():
-    """The prior-config capture must run BEFORE settings are applied in
-    both save handlers, or the snapshot describes the NEW config (the
-    moved-capture mutant survived the full suite)."""
+    """Both save routes must capture the prior config before applying settings."""
     src = (
         (Path(__file__).resolve().parents[1] / "app" / "api" / "routes" / "settings.py")
         .read_text(encoding="utf-8")
     )
-    for handler in ("def post_settings(", "def put_settings("):
-        start = src.index(handler)
-        next_at = src.find("\n@", start)
-        end = next_at if next_at != -1 else len(src)
-        body = src[start:end]
-        capture = body.index("prior_embedding_config = _prior_embedding_config()")
-        apply_at = body.index("_apply_validated_settings(values)")
-        invalidate = body.index("_invalidate_vector_store_readiness(")
-        assert capture < apply_at < invalidate, handler
+    functions = {
+        node.name: node for node in ast.parse(src).body
+        if isinstance(node, ast.FunctionDef)
+    }
+    for handler in ("post_settings", "put_settings"):
+        # Require both real route entry points to delegate to the checked path.
+        node = functions[handler].body[-1]
+        assert isinstance(node, ast.Return), handler
+        assert isinstance(node.value, ast.Call), handler
+        assert isinstance(node.value.func, ast.Name), handler
+        assert node.value.func.id == "_save_settings", handler
+
+    calls = [
+        (node.func.id, node.lineno)
+        for node in ast.walk(functions["_save_settings"])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    guarded_calls = [
+        name for name, _ in sorted(calls, key=lambda call: call[1])
+        if name in {
+            "_prior_embedding_config",
+            "_apply_validated_settings",
+            "_invalidate_vector_store_readiness",
+        }
+    ]
+    assert guarded_calls == [
+        "_prior_embedding_config",
+        "_apply_validated_settings",
+        "_invalidate_vector_store_readiness",
+    ]
 
 
 def test_settings_hook_persists_old_config_row(tmp_path, monkeypatch):

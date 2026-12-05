@@ -66,12 +66,17 @@ except ImportError:
 from app.services.document_artifacts import ParsedDocument  # noqa: E402
 
 
-def _make_mock_settings(wiki_enabled=True, wiki_compile_on_ingest=True):
+def _make_mock_settings(
+    wiki_enabled=True,
+    wiki_compile_on_ingest=True,
+    wiki_compile_after_indexing=True,
+):
     """Create a mock settings object with properly configured attributes."""
     mock = MagicMock()
     # Wiki settings
     mock.wiki_enabled = wiki_enabled
     mock.wiki_compile_on_ingest = wiki_compile_on_ingest
+    mock.wiki_compile_after_indexing = wiki_compile_after_indexing
     # Processing settings that affect control flow
     mock.contextual_chunking_enabled = False
     mock.parent_retrieval_enabled = False
@@ -261,6 +266,27 @@ class TestWikiJobEnqueueGating(unittest.IsolatedAsyncioTestCase):
         # create_job should NOT have been called because wiki_compile_on_ingest=False
         mock_wiki_store.create_job.assert_not_called()
         # The wiki_pending flag is still set then cleared on the session conn
+        wiki_writes = _wiki_pending_writes(conn)
+        self.assertEqual(len(wiki_writes), 2)
+        self.assertIn("wiki_pending = 1", str(wiki_writes[0].args[0]))
+        self.assertIn("wiki_pending = 0", str(wiki_writes[1].args[0]))
+        self.assertIn(123, wiki_writes[0].args[1])
+        self.assertIn(123, wiki_writes[1].args[1])
+
+    async def test_wiki_job_not_created_when_compile_after_indexing_false(self):
+        """The legacy alias remains a kill switch for indexing compilation."""
+        processor, pool, conn, _ = self._make_processor()
+        mock_settings = _make_mock_settings(
+            wiki_enabled=True,
+            wiki_compile_on_ingest=True,
+            wiki_compile_after_indexing=False,
+        )
+
+        _, mock_wiki_store = await self._run_process_file(
+            processor, pool, conn, mock_settings, self.txt_file_path
+        )
+
+        mock_wiki_store.create_job.assert_not_called()
         wiki_writes = _wiki_pending_writes(conn)
         self.assertEqual(len(wiki_writes), 2)
         self.assertIn("wiki_pending = 1", str(wiki_writes[0].args[0]))

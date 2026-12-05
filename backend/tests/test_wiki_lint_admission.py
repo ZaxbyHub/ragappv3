@@ -92,6 +92,40 @@ class TestWikiLintRunBoundedAdmission(unittest.IsolatedAsyncioTestCase):
         self.conn.close()
         shutil.rmtree(self._tmp_root, ignore_errors=True)
 
+    async def test_disabled_lint_returns_service_unavailable_before_admission(self):
+        """The UI lint setting gates scans after vault-write authorization."""
+        from fastapi import HTTPException
+
+        from app.api.routes import wiki as wiki_routes
+        from app.api.routes.wiki import LintRunRequest, run_wiki_lint
+
+        checks = []
+
+        async def _allow_and_record(user, resource_type, resource_id, action):
+            checks.append((resource_type, resource_id, action))
+            return True
+
+        with (
+            patch.object(wiki_routes.settings, "wiki_lint_enabled", False),
+            patch.object(
+                wiki_routes,
+                "_wiki_lint_try_acquire",
+                side_effect=AssertionError("disabled lint must not acquire admission"),
+            ),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await run_wiki_lint(
+                    request=LintRunRequest(vault_id=1),
+                    db=self.conn,
+                    user=_USER,
+                    evaluate=_allow_and_record,
+                    _csrf_token="x",
+                )
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.detail, "Wiki lint is disabled")
+        self.assertEqual(checks, [("vault", 1, "write")])
+
     def _make_linter(self, scan_calls):
         class _SlowLinter:
             def __init__(self, db, store):

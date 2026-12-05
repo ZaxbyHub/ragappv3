@@ -864,6 +864,8 @@ class SettingsUpdate(BaseModel):
 
 
 ALLOWED_FIELDS = [
+    "maintenance_mode",
+    "enable_model_validation",
     "chunk_size",
     "chunk_overlap",
     "max_context_chunks",
@@ -1122,7 +1124,9 @@ def _validate_updated_urls(update: SettingsUpdate) -> None:
             ) from exc
 
 
-def _validate_settings_update(update: SettingsUpdate) -> dict[str, object]:
+def _validate_settings_update(
+    update: SettingsUpdate, *, validate_urls: bool = True
+) -> dict[str, object]:
     """Validate a settings update and return changed values.
 
     The returned dict applies the legacy→new conversion precedence (issue
@@ -1133,7 +1137,8 @@ def _validate_settings_update(update: SettingsUpdate) -> dict[str, object]:
     (chunk_size x4 → chunk_size_chars etc.) so ``_apply_validated_settings``
     applies it to the singleton; an explicit replacement field always wins.
     """
-    _validate_updated_urls(update)
+    if validate_urls:
+        _validate_updated_urls(update)
     values: dict[str, object] = {}
     for field in ALLOWED_FIELDS:
         value = getattr(update, field)
@@ -1179,11 +1184,16 @@ def _validate_settings_update(update: SettingsUpdate) -> dict[str, object]:
     ):
         raise HTTPException(
             status_code=422,
-            detail=(
-                f"chunk_overlap_chars ({effective_overlap}) must be strictly "
-                f"less than chunk_size_chars ({effective_size}) — the chunker "
-                f"rejects overlap >= chunk size at ingest time (issue #698)"
-            ),
+            detail=[
+                {
+                    "loc": ["body", "chunk_overlap_chars"],
+                    "type": "value_error",
+                    "msg": (
+                        f"Value error, chunk_overlap_chars ({effective_overlap}) "
+                        f"must be strictly less than chunk_size_chars ({effective_size})"
+                    ),
+                }
+            ],
         )
     return converted
 
@@ -1263,7 +1273,7 @@ class SettingsResponse(BaseModel):
     chunk_overlap_chars: int
     retrieval_top_k: int
     vector_metric: str
-    max_distance_threshold: Optional[float] = None
+    max_distance_threshold: Optional[float] = 0.75
     embedding_doc_prefix: str
     embedding_query_prefix: str
     retrieval_window: int
@@ -1289,13 +1299,13 @@ class SettingsResponse(BaseModel):
     # Reranker config
     reranker_url: str = ""
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
-    reranking_enabled: bool = False
-    reranker_top_n: int = 5
+    reranking_enabled: bool = True
+    reranker_top_n: int = 7
     initial_retrieval_top_k: int = 20
 
     # Hybrid search config
     hybrid_search_enabled: bool = True
-    hybrid_alpha: float = 0.5
+    hybrid_alpha: float = 0.6
 
     # Retrieval scheduling + prompt budget (issue #511)
     retrieval_consolidated_rerank: bool = True
@@ -2111,6 +2121,8 @@ def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
     if update.kms_enabled is not True:
         return
     with _KMS_WORKER_START_LOCK:
+        if not settings.kms_enabled:
+            return
         processor = getattr(app.state, "kms_compile_processor", None)
         if processor is not None and processor.is_running:
             return
@@ -2191,6 +2203,43 @@ def get_settings(
     return SettingsResponse.model_validate(settings_dict)
 
 
+# Settings writes run in worker threads of a single app process. Keep validation
+# against live settings, the SQLite commit, and publication in writer order.
+_SETTINGS_SAVE_LOCK = threading.Lock()
+
+
+def _save_settings(
+    update: SettingsUpdate, request: Request, conn: sqlite3.Connection
+) -> SettingsResponse:
+    _validate_updated_urls(update)
+    with _SETTINGS_SAVE_LOCK:
+        _enforce_curator_required_when_enabled(update)
+        values = _validate_settings_update(update, validate_urls=False)
+        prior_embedding_identity = _effective_embedding_identity()
+        prior_embedding_config = _prior_embedding_config()
+        _persist_settings(conn, update)
+        _apply_validated_settings(values)
+        if _effective_embedding_identity() != prior_embedding_identity:
+            # The database is already committed. Invalidate readiness before
+            # a client rebind can fail (issue #695).
+            _invalidate_vector_store_readiness(request.app, prior_embedding_config)
+        _clear_embedding_startup_degrade(request.app, update)
+
+    # KMS startup can wait for work on the app loop. Release the write lock
+    # before it, and retain its ordering before the fallible rebind (#1246).
+    _start_kms_worker_if_enabled(request.app, update)
+    with _SETTINGS_SAVE_LOCK:
+        _hot_rebind_llm_clients(request.app, update)
+        if (
+            update.auto_scan_enabled is not None
+            or update.auto_scan_interval_minutes is not None
+        ):
+            _reconcile_file_watcher(request)
+        return SettingsResponse.model_validate(
+            {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
+        )
+
+
 @router.post("/settings/", response_model=SettingsResponse, include_in_schema=False)
 @router.post("/settings", response_model=SettingsResponse)
 @limiter.limit(settings.admin_rate_limit)
@@ -2202,34 +2251,7 @@ def post_settings(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """Apply settings update and persist to database."""
-    _enforce_curator_required_when_enabled(update)
-    values = _validate_settings_update(update)
-    prior_embedding_identity = _effective_embedding_identity()
-    prior_embedding_config = _prior_embedding_config()
-    _persist_settings(conn, update)
-    _apply_validated_settings(values)
-    if _effective_embedding_identity() != prior_embedding_identity:
-        # Before _hot_rebind_llm_clients on purpose: persist has already
-        # committed and that hook is not exception-tolerant, so a rebind
-        # failure must not leave the silent-mismatch window open (issue #695).
-        _invalidate_vector_store_readiness(request.app, prior_embedding_config)
-    _clear_embedding_startup_degrade(request.app, update)
-    # Before _hot_rebind_llm_clients for the same reason as the #695 hook
-    # above: that hook is not exception-tolerant, and a rebind failure after
-    # the persist must not leave KMS enabled with no worker (issue #1246).
-    # This step is exception-tolerant and reads no LLM state.
-    _start_kms_worker_if_enabled(request.app, update)
-    _hot_rebind_llm_clients(request.app, update)
-    if (
-        update.auto_scan_enabled is not None
-        or update.auto_scan_interval_minutes is not None
-    ):
-        _reconcile_file_watcher(request)
-    # Re-derive effective_sources now that we've persisted.
-    result = SettingsResponse.model_validate(
-        {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
-    )
-    return result
+    return _save_settings(update, request, conn)
 
 
 @router.put("/settings/", response_model=SettingsResponse, include_in_schema=False)
@@ -2243,33 +2265,7 @@ def put_settings(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """Update settings (upserts into settings_kv)."""
-    _enforce_curator_required_when_enabled(update)
-    values = _validate_settings_update(update)
-    prior_embedding_identity = _effective_embedding_identity()
-    prior_embedding_config = _prior_embedding_config()
-    _persist_settings(conn, update)
-    _apply_validated_settings(values)
-    if _effective_embedding_identity() != prior_embedding_identity:
-        # Before _hot_rebind_llm_clients on purpose: persist has already
-        # committed and that hook is not exception-tolerant, so a rebind
-        # failure must not leave the silent-mismatch window open (issue #695).
-        _invalidate_vector_store_readiness(request.app, prior_embedding_config)
-    _clear_embedding_startup_degrade(request.app, update)
-    # Before _hot_rebind_llm_clients for the same reason as the #695 hook
-    # above: that hook is not exception-tolerant, and a rebind failure after
-    # the persist must not leave KMS enabled with no worker (issue #1246).
-    # This step is exception-tolerant and reads no LLM state.
-    _start_kms_worker_if_enabled(request.app, update)
-    _hot_rebind_llm_clients(request.app, update)
-    if (
-        update.auto_scan_enabled is not None
-        or update.auto_scan_interval_minutes is not None
-    ):
-        _reconcile_file_watcher(request)
-    result = SettingsResponse.model_validate(
-        {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
-    )
-    return result
+    return _save_settings(update, request, conn)
 
 
 @router.get("/csrf-token")

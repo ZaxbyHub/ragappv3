@@ -13,6 +13,7 @@ import os
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 from app.models.database import SQLiteConnectionPool, init_db
 from app.services.toggle_manager import ToggleManager
@@ -75,3 +76,34 @@ class TestToggleManagerCacheRace:
         finally:
             pool.close_all()
             Path(db_path).unlink(missing_ok=True)
+
+
+def test_toggle_cache_ttl_ignores_wall_clock_jump(monkeypatch):
+    from app.services import toggle_manager
+
+    wall_clock = 50.0
+    ticks = 10.0
+    monkeypatch.setattr(
+        toggle_manager,
+        "time",
+        SimpleNamespace(time=lambda: wall_clock, monotonic=lambda: ticks),
+    )
+    pool = SimpleNamespace()
+    reads = []
+
+    def get_connection():
+        reads.append(None)
+        return SimpleNamespace(
+            execute=lambda *args: SimpleNamespace(fetchone=lambda: {"enabled": True})
+        )
+
+    pool.get_connection = get_connection
+    pool.release_connection = lambda conn: None
+    manager = ToggleManager(pool)
+    assert manager.get_toggle("feature") is True
+    wall_clock += manager.CACHE_TTL + 1
+    assert manager.get_toggle("feature") is True
+    assert len(reads) == 1
+    ticks += manager.CACHE_TTL + 1
+    assert manager.get_toggle("feature") is True
+    assert len(reads) == 2

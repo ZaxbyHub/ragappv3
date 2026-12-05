@@ -845,7 +845,7 @@ class Settings(BaseSettings):
     wiki_compile_on_query: bool = True
     """Run wiki compile when a chat query touches the vault."""
     wiki_compile_after_indexing: bool = True
-    """Backwards-compatible alias for wiki_compile_on_ingest."""
+    """Legacy opt-out; indexing compile requires this and wiki_compile_on_ingest."""
     wiki_lint_enabled: bool = True
     """Run wiki lint sweeps when triggered from the UI."""
 

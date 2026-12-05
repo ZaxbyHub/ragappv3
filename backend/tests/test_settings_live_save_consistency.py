@@ -13,11 +13,16 @@
 * Lowering ``orphan_rescan_interval_seconds`` applies mid-sleep (AC8).
 """
 
+import ast
 import asyncio
 import gc
 import json
 import logging
+import sqlite3
+import threading
 import time
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1143,3 +1148,117 @@ async def test_orphan_rescan_interval_change_applies_mid_sleep(monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.asyncio
+async def test_settings_commit_and_live_publication_agree(settings_api, tmp_path, monkeypatch):
+    first_commit = threading.Event()
+    second_at_save = threading.Event()
+    second_apply = threading.Event()
+    validate_urls = settings_routes._validate_updated_urls
+    apply = settings_routes._apply_validated_settings
+    monkeypatch.setattr(settings, "retrieval_top_k", 10)
+
+    def before_save(update):
+        validate_urls(update)
+        if update.retrieval_top_k == 12:
+            second_at_save.set()
+
+    def publish(values):
+        value = values.get("retrieval_top_k")
+        if value == 11:
+            first_commit.set()
+            # Wait for the second handler itself, then let it take the
+            # publication path if the routes are not serialized.
+            assert second_at_save.wait(timeout=5)
+            second_apply.wait(timeout=2)
+        result = apply(values)
+        if value == 12:
+            second_apply.set()
+        return result
+
+    monkeypatch.setattr(settings_routes, "_validate_updated_urls", before_save)
+    monkeypatch.setattr(settings_routes, "_apply_validated_settings", publish)
+    assert (await settings_api({"retrieval_top_k": 10})).status_code == 200
+    first = asyncio.create_task(settings_api.post({"retrieval_top_k": 11}))
+    second = None
+    try:
+        assert await asyncio.to_thread(first_commit.wait, 4)
+        second = asyncio.create_task(settings_api({"retrieval_top_k": 12}))
+        responses = await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+        assert [response.status_code for response in responses] == [200, 200]
+    finally:
+        second_at_save.set()
+        second_apply.set()
+        pending = [task for task in (first, second) if task is not None]
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    with closing(sqlite3.connect(tmp_path / "live_save.db")) as conn:
+        row = conn.execute(
+            "SELECT value FROM settings_kv WHERE key = ?", ("retrieval_top_k",)
+        ).fetchone()
+    assert row is not None
+    assert json.loads(row[0]) == settings.retrieval_top_k == 12
+
+
+@pytest.mark.asyncio
+async def test_chunk_overlap_rejections_share_error_shape(settings_api, tmp_path):
+    valid = {"chunk_size_chars": 2000, "chunk_overlap_chars": 1999}
+    assert (await settings_api(valid)).status_code == 200
+    modern = await settings_api({"chunk_size_chars": 2000, "chunk_overlap_chars": 2000})
+    legacy = await settings_api({"chunk_size": 500, "chunk_overlap": 500})
+    for response, field in ((modern, "chunk_overlap_chars"), (legacy, "chunk_overlap")):
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert isinstance(detail, list) and detail
+        assert any(
+            e["loc"][0] == "body"
+            and e["type"]
+            and field in e["msg"]
+            for e in detail
+        )
+
+    with closing(sqlite3.connect(tmp_path / "live_save.db")) as conn:
+        stored = {
+            key: json.loads(value)
+            for key, value in conn.execute(
+                "SELECT key, value FROM settings_kv WHERE key IN (?, ?)",
+                tuple(valid),
+            )
+        }
+    assert stored == valid
+    assert {key: getattr(settings, key) for key in valid} == valid
+
+
+@pytest.mark.asyncio
+async def test_declared_operating_modes_save_live_and_persist(settings_api, tmp_path):
+    modes = {"maintenance_mode": not settings.maintenance_mode,
+             "enable_model_validation": not settings.enable_model_validation}
+    response = await settings_api(modes)
+    assert response.status_code == 200, response.text
+    assert {key: response.json()[key] for key in modes} == modes
+    assert {key: getattr(settings, key) for key in modes} == modes
+    assert not hasattr(app.state, "model_validation")
+
+    with closing(sqlite3.connect(tmp_path / "live_save.db")) as conn:
+        stored = {
+            key: json.loads(value)
+            for key, value in conn.execute(
+                "SELECT key, value FROM settings_kv WHERE key IN (?, ?)",
+                tuple(modes),
+            )
+        }
+    assert stored == modes
+
+
+def test_obsolete_model_validation_app_state_is_absent():
+    app_dir = Path(settings_routes.__file__).resolve().parents[2]
+    for path in (app_dir / "lifespan.py", Path(settings_routes.__file__)):
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        assert not any(
+            isinstance(node, ast.Attribute)
+            and node.attr == "model_validation"
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "state"
+            for node in ast.walk(module)
+        ), path
