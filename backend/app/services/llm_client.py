@@ -8,7 +8,9 @@ import json
 import logging
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
@@ -29,6 +31,43 @@ from app.services.telemetry import start_span
 from app.utils.assistant_sanitizer import sanitize_assistant_content
 
 logger = logging.getLogger(__name__)
+
+# Dedicated pool for the assistant sanitizer (issue #1215). Route handlers run
+# their blocking SQLite work through ``asyncio.to_thread``, i.e. the loop's
+# default executor; sanitizer passes dispatched there could occupy every
+# worker under concurrent completions and queue that SQL behind them. The
+# passes are CPU-bound and serialize on the GIL, so more workers add no
+# throughput; two keep one long pass from holding up every other completion.
+# Created lazily (importing this module spawns no threads) and recreated after
+# the lifespan shutdown releases it (:func:`shutdown_sanitizer_executor`).
+_SANITIZER_MAX_WORKERS = 2
+_sanitizer_executor: Optional[ThreadPoolExecutor] = None
+_sanitizer_executor_lock = threading.Lock()
+
+
+def _get_sanitizer_executor() -> ThreadPoolExecutor:
+    global _sanitizer_executor
+    with _sanitizer_executor_lock:
+        if _sanitizer_executor is None:
+            _sanitizer_executor = ThreadPoolExecutor(
+                max_workers=_SANITIZER_MAX_WORKERS,
+                thread_name_prefix="llm-sanitize",
+            )
+        return _sanitizer_executor
+
+
+def shutdown_sanitizer_executor() -> None:
+    """Release the sanitizer pool (lifespan shutdown hygiene).
+
+    Queued passes are cancelled; a running pass finishes on its own (the
+    sanitizer is linear in its input, issue #1215). ``wait=False`` so the
+    shutdown never blocks on it.
+    """
+    global _sanitizer_executor
+    with _sanitizer_executor_lock:
+        if _sanitizer_executor is not None:
+            _sanitizer_executor.shutdown(wait=False, cancel_futures=True)
+            _sanitizer_executor = None
 
 
 def _summarize_provider_body(status: int, text: str) -> str:
@@ -875,6 +914,21 @@ class LLMClient:
         """
         return sanitize_assistant_content(content)
 
+    async def _sanitize_off_loop(self, content: str) -> str:
+        """Run :meth:`_strip_thinking_content` on the dedicated sanitizer
+        pool, off the event loop (#1209) and off the loop's default executor
+        that handler SQL dispatch uses (#1215).
+
+        The worker is not reclaimable: a cancelled request abandons it and
+        the pass runs to completion (linear in the content, issue #1215).
+        ``run_in_executor`` does not copy the caller's contextvars; the
+        sanitizer is a pure function and reads none.
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _get_sanitizer_executor(), self._strip_thinking_content, content
+        )
+
     async def chat_completion(
         self,
         messages: List[Dict[str, str]],
@@ -1074,15 +1128,12 @@ class LLMClient:
             # Log connection pool metrics
             self._log_pool_stats()
 
-            # Run the sanitizer on a worker thread, not the event-loop
-            # thread (#1209's thread-placement contract). Note: each regex
-            # pass still holds the GIL for its duration, so a single
-            # expensive pass can still stall the loop — tracked in #1215.
-            # The worker is not reclaimable: a cancelled request abandons
-            # it and the pass runs to completion.
-            content = await asyncio.to_thread(
-                self._strip_thinking_content, content
-            )
+            # Run the sanitizer on its dedicated worker pool, not the
+            # event-loop thread (#1209's thread-placement contract) and not
+            # the default executor (#1215). Each regex pass still holds the
+            # GIL for its duration; #1215 made every pass linear, so no
+            # single step stalls the loop for long.
+            content = await self._sanitize_off_loop(content)
             # Issue #571: prefer provider-exact token counts when the
             # provider reports them (OpenAI-compatible `usage`; Ollama maps
             # prompt_eval_count/eval_count onto these fields). The char-based
@@ -1353,10 +1404,9 @@ class LLMClient:
                         raise LLMError("Invalid response: no choices in response")
                     body_choice = choices[0]
                     # Sanitize off the event loop (#1209) — same dispatch as
-                    # the non-stream path above (including its GIL and
-                    # non-reclaimable-worker caveats).
-                    content = await asyncio.to_thread(
-                        self._strip_thinking_content,
+                    # the non-stream path above (including its
+                    # non-reclaimable-worker caveat).
+                    content = await self._sanitize_off_loop(
                         body_choice.get("message", {}).get("content", ""),
                     )
                     # The answer text is visible output: count it and record

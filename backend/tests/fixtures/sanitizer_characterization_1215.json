@@ -1,0 +1,2292 @@
+[
+ {
+  "name": "empty",
+  "input": "",
+  "expected": ""
+ },
+ {
+  "name": "whitespace_only",
+  "input": "  \n\t \n",
+  "expected": ""
+ },
+ {
+  "name": "benign_prose",
+  "input": "The capital of France is Paris.\n\nIt sits on the Seine.",
+  "expected": "The capital of France is Paris.\n\nIt sits on the Seine."
+ },
+ {
+  "name": "benign_markdown",
+  "input": "# Title\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted line\n",
+  "expected": "# Title\n\n- one\n- two\n\n1. first\n2. second\n\n> quoted line"
+ },
+ {
+  "name": "unicode_prose",
+  "input": "Caf\u00e9 \u2014 na\u00efve r\u00e9sum\u00e9 \u65e5\u672c\u8a9e \ud83d\ude00 \u0645\u0631\u062d\u0628\u0627",
+  "expected": "Caf\u00e9 \u2014 na\u00efve r\u00e9sum\u00e9 \u65e5\u672c\u8a9e \ud83d\ude00 \u0645\u0631\u062d\u0628\u0627"
+ },
+ {
+  "name": "think_closed",
+  "input": "<think>reasoning here</think>The answer.",
+  "expected": "The answer."
+ },
+ {
+  "name": "think_closed_attrs",
+  "input": "<think type=\"inner\" id=3>hidden</think>\n\nVisible.",
+  "expected": "Visible."
+ },
+ {
+  "name": "think_closed_mixed_case",
+  "input": "<THINK>Hidden</Think>Shown",
+  "expected": "Shown"
+ },
+ {
+  "name": "think_multiple",
+  "input": "<think>a</think>One <think>b</think>Two",
+  "expected": "One Two"
+ },
+ {
+  "name": "think_multiline",
+  "input": "<think>\nline1\nline2\n</think>\n\nFinal answer\n",
+  "expected": "Final answer"
+ },
+ {
+  "name": "think_unclosed_tail",
+  "input": "Answer first. <think>never closed reasoning",
+  "expected": "Answer first."
+ },
+ {
+  "name": "think_unclosed_only",
+  "input": "<think>only reasoning, stream cut",
+  "expected": ""
+ },
+ {
+  "name": "think_nested",
+  "input": "<think>outer <think>inner</think> still outer</think>after",
+  "expected": "still outer</think>after"
+ },
+ {
+  "name": "think_overlap_opener",
+  "input": "<think<think>x</think>y",
+  "expected": "y"
+ },
+ {
+  "name": "think_no_gt",
+  "input": "<think attr never closes and text continues",
+  "expected": "<think attr never closes and text continues"
+ },
+ {
+  "name": "thinking_word_not_tag",
+  "input": "<thinking>not a think tag</thinking> kept",
+  "expected": "<thinking>not a think tag</thinking> kept"
+ },
+ {
+  "name": "think_close_only",
+  "input": "prefix</think>suffix",
+  "expected": "prefix</think>suffix"
+ },
+ {
+  "name": "lhs_rhs",
+  "input": "_lhs hidden reasoning _rhs visible",
+  "expected": "visible"
+ },
+ {
+  "name": "lhs_identifier",
+  "input": "expr_lhs = 1; expr_rhs = 2",
+  "expected": "expr_lhs = 1; expr_rhs = 2"
+ },
+ {
+  "name": "lhs_unclosed",
+  "input": "_lhs never closed",
+  "expected": "_lhs never closed"
+ },
+ {
+  "name": "lhs_with_think",
+  "input": "_lhs a <think>b _rhs c</think> d _rhs tail",
+  "expected": "tail"
+ },
+ {
+  "name": "thinking_process_block",
+  "input": "Thinking Process:\n1. step\n2. step\n</think>\n\nThe final answer.",
+  "expected": "The final answer."
+ },
+ {
+  "name": "thinking_process_no_close",
+  "input": "Thinking Process: one line\nSecond line answer.",
+  "expected": "Second line answer."
+ },
+ {
+  "name": "thinking_process_lower",
+  "input": "thinking process: lower case\n</think> after",
+  "expected": "after"
+ },
+ {
+  "name": "thinking_process_mid",
+  "input": "Intro. Thinking Process: x </think>   Tail.",
+  "expected": "Intro. Tail."
+ },
+ {
+  "name": "answer_wrapped",
+  "input": "<answer>The wrapped answer.</answer>",
+  "expected": "The wrapped answer."
+ },
+ {
+  "name": "answer_attrs",
+  "input": "<answer lang=\"en\">Attr answer</answer >",
+  "expected": "Attr answer"
+ },
+ {
+  "name": "answer_case",
+  "input": "<ANSWER>Upper</Answer>",
+  "expected": "Upper"
+ },
+ {
+  "name": "answer_lone_closer",
+  "input": "Just text</answer>",
+  "expected": "Just text"
+ },
+ {
+  "name": "answer_unclosed_prefix",
+  "input": "<answer never closes",
+  "expected": "<answer never closes"
+ },
+ {
+  "name": "answer_with_think",
+  "input": "<think>plan</think><answer>Result</answer>",
+  "expected": "Result"
+ },
+ {
+  "name": "fence_with_think",
+  "input": "Example:\n```xml\n<think>keep me</think>\n```\nDone.",
+  "expected": "Example:\n```xml\n<think>keep me</think>\n```\nDone."
+ },
+ {
+  "name": "fence_with_answer",
+  "input": "```html\n<answer>literal</answer>\n```\n<answer>strip</answer>",
+  "expected": "```html\n<answer>literal</answer>\n```\nstrip"
+ },
+ {
+  "name": "fence_tilde",
+  "input": "~~~\n<think>kept</think>\n~~~\n<think>gone</think>after",
+  "expected": "~~~\n<think>kept</think>\n~~~\nafter"
+ },
+ {
+  "name": "fence_unclosed",
+  "input": "```\n<think>protected forever",
+  "expected": "```\n<think>protected forever"
+ },
+ {
+  "name": "fence_quoted",
+  "input": "> ```\n> <think>q</think>\n> ```\n<think>x</think>y",
+  "expected": "> ```\n> <think>q</think>\n> ```\ny"
+ },
+ {
+  "name": "fence_list",
+  "input": "- ```\n  <answer>a</answer>\n  ```\n<answer>b</answer>",
+  "expected": "- ```\n  <answer>a</answer>\n  ```\nb"
+ },
+ {
+  "name": "fence_crlf",
+  "input": "```\r\n<think>kept</think>\r\n```\r\n<think>gone</think>ok",
+  "expected": "```\r\n<think>kept</think>\r\n```\r\nok"
+ },
+ {
+  "name": "inline_code_think",
+  "input": "Use `<think>` tags like `<think>x</think>` in prompts.",
+  "expected": "Use `<think>` tags like `<think>x</think>` in prompts."
+ },
+ {
+  "name": "inline_code_unpaired",
+  "input": "a ` stray <think>gone</think> b",
+  "expected": "a ` stray  b"
+ },
+ {
+  "name": "inline_double_backtick",
+  "input": "``<think>kept</think>`` then <think>gone</think>z",
+  "expected": "``<think>kept</think>`` then z"
+ },
+ {
+  "name": "wrapper_on_fence_line",
+  "input": "<answer> ```\ncode <think>k</think>\n```</answer>",
+  "expected": "```\ncode <think>k</think>\n```</answer>"
+ },
+ {
+  "name": "leading_ws_fence",
+  "input": "    ```\n<think>x</think>\n```",
+  "expected": "```\n<think>x</think>\n```"
+ },
+ {
+  "name": "nested_mixed",
+  "input": "Thinking Process: _lhs <think>a</think> _rhs </think> <answer>B</answer>",
+  "expected": "B"
+ },
+ {
+  "name": "blockquote_think",
+  "input": "> <think>q</think> quoted",
+  "expected": ">  quoted"
+ },
+ {
+  "name": "think_then_fence_join",
+  "input": "x<think>a</think>```\n<think>b</think>\n```",
+  "expected": "x```\n\n```"
+ },
+ {
+  "name": "adv_think_space",
+  "input": "<think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think ",
+  "expected": "<think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think <think"
+ },
+ {
+  "name": "adv_think_lt",
+  "input": "<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<",
+  "expected": "<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<<think<"
+ },
+ {
+  "name": "adv_answer_space",
+  "input": "<answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer ",
+  "expected": "<answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer <answer"
+ },
+ {
+  "name": "adv_blank_lines",
+  "input": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+  "expected": ""
+ },
+ {
+  "name": "adv_think_openers_tail",
+  "input": "<think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think><think>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "expected": ""
+ },
+ {
+  "name": "adv_think_x",
+  "input": "<think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x <think>x ",
+  "expected": ""
+ },
+ {
+  "name": "adv_close_backtick",
+  "input": "<think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` <think>x</think>`a` ",
+  "expected": "`a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a` `a`"
+ },
+ {
+  "name": "adv_list_markers",
+  "input": "<think>\n- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - ",
+  "expected": ""
+ },
+ {
+  "name": "adv_backtick_runs",
+  "input": "`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a",
+  "expected": "`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a`a"
+ },
+ {
+  "name": "adv_answer_lt",
+  "input": "<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<",
+  "expected": "<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<<answer<"
+ },
+ {
+  "name": "adv_close_answer_space",
+  "input": "</answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer ",
+  "expected": "</answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer </answer"
+ },
+ {
+  "name": "adv_mixed_prefixes",
+  "input": "<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<<think <answer <think<>end",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_000",
+  "input": "\u00e91. </answer>\n<think \ud83d\ude001. \t\ud83d\ude00\nx<<ANSWER a=1>_lhs```",
+  "expected": "\u00e91."
+ },
+ {
+  "name": "fuzz_001",
+  "input": "</think><think ```>_lhs</answer >- x> </think>```<think\r\n",
+  "expected": "</think>```<think"
+ },
+ {
+  "name": "fuzz_002",
+  "input": "><answer1. > x_lhs",
+  "expected": "><answer1. > x_lhs"
+ },
+ {
+  "name": "fuzz_003",
+  "input": "\u65e5<answer_lhs<answer><thinking><ANSWER a=1>``~~~1. > _rhs x<answer>`</answer>\n",
+  "expected": "\u65e5<answer_lhs<thinking>``~~~1. > _rhs x`"
+ },
+ {
+  "name": "fuzz_004",
+  "input": "<think>- <thinking><answer\n\n- </answer>\r\n<<think `\n\n<<x_lhs",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_005",
+  "input": "``<ANSWER a=1><answer</think>`\ud83d\ude00\n\n```<think\ud83d\ude00\n\n<answer <THINK x>- \n</think>> ",
+  "expected": "```\ud83d\ude00\n\n```<think\ud83d\ude00\n\n<answer <THINK x>- \n</think>>"
+ },
+ {
+  "name": "fuzz_006",
+  "input": "\n> ~~~~~~<answer\r\n_lhs<THINK x>x- <thinkThinking Process:   \ud83d\ude00   x_lhs~~~",
+  "expected": "> ~~~~~~<answer\r\n_lhs<THINK x>x- <thinkThinking Process:   \ud83d\ude00   x_lhs~~~"
+ },
+ {
+  "name": "fuzz_007",
+  "input": " <ANSWER a=1>\n\n<answer ",
+  "expected": "<answer"
+ },
+ {
+  "name": "fuzz_008",
+  "input": "<answer ",
+  "expected": "<answer"
+ },
+ {
+  "name": "fuzz_009",
+  "input": "~~~<think<thinking><answer\n\n```<~~~<answer",
+  "expected": "~~~<think<thinking><answer\n\n```<~~~<answer"
+ },
+ {
+  "name": "fuzz_010",
+  "input": "\n\n\n\nThinking Process:<answer - \n\n<answer ",
+  "expected": "Thinking Process:<answer - \n\n<answer"
+ },
+ {
+  "name": "fuzz_011",
+  "input": "</answer>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_012",
+  "input": "\u65e5<think<thinking>>x_lhs\r\n</answer><answer<thinking>\n</think>x<think<answer</answer >",
+  "expected": "\u65e5x"
+ },
+ {
+  "name": "fuzz_013",
+  "input": "- ~~~\n\u00e9\n> <answer<ANSWER a=1><think>~~~\n\n<think>`",
+  "expected": "- ~~~\n\u00e9\n> <answer<ANSWER a=1><think>~~~\n\n<think>`"
+ },
+ {
+  "name": "fuzz_014",
+  "input": "<ANSWER a=1>\u00e9\r\n<answer   </answer >```",
+  "expected": "\u00e9\r\n```"
+ },
+ {
+  "name": "fuzz_015",
+  "input": "<answer></answer >word   _rhs\n</answer >- \u65e5",
+  "expected": "word   _rhs\n- \u65e5"
+ },
+ {
+  "name": "fuzz_016",
+  "input": "<think ",
+  "expected": "<think"
+ },
+ {
+  "name": "fuzz_017",
+  "input": "_lhs<think<answer``\u00e9``<ANSWER a=1>\n\n<answer ``</think></answer>\u65e5`<think",
+  "expected": "_lhs\u65e5`<think"
+ },
+ {
+  "name": "fuzz_018",
+  "input": "x<think`\t>",
+  "expected": "x"
+ },
+ {
+  "name": "fuzz_019",
+  "input": "_lhsx_lhs_rhs<   <thinking><answer - >Thinking Process:\r\n<think ><</answer>",
+  "expected": "<   <thinking>Thinking Process:"
+ },
+ {
+  "name": "fuzz_020",
+  "input": "\u00e9",
+  "expected": "\u00e9"
+ },
+ {
+  "name": "fuzz_021",
+  "input": "<answer>~~~Thinking Process:1. \t ~~~</think>x_lhs> ",
+  "expected": "~~~Thinking Process:1. \t ~~~</think>x_lhs>"
+ },
+ {
+  "name": "fuzz_022",
+  "input": "<answer \u65e5word   ",
+  "expected": "<answer \u65e5word"
+ },
+ {
+  "name": "fuzz_023",
+  "input": "word`<THINK x>- word\n\n~~~>    ~~~<think>",
+  "expected": "word`"
+ },
+ {
+  "name": "fuzz_024",
+  "input": "<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_025",
+  "input": "<think><ANSWER a=1>> \r\n - <thinking>_rhs<answer <<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_026",
+  "input": " <think<<think</answer >\u00e9<thinking>~~~_lhs<answer <answer>_lhs\ud83d\ude00</answer></answer >1. ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_027",
+  "input": ">1. ``x`- </answer ></answer>``",
+  "expected": ">1. ``x`- ``"
+ },
+ {
+  "name": "fuzz_028",
+  "input": "<answer>xx_lhsword>",
+  "expected": "xx_lhsword>"
+ },
+ {
+  "name": "fuzz_029",
+  "input": "<THINK x>> x_lhs<_lhs\r\nword1.    <ANSWER a=1>~~~1. ``<think\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_030",
+  "input": "- ",
+  "expected": "-"
+ },
+ {
+  "name": "fuzz_031",
+  "input": "<thinking>wordThinking Process:<answer <answer<answer</think><\r\n``1. ```_rhs   <\ud83d\ude00",
+  "expected": "<thinking>word<\r\n``1. ```_rhs   <\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_032",
+  "input": "</answer></think>x```~~~> - <answer<think<think <answer><THINK x>",
+  "expected": "</think>x```~~~> - <answer"
+ },
+ {
+  "name": "fuzz_033",
+  "input": "1. \ud83d\ude00> <<answer><answer <THINK x>\n\n> <thinking>> > \n<thinking> <answer~~~\u65e5",
+  "expected": "1. \ud83d\ude00> <<answer"
+ },
+ {
+  "name": "fuzz_034",
+  "input": "````1. ~~~</think>x_lhs<answer><answer<answer1. - <THINK x>",
+  "expected": "````1. ~~~</think>x_lhs<answer><answer<answer1. - <THINK x>"
+ },
+ {
+  "name": "fuzz_035",
+  "input": "<<THINK x>></answer >```<answer \t<answer<thinking>\n<ANSWER a=1>\r\n<answerword",
+  "expected": "<"
+ },
+ {
+  "name": "fuzz_036",
+  "input": "_rhs<answer\u00e9~~~<thinking>\n   \n<think \tx<word",
+  "expected": "_rhs<answer\u00e9~~~<thinking>\n   \n<think \tx<word"
+ },
+ {
+  "name": "fuzz_037",
+  "input": "x_lhs<answer Thinking Process:word</answer>> \u00e9\ud83d\ude00\n\n<~~~<think\n\n<THINK x></think>> > - ",
+  "expected": "x_lhs> \u00e9\ud83d\ude00\n\n<~~~> > -"
+ },
+ {
+  "name": "fuzz_038",
+  "input": ">- ",
+  "expected": ">-"
+ },
+ {
+  "name": "fuzz_039",
+  "input": "\u00e9word\n\n``<answer  > _rhs> <answer>_rhs",
+  "expected": "\u00e9word\n\n`` _rhs> _rhs"
+ },
+ {
+  "name": "fuzz_040",
+  "input": "<answerThinking Process:",
+  "expected": "<answerThinking Process:"
+ },
+ {
+  "name": "fuzz_041",
+  "input": "word_rhs`<think Thinking Process:~~~<answer>\n \r\n<answer\u00e9</think>",
+  "expected": "word_rhs`"
+ },
+ {
+  "name": "fuzz_042",
+  "input": "_rhsThinking Process:</answer ><THINK x></answer>></think>\n\n- \t\ud83d\ude00\n\n",
+  "expected": "_rhsThinking Process:\n\n- \t\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_043",
+  "input": "word\n\n```<answer  \u65e5x",
+  "expected": "word\n\n```<answer  \u65e5x"
+ },
+ {
+  "name": "fuzz_044",
+  "input": "<think><think \r\n_lhs<think_rhs</think>x_lhs",
+  "expected": "x_lhs"
+ },
+ {
+  "name": "fuzz_045",
+  "input": "~~~<> <think<think><ANSWER a=1><think",
+  "expected": "~~~<> <think<think><ANSWER a=1><think"
+ },
+ {
+  "name": "fuzz_046",
+  "input": "1. <think><THINK x><think<THINK x></answer><answer<think>\u65e5</answer>",
+  "expected": "1."
+ },
+ {
+  "name": "fuzz_047",
+  "input": "\r\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_048",
+  "input": "<</answer>",
+  "expected": "<"
+ },
+ {
+  "name": "fuzz_049",
+  "input": "\r\nx_lhs`_rhs word``   <answer <answer",
+  "expected": "x_lhs`_rhs word``   <answer <answer"
+ },
+ {
+  "name": "fuzz_050",
+  "input": "<- <_rhsThinking Process:</think></think><think></answer><think \t_rhs<answer>x_lhs _lhs</answer >",
+  "expected": "<- <_rhs</think>"
+ },
+ {
+  "name": "fuzz_051",
+  "input": "</answer >\r\n   Thinking Process:~~~  <\r\nx_lhs~~~\t</answer><answer- \n\n",
+  "expected": "Thinking Process:~~~  <\r\nx_lhs~~~\t<answer-"
+ },
+ {
+  "name": "fuzz_052",
+  "input": "</answer>_rhs",
+  "expected": "_rhs"
+ },
+ {
+  "name": "fuzz_053",
+  "input": "\r\n<answer```x<ANSWER a=1>_lhsx1. - >`\u00e9   \t``\r\n",
+  "expected": "_lhsx1. - >`\u00e9   \t``"
+ },
+ {
+  "name": "fuzz_054",
+  "input": "   Thinking Process:_lhs\n_lhsx_lhs\r\n\n\n",
+  "expected": "Thinking Process:_lhs\n_lhsx_lhs"
+ },
+ {
+  "name": "fuzz_055",
+  "input": "_lhs\ud83d\ude00</answer >- \ud83d\ude00<answer>\n\n<think x<answer><thinking>>",
+  "expected": "_lhs\ud83d\ude00- \ud83d\ude00"
+ },
+ {
+  "name": "fuzz_056",
+  "input": "`````1. x_lhsThinking Process:<",
+  "expected": "`````1. x_lhsThinking Process:<"
+ },
+ {
+  "name": "fuzz_057",
+  "input": "<ANSWER a=1>1. ```<ANSWER a=1><<answer></answer><thinking><ANSWER a=1>\r\n</answer ><think Thinking Process:> <think><ANSWER a=1>",
+  "expected": "1. ```<ANSWER a=1><<answer></answer><thinking><ANSWER a=1>\r\n</answer ><think Thinking Process:> <think><ANSWER a=1>"
+ },
+ {
+  "name": "fuzz_058",
+  "input": "<think> ````",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_059",
+  "input": "1. ",
+  "expected": "1."
+ },
+ {
+  "name": "fuzz_060",
+  "input": "\u65e5\t~~~<answer>\u00e9<answer ",
+  "expected": "\u65e5\t~~~\u00e9<answer"
+ },
+ {
+  "name": "fuzz_061",
+  "input": "- Thinking Process:1. \r\n<think>> ",
+  "expected": "- Thinking Process:1."
+ },
+ {
+  "name": "fuzz_062",
+  "input": "<think>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_063",
+  "input": "``<ANSWER a=1>>1. \u00e9- <thinking>\n</think>x_lhs> ",
+  "expected": "``>1. \u00e9- <thinking>\n</think>x_lhs>"
+ },
+ {
+  "name": "fuzz_064",
+  "input": "_rhs_rhs",
+  "expected": "_rhs_rhs"
+ },
+ {
+  "name": "fuzz_065",
+  "input": "<THINK x>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_066",
+  "input": "<ANSWER a=1>\u00e9",
+  "expected": "\u00e9"
+ },
+ {
+  "name": "fuzz_067",
+  "input": "Thinking Process:``<think ``<think>~~~Thinking Process:`\t\u00e9<THINK x>\r\n<</think><answer ",
+  "expected": "Thinking Process:``<think ``<think>~~~Thinking Process:`\t\u00e9<answer"
+ },
+ {
+  "name": "fuzz_068",
+  "input": "</answer><\u65e5\t<answer\u00e9_rhs\r\n\ud83d\ude00<think></think><think>",
+  "expected": "<\u65e5\t<answer\u00e9_rhs\r\n\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_069",
+  "input": "_rhs\ud83d\ude00",
+  "expected": "_rhs\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_070",
+  "input": "<thinking><think _lhs\u65e5> \n\n~~~\t\r\n<answer",
+  "expected": "<thinking>"
+ },
+ {
+  "name": "fuzz_071",
+  "input": "~~~<think>1. <ANSWER a=1></answer>``~~~\r\n<\r\n",
+  "expected": "~~~<think>1. <ANSWER a=1></answer>``~~~\r\n<"
+ },
+ {
+  "name": "fuzz_072",
+  "input": "`</answer ><thinking></answer>\ud83d\ude00<THINK x><answer>``_lhs",
+  "expected": "`<thinking>\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_073",
+  "input": "word\n\n<think >~~~````x><<<_lhs<think>```Thinking Process:~~~",
+  "expected": "word"
+ },
+ {
+  "name": "fuzz_074",
+  "input": "_rhs<ANSWER a=1><answer>x_lhsx<think>\u00e9<THINK x>> ~~~      <think <ANSWER a=1>1. ",
+  "expected": "_rhsx_lhsx"
+ },
+ {
+  "name": "fuzz_075",
+  "input": "- <answer></answer><think x_lhs~~~</think>\n\n\n```x_lhs\t",
+  "expected": "-"
+ },
+ {
+  "name": "fuzz_076",
+  "input": "x_lhs Thinking Process:- \u65e5<think>>```\n\n```<think <answer>>1. <~~~",
+  "expected": "x_lhs Thinking Process:- \u65e5"
+ },
+ {
+  "name": "fuzz_077",
+  "input": "```<``\ud83d\ude00",
+  "expected": "```<``\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_078",
+  "input": "\u00e9x ",
+  "expected": "\u00e9x"
+ },
+ {
+  "name": "fuzz_079",
+  "input": "x<<think `> word_lhs\ud83d\ude00``\n<think `\n\n",
+  "expected": "x<"
+ },
+ {
+  "name": "fuzz_080",
+  "input": "<think><thinkThinking Process:<answer>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_081",
+  "input": "</answer >``Thinking Process:",
+  "expected": "``Thinking Process:"
+ },
+ {
+  "name": "fuzz_082",
+  "input": "\t<ANSWER a=1>>``<think word",
+  "expected": ">``<think word"
+ },
+ {
+  "name": "fuzz_083",
+  "input": "\n\n<\r\n```\u65e5_rhs_rhs<think<```- \u00e9<answer\u65e5> ",
+  "expected": "<\r\n```\u65e5_rhs_rhs<think<```- \u00e9<answer\u65e5>"
+ },
+ {
+  "name": "fuzz_084",
+  "input": "\ud83d\ude00<answer>> - <ANSWER a=1>\r\nThinking Process:<answer</answer>word",
+  "expected": "\ud83d\ude00> - \r\nThinking Process:word"
+ },
+ {
+  "name": "fuzz_085",
+  "input": "word</think><thinking><think",
+  "expected": "word</think><thinking><think"
+ },
+ {
+  "name": "fuzz_086",
+  "input": ">_lhs<think \u00e9><answer><ANSWER a=1><ANSWER a=1>1. <answer\u00e91. <thinking>\n\r\nx_lhs",
+  "expected": ">_lhs"
+ },
+ {
+  "name": "fuzz_087",
+  "input": "<ANSWER a=1></answer >\t<think \ud83d\ude00<ANSWER a=1>_lhs\u65e5\ud83d\ude00_lhs<thinking><think<ANSWER a=1>_lhs\r\n x> ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_088",
+  "input": "<think>``   >````\u00e9<THINK x>\n\n   <thinking><ANSWER a=1><think>\t</answer>>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_089",
+  "input": "<think>   ```",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_090",
+  "input": "<think>```~~~> <answer ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_091",
+  "input": "```> <ANSWER a=1>x```",
+  "expected": "```> x```"
+ },
+ {
+  "name": "fuzz_092",
+  "input": "\u00e9</think>x_lhs<thinking>`\r\nword<think word_rhs_rhs<ANSWER a=1>\n1. \r\nx_lhs  ",
+  "expected": "\u00e9</think>x_lhs<thinking>`\r\nword"
+ },
+ {
+  "name": "fuzz_093",
+  "input": "_rhs1. \u65e5</think>_rhs</answer >\u65e51. <thinking>\n\n_rhs\n\nx_lhs",
+  "expected": "_rhs1. \u65e5</think>_rhs\u65e51. <thinking>\n\n_rhs\n\nx_lhs"
+ },
+ {
+  "name": "fuzz_094",
+  "input": "</answer></answer >",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_095",
+  "input": "\ud83d\ude00",
+  "expected": "\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_096",
+  "input": "<thinking>``<\n\n\ud83d\ude00\u00e9- \r\n<THINK x>x_lhs`1. \u65e5</answer ><",
+  "expected": "<thinking>``<\n\n\ud83d\ude00\u00e9-"
+ },
+ {
+  "name": "fuzz_097",
+  "input": "\u65e5<think<thinkx``_lhs   <answer<ANSWER a=1>\ud83d\ude00\ud83d\ude00word_rhs``<answer>Thinking Process:<thinking>_rhs",
+  "expected": "\u65e5"
+ },
+ {
+  "name": "fuzz_098",
+  "input": "\u65e5<answer<answer wordx_lhs>",
+  "expected": "\u65e5"
+ },
+ {
+  "name": "fuzz_099",
+  "input": "<think x\u00e9<<answer<",
+  "expected": "<think x\u00e9<<answer<"
+ },
+ {
+  "name": "fuzz_100",
+  "input": "\ud83d\ude00 <THINK x><answer``- \n\n</answer><ANSWER a=1>",
+  "expected": "\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_101",
+  "input": "<think> </answer>Thinking Process:`<answer _lhsThinking Process:\n\t``</answer >",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_102",
+  "input": "<thinking><thinking>\r\n   </think>\n <ANSWER a=1>word<think </think>   - ",
+  "expected": "<thinking><thinking>\r\n   </think>\n word"
+ },
+ {
+  "name": "fuzz_103",
+  "input": "</think>\tx \n\n``\ud83d\ude00<think>Thinking Process:\u65e5<ANSWER a=1>``word<thinking><<ANSWER a=1>",
+  "expected": "</think>\tx \n\n``\ud83d\ude00<think>Thinking Process:\u65e5``word<thinking><"
+ },
+ {
+  "name": "fuzz_104",
+  "input": "</answer >1. ",
+  "expected": "1."
+ },
+ {
+  "name": "fuzz_105",
+  "input": "\n</think>\n\u65e5<<ANSWER a=1>1. > <answer<think_lhs_lhs",
+  "expected": "</think>\n\u65e5<1. > <answer<think_lhs_lhs"
+ },
+ {
+  "name": "fuzz_106",
+  "input": "x_lhsx_lhs1. <thinking>\tx<THINK x><think\t`",
+  "expected": "x_lhsx_lhs1. <thinking>\tx"
+ },
+ {
+  "name": "fuzz_107",
+  "input": "1. x_lhs\u00e9</answer ></answer><answer></answer>1. </answer>_rhs<think ",
+  "expected": "1. x_lhs\u00e91. _rhs<think"
+ },
+ {
+  "name": "fuzz_108",
+  "input": "\n\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_109",
+  "input": "<think<think<think<\n\n\n\u00e9\r\n",
+  "expected": "<think<think<think<\n\n\n\u00e9"
+ },
+ {
+  "name": "fuzz_110",
+  "input": "```- </answer >\r\n<thinking>\ud83d\ude00\u65e5</answer >\r\n<THINK x>``\u65e5\r\nx_lhs",
+  "expected": "```- </answer >\r\n<thinking>\ud83d\ude00\u65e5</answer >\r\n<THINK x>``\u65e5\r\nx_lhs"
+ },
+ {
+  "name": "fuzz_111",
+  "input": "\u65e5x_lhsx_lhs``~~~</answer ><think\u65e5x<thinking>Thinking Process:<answer ",
+  "expected": "\u65e5x_lhsx_lhs``~~~<think\u65e5x<thinking>Thinking Process:<answer"
+ },
+ {
+  "name": "fuzz_112",
+  "input": "<think\n\t\n>\u65e5</think>~~~word",
+  "expected": "~~~word"
+ },
+ {
+  "name": "fuzz_113",
+  "input": "\tword",
+  "expected": "word"
+ },
+ {
+  "name": "fuzz_114",
+  "input": "\u65e5word</answer>>`<think>\r\n<ANSWER a=1>- <think",
+  "expected": "\u65e5word>`"
+ },
+ {
+  "name": "fuzz_115",
+  "input": "_rhs<think \t<THINK x>_rhs``\n\n\n<answer>",
+  "expected": "_rhs"
+ },
+ {
+  "name": "fuzz_116",
+  "input": "1. _lhs\n\n<answer <think \r\n\n\nThinking Process:",
+  "expected": "1. _lhs\n\n<answer <think \r\n\n\nThinking Process:"
+ },
+ {
+  "name": "fuzz_117",
+  "input": "<answer>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_118",
+  "input": "<thinking>```<think><answer<answer</answer><ANSWER a=1><answer\r\n</think>\nword\t\u00e9",
+  "expected": "<thinking>```\nword\t\u00e9"
+ },
+ {
+  "name": "fuzz_119",
+  "input": "<THINK x>1. x_lhs- - ````<thinkx_lhsx",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_120",
+  "input": "_rhs\n<think><thinking>- 1. \n> x_lhs\ud83d\ude00\n\n",
+  "expected": "_rhs"
+ },
+ {
+  "name": "fuzz_121",
+  "input": "\n\n<`</think><answer~~~\u00e9<<answer ",
+  "expected": "<`</think><answer~~~\u00e9<<answer"
+ },
+ {
+  "name": "fuzz_122",
+  "input": "<answer<ANSWER a=1></answer>   <1. <THINK x>",
+  "expected": "<1."
+ },
+ {
+  "name": "fuzz_123",
+  "input": " _lhs<THINK x>\n\n><ANSWER a=1><think>x_lhs_rhs- ",
+  "expected": "-"
+ },
+ {
+  "name": "fuzz_124",
+  "input": "><THINK x>>    \n\n\ud83d\ude00<answerThinking Process:   ",
+  "expected": ">"
+ },
+ {
+  "name": "fuzz_125",
+  "input": "<think  \n\n~~~\t<think ```- <x_lhs<answer></answer >",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_126",
+  "input": "<THINK x><think - </answer >- <think <ANSWER a=1>x\u00e9<think></think><answer><answer",
+  "expected": "<answer"
+ },
+ {
+  "name": "fuzz_127",
+  "input": "x_lhs<answer```</think>",
+  "expected": "x_lhs"
+ },
+ {
+  "name": "fuzz_128",
+  "input": "<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_129",
+  "input": "<ANSWER a=1>><thinking> 1. \r\n> \n\n</answer>\u65e5",
+  "expected": "><thinking> 1. \r\n> \n\n\u65e5"
+ },
+ {
+  "name": "fuzz_130",
+  "input": "   `~~~_rhs\u65e5</think></answer ><THINK x>",
+  "expected": "`~~~_rhs\u65e5</think>"
+ },
+ {
+  "name": "fuzz_131",
+  "input": "<think><answer <thinkx\n\ud83d\ude00\t- </think>`~~~<thinking><answer",
+  "expected": "`~~~<thinking><answer"
+ },
+ {
+  "name": "fuzz_132",
+  "input": "<think <thinking><<THINK x><THINK x> ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_133",
+  "input": "<ANSWER a=1>_rhs\u65e5<ANSWER a=1>word<ANSWER a=1><answer>- <thinking>~~~<THINK x></answer >\n\n</answer >   ",
+  "expected": "_rhs\u65e5word- <thinking>~~~"
+ },
+ {
+  "name": "fuzz_134",
+  "input": "\t``x_lhs``<think <ANSWER a=1>\r\n\ud83d\ude00\u65e5x- ",
+  "expected": "``x_lhs``"
+ },
+ {
+  "name": "fuzz_135",
+  "input": "\u00e9`_lhs</answer>",
+  "expected": "\u00e9`_lhs"
+ },
+ {
+  "name": "fuzz_136",
+  "input": "1. > \r\nx</answer><answerx_rhs\u00e9</answer>\t_lhsword",
+  "expected": "1. > \r\nx<answerx_rhs\u00e9\t_lhsword"
+ },
+ {
+  "name": "fuzz_137",
+  "input": "<thinking>Thinking Process:<x<answer word<answer \n\r\n`x",
+  "expected": "<thinking>Thinking Process:<x<answer word<answer \n\r\n`x"
+ },
+ {
+  "name": "fuzz_138",
+  "input": "x_lhs> ``<think>> ````` 1. _rhs_lhs```<THINK x>\t</answer >\t- <",
+  "expected": "x_lhs> ``"
+ },
+ {
+  "name": "fuzz_139",
+  "input": "word<",
+  "expected": "word<"
+ },
+ {
+  "name": "fuzz_140",
+  "input": "\n\n</answer><thinking>\u65e5> ``> ",
+  "expected": "<thinking>\u65e5> ``>"
+ },
+ {
+  "name": "fuzz_141",
+  "input": "></answer >1. _lhs<answer `<answer><</answer >",
+  "expected": ">1. _lhs<"
+ },
+ {
+  "name": "fuzz_142",
+  "input": "<answer\t<ANSWER a=1><answer <answer    > - Thinking Process:1. _rhs<answer>",
+  "expected": "- Thinking Process:1. _rhs"
+ },
+ {
+  "name": "fuzz_143",
+  "input": "\u65e5x_lhs</answer>\u00e9</answer>_rhs<ANSWER a=1>>1. Thinking Process:_rhs</think></answer>- ",
+  "expected": "\u65e5x_lhs\u00e9_rhs>1. -"
+ },
+ {
+  "name": "fuzz_144",
+  "input": "</answer >",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_145",
+  "input": "``\u00e9</answer ><answer `<answer\u00e9\ud83d\ude00<thinking>`<answer\u65e5>`word</answer >```",
+  "expected": "``\u00e9`<answer\u65e5>`word```"
+ },
+ {
+  "name": "fuzz_146",
+  "input": "\ud83d\ude00`</think><answer>\n",
+  "expected": "\ud83d\ude00`</think>"
+ },
+ {
+  "name": "fuzz_147",
+  "input": "x``_lhs<think><think \ud83d\ude00>- <answer <answer```\u65e5_lhs \u00e9<answer",
+  "expected": "x``_lhs"
+ },
+ {
+  "name": "fuzz_148",
+  "input": "Thinking Process:<thinking><thinking>- <   \r\n\u65e5",
+  "expected": "\u65e5"
+ },
+ {
+  "name": "fuzz_149",
+  "input": "\nword<answer>wordx_lhs\r\nx<answer><think><answer_lhsx_lhs",
+  "expected": "wordwordx_lhs\r\nx"
+ },
+ {
+  "name": "fuzz_150",
+  "input": "> ",
+  "expected": ">"
+ },
+ {
+  "name": "fuzz_151",
+  "input": "_rhs>",
+  "expected": "_rhs>"
+ },
+ {
+  "name": "fuzz_152",
+  "input": "    <think>\u65e51. \ud83d\ude00`\u65e5` ```\u65e5_lhs<thinking>_lhs\t",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_153",
+  "input": "</answer>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_154",
+  "input": "1. <think ",
+  "expected": "1. <think"
+ },
+ {
+  "name": "fuzz_155",
+  "input": "_rhs````<answer>``x\n\n\n <answer<answer\ud83d\ude00",
+  "expected": "_rhs``````x\n\n\n <answer<answer\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_156",
+  "input": "</answer>~~~",
+  "expected": "~~~"
+ },
+ {
+  "name": "fuzz_157",
+  "input": "<ANSWER a=1>- word\n\nx_lhsThinking Process:</answer><thinking><```",
+  "expected": "- word\n\nx_lhsThinking Process:<thinking><```"
+ },
+ {
+  "name": "fuzz_158",
+  "input": "<</think>><\ud83d\ude00```\n<answer><thinking>>`",
+  "expected": "<</think>><\ud83d\ude00```\n<thinking>>`"
+ },
+ {
+  "name": "fuzz_159",
+  "input": "x_rhs <think<ANSWER a=1>",
+  "expected": "x_rhs"
+ },
+ {
+  "name": "fuzz_160",
+  "input": "> <answer <think>\ud83d\ude00`\r\n< </think>~~~   ",
+  "expected": "> <answer ~~~"
+ },
+ {
+  "name": "fuzz_161",
+  "input": "\n\n<think><> <thinking>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_162",
+  "input": "\r\n``\n\n</answer >\u00e9<THINK x>\n\n<answer```   ",
+  "expected": "``\n\n\u00e9"
+ },
+ {
+  "name": "fuzz_163",
+  "input": "```<answer<think\r\n\n<think\u00e9\u00e9 _lhs",
+  "expected": "```<answer<think\r\n\n<think\u00e9\u00e9 _lhs"
+ },
+ {
+  "name": "fuzz_164",
+  "input": "</think>\n\t> <> \n\n\n</think></answer ><think word<think><thinking>_lhs\n\n1. ",
+  "expected": "</think>\n\t> <> \n\n\n</think>"
+ },
+ {
+  "name": "fuzz_165",
+  "input": "<thinking>\ud83d\ude00<answer <think ",
+  "expected": "<thinking>\ud83d\ude00<answer <think"
+ },
+ {
+  "name": "fuzz_166",
+  "input": "<answer\t`<thinking><THINK x>\n\n<thinking>x1. ````<answer>Thinking Process:<think ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_167",
+  "input": "- `</think>\u65e5- <think>",
+  "expected": "- `</think>\u65e5-"
+ },
+ {
+  "name": "fuzz_168",
+  "input": "\n\n```\r\n> > > <THINK x><answer word",
+  "expected": "```\r\n> > > <THINK x><answer word"
+ },
+ {
+  "name": "fuzz_169",
+  "input": "``</answer>~~~<THINK x><<answer word</answer >``` _lhs~~~x`",
+  "expected": "``~~~"
+ },
+ {
+  "name": "fuzz_170",
+  "input": "\tx``",
+  "expected": "x``"
+ },
+ {
+  "name": "fuzz_171",
+  "input": "<thinkx_lhs\n_rhsx_lhs`1. ",
+  "expected": "<thinkx_lhs\n_rhsx_lhs`1."
+ },
+ {
+  "name": "fuzz_172",
+  "input": "\t",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_173",
+  "input": "</answer>_lhsx_lhs<answerword",
+  "expected": "_lhsx_lhs<answerword"
+ },
+ {
+  "name": "fuzz_174",
+  "input": "<answerword\n `<think ",
+  "expected": "<answerword\n `<think"
+ },
+ {
+  "name": "fuzz_175",
+  "input": "<think><answer\n\n\t<THINK x><think\t<think ````word\t\n\n> ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_176",
+  "input": " ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_177",
+  "input": "<answer ``\u65e5`\n\n<</answer><thinking></answer ><answer \ud83d\ude00````\n\n_lhs</think>",
+  "expected": "<thinking>"
+ },
+ {
+  "name": "fuzz_178",
+  "input": "<THINK x>word<<\r\n<thinking>Thinking Process:\n\n<THINK x>x<think>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_179",
+  "input": "   <\n\n\u65e5</answer> \n\nx_lhs</answer>\n\n<think<",
+  "expected": "<\n\n\u65e5 \n\nx_lhs\n\n<think<"
+ },
+ {
+  "name": "fuzz_180",
+  "input": "<think>_lhs- ``- word1. \t\u00e9Thinking Process:word</think><answer \t",
+  "expected": "<answer"
+ },
+ {
+  "name": "fuzz_181",
+  "input": "<think><think<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_182",
+  "input": "`_lhs\u00e9<answer>x",
+  "expected": "`_lhs\u00e9x"
+ },
+ {
+  "name": "fuzz_183",
+  "input": "</think><think>Thinking Process:> </answer><thinking>_rhs``<ANSWER a=1>\n\n\n_rhs",
+  "expected": "</think>"
+ },
+ {
+  "name": "fuzz_184",
+  "input": "_rhs_lhs<<answer\t<1. <think ~~~\t</answer>word<ANSWER a=1><think <answer Thinking Process:<answer ",
+  "expected": "_rhs_lhs<<answer\t<1."
+ },
+ {
+  "name": "fuzz_185",
+  "input": "\n\n\r\n\u00e9<answer>      ",
+  "expected": "\u00e9"
+ },
+ {
+  "name": "fuzz_186",
+  "input": "\n\n<<think~~~<answer </answer ><think><answer ``_lhsx_lhs- </answer >\u65e5<THINK x>   </think>",
+  "expected": "<"
+ },
+ {
+  "name": "fuzz_187",
+  "input": "</think>> \u00e9\ud83d\ude00\n\n<ANSWER a=1><answer1. <THINK x>\r\n<think><answer",
+  "expected": "</think>> \u00e9\ud83d\ude00\n\n<answer1."
+ },
+ {
+  "name": "fuzz_188",
+  "input": "<think <answer",
+  "expected": "<think <answer"
+ },
+ {
+  "name": "fuzz_189",
+  "input": "<thinking>_rhsThinking Process:word_lhs<answer>\ud83d\ude00</answer><think \n\n<think- <answer<ANSWER a=1><think ",
+  "expected": "<thinking>_rhsThinking Process:word_lhs\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_190",
+  "input": "> \n<THINK x>x_lhs\r\n<answer>~~~<THINK x>\n\n> <answer_lhs\n\n<~~~",
+  "expected": ">"
+ },
+ {
+  "name": "fuzz_191",
+  "input": "<think _lhs` </think>\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_192",
+  "input": "x<THINK x><answer<answer></answer>``Thinking Process:<thinking><answer - >> Thinking Process:> _lhs`",
+  "expected": "x"
+ },
+ {
+  "name": "fuzz_193",
+  "input": "> \ud83d\ude00Thinking Process:   ",
+  "expected": "> \ud83d\ude00Thinking Process:"
+ },
+ {
+  "name": "fuzz_194",
+  "input": "\t``\nword``</answer><THINK x>\n\n- \u65e5</answer><<",
+  "expected": "``\nword``"
+ },
+ {
+  "name": "fuzz_195",
+  "input": " x_lhs_lhs\u00e9Thinking Process:<think>> ``\r\nx-  \u65e5<thinking>_rhs",
+  "expected": "x_lhs_lhs\u00e9Thinking Process:"
+ },
+ {
+  "name": "fuzz_196",
+  "input": "<answer word\n<think ><answer \n\u65e5x_lhs<answer>\ud83d\ude00\n>",
+  "expected": "<answer word"
+ },
+ {
+  "name": "fuzz_197",
+  "input": "1. <answer ``<think>\n\nx</answer><think >x_lhs_lhs> <think ",
+  "expected": "1. <answer ``"
+ },
+ {
+  "name": "fuzz_198",
+  "input": "x_lhs_rhs<ANSWER a=1> x_lhs\r\n\t   > ``\ud83d\ude00- _rhs",
+  "expected": "x_lhs_rhs x_lhs\r\n\t   > ``\ud83d\ude00- _rhs"
+ },
+ {
+  "name": "fuzz_199",
+  "input": "\u00e9</answer><answer>1. </think>",
+  "expected": "\u00e91. </think>"
+ },
+ {
+  "name": "fuzz_200",
+  "input": "</think><THINK x>>- \u00e9_rhs",
+  "expected": "</think>"
+ },
+ {
+  "name": "fuzz_201",
+  "input": "<</answer>\ud83d\ude00~~~word<thinking><thinking><thinking><THINK x>",
+  "expected": "<\ud83d\ude00~~~word<thinking><thinking><thinking>"
+ },
+ {
+  "name": "fuzz_202",
+  "input": "word_rhs<thinking>word\u65e5</answer ><THINK x><THINK x>word\n</answer>- \ud83d\ude00",
+  "expected": "word_rhs<thinking>word\u65e5"
+ },
+ {
+  "name": "fuzz_203",
+  "input": "``",
+  "expected": "``"
+ },
+ {
+  "name": "fuzz_204",
+  "input": "``   \n\n\n<think</think>Thinking Process:Thinking Process:</think></answer>1. <",
+  "expected": "``   \n\n\n1. <"
+ },
+ {
+  "name": "fuzz_205",
+  "input": "```word\n\n<THINK x><thinking>``<thinking>``</answer>`\ud83d\ude00- <thinking>x_lhs1. <think\n\n\u00e9",
+  "expected": "```word\n\n<THINK x><thinking>``<thinking>``</answer>`\ud83d\ude00- <thinking>x_lhs1. <think\n\n\u00e9"
+ },
+ {
+  "name": "fuzz_206",
+  "input": "_rhs<thinking>`\ud83d\ude00>_lhs<answer></answer>> \r\n_rhs~~~<answer>      <answer",
+  "expected": "_rhs<thinking>`\ud83d\ude00>~~~      <answer"
+ },
+ {
+  "name": "fuzz_207",
+  "input": "\t<think ````_lhs><think><think ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_208",
+  "input": "\r\n</answer><<think    \u65e5</answer>\ud83d\ude00<answer",
+  "expected": "<"
+ },
+ {
+  "name": "fuzz_209",
+  "input": "<think",
+  "expected": "<think"
+ },
+ {
+  "name": "fuzz_210",
+  "input": "`<think><thinking>word\r\n",
+  "expected": "`"
+ },
+ {
+  "name": "fuzz_211",
+  "input": "   - \r\n>  _rhs   ",
+  "expected": "- \r\n>  _rhs"
+ },
+ {
+  "name": "fuzz_212",
+  "input": "_rhsx_lhs\ud83d\ude00_lhsx</answer >\ud83d\ude00<answer>> ",
+  "expected": "_rhsx_lhs\ud83d\ude00_lhsx\ud83d\ude00>"
+ },
+ {
+  "name": "fuzz_213",
+  "input": "\ud83d\ude00<answer>\n\ud83d\ude00 Thinking Process:</answer><thinking>\ud83d\ude00> <answer <THINK x></answer>>`` <thinking>",
+  "expected": "\ud83d\ude00\n\ud83d\ude00 Thinking Process:<thinking>\ud83d\ude00> <answer"
+ },
+ {
+  "name": "fuzz_214",
+  "input": "<thinking>x</answer>\n\n\r\n</think>",
+  "expected": "<thinking>x\n\n\r\n</think>"
+ },
+ {
+  "name": "fuzz_215",
+  "input": "   \n\n<",
+  "expected": "<"
+ },
+ {
+  "name": "fuzz_216",
+  "input": "x<answer<\t <think\r\nThinking Process:</answer >\r\n- <answer <think_lhs`",
+  "expected": "x<answer<"
+ },
+ {
+  "name": "fuzz_217",
+  "input": "</answer >\t ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_218",
+  "input": "\r\n<thinking>\ud83d\ude00</answer>word``\r\n",
+  "expected": "<thinking>\ud83d\ude00word``"
+ },
+ {
+  "name": "fuzz_219",
+  "input": "\t</think>\r\n<think `",
+  "expected": "</think>\r\n<think `"
+ },
+ {
+  "name": "fuzz_220",
+  "input": "```",
+  "expected": "```"
+ },
+ {
+  "name": "fuzz_221",
+  "input": "<``<answer \u65e5<think  \n\n<ANSWER a=1>",
+  "expected": "<``<answer \u65e5"
+ },
+ {
+  "name": "fuzz_222",
+  "input": " word<think><THINK x>\u00e9\n\nx_lhs```</answer >``<answer ",
+  "expected": "word"
+ },
+ {
+  "name": "fuzz_223",
+  "input": "\r\n\nword1. <- <ANSWER a=1>Thinking Process:   x",
+  "expected": "word1. <- Thinking Process:   x"
+ },
+ {
+  "name": "fuzz_224",
+  "input": "x_lhs_lhs<think<think```</think>word   _rhs```x_lhsword",
+  "expected": "x_lhs_lhs"
+ },
+ {
+  "name": "fuzz_225",
+  "input": "- >1. \n\n<answer><think _rhs\u65e5\n\t",
+  "expected": "- >1. \n\n<think _rhs\u65e5"
+ },
+ {
+  "name": "fuzz_226",
+  "input": "\ud83d\ude00",
+  "expected": "\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_227",
+  "input": "x```1. _rhs</answer><thinking>\u65e5\ud83d\ude00```",
+  "expected": "x```1. _rhs<thinking>\u65e5\ud83d\ude00```"
+ },
+ {
+  "name": "fuzz_228",
+  "input": "<answer</think>Thinking Process: > <thinkxThinking Process:\tThinking Process:<answer</answer ><answer <answer>\n\n\u65e5",
+  "expected": "Thinking Process: > <thinkxThinking Process:\tThinking Process:\n\n\u65e5"
+ },
+ {
+  "name": "fuzz_229",
+  "input": "<-    ``   1. ",
+  "expected": "<-    ``   1."
+ },
+ {
+  "name": "fuzz_230",
+  "input": "\r\n\u00e9</think>",
+  "expected": "\u00e9</think>"
+ },
+ {
+  "name": "fuzz_231",
+  "input": "`> <answer word1. </answer>\n_rhs</answer >",
+  "expected": "`> \n_rhs"
+ },
+ {
+  "name": "fuzz_232",
+  "input": "```></answer >1. \u00e9\ud83d\ude00\t\r\n- 1. </answer><\ud83d\ude00\ud83d\ude00\u00e9",
+  "expected": "```></answer >1. \u00e9\ud83d\ude00\t\r\n- 1. </answer><\ud83d\ude00\ud83d\ude00\u00e9"
+ },
+ {
+  "name": "fuzz_233",
+  "input": "~~~</answer>``<think x_lhs</answer >word~~~xThinking Process:",
+  "expected": "~~~</answer>``<think x_lhs</answer >word~~~xThinking Process:"
+ },
+ {
+  "name": "fuzz_234",
+  "input": "```",
+  "expected": "```"
+ },
+ {
+  "name": "fuzz_235",
+  "input": "<think><think word\u65e5</answer >\u65e5</think>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_236",
+  "input": "_rhsThinking Process:word\n\n</think>\u00e9<answer><answer<think \t",
+  "expected": "_rhs\u00e9<answer<think"
+ },
+ {
+  "name": "fuzz_237",
+  "input": "\u00e9- _rhs``> _lhs<answer <answer `\n\n\ud83d\ude00<answer\r\n~~~\u00e9- </answer><think ",
+  "expected": "\u00e9- _rhs``> _lhs<answer <answer `\n\n\ud83d\ude00<answer\r\n~~~\u00e9- </answer><think"
+ },
+ {
+  "name": "fuzz_238",
+  "input": "``<think _lhs",
+  "expected": "``<think _lhs"
+ },
+ {
+  "name": "fuzz_239",
+  "input": "\ud83d\ude00``` <answer <think>\u65e5   <think <thinking>></answer >- _rhs\tx_lhsx_lhs_lhs\u00e9",
+  "expected": "\ud83d\ude00``` <answer"
+ },
+ {
+  "name": "fuzz_240",
+  "input": "\t<think>x_lhs_rhs</think>\ud83d\ude00<THINK x>\n\n<think>_rhs",
+  "expected": "\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_241",
+  "input": "_rhs<think ~~~   ",
+  "expected": "_rhs<think ~~~"
+ },
+ {
+  "name": "fuzz_242",
+  "input": "Thinking Process:<think x_lhs_rhs\u00e9</answer >x_lhs><answer - _lhs``<think ",
+  "expected": "Thinking Process:"
+ },
+ {
+  "name": "fuzz_243",
+  "input": "> <answer></answer>\n\n<think ``x   xx</answer ><answer></think>\n</think><answer <THINK x>",
+  "expected": "> \n\n\n</think><answer"
+ },
+ {
+  "name": "fuzz_244",
+  "input": "~~~</think><```\u00e91. <think word</answer>",
+  "expected": "~~~</think><```\u00e91. <think word</answer>"
+ },
+ {
+  "name": "fuzz_245",
+  "input": "x_lhs`\nx_lhs    <thinking>\u65e5\r\n~~~\u00e9\r\n",
+  "expected": "x_lhs`\nx_lhs    <thinking>\u65e5\r\n~~~\u00e9"
+ },
+ {
+  "name": "fuzz_246",
+  "input": "><think>\ud83d\ude00\r\n_rhs_rhs",
+  "expected": ">"
+ },
+ {
+  "name": "fuzz_247",
+  "input": "`</answer >- - 1. <answer>",
+  "expected": "`- - 1."
+ },
+ {
+  "name": "fuzz_248",
+  "input": "Thinking Process:\n\nx<answer \r\n</answer >\u65e5",
+  "expected": "x\u65e5"
+ },
+ {
+  "name": "fuzz_249",
+  "input": "\u65e5\u65e5><answer<ANSWER a=1><think>\n _rhsx",
+  "expected": "\u65e5\u65e5>"
+ },
+ {
+  "name": "fuzz_250",
+  "input": "</answer >\n\n<answer></answer>~~~</answer >`",
+  "expected": "~~~</answer >`"
+ },
+ {
+  "name": "fuzz_251",
+  "input": " <ANSWER a=1><think>\r\n> ><think > `<> ``",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_252",
+  "input": "<think\n>    <ANSWER a=1>- <think\ud83d\ude00\n\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_253",
+  "input": "\u00e9<think<think word\n\n<_lhs",
+  "expected": "\u00e9<think<think word\n\n<_lhs"
+ },
+ {
+  "name": "fuzz_254",
+  "input": "\n```   <answerword>   <answer",
+  "expected": "```   <answerword>   <answer"
+ },
+ {
+  "name": "fuzz_255",
+  "input": "_rhs>Thinking Process:\ud83d\ude00<think <answer <answer>",
+  "expected": "_rhs>Thinking Process:\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_256",
+  "input": "_lhs</answer>- \ud83d\ude00- _rhs~~~<thinking></answer>_rhs \ud83d\ude00\ud83d\ude00",
+  "expected": "~~~<thinking></answer>_rhs \ud83d\ude00\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_257",
+  "input": "\u00e9word</answer><answer \r\n<think> \n\n<thinking><think ",
+  "expected": "\u00e9word<answer"
+ },
+ {
+  "name": "fuzz_258",
+  "input": "_rhs<answer </answer >```\u65e5```<think>\r\n\u00e9<answer<think<THINK x><thinking>",
+  "expected": "_rhs```\u65e5```"
+ },
+ {
+  "name": "fuzz_259",
+  "input": "<think> ```<THINK x>```<THINK x>\nword- <think>>_lhsx_lhs<ANSWER a=1>1. \n\n>Thinking Process:",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_260",
+  "input": "Thinking Process:",
+  "expected": "Thinking Process:"
+ },
+ {
+  "name": "fuzz_261",
+  "input": "<think <think>x_lhs_lhsword</answer >",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_262",
+  "input": "1. <answer>```<>~~~\r\nx_lhsThinking Process:",
+  "expected": "1. ```<>~~~\r\nx_lhsThinking Process:"
+ },
+ {
+  "name": "fuzz_263",
+  "input": "<answer    <```x_lhs</answer><think>_lhsThinking Process: ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_264",
+  "input": "\ud83d\ude00<THINK x>1. \u65e5<THINK x>xx_lhs```<answer \u65e5</answer >>\u65e5x_lhs",
+  "expected": "\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_265",
+  "input": "> > <think<answer ",
+  "expected": "> > <think<answer"
+ },
+ {
+  "name": "fuzz_266",
+  "input": "x_lhs\u65e5- ```Thinking Process:<THINK x>``   >\n<think```<answer></answer >",
+  "expected": "x_lhs\u65e5- ```Thinking Process:<THINK x>``   >\n<think```"
+ },
+ {
+  "name": "fuzz_267",
+  "input": "~~~\n",
+  "expected": "~~~"
+ },
+ {
+  "name": "fuzz_268",
+  "input": "\n\n<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_269",
+  "input": " \r\n```<think <answer<answer<think ><thinking>",
+  "expected": "```<think <answer<answer<think ><thinking>"
+ },
+ {
+  "name": "fuzz_270",
+  "input": "\u65e5\ud83d\ude00``<answer>\n\n<answer _lhs_rhs</answer >x_lhs</think>\u65e5\n\n</answer ><answer </answer >x_lhs\n",
+  "expected": "\u65e5\ud83d\ude00``\n\nx_lhs</think>\u65e5\n\nx_lhs"
+ },
+ {
+  "name": "fuzz_271",
+  "input": "\t``</think>``\u65e5~~~x_lhs`<think ",
+  "expected": "``</think>``\u65e5~~~x_lhs`<think"
+ },
+ {
+  "name": "fuzz_272",
+  "input": "\u65e5</answer>\t_rhs\n\n<answer>",
+  "expected": "\u65e5\t_rhs"
+ },
+ {
+  "name": "fuzz_273",
+  "input": "</answer >> </answer ><think `<think <answer>x_lhs\ud83d\ude00- <think>x_lhs<```",
+  "expected": ">"
+ },
+ {
+  "name": "fuzz_274",
+  "input": "</answer></answer >\t</think>_lhs`<think><ANSWER a=1><answer<ANSWER a=1>\u00e9x\r\n",
+  "expected": "</think>_lhs`"
+ },
+ {
+  "name": "fuzz_275",
+  "input": "\t````\n\n   - > <think\ud83d\ude00Thinking Process:x\u65e5<think ",
+  "expected": "````\n\n   - > <think\ud83d\ude00Thinking Process:x\u65e5<think"
+ },
+ {
+  "name": "fuzz_276",
+  "input": "\n\nThinking Process:\n\n\r\n   x_lhs<thinking>\u00e9<THINK x>x<answer\t`\ud83d\ude00`",
+  "expected": "Thinking Process:\n\n\r\n   x_lhs<thinking>\u00e9"
+ },
+ {
+  "name": "fuzz_277",
+  "input": "_rhs\n\nx_lhs``Thinking Process:\t\u65e5- ",
+  "expected": "_rhs\n\nx_lhs``Thinking Process:\t\u65e5-"
+ },
+ {
+  "name": "fuzz_278",
+  "input": "``<THINK x>`~~~<> > </answer >```<think><think>```\r\n\t<think>",
+  "expected": "``"
+ },
+ {
+  "name": "fuzz_279",
+  "input": "<<answer</answer></answer >> <THINK x></think>~~~\n~~~<thinking> 1. `<thinking><think<think </think>",
+  "expected": "<> ~~~\n~~~<thinking> 1. `<thinking><think<think </think>"
+ },
+ {
+  "name": "fuzz_280",
+  "input": "word</answer >x_lhs<think1. \r\n_lhs<ANSWER a=1>Thinking Process:x<THINK x>> _rhs<answer><answer    word",
+  "expected": "wordx_lhs<think1. \r\n<answer    word"
+ },
+ {
+  "name": "fuzz_281",
+  "input": "\tword_lhs\nx_lhs\nx_lhs<think><think \ud83d\ude00\r\n</answer ></think>- ",
+  "expected": "word_lhs\nx_lhs\nx_lhs-"
+ },
+ {
+  "name": "fuzz_282",
+  "input": "````- <thinking></think>\n_lhs_lhs~~~\t<",
+  "expected": "````- <thinking></think>\n_lhs_lhs~~~\t<"
+ },
+ {
+  "name": "fuzz_283",
+  "input": "_rhs\tx<answer<ANSWER a=1>\r\n <thinking>`\u00e9~~~",
+  "expected": "_rhs\tx\r\n <thinking>`\u00e9~~~"
+ },
+ {
+  "name": "fuzz_284",
+  "input": "_lhs``~~~~~~\u65e5\n\r\nword\u00e9\t_lhs",
+  "expected": "_lhs``~~~~~~\u65e5\n\r\nword\u00e9\t_lhs"
+ },
+ {
+  "name": "fuzz_285",
+  "input": "_rhs</answer>xx_lhs~~~- \r\n<think></answer>",
+  "expected": "_rhsxx_lhs~~~-"
+ },
+ {
+  "name": "fuzz_286",
+  "input": "_rhs_rhs   <think``_rhs_lhs\n\n<answer ",
+  "expected": "_rhs_rhs   <think``_rhs_lhs\n\n<answer"
+ },
+ {
+  "name": "fuzz_287",
+  "input": "\n\n1. Thinking Process:```1. <think _lhsx<think>",
+  "expected": "1. Thinking Process:```1."
+ },
+ {
+  "name": "fuzz_288",
+  "input": "<thinking></think>word<thinkxx_lhs<answer `<answer x",
+  "expected": "<thinking></think>word<thinkxx_lhs<answer `<answer x"
+ },
+ {
+  "name": "fuzz_289",
+  "input": "\u65e5word\r\n<ANSWER a=1>\n`- \r\n<THINK x><> </answer>",
+  "expected": "\u65e5word\r\n\n`-"
+ },
+ {
+  "name": "fuzz_290",
+  "input": "\u65e5``> <answer> <THINK x>> \n\n",
+  "expected": "\u65e5``>"
+ },
+ {
+  "name": "fuzz_291",
+  "input": "> ```1. word\u00e9<ANSWER a=1>word\t<<thinking>\t_lhs<THINK x>\r\n</think>``wordx_lhs",
+  "expected": "> ```1. word\u00e9<ANSWER a=1>word\t<<thinking>\t_lhs<THINK x>\r\n</think>``wordx_lhs"
+ },
+ {
+  "name": "fuzz_292",
+  "input": "- ",
+  "expected": "-"
+ },
+ {
+  "name": "fuzz_293",
+  "input": "\n\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_294",
+  "input": "\t<answer`x<ANSWER a=1><think>   <answerwordThinking Process:> \n\r\n</answer ></answer >x_lhs ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_295",
+  "input": "_lhs\r\n\n\n",
+  "expected": "_lhs"
+ },
+ {
+  "name": "fuzz_296",
+  "input": "<think <answer><think```\n\n\nx_lhs<<< \u65e5``",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_297",
+  "input": "``><think_lhs\ud83d\ude00\u65e5<think<answer </answer></answer >```<think</answer>> ",
+  "expected": "``><think_lhs\ud83d\ude00\u65e5"
+ },
+ {
+  "name": "fuzz_298",
+  "input": "\r\n<think >\n\n<THINK x>1. <thinking>\ud83d\ude00Thinking Process:",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_299",
+  "input": "``> x <think<\n\n\u00e9<answerword\r\n<think <thinking></answer>\u00e9Thinking Process:",
+  "expected": "``> x"
+ },
+ {
+  "name": "fuzz_300",
+  "input": "\u00e9<think><answer<ANSWER a=1><ANSWER a=1>- \r\nx_lhs```\t>-    <answer>\r\n_rhs\ud83d\ude00> ",
+  "expected": "\u00e9"
+ },
+ {
+  "name": "fuzz_301",
+  "input": "   <ANSWER a=1><thinking>\r\n   </answer >\u00e9\n x \t\t",
+  "expected": "<thinking>\r\n   \u00e9\n x"
+ },
+ {
+  "name": "fuzz_302",
+  "input": "\n<answer `</answer>Thinking Process:x_lhs> <think`````1. ",
+  "expected": "Thinking Process:x_lhs> <think`````1."
+ },
+ {
+  "name": "fuzz_303",
+  "input": "\u00e91. `\n_lhs</answer>1. <answer><ANSWER a=1><think~~~</answer >",
+  "expected": "\u00e91. `\n_lhs1."
+ },
+ {
+  "name": "fuzz_304",
+  "input": "<think>\t<think ``\n<think_lhs_lhs<answer><think> _lhs<think",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_305",
+  "input": "<answer><answer>x````</answer >",
+  "expected": "x````"
+ },
+ {
+  "name": "fuzz_306",
+  "input": "\n\n<answer><answer>1. _rhs>_lhs<thinking>_rhs\n</think><THINK x><think\ud83d\ude00",
+  "expected": "1. _rhs>\n</think>"
+ },
+ {
+  "name": "fuzz_307",
+  "input": "_lhs\ud83d\ude00word~~~<<answer<ANSWER a=1></answer >1. <thinking>~~~`<answer </answer ></think> <answer",
+  "expected": "_lhs\ud83d\ude00word~~~<1. <thinking>~~~`</think> <answer"
+ },
+ {
+  "name": "fuzz_308",
+  "input": "- ~~~_lhs<think<think\n\n```\n1. \u00e9```<thinking>Thinking Process:<think ",
+  "expected": "- ~~~_lhs<think<think\n\n```\n1. \u00e9```<thinking>Thinking Process:<think"
+ },
+ {
+  "name": "fuzz_309",
+  "input": "</think><answer<ANSWER a=1>\u00e9_rhs\u00e9```",
+  "expected": "</think>\u00e9_rhs\u00e9```"
+ },
+ {
+  "name": "fuzz_310",
+  "input": "Thinking Process:<think    ",
+  "expected": "Thinking Process:<think"
+ },
+ {
+  "name": "fuzz_311",
+  "input": "</answer >Thinking Process:~~~\ud83d\ude00\n\n```Thinking Process:`> \t",
+  "expected": "Thinking Process:~~~\ud83d\ude00\n\n```Thinking Process:`>"
+ },
+ {
+  "name": "fuzz_312",
+  "input": "</answer >",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_313",
+  "input": "\u65e5<answer\r\n<ANSWER a=1>``</answer >```",
+  "expected": "\u65e5`````"
+ },
+ {
+  "name": "fuzz_314",
+  "input": "```\n<ANSWER a=1><answer<answer ",
+  "expected": "```\n<ANSWER a=1><answer<answer"
+ },
+ {
+  "name": "fuzz_315",
+  "input": "<think>\r\n<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_316",
+  "input": "\n   \u65e5<answer>\ud83d\ude00<THINK x> </think>",
+  "expected": "\u65e5\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_317",
+  "input": "<think>>\n\n<thinking><THINK x><answer >\u00e9``",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_318",
+  "input": "<thinkThinking Process:<\r\n_rhs`<think\r\n</think>",
+  "expected": "<think"
+ },
+ {
+  "name": "fuzz_319",
+  "input": "\ud83d\ude00\u00e9_lhs\ud83d\ude00>``1. x_lhs``\r\nword1. </answer><answer \t- <answer",
+  "expected": "\ud83d\ude00\u00e9_lhs\ud83d\ude00>``1. x_lhs``\r\nword1. <answer \t- <answer"
+ },
+ {
+  "name": "fuzz_320",
+  "input": "> <thinkword<ANSWER a=1>\n- <answer \t<thinking>``_lhs\u65e5\n```<think",
+  "expected": "> <thinkword\n- ``_lhs\u65e5\n```<think"
+ },
+ {
+  "name": "fuzz_321",
+  "input": "\r\n\n\n_lhs<answer<think\u65e5_lhsThinking Process:<answer _lhs</think>\n",
+  "expected": "_lhs<answer<think\u65e5_lhs"
+ },
+ {
+  "name": "fuzz_322",
+  "input": "</answer >> x_lhs x_lhs<think>1. <think>\u00e9<   <answer><ANSWER a=1><think><thinking>",
+  "expected": "> x_lhs x_lhs"
+ },
+ {
+  "name": "fuzz_323",
+  "input": "_lhsx_lhs<answer<thinking>\u65e5>x\u65e5</answer>\r\n\n\n\r\n",
+  "expected": "_lhsx_lhs\u65e5>x\u65e5"
+ },
+ {
+  "name": "fuzz_324",
+  "input": "_rhs<\n\n\n\n   Thinking Process:</think>word\t<answer > <~~~> - <think > ",
+  "expected": "_rhs<\n\n\n\n   word\t <~~~> -"
+ },
+ {
+  "name": "fuzz_325",
+  "input": "</answer>1. <thinking>``\u65e5<answer \u65e5",
+  "expected": "1. <thinking>``\u65e5<answer \u65e5"
+ },
+ {
+  "name": "fuzz_326",
+  "input": ">_rhs</answer >1.  </answer><ANSWER a=1><_lhs\t<THINK x>",
+  "expected": ">_rhs1.  <_lhs"
+ },
+ {
+  "name": "fuzz_327",
+  "input": "1. Thinking Process:<THINK x>\n<ANSWER a=1> \n1. Thinking Process:~~~",
+  "expected": "1. Thinking Process:"
+ },
+ {
+  "name": "fuzz_328",
+  "input": "<thinking><think <ANSWER a=1>\n<answer>",
+  "expected": "<thinking>"
+ },
+ {
+  "name": "fuzz_329",
+  "input": "<answerxx1. <ANSWER a=1><``` >    <<THINK x>\ud83d\ude00\u00e9x_lhs</answer>\u00e9",
+  "expected": "<answerxx1. <``` >    <"
+ },
+ {
+  "name": "fuzz_330",
+  "input": "``x_lhsx\n\n1. </think>- <ANSWER a=1><think>\tThinking Process:<think>`</answer ><answer</answer></think>",
+  "expected": "``x_lhsx\n\n1. </think>-"
+ },
+ {
+  "name": "fuzz_331",
+  "input": "~~~ ",
+  "expected": "~~~"
+ },
+ {
+  "name": "fuzz_332",
+  "input": "<think<answer<ANSWER a=1>x_lhs_lhs</think>\n\n\ud83d\ude00x \ud83d\ude00\u65e5<think x_lhs_rhs_rhs_lhs_lhs",
+  "expected": "\ud83d\ude00x \ud83d\ude00\u65e5<think x_lhs_rhs_rhs_lhs_lhs"
+ },
+ {
+  "name": "fuzz_333",
+  "input": "<ANSWER a=1><answer 1. \u00e9``<answer >Thinking Process:</answer ></think>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_334",
+  "input": "<answer>\u65e5x``word```\t<answer>   <answer",
+  "expected": "\u65e5x``word```\t   <answer"
+ },
+ {
+  "name": "fuzz_335",
+  "input": "Thinking Process:>~~~_rhs\r\n~~~x_lhs\n\n\ud83d\ude00_rhs```\r\n   ",
+  "expected": "~~~x_lhs\n\n\ud83d\ude00_rhs```"
+ },
+ {
+  "name": "fuzz_336",
+  "input": "Thinking Process:  \n`- `<think <- \ud83d\ude00<think_rhs<ANSWER a=1>\t<answer>- `",
+  "expected": "`- `"
+ },
+ {
+  "name": "fuzz_337",
+  "input": "\t\u00e9> <THINK x>word   \t\t<think<think<answer<<answer>xx_lhs~~~<answer>",
+  "expected": "\u00e9>"
+ },
+ {
+  "name": "fuzz_338",
+  "input": "<think>\nx~~~Thinking Process:\u00e9>\n_lhs\u65e5<answer - \r\n<answer\ud83d\ude00```",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_339",
+  "input": "<THINK x>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_340",
+  "input": "\n\r\n\n\n<think \tThinking Process:   `\t</answer ><THINK x>><answer<ANSWER a=1>Thinking Process:",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_341",
+  "input": "<think    ```<answer \t\u65e5``</answer><answer </answer>- <THINK x><think>Thinking Process:word<ANSWER a=1>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_342",
+  "input": "- Thinking Process:\n<_rhs\r\nThinking Process:> </think>1. ~~~<answer<answer><THINK x><answer <THINK x><think>",
+  "expected": "- 1. ~~~<answer<answer><THINK x><answer <THINK x><think>"
+ },
+ {
+  "name": "fuzz_343",
+  "input": "<answer><answer \u00e9~~~~~~<think><answer><think <ANSWER a=1><think ``````</answer >word<answer ",
+  "expected": "<answer \u00e9~~~~~~"
+ },
+ {
+  "name": "fuzz_344",
+  "input": "<THINK x><answer\ud83d\ude00\u00e9<thinking>\r\n<THINK x>   _rhs<think <think_lhs~~~\r\n<answer",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_345",
+  "input": "<think\ud83d\ude00",
+  "expected": "<think\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_346",
+  "input": "~~~<think ``<think>`1. <thinkx",
+  "expected": "~~~<think ``<think>`1. <thinkx"
+ },
+ {
+  "name": "fuzz_347",
+  "input": "wordThinking Process:<THINK x>\ud83d\ude00Thinking Process:<think>_rhs```<ANSWER a=1><think ",
+  "expected": "wordThinking Process:"
+ },
+ {
+  "name": "fuzz_348",
+  "input": "``_lhs\n\n<answer </think></think></answer >word1. </think><answer\u00e9`````<think",
+  "expected": "``_lhs\n\n</think>word1. </think><answer\u00e9`````<think"
+ },
+ {
+  "name": "fuzz_349",
+  "input": "1. ",
+  "expected": "1."
+ },
+ {
+  "name": "fuzz_350",
+  "input": "\ud83d\ude00<think<think>```- ~~~- \nx_lhs</answer>- word_rhs</think>\r\n",
+  "expected": "\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_351",
+  "input": "\u00e9<answer>word<<think \u65e5_lhsThinking Process:\n1. ",
+  "expected": "\u00e9word<<think \u65e5_lhsThinking Process:\n1."
+ },
+ {
+  "name": "fuzz_352",
+  "input": "\u65e5\r\n<think<answer>\u00e9<ANSWER a=1>_rhs<thinking>`",
+  "expected": "\u65e5"
+ },
+ {
+  "name": "fuzz_353",
+  "input": "x\n\t\n\nwordx<THINK x>\n\n\u65e5<thinking>``x",
+  "expected": "x\n\t\n\nwordx"
+ },
+ {
+  "name": "fuzz_354",
+  "input": "\t</answer><think <answer><think Thinking Process:    \r\n</answer><think >\n\n``<</answer>\n\nThinking Process:",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_355",
+  "input": "_rhs\u65e5``<think>\n\n<</answer>\t <think>",
+  "expected": "_rhs\u65e5``"
+ },
+ {
+  "name": "fuzz_356",
+  "input": "x_lhs",
+  "expected": "x_lhs"
+ },
+ {
+  "name": "fuzz_357",
+  "input": "_rhs",
+  "expected": "_rhs"
+ },
+ {
+  "name": "fuzz_358",
+  "input": "<thinking>_lhs",
+  "expected": "<thinking>_lhs"
+ },
+ {
+  "name": "fuzz_359",
+  "input": "\u00e9- \u65e5x_lhs_rhs \r\n<think \u00e9</answer>_lhs<think- <<answer </think>\t",
+  "expected": "\u00e9- \u65e5x_lhs_rhs"
+ },
+ {
+  "name": "fuzz_360",
+  "input": "```\tword<\n\n</answer >",
+  "expected": "```\tword<\n\n</answer >"
+ },
+ {
+  "name": "fuzz_361",
+  "input": "~~~\n\n~~~1. <thinking> </answer>- x<think~~~   > ~~~\u65e5<ANSWER a=1>\r\n",
+  "expected": "~~~\n\n~~~1. <thinking> </answer>- x<think~~~   > ~~~\u65e5<ANSWER a=1>"
+ },
+ {
+  "name": "fuzz_362",
+  "input": "\t</think><THINK x> \r\n<answer><think>",
+  "expected": "</think>"
+ },
+ {
+  "name": "fuzz_363",
+  "input": "<answerx_lhs<think>`- _lhs<think>~~~- <THINK x>``x_lhs_rhs",
+  "expected": "<answerx_lhs"
+ },
+ {
+  "name": "fuzz_364",
+  "input": "<ANSWER a=1>\n\n_rhs_rhs<answer<think_lhsx_lhs`",
+  "expected": "_rhs_rhs<answer<think_lhsx_lhs`"
+ },
+ {
+  "name": "fuzz_365",
+  "input": "Thinking Process:   ~~~- <answer \n\n`",
+  "expected": "`"
+ },
+ {
+  "name": "fuzz_366",
+  "input": "<answer \t<think>\u65e5<thinking>1. > \ud83d\ude00",
+  "expected": "<answer"
+ },
+ {
+  "name": "fuzz_367",
+  "input": "</answer ></answer >   <THINK x>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_368",
+  "input": "\u65e5",
+  "expected": "\u65e5"
+ },
+ {
+  "name": "fuzz_369",
+  "input": "<thinking><<answer ",
+  "expected": "<thinking><<answer"
+ },
+ {
+  "name": "fuzz_370",
+  "input": "</think></answer></answer><think></think>\n\u65e5word<think ",
+  "expected": "</think>\n\u65e5word<think"
+ },
+ {
+  "name": "fuzz_371",
+  "input": "<think <answerx<answer>- x_lhs",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_372",
+  "input": "\u65e5`<think </answer >\r\n\n</answer >",
+  "expected": "\u65e5`"
+ },
+ {
+  "name": "fuzz_373",
+  "input": "\u65e5```~~~\r\n<thinking><thinking></think>word~~~> <answer<answer>\nword<\ud83d\ude00",
+  "expected": "\u65e5```~~~\r\n<thinking><thinking></think>word~~~> \nword<\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_374",
+  "input": "``x\t</answer >_lhs <answer>_rhs\r\n",
+  "expected": "``x"
+ },
+ {
+  "name": "fuzz_375",
+  "input": "<think>~~~<ANSWER a=1>\r\n<answer\ud83d\ude00",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_376",
+  "input": "</think>~~~Thinking Process:\ud83d\ude00<<THINK x>Thinking Process:``>~~~\ud83d\ude00\ud83d\ude00  <Thinking Process:Thinking Process:",
+  "expected": "</think>~~~Thinking Process:\ud83d\ude00<"
+ },
+ {
+  "name": "fuzz_377",
+  "input": "\r\n\u65e5\ud83d\ude00<think _lhs\t<answer\r\n<thinking>x",
+  "expected": "\u65e5\ud83d\ude00"
+ },
+ {
+  "name": "fuzz_378",
+  "input": "```x",
+  "expected": "```x"
+ },
+ {
+  "name": "fuzz_379",
+  "input": "\n\n",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_380",
+  "input": "~~~<answer x\r\n<answer`> ",
+  "expected": "~~~<answer x\r\n<answer`>"
+ },
+ {
+  "name": "fuzz_381",
+  "input": "~~~</answer ><thinking>",
+  "expected": "~~~</answer ><thinking>"
+ },
+ {
+  "name": "fuzz_382",
+  "input": "<think>> ```<THINK x>word\r\n\r\n<ANSWER a=1><think <think",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_383",
+  "input": "x <answer>word_rhs\n\n<think <answer x>- <thinking>>\t```\n\n<ANSWER a=1><answer",
+  "expected": "x word_rhs"
+ },
+ {
+  "name": "fuzz_384",
+  "input": "<think `1. `<thinking>   > \r\n1. _rhs<think>",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_385",
+  "input": "<thinkx_lhs_lhs",
+  "expected": "<thinkx_lhs_lhs"
+ },
+ {
+  "name": "fuzz_386",
+  "input": "<think>\u65e5```Thinking Process:word\t</think>``",
+  "expected": "``"
+ },
+ {
+  "name": "fuzz_387",
+  "input": "```   ```",
+  "expected": "```   ```"
+ },
+ {
+  "name": "fuzz_388",
+  "input": "\n<\n    ~~~Thinking Process:\u00e9<thinking><think <answer>\u65e5x_lhs\ud83d\ude00<thinking>",
+  "expected": "<\n    ~~~Thinking Process:\u00e9<thinking>"
+ },
+ {
+  "name": "fuzz_389",
+  "input": "<think \u65e5> \u65e5\t`\n<answer> ``<think > <thinking></answer></think>``</answer>",
+  "expected": "``"
+ },
+ {
+  "name": "fuzz_390",
+  "input": "<answer><THINK x>   ",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_391",
+  "input": "<answer></think>_lhs<answer </answer >_lhs<answer><think<think <answer\ud83d\ude00<thinking>_rhs`",
+  "expected": "</think>`"
+ },
+ {
+  "name": "fuzz_392",
+  "input": "<ANSWER a=1><answer><think > </answer>word x<THINK x>\r\n``",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_393",
+  "input": "> \u65e5",
+  "expected": "> \u65e5"
+ },
+ {
+  "name": "fuzz_394",
+  "input": "```<think    <THINK x><answer ></think></answer><THINK x><THINK x>\u65e5<answer <think><think>```\t",
+  "expected": "```<think    <THINK x></think><THINK x><THINK x>\u65e5<think>```"
+ },
+ {
+  "name": "fuzz_395",
+  "input": "\u00e9</answer>```> x<think\n\n<thinking>><answer ",
+  "expected": "\u00e9```> x"
+ },
+ {
+  "name": "fuzz_396",
+  "input": "<think><think>```~~~```",
+  "expected": ""
+ },
+ {
+  "name": "fuzz_397",
+  "input": "<thinking><answer ",
+  "expected": "<thinking><answer"
+ },
+ {
+  "name": "fuzz_398",
+  "input": " <thinking>x\t</answer >```x<answer \n</think><thinking>",
+  "expected": "<thinking>x\t```x<thinking>"
+ },
+ {
+  "name": "fuzz_399",
+  "input": "\n\r\n<think>``word1. \u65e5x<think   \t`",
+  "expected": ""
+ }
+]

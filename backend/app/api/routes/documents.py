@@ -177,24 +177,30 @@ async def _record_upload_audit(
     file_id: int,
     user: dict | None,
     secret_manager: Optional[SecretManager],
-    db_pool: "SQLiteConnectionPool",
+    conn: sqlite3.Connection,
 ) -> None:
-    """Best-effort upload audit. Uploads use the pool (no request conn), so this
-    borrows a pooled connection for the single INSERT (DD-C010).
+    """Best-effort upload audit on the request connection (DD-C010).
+
+    The upload handlers hold the request-scoped ``Depends(get_db)``
+    connection through their ``require_vault_permission`` auth chain, so the
+    single INSERT runs on that same connection instead of borrowing a second
+    pooled one (issue #1217). A failed write rolls back what it opened so the
+    shared connection is never left mid-transaction.
 
     No-op when ``secret_manager`` is unavailable (e.g. before lifespan startup)."""
     if secret_manager is None:
         return
 
     def _write() -> None:
-        conn = db_pool.get_connection()
         try:
             _record_document_action(
                 file_id, "upload", "success", _user_id_str(user), secret_manager, conn
             )
             conn.commit()
-        finally:
-            db_pool.release_connection(conn)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     try:
         await asyncio.to_thread(_write)
@@ -2498,6 +2504,7 @@ async def upload_document_root(
     user: dict = Depends(require_vault_permission("write")),
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
+    db: sqlite3.Connection = Depends(get_db),
 ):
     """
     Upload endpoint at root /documents for frontend compatibility.
@@ -2518,12 +2525,13 @@ async def upload_document_root(
         background_processor,
         vault_id,
         user,
+        db=db,
     )
     await _record_upload_audit(
         response.file_id,
         user,
         getattr(request.app.state, "secret_manager", None),
-        db_pool,
+        db,
     )
     return response
 
@@ -2541,6 +2549,7 @@ async def upload_document(
     user: dict = Depends(require_vault_permission("write")),
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
+    db: sqlite3.Connection = Depends(get_db),
 ):
     """
     Upload a file with strict security controls and queue it for indexing.
@@ -2561,12 +2570,13 @@ async def upload_document(
         background_processor,
         vault_id,
         user,
+        db=db,
     )
     await _record_upload_audit(
         response.file_id,
         user,
         getattr(request.app.state, "secret_manager", None),
-        db_pool,
+        db,
     )
     return response
 
@@ -2585,7 +2595,7 @@ def _best_effort_unlink(path: Path) -> None:
 
 
 async def _compensate_failed_registration(
-    db_pool: SQLiteConnectionPool,
+    conn: sqlite3.Connection,
     file_path: Path,
     file_id: Optional[int],
     row_created_by_request: bool,
@@ -2607,51 +2617,41 @@ async def _compensate_failed_registration(
       missing file.)
     - Failure before any row was touched (file_id is None): remove only this
       request's bytes, as the route has always done.
+
+    ``conn`` is the request-scoped ``Depends(get_db)`` connection the upload
+    handler already holds (issue #1217) — no second pooled checkout.
     """
     if row_created_by_request and file_id is not None:
+
+        def _delete_row(connection: sqlite3.Connection) -> None:
+            # Clear any implicit transaction left by the failed attempt
+            # (e.g. a commit that raised) before opening our own.
+            if connection.in_transaction:
+                connection.rollback()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                connection.commit()
+            except sqlite3.Error:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
         try:
-            conn = await db_pool.get_connection_async()
-        except Exception as exc:  # noqa: BLE001 — pool failure must not mask the cause
+            await asyncio.to_thread(_delete_row, conn)
+        except sqlite3.Error as exc:
+            # Row delete failed: keep the bytes so the pair stays coherent
+            # (the recovery sweep will settle the pending row).
             logger.warning(
-                "Upload compensation could not acquire a connection for "
-                "file_id=%s; retaining row+file as a coherent pair: %s",
+                "Upload compensation failed to delete files row %s; "
+                "retaining row+file as a coherent pair: %s",
                 file_id,
                 exc,
             )
             return
-        try:
-
-            def _delete_row(connection: sqlite3.Connection) -> None:
-                # Clear any implicit transaction left by the failed attempt
-                # (e.g. a commit that raised) before opening our own.
-                if connection.in_transaction:
-                    connection.rollback()
-                try:
-                    connection.execute("BEGIN IMMEDIATE")
-                    connection.execute("DELETE FROM files WHERE id = ?", (file_id,))
-                    connection.commit()
-                except sqlite3.Error:
-                    try:
-                        connection.rollback()
-                    except sqlite3.Error:
-                        pass
-                    raise
-
-            try:
-                await asyncio.to_thread(_delete_row, conn)
-            except sqlite3.Error as exc:
-                # Row delete failed: keep the bytes so the pair stays coherent
-                # (the recovery sweep will settle the pending row).
-                logger.warning(
-                    "Upload compensation failed to delete files row %s; "
-                    "retaining row+file as a coherent pair: %s",
-                    file_id,
-                    exc,
-                )
-                return
-            _best_effort_unlink(file_path)
-        finally:
-            db_pool.release_connection(conn)
+        _best_effort_unlink(file_path)
         return
 
     if file_id is not None:
@@ -2744,7 +2744,16 @@ async def _do_upload(
     background_processor: BackgroundProcessor,
     vault_id: int,
     user: dict | None = None,
+    db: Optional[sqlite3.Connection] = None,
 ) -> UploadResponse:
+    # ``db`` is the request-scoped ``Depends(get_db)`` connection the upload
+    # handlers already hold through their auth chain (issue #1217): every
+    # registration-phase write (duplicate check + row insert, queued phase,
+    # maintenance check, durable job row, compensation) runs on it instead of
+    # checking out a second pooled connection. It is Optional only so the
+    # pre-registration validation paths (400/413 rejections, which never touch
+    # the DB) can be exercised without one; REGISTRATION REQUIRES IT and
+    # raises RuntimeError when it is missing.
     # Validate file is provided
     if file is None:
         _log_upload_rejection("No file provided", None, vault_id, user)
@@ -2958,7 +2967,16 @@ async def _do_upload(
             # collapse to a single ingestion instead of both racing through
             # to the partial unique index ``idx_files_hash_vault_indexed``,
             # which would surface as a generic IntegrityError on the loser.
-            conn = await db_pool.get_connection_async()
+            if db is None:
+                raise RuntimeError(
+                    "_do_upload registration requires the request-scoped "
+                    "connection (db=)"
+                )
+            conn = db
+            # Start from a clean transaction state on the shared request
+            # connection, matching the fresh pooled checkout this used to be.
+            if conn.in_transaction:
+                conn.rollback()
             try:
                 duplicate = processor._check_duplicate_in_flight(
                     file_hash, conn, vault_id
@@ -3019,8 +3037,13 @@ async def _do_upload(
                     )
                 row_created_by_request = preexisting_row is None
                 conn.commit()
-            finally:
-                db_pool.release_connection(conn)
+            except BaseException:
+                # The old dedicated checkout's release rolled back whatever a
+                # failure left open; the request connection lives on, so roll
+                # back here instead.
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
             # Mark queued phase; status stays 'pending' until the worker
             # transitions it to 'processing'. mark_processing_started=False
@@ -3030,6 +3053,7 @@ async def _do_upload(
                 file_id,
                 phase=PHASE_QUEUED,
                 message="Queued for processing",
+                conn=db,
             )
 
             # W8 (AC30 / RC-21d): the route already computed file_hash above;
@@ -3041,6 +3065,7 @@ async def _do_upload(
                 vault_id=vault_id,
                 file_id=file_id,
                 file_hash=file_hash,
+                conn=db,
             )
 
             return UploadResponse(
@@ -3068,7 +3093,7 @@ async def _do_upload(
 
             async with critical_shutdown_work("document-upload-compensation"):
                 await _compensate_failed_registration(
-                    db_pool, file_path, file_id, row_created_by_request
+                    db, file_path, file_id, row_created_by_request
                 )
             logger.exception(
                 "Document processing error for file (name_len=%d)", len(file_name)
@@ -3084,7 +3109,7 @@ async def _do_upload(
 
             async with critical_shutdown_work("document-upload-compensation"):
                 await _compensate_failed_registration(
-                    db_pool, file_path, file_id, row_created_by_request
+                    db, file_path, file_id, row_created_by_request
                 )
             logger.exception(
                 "Unexpected error registering file (name_len=%d)", len(file_name)

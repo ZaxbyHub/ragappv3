@@ -1665,6 +1665,13 @@ async def lifespan(app: FastAPI):
         _client = getattr(app.state, _client_attr, None)
         if _client is not None:
             await _stop_stage(f"{_client_attr} close", _client.close)
+    # Sanitizer pool (issue #1215): cancel queued passes so they never extend
+    # interpreter exit; the accessor recreates the pool for a later lifespan
+    # entry in the same interpreter.
+    with contextlib_suppress(Exception):
+        from app.services.llm_client import shutdown_sanitizer_executor
+
+        shutdown_sanitizer_executor()
     # Issue #1249: the multimodal enrichment client owns its own httpx pool.
     mm = getattr(app.state, "multimodal_client", None)
     if mm is not None:

@@ -38,8 +38,9 @@ _THINKING_PROCESS_PREFIX_RE = re.compile(r"^Thinking Process:[^\n]*\n", re.IGNOR
 # block ends are found by the ``_BlockIndex`` methods: ``_lhs ... _rhs`` (legacy
 # Qwen; the ``_lhs`` must not be the tail of an identifier such as
 # ``expr_lhs``, issue #1248 A1-04) and ``Thinking Process: ... </think>``
-# plus trailing whitespace (qwen3.5-122b style).
-_THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.IGNORECASE)
+# plus trailing whitespace (qwen3.5-122b style). A ``<think ...>`` opener is
+# the tag head plus everything up to the next ``>``; see :func:`_tag_spans`.
+_THINK_OPEN_HEAD_RE = re.compile(r"<think\b", re.IGNORECASE)
 _LHS_OPEN_RE = re.compile(r"_lhs")
 _THINKING_PROCESS_OPEN_RE = re.compile(r"Thinking Process:", re.IGNORECASE)
 _BACKTICK_RUN_RE = re.compile(r"`+")
@@ -47,21 +48,61 @@ _BLANK_LINE_RE = re.compile(r"\n[ \t]*\r?\n")
 # Answer wrapper TAGS (issue #1153 AC1): some models wrap the final answer in
 # ``<answer>...</answer>`` elements. Unlike thinking blocks (removed with their
 # content), only the TAGS are stripped — the inner text IS the answer. Matches
-# openers with attributes and any casing; the pair need not be balanced on this
+# openers with attributes and any casing (the head plus everything up to the
+# next ``>``, see :func:`_tag_spans`); the pair need not be balanced on this
 # pass (a lone closer is equally stripped), and the pass is idempotent.
-_ANSWER_WRAPPER_OPEN_RE = re.compile(r"<answer\b[^>]*>", re.IGNORECASE)
+_ANSWER_WRAPPER_OPEN_HEAD_RE = re.compile(r"<answer\b", re.IGNORECASE)
 _ANSWER_WRAPPER_CLOSE_RE = re.compile(r"</answer\s*>", re.IGNORECASE)
 
 _OPEN_FENCE_RE = re.compile(r"(`{3,}|~{3,})")
+
+
+def _tag_spans(head_re: re.Pattern, text: str) -> List[Tuple[int, int]]:
+    """Spans of the non-overlapping ``<head\\b[^>]*>`` tags in ``text``.
+
+    The same spans, in the same order, as ``re.finditer`` over the pattern
+    ``head_re.pattern + r"[^>]*>"`` (a tag runs to the first ``>`` after its
+    head), but in linear time (issue #1215). The regex retries ``[^>]*`` from
+    every head, so a text of heads with no ``>`` after them (``'<think ' * N``)
+    costs N scans to the end of the text, all in one GIL-held call. Here each
+    character is scanned once: heads inside a found tag are skipped exactly
+    as ``finditer`` skips them, and once no ``>`` follows a head none follows
+    any later head either.
+    """
+    spans: List[Tuple[int, int]] = []
+    resume = 0
+    for head in head_re.finditer(text):
+        start = head.start()
+        if start < resume:
+            continue  # inside the previous tag
+        gt = text.find(">", head.end())
+        if gt < 0:
+            break
+        resume = gt + 1
+        spans.append((start, resume))
+    return spans
+
+
+def _remove_spans(text: str, spans: List[Tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    out: List[str] = []
+    last = 0
+    for start, end in spans:
+        out.append(text[last:start])
+        last = end
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _strip_answer_tags(text: str) -> str:
     """Remove ``<answer>``/``</answer>`` wrapper tags from a run of text.
 
     Applied to the WHOLE run (not line-by-line) so a wrapper tag that spans
-    lines is still removed.
+    lines is still removed. Openers are removed first, then closers.
     """
-    return _ANSWER_WRAPPER_CLOSE_RE.sub("", _ANSWER_WRAPPER_OPEN_RE.sub("", text))
+    without_openers = _remove_spans(text, _tag_spans(_ANSWER_WRAPPER_OPEN_HEAD_RE, text))
+    return _ANSWER_WRAPPER_CLOSE_RE.sub("", without_openers)
 
 
 _QUOTE_PREFIX_RE = re.compile(r">(?:[ \t]?>[ \t]?)*[ \t]?")
@@ -125,6 +166,8 @@ class _Fence(NamedTuple):
 
 def _fence_opener(core: str) -> Optional[_Fence]:
     """Return the fence ``core`` (one line, no newline) opens, if any."""
+    if "```" not in core and "~~~" not in core:
+        return None  # no fence marker: skip the prefix parse (issue #1215)
     rest, quoted, listed, bare_indent, prefix_len, marked = _container_line(core)
     if bare_indent > 3:
         return None
@@ -139,6 +182,8 @@ def _fence_opener(core: str) -> Optional[_Fence]:
 
 def _fence_closes(core: str, fence: _Fence) -> bool:
     """Return True when ``core`` closes ``fence``."""
+    if fence.char * 3 not in core:
+        return False  # no closing marker: skip the prefix parse (issue #1215)
     rest, quoted, listed, bare_indent, _prefix_len, marked = _container_line(core)
     closer = (
         bool(rest)
@@ -267,8 +312,6 @@ _WORD_CHAR_RE = re.compile(r"\w")
 
 
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
-_THINK_OPEN_HEAD_RE = re.compile(r"<think\b", re.IGNORECASE)
-_NESTED_LHS_RE = re.compile(r"(?<!\w)_lhs")
 _RHS_RE = re.compile(r"_rhs")
 _TAG_END_RE = re.compile(r">")
 _TRAILING_WS_RE = re.compile(r"\s*")
@@ -276,6 +319,33 @@ _TRAILING_WS_RE = re.compile(r"\s*")
 
 def _starts(pattern: re.Pattern, text: str) -> List[int]:
     return [m.start() for m in pattern.finditer(text)]
+
+
+def _think_open_starts(text: str) -> List[int]:
+    return [start for start, _end in _tag_spans(_THINK_OPEN_HEAD_RE, text)]
+
+
+def _lhs_open_starts(text: str) -> List[int]:
+    return _starts(_LHS_OPEN_RE, text)
+
+
+def _standalone_lhs_starts(text: str) -> List[int]:
+    """Starts of ``_lhs`` not preceded by a word character.
+
+    The same offsets as ``finditer`` over ``(?<!\\w)_lhs`` (``_lhs`` cannot
+    overlap itself), but the literal scan is about 20x faster than the
+    lookbehind pattern, which defeats the engine's literal search: on a
+    2 MB answer that one call held the GIL for about 37 ms (issue #1215).
+    """
+    return [
+        pos
+        for pos in _lhs_open_starts(text)
+        if pos == 0 or not _WORD_CHAR_RE.match(text[pos - 1])
+    ]
+
+
+def _thinking_process_open_starts(text: str) -> List[int]:
+    return _starts(_THINKING_PROCESS_OPEN_RE, text)
 
 
 class _BlockIndex:
@@ -293,7 +363,7 @@ class _BlockIndex:
         self.text = text
         self.closers = _starts(_THINK_CLOSE_RE, text)
         self.rhs = _starts(_RHS_RE, text)
-        self.nested_lhs = _starts(_NESTED_LHS_RE, text)
+        self.nested_lhs = _standalone_lhs_starts(text)
         tag_ends = _starts(_TAG_END_RE, text)
         self.open_starts: List[int] = []
         self.open_ends: List[int] = []
@@ -417,9 +487,9 @@ class _BlockIndex:
 
 
 _COMPLETE_BLOCK_KINDS = (
-    (_THINK_OPEN_RE, _BlockIndex.think_or_tail, False),
-    (_LHS_OPEN_RE, _BlockIndex.lhs, True),
-    (_THINKING_PROCESS_OPEN_RE, _BlockIndex.thinking_process, False),
+    (_think_open_starts, _BlockIndex.think_or_tail, False),
+    (_lhs_open_starts, _BlockIndex.lhs, True),
+    (_thinking_process_open_starts, _BlockIndex.thinking_process, False),
 )
 
 
@@ -433,12 +503,19 @@ def _at_word_boundary(text: str, pos: int, seg: int) -> bool:
 
 def _strip_outside_code(
     text: str,
-    kinds: Tuple[Tuple[re.Pattern, Callable[[_BlockIndex, int], Optional[int]], bool], ...],
+    kinds: Tuple[
+        Tuple[
+            Callable[[str], List[int]],
+            Callable[[_BlockIndex, int], Optional[int]],
+            bool,
+        ],
+        ...,
+    ],
 ) -> str:
     """Remove reasoning blocks whose opener is outside code; one pass.
 
-    ``kinds`` lists ``(open_re, matcher, word_boundary)``: ``open_re`` finds
-    candidate openers, ``matcher(index, pos)`` returns the block's end or None,
+    ``kinds`` lists ``(open_starts, matcher, word_boundary)``: ``open_starts``
+    returns the candidate openers' start offsets, ``matcher(index, pos)`` returns the block's end or None,
     and ``word_boundary`` requires a non-word character (or a removal point)
     before the opener in the kept text.
 
@@ -460,9 +537,9 @@ def _strip_outside_code(
     everything after it, including later reasoning.
     """
     found = sorted(
-        (m.start(), kind)
-        for kind, (open_re, _matcher, _boundary) in enumerate(kinds)
-        for m in open_re.finditer(text)
+        (start, kind)
+        for kind, (open_starts, _matcher, _boundary) in enumerate(kinds)
+        for start in open_starts(text)
     )
     if not found:
         return text
@@ -516,7 +593,7 @@ def _strip_outside_code(
                     ri += 1
                     continue
                 pos = next_open
-                _open_re, matcher, word_boundary = kinds[opener_kinds[oi]]
+                _open_starts, matcher, word_boundary = kinds[opener_kinds[oi]]
                 oi += 1
                 if pos < span_end:
                     continue  # opener quoted inside code
