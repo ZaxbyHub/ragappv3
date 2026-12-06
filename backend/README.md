@@ -29,10 +29,13 @@ For production use:
 pip install -r backend/requirements-lock.txt
 ```
 
-For CI use:
+For CI use (two commands: a hash-pinned lock switches the whole `pip install`
+into hash-checking mode, so the unhashed dev tooling installs separately, as
+CI does):
 
 ```
-pip install -r backend/requirements-lock-ci.txt -r backend/requirements-dev.txt
+pip install --require-hashes -r backend/requirements-lock-ci.txt
+pip install -r backend/requirements-dev.txt
 ```
 
 ## Running Tests

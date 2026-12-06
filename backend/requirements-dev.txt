@@ -1,14 +1,22 @@
-ruff>=0.17.6,<1.0
-pytest-cov>=7.1.0,<8.0
-pytest-asyncio>=1.5.0,<2.0
-requests>=2.31.0,<3.0
-# <2.5: the #1021 canary step greps pytest-timeout 2.4.x's exact output
+# Every DIRECT tool requirement is ==-pinned to the version CI resolved
+# (issue #801 AC3): scripts/check_p05_ci_tool_pins.py fails CI on any range
+# or bare name. Transitive dependencies of these tools are NOT locked or
+# hash-pinned. pytest is pinned explicitly: otherwise it would arrive only as
+# an unpinned transitive dependency of the plugins below.
+# requests matches backend/requirements-lock.txt (the nightly installs this
+# file under a constraint frozen from the shipped lock).
+ruff==0.17.6
+pytest==9.2.0
+pytest-cov==7.1.0
+pytest-asyncio==1.5.0
+requests==2.34.2
+# 2.4.x: the #1021 canary step greps pytest-timeout 2.4.x's exact output
 # strings (Timeout banner / Stack of) — re-assess the greps before
-# lifting this cap.
-pytest-timeout>=2.4.0,<2.5
-bandit>=1.9.4,<2.0
+# moving this pin past 2.4.x.
+pytest-timeout==2.4.0
+bandit==1.9.4
 
 # Randomized test order + per-test random seeding (issue #565 / E06):
 # order-dependent test pollution must surface in CI instead of hiding behind
 # alphabetical collection order.
-pytest-randomly>=5.1.0,<6.0
+pytest-randomly==5.1.0

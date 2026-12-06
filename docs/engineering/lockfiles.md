@@ -50,6 +50,36 @@ A lock-only push also triggers docker-smoke because the docker-scope path
 filter includes both `backend/requirements.txt` and
 `backend/requirements-lock.txt`.
 
+### Publisher digest identity (issue #801)
+
+A fixed point is not proof of coverage: the pinned uv reads the existing lock
+as preferences, so a regeneration can reproduce an entry that is MISSING a
+wheel digest byte for byte. Two gates compare the hashes against the files
+the publisher (PyPI) lists for the locked version:
+
+- `python scripts/check_p05_lock_wheel_digests.py --online` runs in the same
+  Verify lockfiles step, right after the byte diff. For every entry of both
+  locks it requires the SHA-256 of every publisher wheel that CPython 3.11
+  installs on a covered platform — Linux x86_64/aarch64 (CI, Docker),
+  Windows x64 (`win_amd64`) and macOS (the native setup in
+  `INSTALLATION.md`) — and rejects any lock hash that matches no published
+  file, so a substituted digest fails even when the hash count is unchanged.
+- `python scripts/check_p05_lock_wheel_digests.py` (no flag, offline) runs in
+  the Quality contracts job against the committed publisher snapshot
+  `scripts/p05_lock_wheel_digests.json` for the native `lancedb` wheels. A
+  relock that moves `lancedb` must refresh it in the same commit:
+  `python scripts/check_p05_lock_wheel_digests.py --refresh`, then review the
+  diff (the `--online` run re-verifies the snapshot against PyPI).
+
+CI's own tool installs are `==`-pinned too: `backend/requirements-dev.txt`
+pins every direct tool requirement with `==` at the version CI resolved (their
+transitive dependencies are not locked or hash-pinned), and
+`scripts/check_p05_ci_tool_pins.py` (Quality contracts) follows every
+`pip install` and `-r` file in `.github/workflows/ci.yml` and fails on any
+range or bare name. `scripts/check_p05_install_recipes.py` keeps the
+documented recipes in `backend/README.md` and this file from mixing a
+hash-pinned lock and unhashed requirements in one `pip install`.
+
 ## Regeneration procedure (any platform)
 
 Universal locks resolve for all platforms at once, so regeneration no longer
@@ -113,10 +143,11 @@ above closes that class: regenerate anywhere, install anywhere.
    ```bash
    cd backend
    # Hash-checking applies to EVERY requirement in the command, so the lock
-   # installs separately from the unlocked dev tooling (as CI does).
+   # installs separately from the dev tooling (as CI does), whose direct
+   # requirements are ==-pinned but carry no hashes.
    pip install --require-hashes -r requirements-lock-ci.txt
    pip install -r requirements-dev.txt
-   pip install pytest-xdist
+   pip install pytest-xdist==3.8.0
    pytest --tb=short -q tests/
    ```
 4. Commit source spec + both lockfiles together in one commit (a lockfile

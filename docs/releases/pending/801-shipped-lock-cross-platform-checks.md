@@ -1,0 +1,68 @@
+# ci(deps): lock hashes checked against publisher wheel identities; CI tool installs ==-pinned; install recipes split (#801)
+
+## What changed
+
+- **Publisher digest identity (AC1)**: new `scripts/check_p05_lock_wheel_digests.py`
+  compares each lock entry's `--hash` set with the files PyPI lists for the
+  locked version. Every wheel CPython 3.11 installs on a covered platform
+  (Linux x86_64/aarch64, Windows `win_amd64`, macOS) must have its SHA-256
+  in the lock, and every lock hash must match a published file, so a
+  substituted digest fails even when the hash count is unchanged. With no
+  flag the check runs offline in the Quality contracts job against the
+  committed publisher snapshot `scripts/p05_lock_wheel_digests.json`
+  (`lancedb==0.42.1`: five files, including the `win_amd64` wheel, all
+  present in both locks). `--refresh` regenerates the snapshot after a relock
+  that moves `lancedb`.
+- **Live check in Verify lockfiles (AC2)**: the Backend job's "Verify lockfiles
+  (universal regeneration via scripts/update-lock.sh)" step now also runs
+  `python scripts/check_p05_lock_wheel_digests.py --online`. This compares
+  every entry of both locks (one PyPI lookup per locked package version;
+  about seven seconds locally) with
+  live PyPI metadata and checks that the snapshot still matches PyPI. The
+  pinned uv 0.12.15 reads the existing lock as preferences. A local replay
+  confirmed that regenerating a lock that is missing the `lancedb`
+  `win_amd64` digest gives an identical file, so the byte diff passes. The
+  new line then fails the step and names the missing wheel.
+- **CI tool pins (AC3)**: `backend/requirements-dev.txt` pins every DIRECT tool
+  requirement with `==` at the version the latest master Backend job
+  installed (ruff 0.17.6, pytest 9.2.0 (newly listed; before this it arrived
+  only through the plugins), pytest-cov 7.1.0, pytest-asyncio 1.5.0, requests 2.34.2, which matches
+  the shipped lock, pytest-timeout 2.4.0, bandit 1.9.4, pytest-randomly
+  5.1.0). The Backend job installs `pytest-xdist==3.8.0`. New
+  `scripts/check_p05_ci_tool_pins.py` (Quality contracts) reads every
+  `pip install` in `ci.yml`, including `pip -q install`, `python -m pip`,
+  `uv pip` and `bash -c "..."` forms. It follows each `-r` file from the
+  step's working-directory (step, job or workflow `defaults`), including
+  nested `-r` lines, and fails on any range, bare name, editable or missing
+  file. Scope limit: only the direct requirements are pinned. Their
+  transitive dependencies (pluggy, coverage, execnet, ...) are neither
+  locked nor hash-pinned, so the tool environment is pinned at the top
+  level, not fully reproducible.
+- **Install recipes (AC4)**: `backend/README.md`'s CI recipe is split into two
+  commands. Before, it installed the hash-pinned CI lock and the unhashed dev
+  requirements in one `pip install`, and pip aborts that command in
+  hash-checking mode. New `scripts/check_p05_install_recipes.py` (Quality
+  contracts) fails if `backend/README.md` or `docs/engineering/lockfiles.md`
+  mixes a `requirements-lock*.txt` with unhashed requirements in one
+  `pip install`.
+- The contract-script inventories now list the three new scripts:
+  `docs/engineering/conventions.md`, `docs/engineering/testing.md` (both
+  enforced by `check_runtime_contract.py`), `AGENTS.md`, the `justfile`
+  `quality-contracts` recipe, `CONTRIBUTING.md` and the
+  `ci-compatibility-audit` skill. `docs/engineering/lockfiles.md` documents
+  the gates and the refresh step.
+
+## Why
+
+Before this change, a lock entry's hash count was the only proxy for
+platform coverage, and CI's own tooling floated within ranges. A missing or
+swapped wheel digest could pass every gate. A tool release could also change
+what CI checks between two runs of the same commit. This PR closes that
+for the direct tools; their transitive dependencies can still move.
+
+## Operator impact
+
+None at runtime. When a relock moves `lancedb`, also run
+`python scripts/check_p05_lock_wheel_digests.py --refresh` and commit the
+updated snapshot. Bump the direct dev tool pins on purpose; they no longer
+drift (their transitive dependencies still can).

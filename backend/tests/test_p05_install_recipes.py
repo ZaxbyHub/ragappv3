@@ -1,0 +1,102 @@
+"""Issue #801 AC4: documented recipes never mix hashed and unhashed requirements.
+
+Drives ``scripts/check_p05_install_recipes.py`` against the committed docs
+and against temp copies (``--root``) carrying the pre-fix README recipe, a
+mixed lockfiles.md recipe, and an inline package after a hashed lock.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts" / "check_p05_install_recipes.py"
+README = "backend/README.md"
+LOCKFILES = "docs/engineering/lockfiles.md"
+PRE_FIX = "pip install -r backend/requirements-lock-ci.txt -r backend/requirements-dev.txt"
+
+
+def _checkout(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    for rel in (README, LOCKFILES):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / rel, root / rel)
+    return root
+
+
+def _append(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+
+
+def _run(root: Path | None = None) -> subprocess.CompletedProcess:
+    args = [sys.executable, str(SCRIPT)] + (["--root", str(root)] if root else [])
+    return subprocess.run(args, cwd=REPO, capture_output=True, text=True, timeout=60)
+
+
+def test_gate_green_on_current_docs():
+    proc = _run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert PRE_FIX not in (REPO / README).read_text(encoding="utf-8")
+
+
+def test_pre_fix_readme_recipe_fails(tmp_path):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\n{PRE_FIX}\n```\n")
+    _append(root, LOCKFILES, f"\n```\n{PRE_FIX}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    lines = proc.stdout.splitlines()
+    assert lines[0].startswith(
+        "FAIL: backend/README.md mixes hashed and unhashed requirement files in one pip install"
+    ), lines[0]
+    assert lines[1].startswith(
+        "FAIL: docs/engineering/lockfiles.md mixes hashed and unhashed requirement files in one pip install"
+    ), lines[1]
+
+
+def test_inline_mixed_recipe_with_continuation_fails(tmp_path):
+    root = _checkout(tmp_path)
+    _append(root, LOCKFILES, "\n```bash\npip install --require-hashes \\\n    -r requirements-lock.txt pytest-xdist\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert "FAIL: docs/engineering/lockfiles.md mixes hashed" in proc.stdout
+
+
+def test_separate_commands_pass(tmp_path):
+    root = _checkout(tmp_path)
+    _append(
+        root,
+        README,
+        "\n`pip install --require-hashes -r backend/requirements-lock.txt` then "
+        "`pip install -r backend/requirements-dev.txt`\n",
+    )
+    proc = _run(root)
+    assert proc.returncode == 0, proc.stdout
+
+
+def test_gate_wired_into_quality_contracts():
+    ci = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    runs = [s.get("run", "").strip() for s in ci["jobs"]["quality-contracts"]["steps"]]
+    assert "python scripts/check_p05_install_recipes.py" in runs
+
+
+def test_option_between_pip_and_install_and_bash_c_are_matched(tmp_path):
+    root = _checkout(tmp_path)
+    _append(root, README, '\n```\nbash -c "python -m pip -q install -r backend/requirements-lock.txt -r backend/requirements-dev.txt"\n```\n')
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert "FAIL: backend/README.md mixes hashed" in proc.stdout
+
+
+def test_windows_paths_are_normalized(tmp_path):
+    root = _checkout(tmp_path)
+    _append(root, README, "\n```powershell\npip3.11 install -r backend\\requirements-lock-ci.txt -r backend\\requirements-dev.txt\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert "-r backend/requirements-lock-ci.txt -r backend/requirements-dev.txt" in proc.stdout

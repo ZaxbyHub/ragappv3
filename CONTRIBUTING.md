@@ -281,6 +281,9 @@ python scripts/check_l09_memory_response_fields.py   # no phantom fields in AddM
 python scripts/check_n05_draftclaim_nullable.py   # DraftClaim TS nullability matches the backend claim model
 python scripts/check_p03_graceful_shutdown.py     # the bounded uvicorn grace and the compose stop grace
 python scripts/check_p03_shutdown_envelope.py     # the ONE shutdown-envelope derivation and its force limits
+python scripts/check_p05_lock_wheel_digests.py    # lancedb lock hashes equal the publisher snapshot (--online: every entry vs live PyPI)
+python scripts/check_p05_ci_tool_pins.py          # every pip install in ci.yml (and its -r files) is ==-pinned
+python scripts/check_p05_install_recipes.py       # documented recipes never mix a hashed lock and unhashed requirements
 ```
 
 **Closure evidence gate** (from repo root; standalone workflow

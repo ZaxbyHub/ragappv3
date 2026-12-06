@@ -146,6 +146,18 @@ Repository contract job:
   (100 s enforced + 35 s allowance), an enforced component drifts in the code
   that enforces it, or a surface stops quoting that derivation verbatim
   (issues #854/#799).
+- `python scripts/check_p05_lock_wheel_digests.py` — fails if a lock's
+  `lancedb` hashes stop matching the committed publisher snapshot
+  (`scripts/p05_lock_wheel_digests.json`): a covered-platform wheel digest is
+  missing or a hash matches no published file. `--online` (Backend job,
+  Verify lockfiles step) checks every lock entry against live PyPI; after a
+  relock that moves `lancedb`, run `--refresh` (issue #801).
+- `python scripts/check_p05_ci_tool_pins.py` — fails if any `pip install` in
+  `ci.yml`, or any `-r` file it follows, installs a requirement that is not
+  `==`-pinned (issue #801).
+- `python scripts/check_p05_install_recipes.py` — fails if `backend/README.md`
+  or `docs/engineering/lockfiles.md` mixes a hash-pinned lock and unhashed
+  requirements in one `pip install` (issue #801).
 
 SAST job:
 
@@ -228,6 +240,9 @@ python scripts/check_l09_memory_response_fields.py
 python scripts/check_n05_draftclaim_nullable.py
 python scripts/check_p03_graceful_shutdown.py
 python scripts/check_p03_shutdown_envelope.py
+python scripts/check_p05_lock_wheel_digests.py
+python scripts/check_p05_ci_tool_pins.py
+python scripts/check_p05_install_recipes.py
 python scripts/run_bandit.py
 ```
 
