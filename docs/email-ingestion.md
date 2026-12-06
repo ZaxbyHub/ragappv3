@@ -331,7 +331,7 @@ IMAP_POLL_INTERVAL=60
    - Check for any authentication errors
 
 3. Monitor KnowledgeVault logs:
-   - Look for `INFO` messages about email processing
+   - Look for the INFO message `Processed 1 attachment(s) from email`.
    - Verify attachments are being enqueued
 
 ### Common MailEnable Issues
@@ -988,11 +988,11 @@ docker compose logs -f knowledgevault | grep -i email
 **Possible Causes:**
 
 1. **MIME type not allowed**
-   - Check logs for: `"Disallowed MIME type"`
+   - Check logs for: `Skipping attachment: disallowed_mime_type`
    - Solution: Add MIME type to `IMAP_ALLOWED_MIME_TYPES`
 
 2. **Attachment too large**
-   - Check logs for: `"File too large"`
+   - Check logs for: `Skipping attachment: file_too_large`
    - Solution: Increase `IMAP_MAX_ATTACHMENT_SIZE` or send smaller files
 
 3. **Attachment limit exceeded**
@@ -1023,6 +1023,8 @@ docker compose logs knowledgevault | grep -i "skipping attachment"
 # 4. Verify file was enqueued
 sqlite3 ./data/app.db "SELECT id, filename, source, status FROM files WHERE source='email' ORDER BY created_at DESC LIMIT 10;"
 ```
+
+The default INFO log reports `disallowed_mime_type` or `file_too_large` without attachment or sender details. DEBUG includes the sanitized rejection reason.
 
 ---
 
@@ -1453,8 +1455,8 @@ Attachments:
 - `screenshot1.jpg` → Skipped (MIME type not allowed)
 - `screenshot2.png` → Skipped (MIME type not allowed)
 - `project_specs.pdf` → Processed ✓
-- Log: `"Processed 1 attachment(s) from email from user@company.com"`
-- Log: `"Skipping attachment: Disallowed MIME type: image/jpeg"` (×2)
+- Log: `Processed 1 attachment(s) from email (sender_len=16)`
+- Log: `Skipping attachment: disallowed_mime_type` (×2)
 
 **Solution:** Only upload supported file types, or add image support to configuration.
 

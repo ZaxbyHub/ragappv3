@@ -34,61 +34,76 @@ KnowledgeVault stores data in the following locations:
 
 ### Automated Backup Script
 
-Create a backup script for regular backups:
+For an online consistent backup, use the [backup-set procedure](operations.md#scheduled-backups). The following cold-copy alternatives stop the Compose stack while copying data.
 
 **backup.sh (Linux/Mac):**
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
 
-# Configuration
-BACKUP_DIR="/backups/knowledgevault"
-DATA_DIR="./data"
-DATE=$(date +%Y%m%d_%H%M%S)
-BACKUP_NAME="knowledgevault_backup_${DATE}"
+# Run from the Compose project directory.
+PROJECT_DIR=$(pwd -P)
+BACKUP_DIR="${BACKUP_DIR:-/backups/knowledgevault}"
+mkdir -p -- "$BACKUP_DIR"
+BACKUP_DIR=$(cd -- "$BACKUP_DIR" && pwd -P)
+DATA_DIR=$(docker compose config --format json | python3 -c '
+import json
+import sys
+mounts = json.load(sys.stdin)["services"]["knowledgevault"]["volumes"]
+print(next(mount["source"] for mount in mounts if mount["target"] == "/app/data"))
+')
+DATA_DIR=$(cd -- "$DATA_DIR" && pwd -P)
+case "$BACKUP_DIR/" in
+  "$DATA_DIR/"*) echo "BACKUP_DIR must be outside the application data directory" >&2; exit 1 ;;
+esac
 
-# Create backup directory
-mkdir -p "${BACKUP_DIR}/${BACKUP_NAME}"
+stage=$(mktemp -d "$BACKUP_DIR/knowledgevault_backup_$(date +%Y%m%d_%H%M%S).XXXXXX")
+BACKUP_NAME=${stage##*/}
+partial="$stage.tar.gz.partial"
+cleanup() {
+    result=$?
+    trap - EXIT
+    rm -f -- "$partial" || result=1
+    rm -rf -- "$stage" || result=1
+    cd -- "$PROJECT_DIR"
+    docker compose --project-directory "$PROJECT_DIR" up -d || result=1
+    exit "$result"
+}
+trap cleanup EXIT
 
-# Preferred (issue #518): consistent backup set WITHOUT stopping the stack —
-# WAL-safe SQLite snapshot, LanceDB tables version-tagged before copying,
-# manifest with sha256 digests binding app.db + lancedb + vaults + draft-room.
-# Run from the project root:
-python scripts/backup_set.py --output "${BACKUP_DIR}/${BACKUP_NAME}"
+docker compose stop
+cp -a -- "$DATA_DIR" "$stage/data"
+if [ -f .env ]; then cp -- .env "$stage/.env"; fi
 
-# Cold-copy alternative (legacy): stop containers first for a raw copy
-docker compose down
-
-# Copy data (run from project root where .env is located)
-cp -r "${DATA_DIR}" "${BACKUP_DIR}/${BACKUP_NAME}/"
-cp ./.env "${BACKUP_DIR}/${BACKUP_NAME}/"
-
-# Create archive
-cd "${BACKUP_DIR}"
-tar -czf "${BACKUP_NAME}.tar.gz" "${BACKUP_NAME}"
-rm -rf "${BACKUP_NAME}"
-
-# Restart containers
-docker compose up -d
-
-# Keep only last 7 backups
-ls -t ${BACKUP_DIR}/*.tar.gz | tail -n +8 | xargs rm -f
-
+cd -- "$BACKUP_DIR"
+tar -czf "$partial" "$BACKUP_NAME"
+mv -- "$partial" "${BACKUP_NAME}.tar.gz"
+rm -rf -- "$stage"
 echo "Backup complete: ${BACKUP_NAME}.tar.gz"
-```
+cd -- "$PROJECT_DIR"
+docker compose up -d
+trap - EXIT
 
-> Note (issue #727): `backup_set.py` builds the set under a temporary
-> sibling directory and refuses to write into a NON-EMPTY existing output
-> directory (so a re-run can never merge stale files into an earlier set);
-> the pre-created empty `${BACKUP_NAME}` directory above is replaced
-> automatically. Same-second runs cannot collide (tag names carry a
-> per-run token). Prune with `python scripts/cleanup_backups.py
-> --directory <dir> --retention <days>` — it now removes backup-set
-> directories as well as legacy `db_*_k*.enc` files and releases the
-> pruned sets' live `backup-*` LanceDB tags first. Restore is
-> all-or-nothing and refuses to run while the application holds the
-> destination database in an active write transaction (stop the stack
-> first — an idle open connection is not detected); see
-> docs/operations.md (Scheduled backups / Restore crash recovery).
+# Keep this archive and the six newest previous backups.
+python3 - "$BACKUP_DIR" "${BACKUP_NAME}.tar.gz" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+directory, newest = Path(sys.argv[1]), sys.argv[2]
+backup_name = re.compile(r"knowledgevault_backup_[0-9]{8}_[0-9]{6}(?:\.[A-Za-z0-9]{6})?\.tar\.gz")
+previous = sorted(
+    (path for path in directory.iterdir()
+     if path.name != newest and backup_name.fullmatch(path.name)
+     and not path.is_symlink() and path.is_file()),
+    key=lambda path: (path.stat().st_mtime_ns, path.name),
+    reverse=True,
+)
+for old_backup in previous[6:]:
+    old_backup.unlink()
+PY
+```
 
 **backup.ps1 (Windows):**
 ```powershell
@@ -106,7 +121,7 @@ docker compose down
 
 # Copy data (run from project root where .env is located)
 Copy-Item -Recurse -Path $DataDir -Destination "$BackupDir\$BackupName\data"
-Copy-Item -Path ".\env" -Destination "$BackupDir\$BackupName\"
+Copy-Item -Path ".\.env" -Destination "$BackupDir\$BackupName\"
 
 # Create archive
 Compress-Archive -Path "$BackupDir\$BackupName" -DestinationPath "$BackupDir\$BackupName.zip"
@@ -128,8 +143,8 @@ Write-Host "Backup complete: $BackupName.zip"
 # Edit crontab
 crontab -e
 
-# Add daily backup at 2 AM
-0 2 * * * /path/to/backup.sh
+# Add a daily backup at 2 AM. Replace both paths with your own.
+0 2 * * * cd "/path/to/compose-project" && "/path/to/backup.sh"
 ```
 
 **Windows (Task Scheduler):**
@@ -139,6 +154,7 @@ crontab -e
 4. Set action to Start a Program
 5. Program: `powershell.exe`
 6. Arguments: `-File "C:\path\to\backup.ps1"`
+7. Set **Start in** to the Compose project directory, such as `C:\KnowledgeVault`.
 
 ### Restore from Backup
 
@@ -167,10 +183,27 @@ python scripts/restore.py "${BACKUP_DIR}/${BACKUP_NAME}" --dest "${DATA_DIR}"
    Expand-Archive -Path "knowledgevault_backup_20240101_120000.zip"
    ```
 
-3. Restore data (from project root):
+3. Restore data on Linux or macOS from the project root. Move any existing
+   Compose host data directory aside first, then set `BACKUP_PATH` to the
+   extracted backup directory and `DATA_DIR` to the Compose host data path.
+   The destination must be empty before copying data and any saved `.env`:
    ```bash
-   cp -r knowledgevault_backup_*/data/* ./data/
-   cp knowledgevault_backup_*/.env ./
+   (
+     set -eu
+     BACKUP_PATH="/path/to/extracted/knowledgevault_backup_..."
+     DATA_DIR="./data"  # Replace with HOST_DATA_DIR if configured.
+     mkdir -p -- "$DATA_DIR"
+     python3 - "$DATA_DIR" <<'PY'
+   import os
+   import sys
+
+   with os.scandir(sys.argv[1]) as entries:
+       if next(entries, None) is not None:
+           raise SystemExit("Restore destination must be empty; move existing data aside first")
+   PY
+     cp -a -- "$BACKUP_PATH/data/." "$DATA_DIR/"
+     if [ -f "$BACKUP_PATH/.env" ]; then cp -- "$BACKUP_PATH/.env" ./.env; fi
+   )
    ```
 
 4. Start KnowledgeVault:
@@ -300,9 +333,10 @@ ollama rm old-model:tag
 
 ### Docker Image Updates
 
-Update base images:
+From the updated project checkout, pull the pinned service images and rebuild KnowledgeVault. A pull alone cannot rebuild the local application image.
 ```bash
-docker compose pull
+docker compose pull --ignore-buildable
+docker compose build --pull knowledgevault
 docker compose up -d
 ```
 
@@ -447,7 +481,7 @@ docker compose logs -f knowledgevault
 
 Pipe through `jq` to filter on the structured fields (e.g. `request_id`, `status_code`, `duration_ms`):
 ```bash
-docker compose logs --no-log-prefix knowledgevault | jq 'select(.status_code >= 400)'
+docker compose logs --no-log-prefix knowledgevault | jq -R 'fromjson? | objects | select(.status_code >= 400)'
 ```
 
 ### Log Levels

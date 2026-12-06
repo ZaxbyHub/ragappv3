@@ -366,12 +366,36 @@ jobs:
       pull-requests: read
     outputs:
       docker: ${{ steps.filter.outputs.docker }}
+      runbook: ${{ steps.filter.outputs.runbook }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
+            runbook:
+              - Dockerfile
+              - docker-compose.yml
+              - docker-compose.cpu.yml
+              - backend/**
+              - frontend/**
+              - backend/app/services/email_service.py
+              - backend/app/api/routes/admin.py
+              - backend/app/api/routes/settings.py
+              - backend/app/security/__init__.py
+              - scripts/check_installation_doc.py
+              - scripts/runbook_smoke.sh
+              - scripts/runbook_smoke/**
+              - scripts/backup_set.py
+              - scripts/backup_sqlite.py
+              - scripts/_backup_cipher.py
+              - scripts/restore.py
+              - INSTALLATION.md
+              - docs/admin-guide.md
+              - docs/email-ingestion.md
+              - docs/non-technical-setup.md
+              - docs/release.md
+              - .github/workflows/ci.yml
             docker:
               - Dockerfile
               - frontend/Dockerfile
@@ -388,6 +412,17 @@ jobs:
               # docker-smoke (issue #751 AC1).
               - backend/requirements.txt
               - backend/requirements-lock.txt
+
+  runbook-smoke:
+    name: CPU operator runbook smoke
+    needs: changes
+    if: needs.changes.outputs.runbook == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Exercise Compose and operator runbooks
+        run: bash scripts/runbook_smoke.sh
 
   # BUILD-002: smoke-build the root image (no push) whenever the docker surface
   # changes, so a green CI run proves the shipped image still builds under the

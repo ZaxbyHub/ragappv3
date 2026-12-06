@@ -1,0 +1,29 @@
+services:
+  harrier-embed:
+    image: python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534
+    container_name: !reset null
+    init: true
+    entrypoint: ["python", "-u", "/smoke/stub.py"]
+    command: !reset []
+    ports: !reset []
+    volumes:
+      - ./scripts/runbook_smoke/stub.py:/smoke/stub.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 0s
+    mem_limit: 128m
+  redis:
+    container_name: !reset null
+    ports: !reset []
+    mem_limit: 384m
+  knowledgevault:
+    image: ${RUNBOOK_SMOKE_IMAGE:-runbook-smoke-app:local}
+    container_name: !reset null
+    ports: !reset []
+    mem_limit: 3g
+  reranker:
+    container_name: !reset null
+    ports: !reset []

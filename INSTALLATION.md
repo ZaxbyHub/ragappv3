@@ -31,7 +31,7 @@ RAGAPPv3 is a Retrieval-Augmented Generation (RAG) knowledge base application wi
 
 | Component | Minimum Version | Purpose |
 |-----------|----------------|---------|
-| Python | 3.11+ | Backend runtime |
+| Python | >=3.11, <3.14 | Backend runtime |
 | Node.js | >= 22.22.2 (LTS) | Frontend build |
 | npm | Bundled with Node.js 22 | Package management |
 | Git | 2.40+ | Source control |
@@ -653,6 +653,20 @@ LOCKOUT_DURATION_MINUTES=15
 # SMTP_PASSWORD=your-app-password
 ```
 
+For the trusted local model endpoints in this example, set
+`ALLOW_LOCAL_SERVICES=1` in the process environment before starting the native
+backend. The process environment value takes precedence. When it is unset,
+the guard uses the backend setting, which can be loaded from `.env`.
+
+```bash
+export ALLOW_LOCAL_SERVICES=1
+```
+
+```powershell
+$env:ALLOW_LOCAL_SERVICES = '1'
+```
+
+
 ### Frontend Environment Variables
 
 Create `frontend/.env`:
@@ -732,7 +746,7 @@ cd backend
 pip install -r requirements.txt
 
 # Frontend
-cd frontend
+cd ../frontend
 npm install
 ```
 

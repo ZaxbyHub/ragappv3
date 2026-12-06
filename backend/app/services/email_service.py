@@ -549,7 +549,11 @@ class EmailIngestionService:
             # Validate attachment
             is_valid, reason = self._validate_attachment(part)
             if not is_valid:
-                logger.debug(f"Skipping attachment: {reason}")
+                category = (
+                    "disallowed_mime_type" if reason.startswith("Disallowed MIME type:") else "file_too_large"
+                )
+                logger.info("Skipping attachment: %s", category)
+                logger.debug("Attachment rejection detail: %s", self._sanitize_log_value(reason))
                 continue
 
             if self.background_processor is None:

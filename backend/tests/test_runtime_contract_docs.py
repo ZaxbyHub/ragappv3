@@ -368,6 +368,7 @@ def test_ci_job_display_names_parser():
         "Playwright a11y matrix",
         "Playwright a11y gate extensions",
         "Detect docker scope",
+        "CPU operator runbook smoke",
         "Docker build smoke",
         "SAST (bandit)",
         "Backend",
@@ -405,12 +406,11 @@ def test_ci_job_display_names_parser():
         f"substring check cannot fail on ''): {names}"
     )
 
-    # A one-of-nine omission can never silently truncate the inventory: with
-    # the name: gone the parser falls back to the job key, so the job stays in
-    # the ground truth (as 'docker-smoke') and the gate flags the doc naming it.
+    # Without a display name, the parser falls back to the job key. The job
+    # stays in the inventory and the gate can flag docs that use its old name.
     mutated = _ci_text().replace("    name: Docker build smoke\n", "    runs-on: ubuntu-latest\n")
     names = module._ci_job_display_names(mutated)
-    assert "docker-smoke" in names and "Docker build smoke" not in names and len(names) == 9, (
+    assert "docker-smoke" in names and "Docker build smoke" not in names and len(names) == len(real), (
         f"a name:-less job must fall back to its key so the inventory stays "
         f"complete: {names}"
     )
