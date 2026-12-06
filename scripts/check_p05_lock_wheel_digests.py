@@ -82,12 +82,16 @@ _VERSION = (
 # optional ``; marker``, only ``--hash=sha256:<64 hex>`` options, and an
 # optional trailing comment. Anything else -- trailing text, another option,
 # a sha384/sha512 hash pip would also accept -- makes the entry uncheckable.
+# Only the version is case-insensitive: pip registers ``--hash`` and checks
+# the ``sha256`` algorithm name case-sensitively. The marker ends where pip's
+# requirement-file parser ends it, whatever the quoting: at whitespace + ``#``
+# (``COMMENT_RE``) or at a space-separated token starting with ``-``
+# (``break_args_options``).
 _ENTRY_RE = re.compile(
-    rf"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==({_VERSION})"
-    r"(?:\s*;(?:(?!\s--)[^#])*)?"
+    rf"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==((?i:{_VERSION}))"
+    r"(?:\s*;(?:(?!\s#| -).)*)?"
     r"((?:\s+--hash[= ]sha256:[0-9a-fA-F]{64})*)"
-    r"\s*(?:#.*)?$",
-    re.IGNORECASE,
+    r"\s*(?:#.*)?$"
 )
 _HASH_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
 

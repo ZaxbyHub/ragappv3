@@ -22,8 +22,10 @@
   default locks and the snapshot (both for the comparison and for
   `--refresh`) come from it, and a relative `--lock PATH` resolves against
   it. A missing or undecodable lock, or a missing or malformed snapshot, is
-  one `FAIL:` line with exit 1, not a traceback; a snapshot without a
-  `lancedb` record or with a non-SHA-256 digest is malformed. Exit 2 means PyPI was
+  one `FAIL:` line with exit 1, not a traceback; a snapshot digest that is
+  not SHA-256 hex is malformed in every mode, and the offline and `--online`
+  comparisons also fail on a snapshot without a `lancedb` record
+  (`--refresh` rebuilds it). Exit 2 means PyPI was
   unreachable after three attempts (network errors and truncated HTTP
   responses alike).
 - **Live check in Verify lockfiles (AC2)**: the Backend job's "Verify lockfiles

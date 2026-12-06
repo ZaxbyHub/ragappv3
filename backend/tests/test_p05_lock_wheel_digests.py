@@ -484,6 +484,9 @@ _H = "5" * 64
         f"pure==2.0 --hash=sha384:{'f' * 96}",
         f"pure==2.0 --hash=md5:{'f' * 32}",
         "pure==2.0 --hash=sha256:abc",
+        f"pure==2.0 --HASH=sha256:{_H}",
+        f"pure==2.0 --hash=SHA256:{_H}",
+        f"pure==2.0 ; extra == 'a -b' --hash=sha256:{_H}",
     ],
 )
 def test_entry_with_anything_but_pin_marker_and_sha256_hashes_is_uncheckable(tmp_path, line):
@@ -500,6 +503,7 @@ def test_entry_with_anything_but_pin_marker_and_sha256_hashes_is_uncheckable(tmp
         (f"pure==2.0 ; python_full_version < '3.12' --hash=sha256:{_H}", "2.0"),
         (f"pure[x, y]==2.0rc1.post2.dev3+local.1 --hash sha256:{_H}  # pinned", "2.0rc1.post2.dev3+local.1"),
         (f"pure==2.0 ; sys_platform == 'win32' or sys_platform == 'emscripten' --hash=sha256:{_H}", "2.0"),
+        (f"pure==2.0RC1 ; platform_version == 'a#b' --hash=sha256:{_H}", "2.0RC1"),
     ],
 )
 def test_entry_with_marker_comment_and_sha256_hashes_parses(tmp_path, line, version):
