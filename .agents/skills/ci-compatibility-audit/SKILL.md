@@ -54,6 +54,22 @@ Backend job:
   disclosed residual class. The dedicated canary step re-proves this every CI
   run. The conftest.py has 4 fixtures (CSRF bypass, rate-limiter reset, SQLite pool reset, bcrypt cache for 'pass123' test password) that the test suite relies on.
 
+Native lock install job (issue #801; `windows-latest` + `macos-latest`,
+armed by the Detect docker scope job's `native_lock` filter:
+`backend/requirements*.txt`, `scripts/update-lock.sh`, `ci.yml`):
+
+- per lock, in a fresh Python 3.11 venv:
+  `python -m pip install --require-hashes -r backend/requirements-lock-ci.txt`
+  and `python -m pip install --require-hashes -r backend/requirements-lock.txt`,
+  each followed by `pip check`
+- a `lancedb`/`pyarrow` round-trip smoke in both venvs
+- fails if a package installed from an sdist (allowlist: `langdetect`)
+- Cannot run on a Linux host. To pre-check a relock, dry-run each lock for
+  `--platform win_amd64` and `--platform macosx_15_0_arm64` with
+  `--no-deps --python-version 3.11.9 --implementation cp --abi cp311` after
+  dropping the entries whose environment markers fail for that target (pip
+  evaluates markers against the HOST, not `--platform`).
+
 Repository contract job:
 
 - `python scripts/check_runtime_contract.py` — fails if any runtime surface

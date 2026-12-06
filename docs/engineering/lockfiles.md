@@ -71,6 +71,39 @@ the publisher (PyPI) lists for the locked version:
   `python scripts/check_p05_lock_wheel_digests.py --refresh`, then review the
   diff (the `--online` run re-verifies the snapshot against PyPI).
 
+### Native lock install on Windows and macOS (issue #801)
+
+The digest gates prove the lock NAMES the right files; they do not prove the
+files install. The **Native lock install** job in `ci.yml` does, on the
+non-Linux OSes this file and `backend/README.md` promise (Linux is already
+covered by the Backend job, nightly and the Docker build smoke). It runs a
+`windows-latest` (Windows x64) and a `macos-latest` (Apple silicon) leg,
+armed by the `native_lock` paths filter of the Detect docker scope job
+(`backend/requirements*.txt`, `scripts/update-lock.sh`,
+`.github/workflows/ci.yml`), so it runs on every PR or push that touches a
+lock, a source spec, the update script or the workflow. Each leg, on
+CPython 3.11:
+
+1. creates a fresh venv per lock and installs it exactly as documented,
+   `python -m pip install --require-hashes -r backend/requirements-lock-ci.txt`
+   and `python -m pip install --require-hashes -r backend/requirements-lock.txt`
+   (no `--only-binary`, no cache, no pip upgrade);
+2. runs `pip check` in each venv;
+3. imports `lancedb` and `pyarrow` in both venvs and round-trips a table
+   (connect, create, count rows), so the native libraries load;
+4. reads both installs' `pip --report` output and fails if any package
+   came from an sdist rather than a publisher wheel, except `langdetect`
+   (pure Python; PyPI publishes no wheel for 1.0.9). A missing native wheel
+   therefore fails the job instead of compiling on the runner.
+
+What it does not cover: macOS on Intel (x86_64). `lancedb` 0.42.1 and
+`argon2-cffi-bindings` 26.2.0 publish no macOS x86_64 wheel, so `macos-13`
+is not in the matrix. On Apple silicon, the shipped lock's `opencv-python`
+5.1.0.95 and `pikepdf` 10.18.3 publish only `macosx_15_0` wheels; on
+macOS 14 or older, pip builds them from source. Some shipped-lock entries
+also need Python 3.11.5 or newer (for example `soupsieve` 4.1.4 requires
+`>=3.11.5`).
+
 CI's own tool installs are `==`-pinned too: `backend/requirements-dev.txt`
 pins every direct tool requirement with `==` at the version CI resolved (their
 transitive dependencies are not locked or hash-pinned), and

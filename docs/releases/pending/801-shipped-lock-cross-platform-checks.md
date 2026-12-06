@@ -61,6 +61,22 @@
   contracts) fails if `backend/README.md` or `docs/engineering/lockfiles.md`
   mixes a `requirements-lock*.txt` with unhashed requirements in one
   `pip install`.
+- **Native lock install on Windows and macOS**: new CI job "Native lock
+  install" (`windows-latest` + `macos-latest`). It is armed by a new
+  `native_lock` output of the Detect docker scope paths filter
+  (`backend/requirements*.txt`, `scripts/update-lock.sh`,
+  `.github/workflows/ci.yml`). Each leg installs BOTH documented locks, each
+  in a fresh Python 3.11 venv with `pip install --require-hashes`, then runs
+  `pip check`, a `lancedb`/`pyarrow` table round-trip and an install-report
+  check that fails on any sdist install except the wheel-less `langdetect`.
+  Before this, no CI job installed the locks on Windows or macOS. Pinned by
+  `backend/tests/test_p05_native_lock_install_job.py`. macOS on Intel is not
+  covered: `lancedb` 0.42.1 and `argon2-cffi-bindings` 26.2.0 publish no
+  macOS x86_64 wheel.
+- The CI job inventories (`AGENTS.md`, `CONTRIBUTING.md`,
+  `docs/engineering/conventions.md`, `docs/engineering/testing.md`) list the
+  new job. The `running-tests`, `contributing` and `ci-fix-monitor` skills
+  no longer say CI is Ubuntu-only; the test jobs still are.
 - The contract-script inventories now list the three new scripts:
   `docs/engineering/conventions.md`, `docs/engineering/testing.md` (both
   enforced by `check_runtime_contract.py`), `AGENTS.md`, the `justfile`

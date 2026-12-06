@@ -142,7 +142,8 @@ Do not invent or look for these — they belong to other repos:
 - ❌ biome (lint is **eslint**; format is part of lint)
 - ❌ bun / `bun:test` (backend is pytest; frontend is Vitest)
 - ❌ `dist-check` / committed build output
-- ❌ a per-OS test matrix (CI is Ubuntu-only)
+- ❌ a per-OS test matrix (test jobs are Ubuntu-only; only the Native lock
+  install job runs on Windows/macOS, and it runs no tests)
 - ❌ a PR-title / conventional-commit CI linter
 - ❌ `.swarm/` evidence artifacts
 

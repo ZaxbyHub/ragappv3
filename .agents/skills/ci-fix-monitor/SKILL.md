@@ -5,7 +5,7 @@ description: >
   is green. Load when asked to watch CI, diagnose red checks, or drive a PR to
   passing. Maps the four real CI jobs (Frontend, Backend, Quality contracts, SAST),
   enforces diagnose-before-fix, and covers re-push / rebase. This repo has NO
-  dist-check, biome, bun, or per-OS matrix — ignore that guidance. Updated for
+  dist-check, biome, bun, or per-OS test matrix — ignore that guidance. Updated for
   PR #215 (issue #209): Backend now runs the full `pytest tests/` suite
   (3918 tests, ~18m on CI Linux) — NOT the old 3-file subset. Job timeout is
   60m. pytest-timeout=300 caps per-test hangs.
@@ -205,8 +205,9 @@ contracts, SAST) are green. A `skipped` check is acceptable only if it is skippe
 - Do NOT silence `check_pr_scope_drift.py` by editing unrelated files — fix the
   real drift.
 - Do NOT raise the eslint `--max-warnings` threshold to dodge a warning.
-- Do NOT look for dist-check, biome, bun, or a per-OS matrix — this repo has
-  none of them.
+- Do NOT look for dist-check, biome, bun, or a per-OS test matrix — this repo
+  has none of them. (The Native lock install job runs on Windows and macOS,
+  but it only installs the locks; issue #801.)
 - Do NOT stack pushes on un-confirmed CI. Wait for the next result.
 - Do NOT make speculative fixes without reading the log — pytest-timeout
   doesn't fire on C-level hangs; the actual hang may be a different mechanism

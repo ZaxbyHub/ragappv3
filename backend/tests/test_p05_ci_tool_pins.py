@@ -38,7 +38,14 @@ pytest-randomly>=5.1.0,<6.0
 
 def _checkout(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
-    for rel in (WORKFLOW, Path("backend/requirements-dev.txt"), Path("backend/requirements-lock-ci.txt")):
+    # Every requirements file ci.yml installs from: the native-lock-install
+    # job also installs the shipped lock (requirements-lock.txt).
+    for rel in (
+        WORKFLOW,
+        Path("backend/requirements-dev.txt"),
+        Path("backend/requirements-lock-ci.txt"),
+        Path("backend/requirements-lock.txt"),
+    ):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / rel, root / rel)
     return root

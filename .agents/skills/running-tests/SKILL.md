@@ -21,8 +21,10 @@ RAGAPPv3 has two test ecosystems:
 - **Frontend** — Vitest + React Testing Library + jsdom, under `frontend/src/`.
   Run from `frontend/`. `npm test` = `vitest run`.
 
-There is no Bun, no `bun:test`, no `test_runner` tool, and no per-OS matrix —
-CI is Ubuntu-only (`.github/workflows/ci.yml`).
+There is no Bun, no `bun:test`, no `test_runner` tool, and no per-OS test
+matrix — every test job is Ubuntu-only (`.github/workflows/ci.yml`). The one
+Windows/macOS job, Native lock install (issue #801), installs the locks and
+runs no tests.
 
 ---
 
