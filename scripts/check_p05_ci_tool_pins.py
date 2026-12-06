@@ -35,8 +35,10 @@ rather than silently skipping steps; ``backend/tests/test_p05_ci_tool_pins.py``
 cross-checks the reader against PyYAML on the committed workflow.
 
 Output: one ``FAIL: ci.yml installs unpinned requirement <req> (...)`` line
-per offending requirement, first in workflow order, then exit 1. Exit 0 when
-clean. ``--root`` points the gate at another checkout (tests use it).
+per offending requirement, first in workflow order, then exit 1. A missing
+or undecodable ``ci.yml`` or requirements file is one ``FAIL:`` line and
+exit 1, never a traceback. Exit 0 when clean. ``--root`` points the gate at
+another checkout (tests use it).
 """
 
 from __future__ import annotations
@@ -50,16 +52,25 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ".github/workflows/ci.yml"
 
-# pip options that consume the following argument (or carry it after "=").
-_VALUE_OPTIONS = {
+# pip GENERAL options that consume the following argument: every general
+# option whose optparse ``takes_value()`` is true in pip 24.0 and pip 26.3
+# (``pip._internal.cli.cmdoptions.general_group``). They may sit between
+# ``pip`` and ``install`` and are also accepted after ``install``.
+_GLOBAL_VALUE_OPTIONS = {
+    "--cache-dir", "--cert", "--client-cert", "--default-timeout",
+    "--exists-action", "--keyring-provider", "--local-log", "--log",
+    "--log-file", "--proxy", "--python", "--resume-retries", "--retries",
+    "--timeout", "--trusted-host", "--use-deprecated", "--use-feature",
+}
+
+# pip install options that consume the following argument (or carry it after "=").
+_VALUE_OPTIONS = _GLOBAL_VALUE_OPTIONS | {
     "-r", "--requirement", "-c", "--constraint", "-e", "--editable",
     "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
-    "-t", "--target", "--prefix", "--root", "--src", "--cache-dir",
+    "-t", "--target", "--prefix", "--root", "--src",
     "--python-version", "--platform", "--abi", "--implementation",
-    "--only-binary", "--no-binary", "--progress-bar", "--log", "--report",
+    "--only-binary", "--no-binary", "--progress-bar", "--report",
     "--upgrade-strategy", "--global-option", "-C", "--config-settings",
-    "--trusted-host", "--proxy", "--retries", "--timeout", "--exists-action",
-    "--cert", "--client-cert", "--keyring-provider", "--python",
 }
 _SHELL_OPERATORS = set("();<>|&")
 
@@ -248,13 +259,6 @@ def _tokens(line: str) -> list[str]:
 
 
 _PIP_RE = re.compile(r"^pip(3(\.\d+)?)?$")
-# pip GENERAL options that consume the following argument (they may sit
-# between ``pip`` and ``install``).
-_GLOBAL_VALUE_OPTIONS = {
-    "--python", "--log", "--log-file", "--proxy", "--retries", "--timeout",
-    "--exists-action", "--trusted-host", "--cert", "--client-cert",
-    "--cache-dir", "--keyring-provider", "--use-feature", "--use-deprecated",
-}
 _SHELLS = {"bash", "sh", "dash", "zsh"}
 
 
@@ -266,7 +270,7 @@ def _install_args_in(toks: list[str], found: list[list[str]]) -> None:
             for line in _shell_lines(toks[idx + 2]):
                 _install_args_in(_tokens(line), found)
             continue
-        if not _PIP_RE.match(word):
+        if not (_PIP_RE.match(word) or tok == "-mpip"):
             continue
         j = idx + 1
         while j < len(toks) and toks[j].startswith("-"):
@@ -284,8 +288,8 @@ def _install_args_in(toks: list[str], found: list[list[str]]) -> None:
 def pip_install_args(script: str) -> list[list[str]]:
     """The argument lists of every ``pip install`` invocation in a run script.
 
-    Matches ``pip``/``pip3``/``pip3.N`` (also as ``python -m pip`` and
-    ``uv pip``), with pip general options allowed between ``pip`` and
+    Matches ``pip``/``pip3``/``pip3.N`` (also as ``python -m pip``,
+    ``python -mpip`` and ``uv pip``), with pip general options allowed between ``pip`` and
     ``install`` (``pip -q install``, ``pip --cache-dir D install``), and
     descends into ``bash|sh -c "<script>"`` arguments. Not followed: other
     indirection (``eval``, scripts the step calls, variables holding a pip
@@ -355,7 +359,12 @@ def check_requirement_file(root: Path, path: Path, where: str, seen: set, out: l
     if not path.is_file():
         out.append(f"FAIL: ci.yml installs from missing requirements file {label} ({where})")
         return
-    for line in _requirement_lines(path):
+    try:
+        lines = _requirement_lines(path)
+    except (OSError, UnicodeDecodeError) as exc:
+        out.append(f"FAIL: ci.yml installs from unreadable requirements file {label} ({where}: {exc})")
+        return
+    for line in lines:
         if line.startswith("-"):
             toks = line.split()
             for kind, value in _split_args(toks):
@@ -400,7 +409,13 @@ def _defaults_wd(node: dict, where: str) -> str | None:
 def check(root: Path) -> tuple[list[str], int]:
     """Return (failure lines, number of pip installs inspected)."""
     workflow = root / WORKFLOW
-    data = load_workflow(workflow.read_text(encoding="utf-8"))
+    try:
+        text = workflow.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise UnreadableWorkflow(f"{workflow} does not exist") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UnreadableWorkflow(f"{workflow} cannot be read: {exc}") from None
+    data = load_workflow(text)
     jobs = data.get("jobs") or {}
     _reject_flow(jobs, "jobs")
     workflow_wd = _defaults_wd(data, "workflow")

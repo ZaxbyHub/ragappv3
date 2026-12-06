@@ -36,15 +36,26 @@ Modes:
       regeneration fixed-point diff.
   --refresh           rewrites the snapshot from PyPI for the locked version.
 
-``--lock PATH`` (repeatable) replaces the default lock list (negative
-controls use it). Exit 0 = clean, 1 = violations (one ``FAIL:`` line each),
-2 = publisher metadata unreachable in ``--online``/``--refresh``.
+Every lock line that is not blank, a comment or an option (``--hash``,
+``-r``, ...) must be a ``name[extras]==version`` entry the gate can parse;
+any other line fails loud (``FAIL: <lock> has an entry the gate cannot
+check: <line>``) instead of being skipped unchecked.
+
+``--root DIR`` (default: this checkout) is the repository the gate reads:
+the default locks and the snapshot (for the comparison and for
+``--refresh``) are taken from it, and a relative ``--lock PATH``
+(repeatable; replaces the default lock list, negative controls use it) is
+resolved against it. Exit 0 = clean, 1 = violations or an unreadable input
+(a missing or undecodable lock, a missing or malformed snapshot; one
+``FAIL:`` line each), 2 = publisher metadata unreachable in
+``--online``/``--refresh``.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import http.client
 import json
 import re
 import sys
@@ -55,7 +66,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKS = ("backend/requirements-lock.txt", "backend/requirements-lock-ci.txt")
-SNAPSHOT = Path(__file__).resolve().parent / "p05_lock_wheel_digests.json"
+SNAPSHOT = "scripts/p05_lock_wheel_digests.json"
 SNAPSHOT_PACKAGES = ("lancedb",)
 PYPI_URL = "https://pypi.org/pypi/{name}/{version}/json"
 FETCH_ATTEMPTS = 3
@@ -69,20 +80,53 @@ class FetchError(Exception):
     pass
 
 
+class InputError(Exception):
+    """A lock or the snapshot is missing, undecodable or malformed."""
+
+
 def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def parse_lock(path: Path) -> list[tuple[str, str, set[str]]]:
-    """(normalized name, version, sha256 set) for every entry of a lock."""
-    text = path.read_text(encoding="utf-8").replace("\\\n", " ")
+def _read_text(path: Path, what: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise InputError(f"{what} {path} does not exist") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InputError(f"{what} {path} is unreadable ({exc})") from None
+
+
+def parse_lock(path: Path) -> tuple[list[tuple[str, str, set[str]]], list[str]]:
+    """((normalized name, version, sha256 set) per entry, uncheckable lines).
+
+    A line that is not blank, a comment or an option and does not match
+    ``name[extras]==version`` is returned as uncheckable rather than skipped.
+    """
+    text = _read_text(path, "lock").replace("\\\n", " ")
     entries = []
+    uncheckable = []
     for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "-")):
+            continue
         match = _ENTRY_RE.match(line)
-        if match:
-            hashes = {h.lower() for h in _HASH_RE.findall(line)}
-            entries.append((normalize(match.group(1)), match.group(2), hashes))
-    return entries
+        if not match:
+            uncheckable.append(" ".join(stripped.split()))
+            continue
+        hashes = {h.lower() for h in _HASH_RE.findall(line)}
+        entries.append((normalize(match.group(1)), match.group(2), hashes))
+    return entries, uncheckable
+
+
+def _parse_locks(locks: list[tuple[str, Path]], failures: list[str]) -> dict[str, list]:
+    """label -> entries; appends one FAIL per uncheckable line to failures."""
+    parsed = {}
+    for label, path in locks:
+        entries, uncheckable = parse_lock(path)
+        failures.extend(f"FAIL: {label} has an entry the gate cannot check: {line}" for line in uncheckable)
+        parsed[label] = entries
+    return parsed
 
 
 # ── wheel-tag coverage ───────────────────────────────────────────────────────
@@ -159,26 +203,39 @@ def fetch_files(name: str, version: str) -> dict[str, str]:
             with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_SECONDS) as resp:
                 data = json.load(resp)
             return {u["filename"]: u["digests"]["sha256"].lower() for u in data["urls"]}
-        except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, KeyError) as exc:
             last = exc
             time.sleep(2 ** attempt)
     raise FetchError(f"{url}: {last}")
 
 
-def load_snapshot(path: Path = SNAPSHOT) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))["packages"]
+def _read_snapshot(path: Path) -> dict:
+    try:
+        data = json.loads(_read_text(path, "publisher snapshot"))
+    except json.JSONDecodeError as exc:
+        raise InputError(f"publisher snapshot {path} is not valid JSON ({exc})") from None
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(packages, dict) or not all(
+        isinstance(r, dict) and isinstance(r.get("version"), str) and isinstance(r.get("files"), dict)
+        for r in packages.values()
+    ):
+        raise InputError(f"publisher snapshot {path} has no packages -> {{version, files}} mapping")
+    return data
+
+
+def load_snapshot(path: Path) -> dict:
+    return _read_snapshot(path)["packages"]
 
 
 def _lock_paths(root: Path, overrides: list[str] | None) -> list[tuple[str, Path]]:
     if overrides:
-        return [(p, Path(p)) for p in overrides]
+        return [(p, root / p) for p in overrides]
     return [(rel, root / rel) for rel in LOCKS]
 
 
 def check_offline(locks: list[tuple[str, Path]], snapshot: dict) -> list[str]:
-    failures = []
-    for label, path in locks:
-        entries = parse_lock(path)
+    failures: list[str] = []
+    for label, entries in _parse_locks(locks, failures).items():
         for name, record in snapshot.items():
             matches = [e for e in entries if e[0] == normalize(name)]
             if not matches:
@@ -198,8 +255,8 @@ def check_offline(locks: list[tuple[str, Path]], snapshot: dict) -> list[str]:
 
 def check_online(locks: list[tuple[str, Path]], snapshot: dict, fetch=None) -> list[str]:
     fetch = fetch or fetch_files
-    failures = []
-    parsed = {label: parse_lock(path) for label, path in locks}
+    failures: list[str] = []
+    parsed = _parse_locks(locks, failures)
     wanted = sorted({(n, v) for entries in parsed.values() for n, v, _ in entries})
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         published = dict(zip(wanted, pool.map(lambda nv: fetch(*nv), wanted)))
@@ -217,11 +274,15 @@ def check_online(locks: list[tuple[str, Path]], snapshot: dict, fetch=None) -> l
     return failures
 
 
-def refresh(locks: list[tuple[str, Path]], path: Path = SNAPSHOT, fetch=None) -> list[str]:
+def refresh(locks: list[tuple[str, Path]], path: Path, fetch=None) -> list[str]:
     fetch = fetch or fetch_files
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _read_snapshot(path)
+    failures: list[str] = []
+    parsed = _parse_locks(locks, failures)
+    if failures:
+        return failures
     for name in SNAPSHOT_PACKAGES:
-        versions = {v for _, p in locks for n, v, _ in parse_lock(p) if n == normalize(name)}
+        versions = {v for entries in parsed.values() for n, v, _ in entries if n == normalize(name)}
         if len(versions) != 1:
             return [f"FAIL: the locks pin {name} at {sorted(versions) or 'no version'}; expected exactly one"]
         version = versions.pop()
@@ -239,13 +300,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root")
     ns = parser.parse_args(argv)
     locks = _lock_paths(ns.root, ns.lock)
+    snapshot = ns.root / SNAPSHOT
     try:
         if ns.refresh:
-            failures = refresh(locks)
+            failures = refresh(locks, snapshot)
         elif ns.online:
-            failures = check_online(locks, load_snapshot())
+            failures = check_online(locks, load_snapshot(snapshot))
         else:
-            failures = check_offline(locks, load_snapshot())
+            failures = check_offline(locks, load_snapshot(snapshot))
+    except InputError as exc:
+        print(f"FAIL: {exc}")
+        return 1
     except FetchError as exc:
         print(f"FAIL: publisher metadata unreachable: {exc}")
         return 2
@@ -255,9 +320,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     labels = ", ".join(label for label, _ in locks)
     if ns.refresh:
-        print(f"OK: refreshed {SNAPSHOT.name} from PyPI")
+        print(f"OK: refreshed {SNAPSHOT} from PyPI")
     elif ns.online:
-        print(f"OK: every entry of {labels} carries exactly the publisher's covered-platform digests (live PyPI)")
+        print(
+            f"OK: every entry of {labels} carries every covered-platform publisher digest "
+            "and only digests the publisher lists (live PyPI)"
+        )
     else:
         print(f"OK: {', '.join(SNAPSHOT_PACKAGES)} digests in {labels} match the publisher snapshot")
     return 0

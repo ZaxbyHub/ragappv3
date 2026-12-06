@@ -17,14 +17,15 @@ Contract enforced:
 
 Commands are read from fenced code blocks and inline code spans alike; a
 trailing backslash continues the command onto the next line. ``pip``,
-``pip3``/``pip3.N``, ``python -m pip`` and ``uv pip`` are matched, with pip
-general options allowed before ``install`` and ``bash|sh -c "..."``
+``pip3``/``pip3.N``, ``python -m pip``/``-mpip`` and ``uv pip`` are matched,
+with pip general options allowed before ``install`` and ``bash|sh -c "..."``
 descended into. Windows paths (``backend\\requirements-lock.txt``) are
 normalized; PowerShell backtick continuations are not joined.
 
 Output: ``FAIL: <doc> mixes hashed and unhashed requirement files in one pip
-install`` (plus the offending command) per offender, then exit 1; exit 0 when
-clean. ``--root`` points the gate at another checkout (tests use it).
+install`` (plus the offending command) per offender, and one ``FAIL:`` line
+per missing or undecodable document, then exit 1; exit 0 when clean.
+``--root`` points the gate at another checkout (tests use it).
 """
 
 from __future__ import annotations
@@ -40,21 +41,27 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ("backend/README.md", "docs/engineering/lockfiles.md")
 LOCK_GLOB = "requirements-lock*.txt"
 
-_VALUE_OPTIONS = {
+# pip GENERAL options that consume the following argument: every general
+# option whose optparse ``takes_value()`` is true in pip 24.0 and pip 26.3
+# (``pip._internal.cli.cmdoptions.general_group``). They may sit between
+# ``pip`` and ``install`` and are also accepted after ``install``.
+_GLOBAL_VALUE_OPTIONS = {
+    "--cache-dir", "--cert", "--client-cert", "--default-timeout",
+    "--exists-action", "--keyring-provider", "--local-log", "--log",
+    "--log-file", "--proxy", "--python", "--resume-retries", "--retries",
+    "--timeout", "--trusted-host", "--use-deprecated", "--use-feature",
+}
+# install options whose value is skipped (it names nothing to install).
+_VALUE_OPTIONS = _GLOBAL_VALUE_OPTIONS | {
     "-c", "--constraint", "-i", "--index-url", "--extra-index-url",
     "-f", "--find-links", "-t", "--target", "--prefix", "--root",
-    "--cache-dir", "--python-version", "--platform", "--only-binary",
-    "--no-binary", "--progress-bar", "--log", "--report", "--upgrade-strategy",
+    "--python-version", "--platform", "--only-binary",
+    "--no-binary", "--progress-bar", "--report", "--upgrade-strategy",
 }
 _SHELL_OPERATORS = set("();<>|&")
 
 
 _PIP_RE = re.compile(r"^pip(3(\.\d+)?)?$")
-_GLOBAL_VALUE_OPTIONS = {
-    "--python", "--log", "--log-file", "--proxy", "--retries", "--timeout",
-    "--exists-action", "--trusted-host", "--cert", "--client-cert",
-    "--cache-dir", "--keyring-provider", "--use-feature", "--use-deprecated",
-}
 _SHELLS = {"bash", "sh", "dash", "zsh"}
 
 
@@ -78,7 +85,7 @@ def _install_args_in(toks: list[str], found: list[list[str]]) -> None:
         if word in _SHELLS and idx + 2 < len(toks) and toks[idx + 1] == "-c":
             _install_args_in(_tokens(toks[idx + 2]), found)
             continue
-        if not _PIP_RE.match(word):
+        if not (_PIP_RE.match(word) or tok == "-mpip"):
             continue
         j = idx + 1
         while j < len(toks) and toks[j].startswith("-"):
@@ -96,10 +103,11 @@ def _install_args_in(toks: list[str], found: list[list[str]]) -> None:
 def pip_install_commands(text: str) -> list[tuple[int, list[str]]]:
     """(line number, argument list) for every ``pip install`` in a document.
 
-    Matches ``pip``/``pip3``/``pip3.N`` (also ``python -m pip`` and
-    ``uv pip``) with pip general options before ``install``, and descends
-    into ``bash|sh -c "..."``. Each backtick-delimited segment of a line is
-    scanned on its own, so a command never spans an inline code span.
+    Matches ``pip``/``pip3``/``pip3.N`` (also ``python -m pip``,
+    ``python -mpip`` and ``uv pip``) with pip general options before
+    ``install``, and descends into ``bash|sh -c "..."``. Each
+    backtick-delimited segment of a line is scanned on its own, so a
+    command never spans an inline code span.
     PowerShell's backtick line continuation is NOT joined (documented
     limitation: write multi-line PowerShell recipes on one line).
     """
@@ -161,7 +169,12 @@ def check(root: Path) -> list[str]:
         if not path.is_file():
             failures.append(f"FAIL: {doc} is missing (required install-recipe surface)")
             continue
-        for lineno, args in pip_install_commands(path.read_text(encoding="utf-8")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            failures.append(f"FAIL: {doc} is unreadable ({exc})")
+            continue
+        for lineno, args in pip_install_commands(text):
             hashed, unhashed = classify(args)
             if hashed and unhashed:
                 failures.append(

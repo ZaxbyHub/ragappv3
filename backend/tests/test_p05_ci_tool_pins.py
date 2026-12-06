@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -80,10 +81,16 @@ def test_requirement_files_resolve_against_working_directory(tmp_path):
     (root / "backend/requirements-dev.txt").unlink()
     proc = _run(root)
     assert proc.returncode == 1
-    # Frontend venue + Backend jobs install it from working-directory backend/,
-    # the SAST job from the repo root as backend/requirements-dev.txt: all three
-    # resolve to the same missing file.
-    assert "FAIL: ci.yml installs from missing requirements file backend/requirements-dev.txt" in proc.stdout
+    # Frontend venue + Backend jobs install it as requirements-dev.txt from
+    # working-directory backend/, the SAST job as backend/requirements-dev.txt
+    # from the repo root. All three resolve to the same file, so the gate
+    # reports it exactly once, attributed to the first install in workflow
+    # order (the Frontend job).
+    missing = [ln for ln in proc.stdout.splitlines() if "missing requirements file" in ln]
+    assert missing == [
+        "FAIL: ci.yml installs from missing requirements file backend/requirements-dev.txt "
+        "(job 'frontend' step 'Frontend-toolchain contract nodes (#742 single-venue)')"
+    ], proc.stdout
 
 
 def test_nested_requirement_file_is_followed(tmp_path):
@@ -215,3 +222,127 @@ def test_bash_c_unpinned_install_fails(tmp_path):
     proc = _run(_mini(tmp_path, body))
     assert proc.returncode == 1
     assert "FAIL: ci.yml installs unpinned requirement ruff (job 'a'" in proc.stdout
+
+
+# ── review follow-ups (PR #1293): option spellings, drift guard, fail-loud ──
+
+
+def _one_step(tmp_path: Path, run: str, dev: str = "ruff>=1.0\n") -> Path:
+    return _mini(tmp_path, f"jobs:\n  a:\n    steps:\n      - run: {run}\n", dev)
+
+
+def test_editable_installs_are_rejected(tmp_path):
+    root = _one_step(tmp_path, "pip install -e . --editable=./tools -e./backend ruff==1.0")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert proc.stdout.splitlines() == [
+        f"FAIL: ci.yml installs unpinned requirement -e {spec} (job 'a' step '<unnamed>')"
+        for spec in (".", "./tools", "./backend")
+    ]
+
+
+def test_editable_inside_a_requirement_file_is_rejected(tmp_path):
+    root = _one_step(tmp_path, "pip install -r backend/requirements-dev.txt", dev="ruff==1.0\n-e ../tools\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert proc.stdout.splitlines() == [
+        "FAIL: ci.yml installs unpinned requirement -e ../tools "
+        "(job 'a' step '<unnamed>' via backend/requirements-dev.txt)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "spelling", ["-rbackend/requirements-dev.txt", "--requirement=backend/requirements-dev.txt"]
+)
+def test_attached_and_equals_requirement_forms_are_followed(tmp_path, spelling):
+    proc = _run(_one_step(tmp_path, f"pip install {spelling}"))
+    assert proc.returncode == 1
+    assert proc.stdout.splitlines() == [
+        "FAIL: ci.yml installs unpinned requirement ruff>=1.0 "
+        "(job 'a' step '<unnamed>' via backend/requirements-dev.txt)"
+    ]
+
+
+def test_no_pip_install_is_reported_as_drift(tmp_path):
+    proc = _run(_one_step(tmp_path, "echo nothing to install"))
+    assert proc.returncode == 1
+    assert proc.stdout == "FAIL: no pip install found in .github/workflows/ci.yml — parser or workflow drift\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("jobs:\n  a:\n    steps:\n      - run: &cmd pip install ruff==1.0\n", "anchors/aliases are not supported (line 8)"),
+        ("x: &cmd pip install ruff==1.0\njobs:\n  a:\n    steps:\n      - run: *cmd\n", "anchors/aliases are not supported (line 5)"),
+        ("jobs:\n  a:\n    steps:\n      - run: pip install\truff==1.0\n", "tab characters are not supported"),
+    ],
+)
+def test_unsupported_yaml_shapes_fail_loud(tmp_path, body, reason):
+    proc = _run(_mini(tmp_path, body))
+    assert proc.returncode == 1
+    assert proc.stdout == f"FAIL: .github/workflows/ci.yml is unreadable by this gate ({reason})\n"
+
+
+def test_value_taking_general_options_and_mpip_are_matched():
+    script = (
+        "pip --local-log /tmp/l install a\n"
+        "pip --resume-retries 3 install b\n"
+        "pip --default-timeout 60 install c\n"
+        "python -mpip install d\n"
+        "python -mpip -q install e\n"
+    )
+    assert gate.pip_install_args(script) == [["a"], ["b"], ["c"], ["d"], ["e"]]
+
+
+def test_general_value_options_match_pip():
+    """The list is pip's own: every general option that takes a value."""
+    pip_cmdoptions = pytest.importorskip("pip._internal.cli.cmdoptions")
+    taking = {
+        name
+        for factory in pip_cmdoptions.general_group["options"]
+        for option in [factory()]
+        if option.takes_value()
+        for name in option._short_opts + option._long_opts
+    }
+    assert taking <= gate._GLOBAL_VALUE_OPTIONS
+    assert gate._GLOBAL_VALUE_OPTIONS <= gate._VALUE_OPTIONS
+
+
+def test_value_options_after_install_are_skipped(tmp_path):
+    root = _one_step(tmp_path, "pip install --local-log l.txt --resume-retries 3 ruff==1.0")
+    proc = _run(root)
+    assert proc.returncode == 0, proc.stdout
+
+
+def test_missing_workflow_fails_without_traceback(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    proc = _run(empty)
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    assert proc.stdout == (
+        f"FAIL: .github/workflows/ci.yml is unreadable by this gate ({empty / WORKFLOW} does not exist)\n"
+    )
+
+
+def test_undecodable_workflow_fails_without_traceback(tmp_path):
+    root = _one_step(tmp_path, "pip install ruff==1.0")
+    (root / WORKFLOW).write_bytes(b"name: CI\n\xff\xfe\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    [line] = proc.stdout.splitlines()
+    assert line.startswith("FAIL: .github/workflows/ci.yml is unreadable by this gate (")
+    assert "cannot be read" in line
+
+
+def test_undecodable_requirement_file_fails_without_traceback(tmp_path):
+    root = _one_step(tmp_path, "pip install -r backend/requirements-dev.txt")
+    (root / "backend" / "requirements-dev.txt").write_bytes(b"ruff==1.0\n\xff\xfe\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    [line] = proc.stdout.splitlines()
+    assert line.startswith(
+        "FAIL: ci.yml installs from unreadable requirements file backend/requirements-dev.txt (job 'a' step '<unnamed>': "
+    ), line

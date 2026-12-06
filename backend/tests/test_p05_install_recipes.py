@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -100,3 +101,80 @@ def test_windows_paths_are_normalized(tmp_path):
     proc = _run(root)
     assert proc.returncode == 1
     assert "-r backend/requirements-lock-ci.txt -r backend/requirements-dev.txt" in proc.stdout
+
+
+# ── review follow-ups (PR #1293): lock spellings, value skip, fail-loud ─────
+
+
+@pytest.mark.parametrize(
+    "lock_arg", ["--requirement=backend/requirements-lock.txt", "-rbackend/requirements-lock.txt"]
+)
+def test_equals_and_attached_lock_forms_are_hashed(tmp_path, lock_arg):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\npip install {lock_arg} -r backend/requirements-dev.txt\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert "FAIL: backend/README.md mixes hashed" in proc.stdout
+    assert f": pip install {lock_arg} -r backend/requirements-dev.txt)" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "lock_arg", ["--requirement=backend/requirements-lock.txt", "-rbackend/requirements-lock.txt"]
+)
+def test_equals_and_attached_lock_forms_alone_pass(tmp_path, lock_arg):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\npip install --require-hashes {lock_arg}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 0, proc.stdout
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "pip install --require-hashes -c constraints.txt -r backend/requirements-lock.txt",
+        "pip install --require-hashes -i https://pypi.org/simple -r backend/requirements-lock.txt",
+        "pip install --local-log l.txt --resume-retries 3 -r backend/requirements-lock.txt",
+        "pip --local-log l.txt --resume-retries 3 --default-timeout 60 install -r backend/requirements-lock.txt",
+    ],
+)
+def test_option_values_are_not_counted_as_requirements(tmp_path, recipe):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\n{recipe}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 0, proc.stdout
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "pip --local-log l.txt install -r backend/requirements-lock.txt ruff",
+        "pip --resume-retries 3 install -r backend/requirements-lock.txt ruff",
+        "pip --default-timeout 60 install -r backend/requirements-lock.txt ruff",
+        "python -mpip install -r backend/requirements-lock.txt ruff",
+    ],
+)
+def test_general_value_options_and_mpip_reach_the_install(tmp_path, recipe):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\n{recipe}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert "FAIL: backend/README.md mixes hashed" in proc.stdout
+
+
+def test_undecodable_doc_fails_without_traceback(tmp_path):
+    root = _checkout(tmp_path)
+    (root / README).write_bytes(b"# README\n\xff\xfe\n")
+    proc = _run(root)
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    [line] = proc.stdout.splitlines()
+    assert line.startswith("FAIL: backend/README.md is unreadable ("), line
+
+
+def test_missing_root_fails_once_per_doc(tmp_path):
+    proc = _run(tmp_path / "nowhere")
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    assert proc.stdout.splitlines() == [
+        f"FAIL: {doc} is missing (required install-recipe surface)" for doc in (README, LOCKFILES)
+    ]

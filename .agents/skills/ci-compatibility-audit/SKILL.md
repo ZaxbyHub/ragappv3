@@ -34,13 +34,15 @@ Backend job:
   committed lock, re-resolve with
   `uv pip compile --universal --generate-hashes --no-strip-extras --no-header --python-version 3.11`,
   and byte-compare (`git diff --no-index --exit-code`) — run from the REPO
-  ROOT so the `# via` annotations match (see `just backend-verify-locks`)
+  ROOT so the `# via` annotations match (see `just backend-verify-locks`),
+  then `python scripts/check_p05_lock_wheel_digests.py --online` (every lock
+  entry's hashes against live PyPI publisher metadata, issue #801)
 - `pip install --require-hashes -r requirements-lock-ci.txt` (universal lock;
   excludes the stubbed heavy packages — `lancedb`, `pyarrow` come from the
   lock, `unstructured[all-docs]`/`sentence-transformers` are stubbed at test
   time, see caveats below)
 - `pip install -r requirements-dev.txt`
-- `pip install pytest-xdist`
+- `pip install pytest-xdist==3.8.0`
 - `ruff check .`
 - `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` — **full backend suite (9,866 tests in the recorded 2026-10-28 Backend run; FR-4 made it the full suite)**.
   Job timeout is **60m** (raised from 30m in PR #215 to accommodate the 3918-test full suite + coverage step on slow CI Linux runners; local baseline is ~3-5m, CI is ~18m, plus coverage runs another ~18m).
@@ -149,7 +151,8 @@ Repository contract job:
 - `python scripts/check_p05_lock_wheel_digests.py` — fails if a lock's
   `lancedb` hashes stop matching the committed publisher snapshot
   (`scripts/p05_lock_wheel_digests.json`): a covered-platform wheel digest is
-  missing or a hash matches no published file. `--online` (Backend job,
+  missing, a hash matches no published file, or a lock line is not a
+  `name[extras]==version` entry the gate can parse. `--online` (Backend job,
   Verify lockfiles step) checks every lock entry against live PyPI; after a
   relock that moves `lancedb`, run `--refresh` (issue #801).
 - `python scripts/check_p05_ci_tool_pins.py` — fails if any `pip install` in

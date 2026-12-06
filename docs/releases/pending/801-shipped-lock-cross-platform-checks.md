@@ -12,13 +12,25 @@
   committed publisher snapshot `scripts/p05_lock_wheel_digests.json`
   (`lancedb==0.42.1`: five files, including the `win_amd64` wheel, all
   present in both locks). `--refresh` regenerates the snapshot after a relock
-  that moves `lancedb`.
+  that moves `lancedb`. A lock line that is not blank, a comment, an option
+  or a parseable `name[extras]==version` entry fails in every mode
+  (`FAIL: <lock> has an entry the gate cannot check: <line>`) instead of
+  being skipped. `--root DIR` selects the checkout the gate reads: the
+  default locks and the snapshot (both for the comparison and for
+  `--refresh`) come from it, and a relative `--lock PATH` resolves against
+  it. A missing or undecodable lock, or a missing or malformed snapshot, is
+  one `FAIL:` line with exit 1, not a traceback. Exit 2 means PyPI was
+  unreachable after three attempts (network errors and truncated HTTP
+  responses alike).
 - **Live check in Verify lockfiles (AC2)**: the Backend job's "Verify lockfiles
   (universal regeneration via scripts/update-lock.sh)" step now also runs
   `python scripts/check_p05_lock_wheel_digests.py --online`. This compares
   every entry of both locks (one PyPI lookup per locked package version;
   about seven seconds locally) with
-  live PyPI metadata and checks that the snapshot still matches PyPI. The
+  live PyPI metadata and checks that the snapshot still matches PyPI. On
+  success it prints `OK: every entry of <locks> carries every
+  covered-platform publisher digest and only digests the publisher lists
+  (live PyPI)`. The
   pinned uv 0.12.15 reads the existing lock as preferences. A local replay
   confirmed that regenerating a lock that is missing the `lancedb`
   `win_amd64` digest gives an identical file, so the byte diff passes. The
@@ -31,10 +43,14 @@
   5.1.0). The Backend job installs `pytest-xdist==3.8.0`. New
   `scripts/check_p05_ci_tool_pins.py` (Quality contracts) reads every
   `pip install` in `ci.yml`, including `pip -q install`, `python -m pip`,
-  `uv pip` and `bash -c "..."` forms. It follows each `-r` file from the
+  `python -mpip`, `uv pip` and `bash -c "..."` forms. pip general options
+  that take a value (the full pip 24.0/26.3 list, including `--local-log`,
+  `--resume-retries` and `--default-timeout`) are skipped with their value.
+  It follows each `-r FILE`, `-rFILE` and `--requirement=FILE` from the
   step's working-directory (step, job or workflow `defaults`), including
   nested `-r` lines, and fails on any range, bare name, editable or missing
-  file. Scope limit: only the direct requirements are pinned. Their
+  file. A missing or undecodable `ci.yml` or requirements file is one
+  `FAIL:` line with exit 1. Scope limit: only the direct requirements are pinned. Their
   transitive dependencies (pluggy, coverage, execnet, ...) are neither
   locked nor hash-pinned, so the tool environment is pinned at the top
   level, not fully reproducible.

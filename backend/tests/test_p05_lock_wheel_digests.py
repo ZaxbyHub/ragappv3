@@ -130,7 +130,14 @@ def test_version_move_without_snapshot_refresh_fails(tmp_path):
         ("lancedb-0.42.1-cp311-abi3-macosx_11_0_arm64.whl", True),
         ("numpy-2.4.6-cp311-cp311-macosx_10_9_x86_64.whl", True),
         ("pkg-1.0-cp39-abi3-win_amd64.whl", True),
+        # abi3 is forward-compatible only: a cp312-abi3 wheel needs >= 3.12
+        ("pkg-1.0-cp312-abi3-win_amd64.whl", False),
         ("pkg-1.0-py2.py3-none-any.whl", True),
+        ("pkg-1.0-py311-none-any.whl", True),
+        ("pkg-1.0-py312-none-any.whl", False),
+        ("pkg-1.0-cp311-cp311-macosx_10_9_universal2.whl", True),
+        ("pkg-1.0-cp311-cp311-macosx_10_9_intel.whl", True),
+        ("pkg-1.0-cp311-cp311-macosx_10_9_i386.whl", False),
         ("numpy-2.4.6-cp312-cp312-win_amd64.whl", False),
         ("numpy-2.4.6-cp311-cp311-win32.whl", False),
         ("numpy-2.4.6-cp311-cp311-win_arm64.whl", False),
@@ -219,3 +226,213 @@ def test_online_unreachable_publisher_exits_2(monkeypatch, capsys):
     assert gate.main(["--online"]) == 2
     out = capsys.readouterr().out
     assert out.startswith("FAIL: publisher metadata unreachable: https://pypi.org/pypi/")
+
+
+# ── review follow-ups (PR #1293): parsing, refresh, fail-loud inputs, --root ─
+
+
+def test_normalize_folds_case_and_separators():
+    assert gate.normalize("Lance_DB") == "lance-db"
+    assert gate.normalize("zope.interface") == "zope-interface"
+    assert gate.normalize("A--b__C") == "a-b-c"
+
+
+def test_offline_matches_a_non_normalized_lock_name(tmp_path):
+    text = (REPO / LOCKS[1]).read_text(encoding="utf-8")
+    copy = tmp_path / "spelled.txt"
+    copy.write_text(re.sub(r"^lancedb==", "LanceDB==", text, flags=re.MULTILINE), encoding="utf-8")
+    snapshot = gate.load_snapshot(SNAPSHOT)
+    assert gate.check_offline([("spelled.txt", copy)], snapshot) == []
+
+
+@pytest.mark.parametrize("lock", LOCKS)
+def test_extras_entries_are_parsed(lock):
+    entries, uncheckable = gate.parse_lock(REPO / lock)
+    assert uncheckable == []
+    pins = {name: version for name, version, _ in entries}
+    assert "uvicorn" in pins and "passlib" in pins, lock
+    [(_, _, passlib_hashes)] = [e for e in entries if e[0] == "passlib"]
+    assert passlib_hashes, "passlib[argon2, bcrypt] entry lost its hashes"
+
+
+def test_uncheckable_lock_line_fails_offline_and_online(tmp_path):
+    lock = tmp_path / "lock.txt"
+    original = (REPO / LOCKS[1]).read_text(encoding="utf-8")
+    lock.write_text(original + "some-package>=1.0 \\\n    --hash=sha256:" + "0" * 64 + "\n", encoding="utf-8")
+    expected = f"FAIL: {lock} has an entry the gate cannot check: some-package>=1.0 --hash=sha256:{'0' * 64}"
+
+    proc = _run("--lock", str(lock))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert proc.stdout.splitlines() == [expected]
+
+    published = {}
+    for name, version, hashes in gate.parse_lock(REPO / LOCKS[1])[0]:
+        published[(name, version)] = {f"{name}-{h}.whl": h for h in hashes}
+    failures = gate.check_online([(str(lock), lock)], {}, fetch=lambda n, v: published[(n, v)])
+    assert failures == [expected]
+
+
+def test_real_locks_have_no_uncheckable_lines():
+    for lock in LOCKS:
+        entries, uncheckable = gate.parse_lock(REPO / lock)
+        assert uncheckable == [] and len(entries) > 20, lock
+
+
+def _snapshot_root(tmp_path, lancedb_pins):
+    root = tmp_path / "root"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "p05_lock_wheel_digests.json").write_text(
+        json.dumps({"_comment": "kept", "packages": {"lancedb": {"version": "0", "files": {}}}}),
+        encoding="utf-8",
+    )
+    locks = []
+    for i, version in enumerate(lancedb_pins):
+        lock = root / f"lock{i}.txt"
+        lock.write_text(f"lancedb=={version} \\\n    --hash=sha256:{'a' * 64}\n", encoding="utf-8")
+        locks.append((lock.name, lock))
+    return root, locks
+
+
+def test_refresh_rewrites_the_snapshot_from_the_fetched_listing(tmp_path):
+    root, locks = _snapshot_root(tmp_path, ["1.2.3", "1.2.3"])
+    calls = []
+
+    def fake(name, version):
+        calls.append((name, version))
+        return {"lancedb-1.2.3.tar.gz": "B" * 64, "lancedb-1.2.3-cp311-abi3-win_amd64.whl": "c" * 64}
+
+    path = root / "scripts" / "p05_lock_wheel_digests.json"
+    assert gate.refresh(locks, path, fetch=fake) == []
+    assert calls == [("lancedb", "1.2.3")]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["_comment"] == "kept"
+    assert data["packages"]["lancedb"] == {
+        "version": "1.2.3",
+        "files": {"lancedb-1.2.3-cp311-abi3-win_amd64.whl": "c" * 64, "lancedb-1.2.3.tar.gz": "B" * 64},
+    }
+
+
+def test_refresh_refuses_two_pinned_versions(tmp_path):
+    root, locks = _snapshot_root(tmp_path, ["1.2.3", "1.2.4"])
+    path = root / "scripts" / "p05_lock_wheel_digests.json"
+    before = path.read_text(encoding="utf-8")
+    failures = gate.refresh(locks, path, fetch=lambda n, v: pytest.fail("must not fetch"))
+    assert failures == ["FAIL: the locks pin lancedb at ['1.2.3', '1.2.4']; expected exactly one"]
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_root_governs_snapshot_refresh_and_relative_locks(tmp_path, monkeypatch, capsys):
+    root, _ = _snapshot_root(tmp_path, ["1.2.3"])
+    monkeypatch.setattr(gate, "fetch_files", lambda n, v: {"lancedb-1.2.3.tar.gz": "a" * 64})
+    assert gate.main(["--refresh", "--root", str(root), "--lock", "lock0.txt"]) == 0
+    assert capsys.readouterr().out == "OK: refreshed scripts/p05_lock_wheel_digests.json from PyPI\n"
+    snapshot = json.loads((root / "scripts" / "p05_lock_wheel_digests.json").read_text(encoding="utf-8"))
+    assert snapshot["packages"]["lancedb"]["version"] == "1.2.3"
+    # the committed snapshot is untouched, and the offline check reads root's
+    assert json.loads(SNAPSHOT.read_text(encoding="utf-8"))["packages"]["lancedb"]["version"] != "1.2.3"
+    assert gate.main(["--root", str(root), "--lock", "lock0.txt"]) == 0
+    assert capsys.readouterr().out.startswith("OK: lancedb digests in lock0.txt match")
+
+
+def test_root_default_locks_resolve_under_root(tmp_path):
+    root = tmp_path / "root"
+    for rel in (*LOCKS, "scripts/p05_lock_wheel_digests.json"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes((REPO / rel).read_bytes())
+    wheel, digest = _windows_wheel()
+    ci_lock = root / LOCKS[1]
+    ci_lock.write_text(ci_lock.read_text(encoding="utf-8").replace(digest, "f" * 64), encoding="utf-8")
+    proc = _run("--root", str(root))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"FAIL: {LOCKS[1]} lancedb==" in proc.stdout and wheel in proc.stdout
+    assert LOCKS[0] not in proc.stdout
+
+
+def test_online_checks_snapshot_version_absent_from_the_locks(tmp_path):
+    locks, fetch = _synthetic(tmp_path, ["1" * 64, "2" * 64, "4" * 64])
+    calls = []
+
+    def tracking(name, version):
+        calls.append((name, version))
+        if (name, version) == ("other", "0.9"):
+            return {"other-0.9.tar.gz": "9" * 64}
+        return fetch(name, version)
+
+    stale = {"other": {"version": "0.9", "files": {"other-0.9.tar.gz": "8" * 64}}}
+    failures = gate.check_online(locks, stale, fetch=tracking)
+    assert ("other", "0.9") in calls
+    assert failures == [
+        "FAIL: scripts/p05_lock_wheel_digests.json other==0.9 no longer equals the "
+        "publisher's file list; run --refresh and review the diff"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--lock", "/nonexistent/lock.txt"], "FAIL: lock /nonexistent/lock.txt does not exist"),
+        (["--root", "{empty}"], "FAIL: publisher snapshot {empty}/scripts/p05_lock_wheel_digests.json does not exist"),
+        (["--root", "{nosnap}"], "FAIL: publisher snapshot {nosnap}/scripts/p05_lock_wheel_digests.json does not exist"),
+        (["--root", "{badjson}"], "FAIL: publisher snapshot {badjson}/scripts/p05_lock_wheel_digests.json is not valid JSON"),
+        (["--root", "{badshape}"], "FAIL: publisher snapshot {badshape}/scripts/p05_lock_wheel_digests.json has no packages"),
+        (["--root", "{nolock}"], "FAIL: lock {nolock}/backend/requirements-lock.txt does not exist"),
+        (["--lock", "{binlock}"], "FAIL: lock {binlock} is unreadable"),
+    ],
+)
+@pytest.mark.parametrize("mode", [[], ["--online"], ["--refresh"]])
+def test_missing_or_malformed_inputs_fail_without_traceback(tmp_path, args, expected, mode):
+    dirs = {name: tmp_path / name for name in ("empty", "nosnap", "badjson", "badshape", "nolock")}
+    for d in dirs.values():
+        d.mkdir()
+    for name, body in (("badjson", "{not json"), ("badshape", '{"packages": {"lancedb": {"version": "1"}}}')):
+        (dirs[name] / "scripts").mkdir()
+        (dirs[name] / "scripts" / "p05_lock_wheel_digests.json").write_text(body, encoding="utf-8")
+    (dirs["nosnap"] / "backend").mkdir()
+    (dirs["nolock"] / "scripts").mkdir()
+    (dirs["nolock"] / "scripts" / "p05_lock_wheel_digests.json").write_bytes(SNAPSHOT.read_bytes())
+    binlock = tmp_path / "bin-lock.txt"
+    binlock.write_bytes(b"lancedb==0.42.1 \xff\xfe\n")
+    fmt = {**{k: str(v) for k, v in dirs.items()}, "binlock": str(binlock)}
+    proc = _run(*mode, *[a.format(**fmt) for a in args])
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert proc.stderr == ""
+    [line] = proc.stdout.splitlines()
+    assert line.startswith(expected.format(**fmt)), line
+
+
+def test_incomplete_read_is_retried_then_reported_unreachable(monkeypatch, capsys):
+    import http.client
+
+    calls = []
+
+    def incomplete(url, timeout):
+        calls.append(url)
+        raise http.client.IncompleteRead(b"partial")
+
+    monkeypatch.setattr(gate.urllib.request, "urlopen", incomplete)
+    monkeypatch.setattr(gate.time, "sleep", lambda seconds: None)
+    with pytest.raises(gate.FetchError):
+        gate.fetch_files("lancedb", "0.42.1")
+    assert len(calls) == gate.FETCH_ATTEMPTS
+
+    calls.clear()
+    assert gate.main(["--online"]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("FAIL: publisher metadata unreachable: https://pypi.org/pypi/")
+    assert "IncompleteRead" in out
+
+
+def test_online_success_message_states_both_contracts(monkeypatch, capsys):
+    snapshot = gate.load_snapshot(SNAPSHOT)
+    listings = {}
+    for lock in LOCKS:
+        for name, version, hashes in gate.parse_lock(REPO / lock)[0]:
+            listings.setdefault((name, version), {}).update({f"{name}-{version}-{h[:8]}.tar.gz": h for h in hashes})
+    for name, record in snapshot.items():
+        listings[(gate.normalize(name), record["version"])] = record["files"]
+    monkeypatch.setattr(gate, "fetch_files", lambda n, v: listings[(n, v)])
+    assert gate.main(["--online"]) == 0
+    assert capsys.readouterr().out == (
+        f"OK: every entry of {', '.join(LOCKS)} carries every covered-platform publisher digest "
+        "and only digests the publisher lists (live PyPI)\n"
+    )
