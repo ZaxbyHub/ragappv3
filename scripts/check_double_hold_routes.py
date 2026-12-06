@@ -64,7 +64,11 @@ Contracts enforced:
       Helper acquisitions are counted UNCONDITIONALLY (fail-closed): the
       scan does not evaluate control flow, so a pooled fallback guarded by
       ``if conn is None:`` inside a followed helper still counts as a
-      violation even when the handler always passes a connection. Such a
+      violation even when the handler always passes a connection. Likewise
+      the handler walk includes nested function bodies, so a helper call (or
+      an awaited spawner) inside a nested ``def`` that is never invoked still
+      counts — the same fail-closed scope the handler's own acquisition scan
+      has always used. Such a
       fallback belongs in a helper in another module (e.g. the
       ``document_progress`` / ``background_tasks`` helpers the upload path
       uses), or the helper must not keep one.

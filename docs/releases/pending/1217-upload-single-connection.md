@@ -53,8 +53,9 @@ already holds — and thread it through the whole upload path:
   nothing, and under the pool's default legacy isolation a SELECT opens no
   transaction. The keyword is only passed to a read whose signature accepts
   it (`conn` or `**kwargs`); a provider or test fake without it is called
-  exactly as before, with its own checkout, so enqueue-time maintenance stays
-  enforced for every provider on every path. `MaintenanceMiddleware` also
+  exactly as before, with its own checkout, so a keyword mismatch no longer
+  disables enqueue-time maintenance. A read that raises for any other reason
+  still fails open, as it did before this change. `MaintenanceMiddleware` also
   rejects the upload POST with 503 at the HTTP layer before the handler runs.
   Both behaviours are pinned by tests.
 

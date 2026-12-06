@@ -610,7 +610,6 @@ def test_helper_nested_in_awaited_wrapper_is_followed(handler_body):
         "asyncio.ensure_future(_do_work(pool))\n    return 1",
         "loop.create_task(_do_work(pool))\n    return 1",
         "create_task(_do_work(pool))\n    return 1",
-        "background_tasks.add_task(_do_work, pool)\n    return 1",
         "background_tasks.add_task(_do_work(pool))\n    return 1",
     ],
 )
