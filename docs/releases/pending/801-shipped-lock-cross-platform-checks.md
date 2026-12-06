@@ -58,9 +58,14 @@
   commands. Before, it installed the hash-pinned CI lock and the unhashed dev
   requirements in one `pip install`, and pip aborts that command in
   hash-checking mode. New `scripts/check_p05_install_recipes.py` (Quality
-  contracts) fails if `backend/README.md` or `docs/engineering/lockfiles.md`
-  mixes a `requirements-lock*.txt` with unhashed requirements in one
-  `pip install`.
+  contracts) fails if `backend/README.md`, `docs/engineering/lockfiles.md` or
+  `INSTALLATION.md` mixes a `requirements-lock*.txt` with unhashed
+  requirements in one `pip install`.
+- **Native setup guide uses the lock**: `INSTALLATION.md`'s backend setup,
+  "Module not found" troubleshooting and scripted install now run
+  `pip install --require-hashes -r requirements-lock.txt` (previously the
+  unlocked `requirements.txt`). The install-recipes gate fails if
+  `INSTALLATION.md` installs from any unlocked requirement file again.
 - **Native lock install on Windows and macOS**: new CI job "Native lock
   install" (`windows-latest` + `macos-latest`). It is armed by a new
   `native_lock` output of the Detect docker scope paths filter

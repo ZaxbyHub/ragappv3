@@ -174,9 +174,10 @@ Repository contract job:
 - `python scripts/check_p05_ci_tool_pins.py` — fails if any `pip install` in
   `ci.yml`, or any `-r` file it follows, installs a requirement that is not
   `==`-pinned (issue #801).
-- `python scripts/check_p05_install_recipes.py` — fails if `backend/README.md`
-  or `docs/engineering/lockfiles.md` mixes a hash-pinned lock and unhashed
-  requirements in one `pip install` (issue #801).
+- `python scripts/check_p05_install_recipes.py` — fails if `backend/README.md`,
+  `docs/engineering/lockfiles.md` or `INSTALLATION.md` mixes a hash-pinned lock
+  and unhashed requirements in one `pip install`, or if `INSTALLATION.md`
+  installs from an unlocked requirement file (issue #801).
 
 SAST job:
 

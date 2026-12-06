@@ -266,8 +266,9 @@ source venv/bin/activate
 # Verify activation (should show venv in prompt)
 which python
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies from the hash-pinned lockfile (Python 3.11.5+;
+# see docs/engineering/lockfiles.md for the covered platforms)
+pip install --require-hashes -r requirements-lock.txt
 
 # Verify installation
 pip list | grep -E "fastapi|uvicorn|sqlite"
@@ -743,7 +744,7 @@ curl http://localhost:11434/api/tags
 ```bash
 # Backend
 cd backend
-pip install -r requirements.txt
+pip install --require-hashes -r requirements-lock.txt
 
 # Frontend
 cd ../frontend
@@ -863,7 +864,7 @@ cd ragappv3
 # 2. Backend
 python3.11 -m venv backend/venv
 source backend/venv/bin/activate
-pip install -r backend/requirements.txt
+pip install --require-hashes -r backend/requirements-lock.txt
 
 # 3. Frontend
 cd frontend && npm install && cd ..

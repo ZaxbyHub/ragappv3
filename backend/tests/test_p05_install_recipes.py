@@ -19,12 +19,13 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "check_p05_install_recipes.py"
 README = "backend/README.md"
 LOCKFILES = "docs/engineering/lockfiles.md"
+INSTALL = "INSTALLATION.md"
 PRE_FIX = "pip install -r backend/requirements-lock-ci.txt -r backend/requirements-dev.txt"
 
 
 def _checkout(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
-    for rel in (README, LOCKFILES):
+    for rel in (README, LOCKFILES, INSTALL):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / rel, root / rel)
     return root
@@ -176,5 +177,35 @@ def test_missing_root_fails_once_per_doc(tmp_path):
     assert proc.returncode == 1
     assert proc.stderr == ""
     assert proc.stdout.splitlines() == [
-        f"FAIL: {doc} is missing (required install-recipe surface)" for doc in (README, LOCKFILES)
+        f"FAIL: {doc} is missing (required install-recipe surface)" for doc in (README, LOCKFILES, INSTALL)
     ]
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "pip install -r requirements.txt",
+        "pip install -r backend/requirements.txt",
+        "python -m pip install --requirement=backend\\requirements.txt",
+    ],
+)
+def test_installation_guide_unlocked_install_fails(tmp_path, recipe):
+    """INSTALLATION.md native recipes install only from a hash-pinned lock."""
+    root = _checkout(tmp_path)
+    _append(root, INSTALL, f"\n```bash\n{recipe}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1, proc.stdout
+    assert proc.stdout.startswith("FAIL: INSTALLATION.md installs from an unlocked requirement file"), proc.stdout
+
+
+def test_installation_guide_documents_the_shipped_lock():
+    text = (REPO / INSTALL).read_text(encoding="utf-8")
+    assert "pip install --require-hashes -r requirements-lock.txt" in text
+    assert "pip install --require-hashes -r backend/requirements-lock.txt" in text
+    assert "requirements.txt\n" not in text.replace("requirements-lock.txt\n", "")
+
+
+def test_unlocked_requirement_file_allowed_outside_installation_guide(tmp_path):
+    root = _checkout(tmp_path)
+    _append(root, README, "\n```\npip install -r backend/requirements-dev.txt\n```\n")
+    assert _run(root).returncode == 0

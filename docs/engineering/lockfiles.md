@@ -110,8 +110,10 @@ transitive dependencies are not locked or hash-pinned), and
 `scripts/check_p05_ci_tool_pins.py` (Quality contracts) follows every
 `pip install` and `-r` file in `.github/workflows/ci.yml` and fails on any
 range or bare name. `scripts/check_p05_install_recipes.py` keeps the
-documented recipes in `backend/README.md` and this file from mixing a
-hash-pinned lock and unhashed requirements in one `pip install`.
+documented recipes in `backend/README.md`, `INSTALLATION.md` and this file
+from mixing a hash-pinned lock and unhashed requirements in one
+`pip install`, and requires every `pip install -r` in `INSTALLATION.md` (the
+native Windows/macOS/Linux setup) to install from a `requirements-lock*.txt`.
 
 ## Regeneration procedure (any platform)
 

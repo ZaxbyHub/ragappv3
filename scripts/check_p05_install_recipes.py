@@ -14,6 +14,11 @@ Contract enforced:
       that order) names both a ``requirements-lock*.txt`` file and an
       unhashed requirement (any other ``-r`` file, such as
       ``requirements-dev.txt``, or an inline package argument).
+      ``INSTALLATION.md`` is scanned too.
+
+  C-INSTALL-RECIPE-2: every ``pip install -r`` in ``INSTALLATION.md`` (the
+      native setup guide) names a hash-pinned ``requirements-lock*.txt``
+      file, never an unlocked requirement file such as ``requirements.txt``.
 
 Commands are read from fenced code blocks and inline code spans alike; a
 trailing backslash continues the command onto the next line. ``pip``,
@@ -38,7 +43,9 @@ import sys
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ("backend/README.md", "docs/engineering/lockfiles.md")
+DOCS = ("backend/README.md", "docs/engineering/lockfiles.md", "INSTALLATION.md")
+# Documents whose requirement-file installs must all come from a lock.
+LOCK_ONLY_DOCS = ("INSTALLATION.md",)
 LOCK_GLOB = "requirements-lock*.txt"
 
 # pip GENERAL options that consume the following argument: every general
@@ -181,6 +188,13 @@ def check(root: Path) -> list[str]:
                     f"FAIL: {doc} mixes hashed and unhashed requirement files in one pip install"
                     f" (line {lineno}: pip install {' '.join(args)})"
                 )
+            elif doc in LOCK_ONLY_DOCS and any(
+                value.endswith(".txt") for value in unhashed
+            ):
+                failures.append(
+                    f"FAIL: {doc} installs from an unlocked requirement file"
+                    f" (line {lineno}: pip install {' '.join(args)})"
+                )
     return failures
 
 
@@ -193,7 +207,10 @@ def main(argv: list[str] | None = None) -> int:
         for line in failures:
             print(line)
         return 1
-    print(f"OK: no documented pip install mixes hashed and unhashed requirements ({', '.join(DOCS)})")
+    print(
+        "OK: no documented pip install mixes hashed and unhashed requirements, and"
+        f" {', '.join(LOCK_ONLY_DOCS)} installs only from lockfiles ({', '.join(DOCS)})"
+    )
     return 0
 
 
