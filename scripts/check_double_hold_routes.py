@@ -14,7 +14,8 @@ Contracts enforced:
   C-DBLHOLD-1: no route handler in backend/app/api/routes/ may combine a
       HOLDING dependency with a standalone pool acquisition
       (``.get_connection_async()`` / ``.get_connection()`` /
-      ``.connection_async()`` / ``.connection()``) in its subtree.
+      ``.connection_async()`` / ``.connection()``) in its subtree OR in a
+      same-module helper it calls inline (one level — see HELPER LANE below).
 
   C-DBLHOLD-2 (fail-closed within the scanned lane): any handler whose
       PARAMETER DEFAULTS carry a bare ``Depends(require_...)`` or
@@ -24,9 +25,10 @@ Contracts enforced:
       gate's first rung; widening is NOT tracked anywhere): router-level
       ``APIRouter(dependencies=[...])`` attachments, ``Annotated[..., Depends(...)]``
       parameters, alias-imported names, ``head``/``options``/``trace``/
-      ``api_route`` decorators, and pool acquisitions extracted into
-      module-level helpers are NOT scanned (a LIVE instance of that lane is
-      tracked in #1217) — new auth gates should be
+      ``api_route`` decorators, and pool acquisitions more than one helper
+      call deep, in helpers imported from another module, or in helpers
+      handed over by reference (``asyncio.to_thread(helper, ...)``) are NOT
+      scanned — new auth gates should be
       declared as handler-default ``Depends(...)`` calls with classified
       names, and acquisitions belong inside the handler body. A HOLDING
       dependency whose name carries neither the ``require_`` nor the
@@ -35,10 +37,23 @@ Contracts enforced:
       the two prefixes.
 
   C-DBLHOLD-3: no route handler with a HOLDING dependency may call
-      ``.release_connection(...)`` manually — with the request-scoped
-      pattern the dependency generator owns release; a manual release is
-      either a double-release of the dependency's connection or a leftover
-      from a removed standalone checkout.
+      ``.release_connection(...)`` manually (in its subtree or an inline
+      same-module helper) — with the request-scoped pattern the dependency
+      generator owns release; a manual release is either a double-release of
+      the dependency's connection or a leftover from a removed standalone
+      checkout.
+
+  HELPER LANE (issue #1217): the upload handlers held the request-scoped
+      connection while awaiting module-level helpers (``_do_upload``,
+      ``_record_upload_audit``) that checked out their own. A handler's
+      inline calls to functions defined at module level in the SAME file —
+      ``await helper(...)`` or a bare ``helper(...)`` that is not itself an
+      argument of another call — are followed one level and their
+      acquisitions/releases attributed to the handler. A helper call passed
+      into another call (``asyncio.create_task(helper(...))``: a
+      fire-and-forget task whose connection lifetime is independent of the
+      request, e.g. chat.py ``_auto_name_session``) is deliberately not
+      followed.
 
 Classification provenance (verified at issue #1199's base c403ae10 by
 reading the dependency sources):
@@ -151,9 +166,42 @@ def _calls_with_attrs(node: ast.AST, attrs: set[str]) -> list[tuple[int, str]]:
     ]
 
 
+def _inline_helpers(
+    fn: ast.AST, module_functions: dict[str, ast.AST]
+) -> list[str]:
+    """Same-module functions ``fn`` calls inline (awaited or bare), sorted.
+
+    A call that is itself an argument of another call (e.g.
+    ``asyncio.create_task(helper(...))``) is not inline: its connection
+    lifetime belongs to the spawned task, not to the request.
+    """
+    nested = {
+        id(arg)
+        for call in ast.walk(fn)
+        if isinstance(call, ast.Call)
+        for arg in list(call.args) + [kw.value for kw in call.keywords]
+    }
+    return sorted(
+        {
+            c.func.id
+            for c in ast.walk(fn)
+            if isinstance(c, ast.Call)
+            and isinstance(c.func, ast.Name)
+            and c.func.id in module_functions
+            and c.func.id != getattr(fn, "name", None)
+            and id(c) not in nested
+        }
+    )
+
+
 def scan_source(file_name: str, source: str) -> list[str]:
     violations: list[str] = []
     tree = ast.parse(source, filename=file_name)
+    module_functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+    }
     for fn in tree.body:
         if not isinstance(fn, (ast.AsyncFunctionDef, ast.FunctionDef)):
             continue
@@ -210,6 +258,16 @@ def scan_source(file_name: str, source: str) -> list[str]:
             ]
         acquisitions = [ln for ln, _ in acquisitions]
         releases = [ln for ln, _ in releases]
+        for helper in _inline_helpers(fn, module_functions):
+            helper_node = module_functions[helper]
+            acquisitions.extend(
+                f"{ln} (in {helper})"
+                for ln, _ in _calls_with_attrs(helper_node, ACQUIRE_ATTRS)
+            )
+            releases.extend(
+                f"{ln} (in {helper})"
+                for ln, _ in _calls_with_attrs(helper_node, RELEASE_ATTRS)
+            )
         if holding and acquisitions:
             violations.append(
                 f"C-DBLHOLD-1 {file_name}:{fn.lineno} {fn.name}: holding"

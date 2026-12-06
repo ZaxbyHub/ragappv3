@@ -79,25 +79,40 @@ class MaintenanceService:
             self.pool.release_connection(conn)
 
     @with_retry(max_attempts=3, retry_exceptions=(sqlite3.Error,), raise_last_exception=True)
-    def get_flag(self) -> MaintenanceFlag:
+    def get_flag(self, conn: Optional[sqlite3.Connection] = None) -> MaintenanceFlag:
+        """Read the flag row.
+
+        ``conn`` (issue #1217): a connection the caller already holds (the
+        upload route's request-scoped one) runs the single SELECT instead of
+        a pooled checkout. The read commits nothing; under the pool's default
+        (legacy) isolation a SELECT opens no transaction, so the caller's
+        transaction state is left as it was.
+        """
+        if conn is not None:
+            return self._read_flag(conn)
         conn = self.pool.get_connection()
         try:
-            row = conn.execute(
-                "SELECT value, reason, version, updated_at FROM system_flags WHERE name = ?",
-                (self.FLAG_NAME,),
-            ).fetchone()
-            if row is None:
-                raise MaintenanceError("Maintenance flag missing")
-            return MaintenanceFlag(
-                enabled=bool(row[0]),
-                reason=row[1] or "",
-                version=row[2] or 0,
-                updated_at=row[3],
-            )
+            return self._read_flag(conn)
         finally:
             self.pool.release_connection(conn)
 
-    def get_flag_cached(self) -> MaintenanceFlag:
+    def _read_flag(self, conn: sqlite3.Connection) -> MaintenanceFlag:
+        row = conn.execute(
+            "SELECT value, reason, version, updated_at FROM system_flags WHERE name = ?",
+            (self.FLAG_NAME,),
+        ).fetchone()
+        if row is None:
+            raise MaintenanceError("Maintenance flag missing")
+        return MaintenanceFlag(
+            enabled=bool(row[0]),
+            reason=row[1] or "",
+            version=row[2] or 0,
+            updated_at=row[3],
+        )
+
+    def get_flag_cached(
+        self, conn: Optional[sqlite3.Connection] = None
+    ) -> MaintenanceFlag:
         """Return the flag, serving reads from a short in-process TTL cache.
 
         The pooled read still happens on a cache miss/expiry — callers on the
@@ -107,6 +122,9 @@ class MaintenanceService:
         The generation check (F-001) also discards a read whose DB SELECT
         started before a concurrent ``set_flag`` commit — the stale value is
         never written back over an invalidation.
+
+        ``conn`` is forwarded to ``get_flag`` on a miss (issue #1217); the
+        cache, generation and lock handling are the same either way.
         """
         now = time.monotonic()
         with self._flag_cache_lock:
@@ -116,7 +134,9 @@ class MaintenanceService:
             ):
                 return self._flag_cache
             generation = self._flag_cache_generation
-        flag = self.get_flag()
+        # Keep the bare call when no connection is given so providers that
+        # wrap or replace get_flag without the keyword keep working.
+        flag = self.get_flag(conn=conn) if conn is not None else self.get_flag()
         with self._flag_cache_lock:
             if generation == self._flag_cache_generation:
                 self._flag_cache = flag

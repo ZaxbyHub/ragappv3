@@ -24,7 +24,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def write_session(
-    pool: SQLiteConnectionPool, permit: Optional[object] = None
+    pool: SQLiteConnectionPool,
+    permit: Optional[object] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> AsyncIterator[sqlite3.Connection]:
     """Yield a pooled connection under the shared SQLite write permit.
 
@@ -42,6 +44,13 @@ async def write_session(
     helper shares the exact permit the DocumentProcessor's ``_write_session``
     uses. ``None`` (no BackgroundProcessor / tests / sync routes) means no
     serialization, matching the pre-#704 behavior of those contexts.
+
+    ``conn`` (issue #1217): a caller that already holds a connection — the
+    upload route's request-scoped ``Depends(get_db)`` connection — passes it
+    here so no second pooled connection is checked out while the first is
+    held. The permit is still taken; the caller keeps ownership (no release),
+    and anything the session leaves open on an error is rolled back, as the
+    pool's release would have done for a checked-out connection.
     """
     if permit is None:
         # Instance-dict probe, not getattr: the attribute must have been
@@ -54,11 +63,19 @@ async def write_session(
     if permit is not None:
         await permit.acquire()
     try:
-        conn = await pool.get_connection_async()
-        try:
-            yield conn
-        finally:
-            pool.release_connection(conn)
+        if conn is not None:
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        else:
+            conn = await pool.get_connection_async()
+            try:
+                yield conn
+            finally:
+                pool.release_connection(conn)
     finally:
         if permit is not None:
             permit.release()
@@ -106,6 +123,7 @@ async def set_phase(
     total: Optional[int] = None,
     unit: Optional[str] = None,
     mark_processing_started: bool = False,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> None:
     """Atomically update phase-aware progress fields on a `files` row.
 
@@ -113,6 +131,9 @@ async def set_phase(
     (embedding loops) don't pin pool capacity. The checkout runs off the
     event loop via the pool's dedicated checkout executor (#645). Writes are
     best-effort: a progress-update failure must never abort indexing.
+
+    ``conn``: a connection the caller already holds (the upload route's
+    request-scoped one, issue #1217) is used instead of a pooled checkout.
 
     Only fields explicitly provided are written; unset fields preserve
     their prior value. Passing ``phase`` updates ``phase_started_at`` only
@@ -126,7 +147,7 @@ async def set_phase(
     params: list[Any] = []
 
     try:
-        async with write_session(pool) as conn:
+        async with write_session(pool, conn=conn) as conn:
             current_phase: Optional[str] = None
             if phase is not None:
                 row = conn.execute(

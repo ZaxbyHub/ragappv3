@@ -11,9 +11,10 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import uuid
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import List, Optional
@@ -3877,8 +3878,16 @@ class BackgroundProcessor:
         self._write_semaphore = None
         self._running = False
 
-    async def check_enqueue_maintenance(self) -> None:
-        """Reject ingestion during maintenance before a caller publishes a file."""
+    async def check_enqueue_maintenance(
+        self, conn: Optional[sqlite3.Connection] = None
+    ) -> None:
+        """Reject ingestion during maintenance before a caller publishes a file.
+
+        ``conn``: a connection the caller already holds (issue #1217); a
+        cache-miss flag read runs on it instead of a pooled checkout. It is
+        only forwarded when given, so providers without the keyword are
+        called exactly as before.
+        """
         if not self.maintenance_service:
             return
         # Keep the pooled SQLite read off the event loop and use the TTL
@@ -3888,7 +3897,10 @@ class BackgroundProcessor:
                 getattr(self.maintenance_service, "get_flag_cached", None)
                 or self.maintenance_service.get_flag
             )
-            flag = await asyncio.to_thread(read)
+            if conn is not None:
+                flag = await asyncio.to_thread(read, conn=conn)
+            else:
+                flag = await asyncio.to_thread(read)
         except Exception:
             logger.warning(
                 "maintenance flag read failed during enqueue; failing open",
@@ -3911,6 +3923,7 @@ class BackgroundProcessor:
         _maintenance_checked: bool = False,
         _recovery_claim: bool = False,
         _dedupe_existing_job: bool = False,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> bool:
         """
         Add a file to the processing queue.
@@ -3930,6 +3943,11 @@ class BackgroundProcessor:
                 passed through to ``process_existing_file`` so the file is
                 hashed once; reindex/recovery callers leave it None and the
                 processor computes it.
+            conn: A connection the caller already holds (the upload route's
+                request-scoped ``Depends(get_db)`` connection, issue #1217).
+                The maintenance-flag read (on a cache miss) and the durable
+                job-row insert run on it instead of checking out a second
+                pooled connection; the caller keeps ownership.
 
         Note:
             If the processor is not running, the item will still be queued
@@ -3973,7 +3991,7 @@ class BackgroundProcessor:
 
         if not _maintenance_checked:
             try:
-                await self.check_enqueue_maintenance()
+                await self.check_enqueue_maintenance(conn=conn)
             except DocumentProcessingError:
                 if reservation_added:
                     await self._release_recovery_file(file_id)
@@ -4005,6 +4023,8 @@ class BackgroundProcessor:
                 # vs resolved) each producer used.
                 payload["path_key"] = os.path.normcase(os.path.abspath(file_path))
 
+            caller_conn = conn
+
             def _insert_job() -> "int | None | str":
                 # Returns the new job id; None when a path-level dedupe
                 # suppressed the insert (issue #693); or the marker
@@ -4013,7 +4033,11 @@ class BackgroundProcessor:
                 # The dedupe check and the insert share ONE BEGIN IMMEDIATE
                 # so two concurrent duplicate retries cannot both observe
                 # no-open-job and both insert (review round 1 finding 2).
-                with self.processor.pool.connection() as conn:
+                with (
+                    nullcontext(caller_conn)
+                    if caller_conn is not None
+                    else self.processor.pool.connection()
+                ) as conn:
                     owned = not conn.in_transaction
                     if owned:
                         conn.execute("BEGIN IMMEDIATE")
