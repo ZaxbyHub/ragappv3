@@ -3612,7 +3612,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "193             conn.execute(\n194                 f\"UPDATE files SET {', '.join(sets)} WHERE id = ?\",\n195                 params,\n",
+      "code": "196             conn.execute(\n197                 f\"UPDATE files SET {', '.join(sets)} WHERE id = ?\",\n198                 params,\n",
       "col_offset": 16,
       "end_col_offset": 66,
       "filename": "backend/app/services/document_progress.py",
@@ -3623,9 +3623,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 194,
+      "line_number": 197,
       "line_range": [
-        194
+        197
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

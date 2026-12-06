@@ -68,3 +68,38 @@ def test_output_is_byte_identical_to_pre_change(entry):
     assert got.encode("utf-8") == entry["expected"].encode("utf-8")
     # The persistence-boundary alias must stay the same function.
     assert sanitize_chat_messages_content(entry["input"]) == got
+
+
+# ``_lhs`` nested in a ``Thinking Process: ... </think>`` block opens a skipped
+# inner block only when no word character precedes it (``x_lhs`` is an
+# identifier). A word-preceded ``_lhs`` must NOT be treated as an inner block:
+# the outer block then ends at the first ``</think>``. Expected values were
+# taken from the unmodified sanitizer at base 5d88380, not from the current
+# code. The word-character test is Unicode-aware (``\w``), hence the Latin-1,
+# CJK and digit variants; the standalone and punctuation-prefixed cases are
+# the controls, where the inner ``_lhs ... _rhs`` block IS skipped.
+NESTED_LHS_WORD_BOUNDARY_CASES = [
+    ("ascii_word_char", "Thinking Process: a x_lhs b </think> c _rhs d", "c _rhs d"),
+    ("latin_word_char", "Thinking Process: a é_lhs b </think> c _rhs d", "c _rhs d"),
+    ("cjk_word_char", "Thinking Process: a 中_lhs b </think> c _rhs d", "c _rhs d"),
+    ("digit_word_char", "Thinking Process: a 9_lhs b </think> c _rhs d", "c _rhs d"),
+    (
+        "standalone_control",
+        "Thinking Process: a _lhs b </think> c _rhs d",
+        "Thinking Process: a  d",
+    ),
+    (
+        "punctuation_control",
+        "Thinking Process: a (_lhs b </think> c _rhs d",
+        "Thinking Process: a ( d",
+    ),
+    ("top_level_word_char", "é_lhs x _rhs y", "é_lhs x _rhs y"),
+]
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [pytest.param(raw, expected, id=name) for name, raw, expected in NESTED_LHS_WORD_BOUNDARY_CASES],
+)
+def test_nested_lhs_respects_word_boundary(raw, expected):
+    assert sanitize_assistant_content(raw).encode("utf-8") == expected.encode("utf-8")

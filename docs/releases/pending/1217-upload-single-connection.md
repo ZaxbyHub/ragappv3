@@ -9,8 +9,12 @@ The upload routes `POST /api/documents/upload` and `POST /api/documents/`
 (`upload_document` / `upload_document_root` in
 `backend/app/api/routes/documents.py`) hold the request-scoped
 `Depends(get_db)` connection through their `require_vault_permission("write")`
-auth chain. While it was held, a successful upload checked out FOUR more
-pooled connections in sequence (five in total, measured): the Phase-1
+auth chain. While it was held, the request checked out more pooled
+connections in sequence. Measured per request at the base commit: five on a
+successful upload with a warm maintenance-flag cache, two on a duplicate
+(409), four on the compensation path, and six on a successful upload with a
+cold cache. The five on a warm-cache success were the request connection
+plus four more: the Phase-1
 duplicate check + row insert in `_do_upload`, the queued-phase write
 (`set_phase` -> `document_progress.write_session`), the durable ingestion
 job-row insert (`BackgroundProcessor.enqueue` -> `_insert_job`, lease mode is
@@ -19,13 +23,16 @@ post-registration failure checked out one more in the compensation helper
 `_compensate_failed_registration`. And when the maintenance-flag cache
 (5 s TTL) was cold, `enqueue`'s maintenance check
 (`check_enqueue_maintenance` -> `MaintenanceService.get_flag_cached` ->
-`get_flag`) took another (six in total, measured).
+`get_flag`) took one more, for six in total.
 
 The handlers now declare `db: sqlite3.Connection = Depends(get_db)` — FastAPI's
 per-request dependency cache makes it the same connection the auth chain
 already holds — and thread it through the whole upload path:
 
-- `_do_upload(..., db=...)` runs the duplicate check and row insert on it,
+- `_do_upload(..., db=...)` runs the duplicate check and row insert on it
+  (`db` stays `Optional` so the validation-only rejection paths can run
+  without one; registration requires it and raises `RuntimeError` when it is
+  missing, which the route surfaces as a 500 instead of an AttributeError),
   passes it to `set_phase(..., conn=db)` and
   `background_processor.enqueue(..., conn=db)`, and hands it to the
   compensation helper.
@@ -45,7 +52,15 @@ already holds — and thread it through the whole upload path:
   Cache, generation and lock handling are unchanged. The read commits
   nothing, and under the pool's default legacy isolation a SELECT opens no
   transaction. The keyword is only passed when a connection is given, so
-  providers and test fakes without it are called exactly as before.
+  providers and test fakes without it are called exactly as before ONLY on
+  paths that pass no connection (scan, email, retry). On the upload path a
+  connection is always passed: a provider whose read lacks the keyword raises
+  `TypeError`, which `check_enqueue_maintenance`'s existing broad handler
+  logs as a failed read and fails open, so enqueue-time maintenance is not
+  enforced for uploads with such a provider. `MaintenanceMiddleware` still
+  rejects the upload POST with 503 at the HTTP layer before the handler runs.
+  The shipped `MaintenanceService` accepts the keyword. Both behaviours are
+  pinned by tests.
 
 Commit discipline is unchanged: the row insert, queued phase, job row, audit
 row and compensation delete each still commit (or roll back) on their own, as
@@ -56,14 +71,16 @@ connection, the audit write), and Phase 1 starts by clearing any dangling
 transaction, as the fresh pooled checkout it replaces would have had none.
 
 Guardrail: `scripts/check_double_hold_routes.py` now follows a handler's
-inline calls to same-module helpers one level (`await helper(...)` or a bare
-`helper(...)` that is not an argument of another call) and attributes their
+calls to same-module helpers one level (awaited, bare, or nested in another
+call such as `wait_for` / `gather` / `shield`) and attributes their
 acquisitions/releases to the handler. At the base commit it reports the four
 upload violations (both handlers x `_do_upload` / `_record_upload_audit`);
-at head it reports 0. Helpers spawned as tasks
-(`asyncio.create_task(helper(...))`, e.g. chat.py `_auto_name_session`, whose
-connection lifetime is independent of the request) are deliberately not
-followed. The docstring's known-limitations list no longer points at #1217.
+at head it reports 0. The only exemption is a helper call passed directly to
+a task spawner (`create_task`, `ensure_future`, `add_task`), e.g. chat.py
+`_auto_name_session`, whose connection lifetime is independent of the
+request. Helper acquisitions are counted unconditionally (fail-closed),
+including a pooled fallback guarded by `if conn is None`. The docstring's
+known-limitations list no longer points at #1217.
 
 ## Why
 
@@ -99,10 +116,24 @@ upload routes are unchanged.
   handlers is acquisition-free, the handlers take `Depends(get_db)` and pass
   it on, and the shared helpers only check out when no caller connection is
   given).
-- `backend/tests/test_double_hold_guardrail.py`: five helper-lane contract
-  tests (awaited helper and bare sync helper are attributed, task-spawned
-  helper is not followed, non-holding gate passes, helper taking the request
-  connection passes).
+- Failure injection on the shared connection, in the same file. Each leg
+  injects a real failure that leaves a transaction open and asserts it is
+  rolled back where it happens. Each was shown to fail when its rollback
+  branch was deleted:
+  - a queued-phase UPDATE aborted by a trigger: the job row stays durable;
+  - an audit INSERT aborted by a trigger: the upload still returns 200 and
+    no audit row is left;
+  - a Phase-1 failure after a real files INSERT: 500, and no row is left;
+  - a transaction already open before `_do_upload`: rolled back at Phase-1
+    entry rather than committed.
+  Two more tests pin the provider-without-`conn` fail-open on the upload path
+  and the `MaintenanceMiddleware` 503.
+- `backend/tests/test_double_hold_guardrail.py`: helper-lane contract tests.
+  Awaited and bare sync helpers are attributed, as are helpers nested in
+  `wait_for` / `gather` / `shield`. Helpers handed to `create_task` /
+  `ensure_future` are not followed. A guarded `if conn is None` fallback
+  still counts. A non-holding gate passes, and so does a helper that takes
+  the request connection.
 
 ## SAST baseline
 
@@ -110,5 +141,5 @@ The added lines shift sixteen pre-existing B608 findings (fourteen in
 `documents.py`, one each in `background_tasks.py` and
 `document_progress.py`). `run_bandit.py` keys findings by line, so only those
 sixteen entries in `backend/security/bandit-baseline.json` were updated
-(`line_number`, `line_range`, `code`, column offsets). No finding was added or
+(`code`, `line_number` and `line_range` only). No finding was added or
 removed (121 before and after), and the metrics block was left as it was.

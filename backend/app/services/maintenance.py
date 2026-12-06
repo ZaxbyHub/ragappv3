@@ -115,16 +115,20 @@ class MaintenanceService:
     ) -> MaintenanceFlag:
         """Return the flag, serving reads from a short in-process TTL cache.
 
-        The pooled read still happens on a cache miss/expiry — callers on the
-        event loop must invoke this via ``get_flag_async`` (a worker thread),
-        never directly (issue #549 C02). Concurrent misses may race; the lock
+        A DB read still happens on a cache miss/expiry (pooled, or on the
+        caller's ``conn``) — callers on the event loop must invoke this via
+        ``get_flag_async`` or ``asyncio.to_thread`` (a worker thread), never
+        directly (issue #549 C02). Concurrent misses may race; the lock
         makes population idempotent and the loser's read is simply discarded.
         The generation check (F-001) also discards a read whose DB SELECT
         started before a concurrent ``set_flag`` commit — the stale value is
         never written back over an invalidation.
 
         ``conn`` is forwarded to ``get_flag`` on a miss (issue #1217); the
-        cache, generation and lock handling are the same either way.
+        cache, generation and lock handling are the same either way. When
+        ``conn`` is omitted, ``get_flag`` is called with no arguments, so a
+        replaced/wrapped ``get_flag`` without the keyword keeps working on
+        that path only; with ``conn`` given it must accept the keyword.
         """
         now = time.monotonic()
         with self._flag_cache_lock:

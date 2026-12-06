@@ -47,13 +47,24 @@ Contracts enforced:
       connection while awaiting module-level helpers (``_do_upload``,
       ``_record_upload_audit``) that checked out their own. A handler's
       inline calls to functions defined at module level in the SAME file —
-      ``await helper(...)`` or a bare ``helper(...)`` that is not itself an
-      argument of another call — are followed one level and their
-      acquisitions/releases attributed to the handler. A helper call passed
-      into another call (``asyncio.create_task(helper(...))``: a
-      fire-and-forget task whose connection lifetime is independent of the
-      request, e.g. chat.py ``_auto_name_session``) is deliberately not
-      followed.
+      ``await helper(...)``, a bare ``helper(...)``, or a helper call nested
+      in another call such as ``asyncio.wait_for(helper(...), t)``,
+      ``asyncio.gather(helper(...))`` or ``asyncio.shield(helper(...))``
+      (all of which the request still awaits) — are followed one level and
+      their acquisitions/releases attributed to the handler. The ONLY
+      exemption is a helper call passed directly as an argument to a
+      task/background spawner — a call whose function name or attribute is
+      ``create_task``, ``ensure_future`` or ``add_task`` (e.g.
+      ``asyncio.create_task(helper(...))``, ``background_tasks.add_task``):
+      a fire-and-forget task whose connection lifetime is independent of the
+      request, e.g. chat.py ``_auto_name_session``.
+      Helper acquisitions are counted UNCONDITIONALLY (fail-closed): the
+      scan does not evaluate control flow, so a pooled fallback guarded by
+      ``if conn is None:`` inside a followed helper still counts as a
+      violation even when the handler always passes a connection. Such a
+      fallback belongs in a helper in another module (e.g. the
+      ``document_progress`` / ``background_tasks`` helpers the upload path
+      uses), or the helper must not keep one.
 
 Classification provenance (verified at issue #1199's base c403ae10 by
 reading the dependency sources):
@@ -166,19 +177,31 @@ def _calls_with_attrs(node: ast.AST, attrs: set[str]) -> list[tuple[int, str]]:
     ]
 
 
+SPAWN_CALLS = {"create_task", "ensure_future", "add_task"}
+
+
+def _call_name(call: ast.Call) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
 def _inline_helpers(
     fn: ast.AST, module_functions: dict[str, ast.AST]
 ) -> list[str]:
-    """Same-module functions ``fn`` calls inline (awaited or bare), sorted.
+    """Same-module functions ``fn`` calls during the request, sorted.
 
-    A call that is itself an argument of another call (e.g.
-    ``asyncio.create_task(helper(...))``) is not inline: its connection
-    lifetime belongs to the spawned task, not to the request.
+    Only a call passed directly as an argument to a task spawner
+    (``create_task`` / ``ensure_future`` / ``add_task``) is skipped: its
+    connection lifetime belongs to the spawned task, not to the request.
     """
     nested = {
         id(arg)
         for call in ast.walk(fn)
-        if isinstance(call, ast.Call)
+        if isinstance(call, ast.Call) and _call_name(call) in SPAWN_CALLS
         for arg in list(call.args) + [kw.value for kw in call.keywords]
     }
     return sorted(

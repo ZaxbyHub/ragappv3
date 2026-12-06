@@ -6,8 +6,14 @@ thread (#1209), but CPython's ``re`` engine holds the GIL for a whole
 therefore freezes the event loop for the entire pass even though it runs
 off-loop. Before #1215 the ``<think\\b[^>]*>`` / ``<answer\\b[^>]*>`` scans
 rescanned to the end of the text from every unclosed ``<think`` / ``<answer``
-prefix (``'<think ' * N`` took about 6 s at the 262,144-character cap on
-Python 3.11, all of it in one GIL-held call).
+prefix (``'<think ' * N`` took about 6 s at 262,144 characters on Python
+3.11, all of it in one GIL-held call).
+
+LLMClient does not cap the provider body, so no input size makes the bound
+hold by itself; it holds because every pass is now linear in the input. The
+cases use 262,144 characters (chat.py's assistant write-route cap at default
+settings) as a representative large size, plus one 2 MB case. A reviewer's
+off-loop probe on PR #1290 at 20 MB kept heartbeat gaps at 108-178 ms.
 
 Each case below runs the PRODUCTION dispatch (``chat_completion`` with a
 stubbed provider response) on one adversarial input while a 5 ms heartbeat
@@ -16,7 +22,7 @@ coroutine runs on the loop, and asserts:
 - the loop's longest silence while the sanitizer is in flight stays under
   ``MAX_HEARTBEAT_GAP_S`` (250 ms). Measured after the fix on a 4-core
   Python 3.11 container: at most about 20 ms (the 2 MB shape; the
-  cap-sized shapes stay near the 5 ms tick), and at most about 35 ms with
+  262,144-character shapes stay near the 5 ms tick), and at most about 35 ms with
   four CPU-burning processes and coverage tracing running alongside, so the
   bound leaves wide headroom for a loaded CI runner. Before the fix the
   unclosed-prefix shapes froze the loop for 5-6 s each;
@@ -63,12 +69,15 @@ BASE_URL = "http://llm.invalid"
 HEARTBEAT_S = 0.005
 MAX_HEARTBEAT_GAP_S = 0.250
 MAX_PASS_WALL_S = 3.0
-# The provider-response size the issue's measurements use (2**18 characters).
-CLIENT_CAP = 262_144
+# A representative large answer size, not a limit: LLMClient imposes no cap
+# on provider bodies. 262,144 is chat.py's ``_effective_assistant_cap()`` at
+# default settings (``thinking_max_tokens`` 32768 x 8 chars per token), the
+# bound the durable chat write routes apply to assistant content.
+REPRESENTATIVE_SIZE = 262_144
 
 
-def _repeat_to_cap(unit: str) -> str:
-    return unit * (CLIENT_CAP // len(unit))
+def _repeat_to_size(unit: str) -> str:
+    return unit * (REPRESENTATIVE_SIZE // len(unit))
 
 
 # (id, raw content, expected sanitized output)
@@ -80,15 +89,15 @@ CASES = [
         "",
     ),
     # Unclosed tag prefixes with no ``>`` anywhere: quadratic before #1215.
-    ("think_space_prefixes", _repeat_to_cap("<think "), None),
-    ("think_lt_prefixes", _repeat_to_cap("<think<"), None),
-    ("answer_space_prefixes", _repeat_to_cap("<answer "), None),
-    ("answer_lt_prefixes", _repeat_to_cap("<answer<"), None),
+    ("think_space_prefixes", _repeat_to_size("<think "), None),
+    ("think_lt_prefixes", _repeat_to_size("<think<"), None),
+    ("answer_space_prefixes", _repeat_to_size("<answer "), None),
+    ("answer_lt_prefixes", _repeat_to_size("<answer<"), None),
     # Blank lines: a long Python-level line walk, never one long GIL hold.
-    ("blank_lines", "\n\n" * (CLIENT_CAP // 2), ""),
+    ("blank_lines", "\n\n" * (REPRESENTATIVE_SIZE // 2), ""),
     # Linear-but-heavy block shapes from the #1268 review measurements.
-    ("unclosed_think_openers", _repeat_to_cap("<think>x "), ""),
-    ("think_list_markers", "<think>\n" + "- " * (CLIENT_CAP // 2), ""),
+    ("unclosed_think_openers", _repeat_to_size("<think>x "), ""),
+    ("think_list_markers", "<think>\n" + "- " * (REPRESENTATIVE_SIZE // 2), ""),
 ]
 
 
@@ -137,7 +146,7 @@ async def test_heartbeat_stays_live_during_adversarial_sanitize(raw, expected):
     if expected is None:
         # Unclosed prefixes carry no complete marker: the text is returned
         # as-is (trimmed). Pinned on small inputs by the corpus in
-        # test_sanitizer_characterization.py; restated here at the cap.
+        # test_sanitizer_characterization.py; restated here at full size.
         expected = raw.strip()
     client = _client()
     stub = AsyncMock()

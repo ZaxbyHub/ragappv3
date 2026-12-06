@@ -28,7 +28,8 @@ async def write_session(
     permit: Optional[object] = None,
     conn: Optional[sqlite3.Connection] = None,
 ) -> AsyncIterator[sqlite3.Connection]:
-    """Yield a pooled connection under the shared SQLite write permit.
+    """Yield a connection under the shared SQLite write permit: a pooled
+    checkout, or the caller's own ``conn`` when one is passed (issue #1217).
 
     Single safe pattern for every status/commit write (issue #513 W1/RC-3,
     extended by issue #704 T1-25-KR-09 to the module-level progress helpers):
@@ -127,13 +128,15 @@ async def set_phase(
 ) -> None:
     """Atomically update phase-aware progress fields on a `files` row.
 
-    Acquires and releases a pool connection per call so long-running phases
-    (embedding loops) don't pin pool capacity. The checkout runs off the
-    event loop via the pool's dedicated checkout executor (#645). Writes are
-    best-effort: a progress-update failure must never abort indexing.
+    Unless the caller passes ``conn``, acquires and releases a pool
+    connection per call so long-running phases (embedding loops) don't pin
+    pool capacity; that checkout runs off the event loop via the pool's
+    dedicated checkout executor (#645). Writes are best-effort: a
+    progress-update failure must never abort indexing.
 
     ``conn``: a connection the caller already holds (the upload route's
-    request-scoped one, issue #1217) is used instead of a pooled checkout.
+    request-scoped one, issue #1217) is used instead of a pooled checkout;
+    a failed write is rolled back on it so no transaction is left open.
 
     Only fields explicitly provided are written; unset fields preserve
     their prior value. Passing ``phase`` updates ``phase_started_at`` only

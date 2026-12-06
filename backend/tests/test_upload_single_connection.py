@@ -175,14 +175,25 @@ def counting_pool(monkeypatch, tmp_path):
             del _pool_cache[db_path]
 
 
-def _build_client(counting_pool, maintenance_service=None):
+def _build_client(
+    counting_pool,
+    maintenance_service=None,
+    *,
+    audit=True,
+    middleware_service=None,
+):
     pool = counting_pool["pool"]
     app = FastAPI()
     app.include_router(documents_router, prefix="/api")
+    if middleware_service is not None:
+        from app.middleware.maintenance import MaintenanceMiddleware
+
+        app.add_middleware(MaintenanceMiddleware, service=middleware_service)
     app.state.db_pool = pool
     app.state.vector_store = SimpleNamespace()
     app.state.embedding_service = SimpleNamespace()
-    app.state.secret_manager = _FakeSecretManager()
+    if audit:
+        app.state.secret_manager = _FakeSecretManager()
     processor = BackgroundProcessor(pool=pool, maintenance_service=maintenance_service)
     assert processor._ingest_lease_enabled, "lease mode must be on (default)"
     app.state.background_processor = processor
@@ -393,6 +404,222 @@ def test_compensation_failure_single_checkout_release(counting_pool):
     client2 = _build_client(counting_pool)
     retry = _post(client2, "/api/documents/upload", "comp_1217.txt", body)
     assert retry.status_code == 200, retry.text
+
+
+# -- Failure injection on the shared request connection ----------------------
+#
+# The request connection outlives each upload step, so every step that used
+# to rely on the pool's release-time rollback must close its own transaction.
+# Each leg below injects a REAL failure that leaves a transaction open and
+# asserts it is rolled back where it happens (``dirty_release == 0``).
+
+
+def _exec(db_path, sql):
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(sql)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _jobs_for(db_path, file_id):
+    return [
+        j["status"]
+        for j in _query(
+            db_path,
+            "SELECT status FROM jobs WHERE CAST(json_extract(payload_json,"
+            " '$.file_id') AS INTEGER) = ?",
+            (file_id,),
+        )
+    ]
+
+
+def test_failed_phase_write_rolls_back_and_job_row_survives(counting_pool, caplog):
+    """(a) The queued-phase UPDATE aborts mid-transaction (trigger RAISE).
+
+    ``set_phase`` swallows the error; ``write_session`` must roll the shared
+    connection back, or ``_insert_job`` sees an open transaction, skips its
+    BEGIN/commit, and the job row is lost at release while ``enqueue``
+    reports success. No audit commit follows (no secret manager), so nothing
+    else could commit the job row by accident.
+    """
+    db_path = counting_pool["db_path"]
+    _exec(
+        db_path,
+        "CREATE TRIGGER t1217_phase BEFORE UPDATE OF phase ON files"
+        " WHEN NEW.phase = 'queued'"
+        " BEGIN SELECT RAISE(ABORT, '1217 injected phase failure'); END",
+    )
+    client = _build_client(counting_pool, audit=False)
+    _reset(counting_pool)
+
+    with caplog.at_level("WARNING"):
+        response = _post(
+            client, "/api/documents/upload", "phase_1217.txt", b"1217 phase fail"
+        )
+
+    assert response.status_code == 200, response.text
+    assert any(
+        "set_phase failed" in r.getMessage() and "1217 injected" in r.getMessage()
+        for r in caplog.records
+    ), "the injected phase failure must actually have fired"
+    _assert_single_checkout_release(counting_pool)
+    file_id = response.json()["file_id"]
+    assert _jobs_for(db_path, file_id) == ["pending"], (
+        "the durable job row must survive a failed phase write"
+    )
+    rows = _query(db_path, "SELECT phase FROM files WHERE id = ?", (file_id,))
+    assert rows[0]["phase"] != "queued"
+
+
+def test_failed_audit_write_rolls_back_and_upload_succeeds(counting_pool, caplog):
+    """(b) The audit INSERT aborts mid-transaction: rolled back, still 200."""
+    db_path = counting_pool["db_path"]
+    _exec(
+        db_path,
+        "CREATE TRIGGER t1217_audit BEFORE INSERT ON document_actions"
+        " BEGIN SELECT RAISE(ABORT, '1217 injected audit failure'); END",
+    )
+    client = _build_client(counting_pool)
+    _reset(counting_pool)
+
+    with caplog.at_level("WARNING"):
+        response = _post(
+            client, "/api/documents/upload", "audit_1217.txt", b"1217 audit fail"
+        )
+
+    assert response.status_code == 200, response.text
+    assert any(
+        "Upload audit logging failed" in r.getMessage() for r in caplog.records
+    )
+    _assert_single_checkout_release(counting_pool)
+    file_id = response.json()["file_id"]
+    assert _query(db_path, "SELECT id FROM document_actions") == []
+    assert _jobs_for(db_path, file_id) == ["pending"]
+    rows = _query(db_path, "SELECT status FROM files WHERE id = ?", (file_id,))
+    assert [r["status"] for r in rows] == ["pending"]
+
+
+def test_phase1_failure_after_insert_rolls_back(counting_pool, monkeypatch):
+    """(c) Phase 1 fails AFTER a real files INSERT, before any commit."""
+
+    def insert_then_fail(self, file_path, file_hash, conn, vault_id, *a, **k):
+        conn.execute(
+            "INSERT INTO files (vault_id, file_path, file_name, file_hash,"
+            " file_size, status) VALUES (?, ?, ?, ?, 1, 'pending')",
+            (vault_id, file_path, Path(file_path).name, file_hash),
+        )
+        assert conn.in_transaction
+        raise RuntimeError("1217 injected failure after INSERT")
+
+    monkeypatch.setattr(
+        documents_module.DocumentProcessor,
+        "_insert_or_get_file_record",
+        insert_then_fail,
+    )
+    client = _build_client(counting_pool)
+    _reset(counting_pool)
+    body = b"1217 phase-1 failure body"
+
+    response = _post(client, "/api/documents/upload", "p1_1217.txt", body)
+
+    assert response.status_code == 500, response.text
+    _assert_single_checkout_release(counting_pool)
+    db_path = counting_pool["db_path"]
+    assert _query(
+        db_path,
+        "SELECT id FROM files WHERE file_hash = ?",
+        (hashlib.sha256(body).hexdigest(),),
+    ) == []
+    assert _query(db_path, "SELECT id FROM jobs") == []
+    assert not (settings.vault_uploads_dir(VAULT_ID) / "p1_1217.txt").exists()
+
+
+def test_phase1_entry_clears_dangling_transaction(counting_pool, monkeypatch):
+    """(d) A transaction left open on the request connection before
+    ``_do_upload`` is rolled back at Phase-1 entry, not committed by it."""
+    real_do_upload = documents_module._do_upload
+
+    async def dangling_then_upload(*args, **kwargs):
+        db = kwargs["db"]
+        db.execute("UPDATE vaults SET description = '1217-dangling' WHERE id = ?",
+                   (VAULT_ID,))
+        assert db.in_transaction
+        return await real_do_upload(*args, **kwargs)
+
+    monkeypatch.setattr(documents_module, "_do_upload", dangling_then_upload)
+    client = _build_client(counting_pool)
+    _reset(counting_pool)
+
+    response = _post(
+        client, "/api/documents/upload", "entry_1217.txt", b"1217 entry body"
+    )
+
+    assert response.status_code == 200, response.text
+    _assert_single_checkout_release(counting_pool)
+    rows = _query(
+        counting_pool["db_path"],
+        "SELECT description FROM vaults WHERE id = ?",
+        (VAULT_ID,),
+    )
+    assert rows[0]["description"] != "1217-dangling", (
+        "Phase 1's commit must not publish a write it did not make"
+    )
+
+
+class _LegacyMaintenanceOn:
+    """A maintenance provider whose read lacks the ``conn`` keyword."""
+
+    def get_flag_cached(self):
+        return SimpleNamespace(enabled=True)
+
+
+def test_legacy_provider_without_conn_fails_open_on_upload_path(
+    counting_pool, caplog
+):
+    """Pins U-03: with ``conn`` passed (the upload path), a provider whose
+    read lacks the keyword raises TypeError, which the enqueue maintenance
+    check treats as a failed read and FAILS OPEN — the upload is queued
+    despite the provider reporting maintenance. The HTTP-layer
+    ``MaintenanceMiddleware`` is what blocks writes (next test)."""
+    client = _build_client(counting_pool, maintenance_service=_LegacyMaintenanceOn())
+
+    with caplog.at_level("WARNING"):
+        response = _post(
+            client, "/api/documents/upload", "legacy_1217.txt", b"1217 legacy"
+        )
+
+    assert response.status_code == 200, response.text
+    failed_open = [
+        r
+        for r in caplog.records
+        if "failing open" in r.getMessage()
+    ]
+    assert failed_open and isinstance(failed_open[0].exc_info[1], TypeError)
+    assert _jobs_for(counting_pool["db_path"], response.json()["file_id"]) == [
+        "pending"
+    ]
+
+
+def test_maintenance_middleware_blocks_upload_at_http_layer(counting_pool):
+    """The HTTP-layer gate rejects the upload POST before the handler runs."""
+    from app.services.maintenance import MaintenanceService
+
+    service = MaintenanceService(counting_pool["pool"])
+    service.set_flag(True, "1217")
+    client = _build_client(counting_pool, middleware_service=service)
+    body = b"1217 middleware body"
+
+    response = _post(client, "/api/documents/upload", "mw_1217.txt", body)
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == "maintenance"
+    assert _query(
+        counting_pool["db_path"],
+        "SELECT id FROM files WHERE file_hash = ?",
+        (hashlib.sha256(body).hexdigest(),),
+    ) == []
 
 
 # -- AC2: structural acquisition checks ---------------------------------------

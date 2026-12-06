@@ -3886,11 +3886,16 @@ class BackgroundProcessor:
         ``conn``: a connection the caller already holds (issue #1217); a
         cache-miss flag read runs on it instead of a pooled checkout. It is
         only forwarded when given, so providers without the keyword are
-        called exactly as before.
+        called exactly as before ONLY when no ``conn`` is passed. With a
+        ``conn`` (the upload route), a provider whose read lacks the keyword
+        raises TypeError, which the broad handler below treats as a failed
+        read and FAILS OPEN: enqueue-time maintenance is then not enforced
+        for uploads; ``MaintenanceMiddleware`` still rejects the upload POST
+        at the HTTP layer. The shipped ``MaintenanceService`` accepts it.
         """
         if not self.maintenance_service:
             return
-        # Keep the pooled SQLite read off the event loop and use the TTL
+        # Keep the flag's SQLite read off the event loop and use the TTL
         # cache when available (older maintenance providers expose get_flag).
         try:
             read = (

@@ -19,8 +19,9 @@ and classification is proven to bite independently of the live tree:
   is not exempt)
 - the helper lane (issue #1217): an acquisition or release inside a
   same-module helper the handler awaits or calls inline is attributed to the
-  handler; a helper spawned as a task (``asyncio.create_task(helper(...))``)
-  is not followed
+  handler (also when nested in ``wait_for``/``gather``/``shield``); only a
+  helper call handed to ``create_task``/``ensure_future``/``add_task`` is
+  not followed; a guarded ``if conn is None`` pool fallback still counts
 
 RED for these contracts wherever the corresponding rule is missing from the
 script; GREEN with the script as shipped.
@@ -577,3 +578,59 @@ def test_helper_taking_the_request_connection_passes():
         helper,
     )
     assert guard.scan_source("synthetic.py", src) == []
+
+
+@pytest.mark.parametrize(
+    "handler_body",
+    [
+        "return await asyncio.wait_for(_do_work(pool), 5)",
+        "return await asyncio.gather(_do_work(pool))",
+        "return await asyncio.shield(_do_work(pool))",
+    ],
+)
+def test_helper_nested_in_awaited_wrapper_is_followed(handler_body):
+    """wait_for/gather/shield still run the helper within the request."""
+    src = _route_with_helper(
+        "user=Depends(require_role('admin'))",
+        handler_body,
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    violations = guard.scan_source("synthetic.py", src)
+    assert any(
+        "C-DBLHOLD-1" in v and "(in _do_work)" in v for v in violations
+    ), (handler_body, violations)
+
+
+@pytest.mark.parametrize(
+    "handler_body",
+    [
+        "asyncio.create_task(_do_work(pool))\n    return 1",
+        "asyncio.ensure_future(_do_work(pool))\n    return 1",
+        "loop.create_task(_do_work(pool))\n    return 1",
+        "create_task(_do_work(pool))\n    return 1",
+    ],
+)
+def test_only_task_spawners_exempt_a_helper(handler_body):
+    src = _route_with_helper(
+        "user=Depends(require_role('admin'))",
+        handler_body,
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    assert guard.scan_source("synthetic.py", src) == [], handler_body
+
+
+def test_guarded_pool_fallback_in_helper_counts_fail_closed():
+    """Acquisitions are counted unconditionally, even behind conn is None."""
+    helper = (
+        "async def _do_work(pool, conn=None):\n"
+        "    if conn is None:\n"
+        "        conn = await pool.get_connection_async()\n"
+        "    return conn"
+    )
+    src = _route_with_helper(
+        "user=Depends(require_role('admin')), db=Depends(get_db)",
+        "return await _do_work(pool, conn=db)",
+        helper,
+    )
+    violations = guard.scan_source("synthetic.py", src)
+    assert any("C-DBLHOLD-1" in v and "(in _do_work)" in v for v in violations), violations

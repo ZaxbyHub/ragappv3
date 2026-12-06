@@ -12,15 +12,26 @@ Both probes pin the loop's default executor to ``DEFAULT_WORKERS`` workers
 harness) and start more concurrent ``chat_completion`` calls than that, so a
 sanitizer dispatch that used the default executor would hold every worker:
 
-- ``test_sql_dispatch_not_starved_by_held_sanitizer_passes``: every
-  sanitizer pass is held open (the patched sanitizer waits on an event). A
-  SQL dispatch through ``asyncio.to_thread`` must still complete within
-  ``SQL_DISPATCH_BOUND_S``. This is independent of how fast a pass is: it
-  holds only when sanitizer passes never occupy the default executor.
-- ``test_sql_dispatch_prompt_during_real_adversarial_passes``: real
-  sanitizer passes on an unclosed-prefix shape at the client cap (about
-  6 s per pass before #1215) with the same saturating concurrency; every SQL
-  dispatch sampled while passes are outstanding must meet the same bound.
+- ``test_sql_dispatch_not_starved_by_held_sanitizer_passes`` is the
+  executor-isolation proof. Every sanitizer pass is held open (the patched
+  sanitizer waits on an event), so pass speed plays no part. A SQL dispatch
+  through ``asyncio.to_thread`` must still complete within
+  ``SQL_DISPATCH_BOUND_S``, which holds only when sanitizer passes never
+  occupy the default executor.
+- ``test_sql_dispatch_prompt_during_real_adversarial_passes`` pins the
+  bounded-pass branch (the linear sanitizer), not isolation. It runs real
+  passes on ``'<think ' * N`` at 262,144 characters, with the same
+  saturating concurrency, and requires every SQL dispatch sampled while
+  passes are outstanding to meet the same bound. Before #1215 each pass was
+  one GIL-held regex call of about 6 s, which stalled the SQL worker thread
+  and the loop whichever executor ran the pass, so this test fails with a
+  quadratic sanitizer even on the dedicated pool. It would pass with a
+  linear sanitizer on the default executor.
+
+LLMClient does not cap provider bodies; 262,144 characters (chat.py's
+assistant write-route cap at default settings) is a representative large
+size. The pass cost is linear: a reviewer's off-loop probe on PR #1290 at
+20 MB kept heartbeat gaps at 108-178 ms.
 """
 
 import asyncio
@@ -53,6 +64,9 @@ except ImportError:
 os.environ.setdefault("ADMIN_SECRET_TOKEN", "test-admin-key")
 os.environ.setdefault("USERS_ENABLED", "false")
 
+import pytest  # noqa: E402
+
+from app.services import llm_client as llm_client_module  # noqa: E402
 from app.services.llm_client import LLMClient  # noqa: E402
 from app.utils.assistant_sanitizer import sanitize_assistant_content  # noqa: E402
 
@@ -63,7 +77,11 @@ BASE_URL = "http://llm.invalid"
 SQL_DISPATCH_BOUND_S = 0.250
 DEFAULT_WORKERS = 2
 CONCURRENCY = DEFAULT_WORKERS + 2
-CLIENT_CAP = 262_144
+# A representative large answer size, not a limit: LLMClient imposes no cap
+# on provider bodies. 262,144 is chat.py's ``_effective_assistant_cap()`` at
+# default settings (``thinking_max_tokens`` 32768 x 8 chars per token), the
+# bound the durable chat write routes apply to assistant content.
+REPRESENTATIVE_SIZE = 262_144
 
 
 def _client(content: str) -> LLMClient:
@@ -170,7 +188,15 @@ async def test_sql_dispatch_not_starved_by_held_sanitizer_passes():
 
 
 async def test_sql_dispatch_prompt_during_real_adversarial_passes():
-    raw = "<think " * (CLIENT_CAP // len("<think "))
+    """Bounded-pass branch: real adversarial passes stay short enough that
+    handler SQL dispatch is never stalled behind their GIL hold.
+
+    This checks the linear sanitizer, not executor isolation (see
+    ``test_sql_dispatch_not_starved_by_held_sanitizer_passes``): a quadratic
+    pass stalls SQL even on the dedicated pool, and a linear pass would pass
+    here even on the default executor.
+    """
+    raw = "<think " * (REPRESENTATIVE_SIZE // len("<think "))
     in_flight = threading.Event()
 
     def _real_pass(content: str) -> str:
@@ -205,3 +231,81 @@ async def test_sql_dispatch_prompt_during_real_adversarial_passes():
         f"SQL dispatch waited {sql_s * 1000:.1f} ms while {CONCURRENCY} "
         f"adversarial sanitizer passes ran (bound {SQL_DISPATCH_BOUND_S * 1000:.0f} ms)"
     )
+
+
+@pytest.fixture
+def isolated_sanitizer_pool():
+    """Run with no sanitizer pool; restore the module global afterwards."""
+    saved = llm_client_module._sanitizer_executor
+    llm_client_module._sanitizer_executor = None
+    try:
+        yield
+    finally:
+        leftover = llm_client_module._sanitizer_executor
+        if leftover is not None and leftover is not saved:
+            leftover.shutdown(wait=True, cancel_futures=True)
+        llm_client_module._sanitizer_executor = saved
+
+
+async def test_sanitizer_pool_shutdown_and_lazy_recreation(isolated_sanitizer_pool):
+    """Lifespan shutdown releases the pool; the next use recreates it lazily.
+
+    Also pins the shutdown semantics for a QUEUED pass (recorded as S-03 on
+    PR #1290): ``shutdown(cancel_futures=True)`` cancels the queued future,
+    so the request awaiting it gets ``CancelledError``; passes already
+    running finish normally.
+    """
+    first = llm_client_module._get_sanitizer_executor()
+    assert llm_client_module._get_sanitizer_executor() is first  # reused
+
+    release = threading.Event()
+    entered = []
+    entered_lock = threading.Lock()
+
+    def _held_pass(content: str) -> str:
+        with entered_lock:
+            entered.append(content)
+        release.wait(timeout=10)
+        return sanitize_assistant_content(content)
+
+    client = _client("unused")
+    try:
+        with patch(
+            "app.services.llm_client.sanitize_assistant_content",
+            side_effect=_held_pass,
+        ):
+            running = [
+                asyncio.create_task(client._sanitize_off_loop(f"<think>r</think>run{i}"))
+                for i in range(llm_client_module._SANITIZER_MAX_WORKERS)
+            ]
+            deadline = time.perf_counter() + 5
+            while (
+                len(entered) < llm_client_module._SANITIZER_MAX_WORKERS
+                and time.perf_counter() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert len(entered) == llm_client_module._SANITIZER_MAX_WORKERS
+            queued = asyncio.create_task(client._sanitize_off_loop("<think>q</think>queued"))
+            await asyncio.sleep(0.05)  # submitted, waiting for a worker
+            assert not queued.done()
+
+            llm_client_module.shutdown_sanitizer_executor()
+
+            assert llm_client_module._sanitizer_executor is None
+            with pytest.raises(RuntimeError):
+                first.submit(lambda: None)  # the released pool takes no work
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            release.set()
+            assert await asyncio.gather(*running) == [
+                f"run{i}" for i in range(llm_client_module._SANITIZER_MAX_WORKERS)
+            ]
+            assert "<think>q</think>queued" not in entered  # never ran
+    finally:
+        release.set()
+
+    # Next use: a fresh pool, created lazily, that sanitizes normally.
+    assert await client._sanitize_off_loop("<think>x</think>after") == "after"
+    second = llm_client_module._sanitizer_executor
+    assert second is not None and second is not first
+    assert llm_client_module._get_sanitizer_executor() is second

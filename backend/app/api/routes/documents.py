@@ -2749,9 +2749,11 @@ async def _do_upload(
     # ``db`` is the request-scoped ``Depends(get_db)`` connection the upload
     # handlers already hold through their auth chain (issue #1217): every
     # registration-phase write (duplicate check + row insert, queued phase,
-    # durable job row, compensation) runs on it instead of checking out a
-    # second pooled connection. Only the pre-registration validation paths
-    # run without it.
+    # maintenance check, durable job row, compensation) runs on it instead of
+    # checking out a second pooled connection. It is Optional only so the
+    # pre-registration validation paths (400/413 rejections, which never touch
+    # the DB) can be exercised without one; REGISTRATION REQUIRES IT and
+    # raises RuntimeError when it is missing.
     # Validate file is provided
     if file is None:
         _log_upload_rejection("No file provided", None, vault_id, user)
@@ -2965,6 +2967,11 @@ async def _do_upload(
             # collapse to a single ingestion instead of both racing through
             # to the partial unique index ``idx_files_hash_vault_indexed``,
             # which would surface as a generic IntegrityError on the loser.
+            if db is None:
+                raise RuntimeError(
+                    "_do_upload registration requires the request-scoped "
+                    "connection (db=)"
+                )
             conn = db
             # Start from a clean transaction state on the shared request
             # connection, matching the fresh pooled checkout this used to be.
