@@ -7774,8 +7774,7 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
         if after_count != before_count:
             raise RuntimeError(
                 f"migrate_wiki_lint_findings_origin_auto_resolved: "
-                f"row-count parity failed ({before_count} -> {after_count}). "
-                f"_wiki_lint_findings_old has been preserved."
+                f"row-count parity failed ({before_count} -> {after_count})."
             )
         _preserve_autoincrement_high_water(
             conn, "_wiki_lint_findings_old", "wiki_lint_findings"

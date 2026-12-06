@@ -5,6 +5,11 @@ cannot store producer origin. A rejected invalidation leaves claim state
 untouched and the calling operation can roll back its transaction. Run the
 normal startup migrations to completion before retrying the operation.
 
+Single-document and selected batch deletions commit wiki invalidation with
+the file row change. If that transaction fails, the original file and vector
+chunks are retained. After commit, a durable queue entry lets background
+cleanup retry any failed vector deletion.
+
 Retrying an uncited query compile can restore a missing compiler finding
 after its claim was saved. The retry preserves any existing disposition for
 that compiler finding.

@@ -197,3 +197,150 @@ def test_vault_create_response_returns_creator_admin_permission(permission_clien
 
     assert response.status_code == 201
     assert response.json()["current_user_permission"] == "admin"
+
+
+@pytest.mark.parametrize("delete_kind", ["single", "batch"])
+def test_delete_with_legacy_lint_schema_preserves_sole_source_claim(
+    permission_client, tmp_path, delete_kind
+):
+    """A failed lint-origin migration must block destructive document cleanup."""
+    from app.services.wiki_store import WikiStore
+
+    client, pool, vector_store, _ = permission_client
+    physical_file = tmp_path / "legacy-origin.txt"
+    physical_file.write_text("The source record proves this sole-source claim.", encoding="utf-8")
+
+    conn = pool.get_connection()
+    try:
+        conn.execute(
+            "UPDATE files SET file_path = ? WHERE id = ?",
+            (str(physical_file), 1),
+        )
+        store = WikiStore(conn)
+        claim = store.create_claim(
+            vault_id=2,
+            claim_text="The source record proves this sole-source claim.",
+            source_type="document",
+            status="active",
+        )
+        store.attach_source(
+            claim_id=claim.id,
+            source_kind="document",
+            file_id=1,
+            source_label="file:1",
+            quote="The source record proves this sole-source claim.",
+            confidence=1.0,
+        )
+        conn.commit()
+        # Reproduce an older database whose startup migration did not add origin.
+        conn.execute("ALTER TABLE wiki_lint_findings DROP COLUMN origin")
+        conn.commit()
+    finally:
+        pool.release_connection(conn)
+
+    with patch("app.api.routes.documents._unlink_document_file") as unlink:
+        if delete_kind == "single":
+            response = client.delete("/api/documents/1")
+            assert response.status_code == 500
+        else:
+            response = client.post("/api/documents/batch", json={"file_ids": ["1"]})
+            assert response.status_code == 200
+            assert response.json() == {"deleted_count": 0, "failed_ids": ["1"]}
+        unlink.assert_not_called()
+
+    assert _file_exists(pool, 1)
+    assert physical_file.is_file()
+    vector_store.delete_by_file.assert_not_awaited()
+
+    conn = pool.get_connection()
+    try:
+        claim_row = conn.execute(
+            "SELECT status FROM wiki_claims WHERE id = ?", (claim.id,)
+        ).fetchone()
+        assert claim_row is not None
+        assert claim_row["status"] == "active"
+        source_row = conn.execute(
+            "SELECT file_id FROM wiki_claim_sources WHERE claim_id = ?",
+            (claim.id,),
+        ).fetchone()
+        assert source_row is not None
+        assert source_row["file_id"] == 1
+    finally:
+        pool.release_connection(conn)
+
+
+@pytest.mark.parametrize("vector_outcome", ["success", "failure", "offline"])
+def test_single_delete_commits_pending_vector_tombstone_before_cleanup(
+    permission_client, vector_outcome
+):
+    """Vector cleanup observes committed DB state and a durable retry intent."""
+    from app.services.wiki_store import WikiStore
+
+    client, pool, vector_store, _ = permission_client
+    conn = pool.get_connection()
+    try:
+        db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+        store = WikiStore(conn)
+        claim = store.create_claim(
+            vault_id=2,
+            claim_text="This document is the only source for this claim.",
+            source_type="document",
+            status="active",
+        )
+        store.attach_source(
+            claim_id=claim.id,
+            source_kind="document",
+            file_id=1,
+            source_label="file:1",
+            quote="This document is the only source for this claim.",
+            confidence=1.0,
+        )
+        conn.commit()
+    finally:
+        pool.release_connection(conn)
+
+    observed = []
+
+    async def inspect_committed_state_then_delete(_file_id):
+        external_conn = sqlite3.connect(db_path)
+        external_conn.row_factory = sqlite3.Row
+        try:
+            file_row = external_conn.execute(
+                "SELECT id FROM files WHERE id = ?", (1,)
+            ).fetchone()
+            claim_row = external_conn.execute(
+                "SELECT status FROM wiki_claims WHERE id = ?", (claim.id,)
+            ).fetchone()
+            pending_rows = external_conn.execute(
+                "SELECT id FROM vector_delete_pending WHERE file_id = ?", (1,)
+            ).fetchall()
+        finally:
+            external_conn.close()
+
+        # A second connection proves both the delete transaction and the retry
+        # intent were committed before the external vector-store call began.
+        observed.append((file_row is None, claim_row["status"] if claim_row else None, len(pending_rows)))
+        if vector_outcome == "failure":
+            raise RuntimeError("simulated vector store outage")
+        return 1
+
+    vector_store.delete_by_file.side_effect = inspect_committed_state_then_delete
+    if vector_outcome == "offline":
+        vector_store.db = None
+    response = client.delete("/api/documents/1")
+
+    assert response.status_code == 200
+    assert observed == ([] if vector_outcome == "offline" else [(True, "superseded", 1)])
+    conn = pool.get_connection()
+    try:
+        remaining_pending = conn.execute(
+            "SELECT id FROM vector_delete_pending WHERE file_id = ?", (1,)
+        ).fetchall()
+        claim_row = conn.execute(
+            "SELECT status FROM wiki_claims WHERE id = ?", (claim.id,)
+        ).fetchone()
+        assert conn.execute("SELECT id FROM files WHERE id = ?", (1,)).fetchone() is None
+        assert claim_row is not None and claim_row["status"] == "superseded"
+        assert len(remaining_pending) == (0 if vector_outcome == "success" else 1)
+    finally:
+        pool.release_connection(conn)
