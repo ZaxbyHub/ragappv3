@@ -162,6 +162,8 @@ def test_fold_title_separators_folds_drive_prefix_only():
     assert fold_title_separators("Q: the essence") == "Q the essence"
     assert fold_title_separators("C:notes") == "Cnotes"
     assert fold_title_separators("C:") == "C"
+    assert fold_title_separators("Q:: notes") == "Q notes"
+    assert fold_title_separators("A:Q: notes") == "AQ: notes"
     assert fold_title_separators("C:/") == "C_"
     assert fold_title_separators("Note: plan") == "Note: plan"
     assert fold_title_separators("Quarterly Report") == "Quarterly Report"
@@ -176,4 +178,22 @@ def test_mid_title_colon_titles_agree_across_implementations(monkeypatch, title)
     posix = _export_under(monkeypatch, posixpath, title)
     assert win == posix, (win, posix)
     assert win.startswith("Note"), win
+    _assert_legal_windows_name(win)
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Q:: notes", "Q_notes-rev1-REVIEW.md"),
+        ("Q::: notes", "Q_notes-rev1-REVIEW.md"),
+        ("A:Q: notes", "AQ_notes-rev1-REVIEW.md"),
+        ("A:B:C: notes", "ABC_notes-rev1-REVIEW.md"),
+    ],
+)
+def test_repeated_drive_colons_keep_title_text_on_both(monkeypatch, title, expected):
+    """Repeated/chained drive-like colons collapse fully: ntpath and posixpath
+    agree byte-for-byte and no title text is dropped."""
+    win = _export_under(monkeypatch, ntpath, title)
+    posix = _export_under(monkeypatch, posixpath, title)
+    assert win == posix == expected
     _assert_legal_windows_name(win)
