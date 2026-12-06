@@ -4,12 +4,13 @@ Provides circuit breaker pattern implementation to prevent
 cascading failures when external services become unavailable.
 """
 
-import asyncio
 import functools
 import hashlib
 import logging
 import time
+from dataclasses import dataclass
 from enum import Enum
+from threading import Lock
 from typing import Any, Callable, Optional, TypeVar
 from urllib.parse import urlsplit
 
@@ -61,6 +62,10 @@ class CircuitBreakerError(Exception):
         return self.message
 
 
+class CircuitBreakerTrialInFlight(CircuitBreakerError):
+    """Raised when another call owns the half-open trial."""
+
+
 class BreakerNeutralError(Exception):
     """Raised by a breaker-wrapped callable to skip BOTH recordings.
 
@@ -77,6 +82,11 @@ class BreakerNeutralError(Exception):
         super().__init__(str(original))
         self.original = original
         self.result = result
+
+
+@dataclass(frozen=True, eq=False)
+class _Admission:
+    generation: int
 
 
 class AsyncCircuitBreaker:
@@ -122,40 +132,38 @@ class AsyncCircuitBreaker:
         self._fail_counter = 0
         self._success_counter = 0
         self._last_failure_time: Optional[float] = None
-        self._half_open_trial = False
-        self._lock = asyncio.Lock()
+        self._generation = 0
+        self._trial: Optional[_Admission] = None
+        self._reset_pending = False
+        # Settings may reset from a worker thread. Hold this only for state
+        # transitions, never across an await or a provider call.
+        self._lock = Lock()
 
     @property
     def current_state(self) -> CircuitBreakerState:
         """Get the current state of the circuit breaker."""
-        return self._state
+        with self._lock:
+            return self._state
 
     @property
     def fail_counter(self) -> int:
         """Get the current failure count."""
-        return self._fail_counter
+        with self._lock:
+            return self._fail_counter
 
     def _transition_to_open(self) -> None:
         """Transition the circuit to OPEN state."""
         self._state = CircuitBreakerState.OPEN
+        self._generation += 1
         # Monotonic clock: a backward wall-clock step (NTP correction, VM
         # resume) must not pin an OPEN breaker past its reset timeout
         # (issue #717).
         self._last_failure_time = time.monotonic()
-        logger.warning(
-            "Circuit breaker '%s' opened after %d consecutive failures",
-            self.name,
-            self.fail_max,
-        )
 
     def _transition_to_half_open(self) -> None:
         """Transition the circuit to HALF_OPEN state."""
         self._state = CircuitBreakerState.HALF_OPEN
         self._success_counter = 0
-        logger.info(
-            "Circuit breaker '%s' entering half-open state - testing service",
-            self.name,
-        )
 
     def _transition_to_closed(self) -> None:
         """Transition the circuit to CLOSED state."""
@@ -163,25 +171,23 @@ class AsyncCircuitBreaker:
         self._fail_counter = 0
         self._success_counter = 0
         self._last_failure_time = None
-        self._half_open_trial = False
-        logger.info(
-            "Circuit breaker '%s' closed - service recovered",
-            self.name,
-        )
 
     def reset(self) -> None:
-        """Force the circuit breaker back to a clean CLOSED state.
+        """Clear breaker state for reconfiguration after any owned trial ends."""
+        with self._lock:
+            self._generation += 1
+            if self._trial is not None:
+                self._reset_pending = True
+                return
+            self._reset_state()
+        logger.info("Circuit breaker '%s' reset to CLOSED", self.name)
 
-        Intended for use when the underlying endpoint or model is reconfigured
-        so a previously opened breaker does not block requests to the new target.
-        Caller is responsible for ensuring no concurrent requests are in flight.
-        """
+    def _reset_state(self) -> None:
         self._state = CircuitBreakerState.CLOSED
         self._fail_counter = 0
         self._success_counter = 0
         self._last_failure_time = None
-        self._half_open_trial = False
-        logger.info("Circuit breaker '%s' reset to CLOSED", self.name)
+        self._reset_pending = False
 
     def _check_timeout(self) -> None:
         """Check if the reset timeout has expired and transition to half-open."""
@@ -192,7 +198,15 @@ class AsyncCircuitBreaker:
                     self._transition_to_half_open()
 
     def record_success(self) -> None:
-        """Record a successful call."""
+        """Record a success when no admitted trial owns the breaker."""
+        with self._lock:
+            previous = self._state
+            if self._trial is None:
+                self._record_success()
+            current = self._state
+        self._log_outcome(previous, current)
+
+    def _record_success(self) -> None:
         if self._state == CircuitBreakerState.HALF_OPEN:
             self._success_counter += 1
             if self._success_counter >= self.success_threshold:
@@ -202,8 +216,16 @@ class AsyncCircuitBreaker:
             if self._fail_counter > 0:
                 self._fail_counter = 0
 
-    def record_failure(self) -> None:
-        """Record a failed call."""
+    def record_failure(self, admission: Optional[_Admission] = None) -> None:
+        """Record a failed call if its admission is still current."""
+        with self._lock:
+            previous = self._state
+            if self._can_record(admission):
+                self._record_failure()
+            current = self._state
+        self._log_outcome(previous, current)
+
+    def _record_failure(self) -> None:
         if self._state == CircuitBreakerState.HALF_OPEN:
             # Any failure in half-open goes back to open
             self._transition_to_open()
@@ -229,39 +251,61 @@ class AsyncCircuitBreaker:
             return await self.call(func, *args, **kwargs)
         return wrapper
 
-    async def acquire_trial_or_raise(self) -> bool:
-        """Admit one caller through the breaker; raise when rejected.
-
-        Returns True when the caller holds the single HALF_OPEN trial slot
-        and MUST later call :meth:`release_trial` (both outcomes); returns
-        False for a CLOSED admission with no slot to release. Raises
-        :class:`CircuitBreakerError` when the breaker is OPEN, or when it is
-        HALF_OPEN and another trial is still in flight — HALF_OPEN admits
-        exactly one bounded trial at a time instead of every concurrent
-        caller (issue #717).
-
-        ``record_failure``/``record_success`` stay lock-free: they are called
-        under ``self._lock`` from :meth:`call`, and callers may already hold
-        the lock (asyncio.Lock is not reentrant).
-        """
-        async with self._lock:
+    def acquire(self) -> _Admission:
+        """Admit one caller or raise. Pair each admission with finish()."""
+        with self._lock:
+            if self._trial is not None:
+                raise CircuitBreakerTrialInFlight(
+                    f"Circuit breaker '{self.name}' is half-open with a trial in flight"
+                )
             self._check_timeout()
             if self._state == CircuitBreakerState.OPEN:
-                raise CircuitBreakerError(
-                    f"Circuit breaker '{self.name}' is open"
-                )
+                raise CircuitBreakerError(f"Circuit breaker '{self.name}' is open")
+            admission = _Admission(self._generation)
             if self._state == CircuitBreakerState.HALF_OPEN:
-                if self._half_open_trial:
-                    raise CircuitBreakerError(
-                        f"Circuit breaker '{self.name}' is half-open with a trial in flight"
-                    )
-                self._half_open_trial = True
-                return True
-        return False
+                self._trial = admission
+            return admission
 
-    def release_trial(self) -> None:
-        """Release the HALF_OPEN trial slot acquired via acquire_trial_or_raise."""
-        self._half_open_trial = False
+    def _can_record(self, admission: Optional[_Admission]) -> bool:
+        # A request from before reset or opening cannot settle a newer
+        # generation. Only the owner may change a held trial's state.
+        return (
+            (self._trial is None or admission is self._trial)
+            and (admission is None or admission.generation == self._generation)
+        )
+
+    def finish(self, admission: _Admission, *, succeeded: Optional[bool] = None) -> None:
+        """Apply an outcome and release any trial owned by this admission."""
+        reset_applied = False
+        with self._lock:
+            previous = self._state
+            if self._can_record(admission):
+                if succeeded is True:
+                    self._record_success()
+                elif succeeded is False:
+                    self._record_failure()
+            if self._trial is admission:
+                self._trial = None
+                if self._reset_pending:
+                    self._reset_state()
+                    reset_applied = True
+            current = self._state
+        if reset_applied:
+            logger.info("Circuit breaker '%s' reset to CLOSED", self.name)
+        else:
+            self._log_outcome(previous, current)
+
+    def _log_outcome(self, previous: CircuitBreakerState, current: CircuitBreakerState) -> None:
+        if previous is current:
+            return
+        if current is CircuitBreakerState.OPEN:
+            logger.warning(
+                "Circuit breaker '%s' opened after %d consecutive failures",
+                self.name,
+                self.fail_max,
+            )
+        elif current is CircuitBreakerState.CLOSED:
+            logger.info("Circuit breaker '%s' closed - service recovered", self.name)
 
     async def call(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Call a function with circuit breaker protection.
@@ -278,30 +322,22 @@ class AsyncCircuitBreaker:
             CircuitBreakerError: If the circuit is open
             Exception: Any exception raised by the function
         """
-        holds_trial = await self.acquire_trial_or_raise()
+        succeeded = None
+        admission = self.acquire()
         try:
-            # Execute function without holding lock
-            try:
-                result = await func(*args, **kwargs)
-            except BreakerNeutralError as neutral:
-                # Neither outage nor success: re-raise transparently without
-                # touching the failure streak (issue #717 review — a 4xx
-                # input error must not erase accumulated outage evidence by
-                # recording a success).
-                raise neutral.original from neutral
-            except Exception:
-                # Record failure under lock
-                async with self._lock:
-                    self.record_failure()
-                raise
-
-            # Record success under lock
-            async with self._lock:
-                self.record_success()
+            result = await func(*args, **kwargs)
+        except BreakerNeutralError as neutral:
+            # Input/configuration failures neither charge the breaker nor
+            # erase accumulated outage evidence (issue #717).
+            raise neutral.original from neutral
+        except Exception:
+            succeeded = False
+            raise
+        else:
+            succeeded = True
             return result
         finally:
-            if holds_trial:
-                self.release_trial()
+            self.finish(admission, succeeded=succeeded)
 
 
 def circuit_breaker(cb: AsyncCircuitBreaker) -> Callable[[F], F]:

@@ -513,7 +513,8 @@ class LLMClient:
 
         Resets the circuit breaker on any change so a previously opened
         breaker from a now-unreachable endpoint does not block requests to
-        the newly configured target.
+        the newly configured target. An active half-open trial keeps its
+        reservation until that caller finishes.
         """
         changed = False
         if base_url is not None:
@@ -1226,25 +1227,6 @@ class LLMClient:
             "status": "started",
         }
 
-        # Circuit-breaker admission (issue #717): the public seam admits at
-        # most ONE concurrent HALF_OPEN trial. The previous inline check
-        # rejected only OPEN, so every concurrent stream was admitted at
-        # exactly the moment the breaker should have been probing gently.
-        _holds_breaker_trial = False
-        try:
-            _holds_breaker_trial = (
-                await self._circuit_breaker.acquire_trial_or_raise()
-            )
-        except CircuitBreakerError as e:
-            self.last_metrics = {
-                "provider_url": self.base_url,
-                "model": self.model,
-                "status": "circuit_open",
-            }
-            raise LLMError(
-                "LLM service is currently unavailable (circuit breaker open)"
-            ) from e
-
         # State for filtering thinking content. Handles three open markers:
         #   <think>             — standard (gpt-oss-120b and most others)
         #   _lhs                — legacy Qwen tag style
@@ -1312,6 +1294,22 @@ class LLMClient:
         # here (before the finally that releases the HALF_OPEN trial) would
         # wedge that trial permanently.
         _genai_stream_cm: Optional[Any] = None
+        # Circuit-breaker admission (issue #717): the public seam admits at
+        # most ONE concurrent HALF_OPEN trial. The previous inline check
+        # rejected only OPEN, so every concurrent stream was admitted at
+        # exactly the moment the breaker should have been probing gently.
+        try:
+            breaker_admission = self._circuit_breaker.acquire()
+        except CircuitBreakerError as e:
+            self.last_metrics = {
+                "provider_url": self.base_url,
+                "model": self.model,
+                "status": "circuit_open",
+            }
+            raise LLMError(
+                "LLM service is currently unavailable (circuit breaker open)"
+            ) from e
+
         try:
             client = await self._acquire_client()
             _genai_stream_cm = start_span(
@@ -1510,8 +1508,7 @@ class LLMClient:
                             # the same rule the HTTP status path follows
                             # (review PRR-002).
                             if is_outage_status(error_code):
-                                async with self._circuit_breaker._lock:
-                                    self._circuit_breaker.record_failure()
+                                self._circuit_breaker.record_failure(breaker_admission)
                             self.last_metrics = {
                                 "provider_url": self.base_url,
                                 "model": self.model,
@@ -1671,8 +1668,7 @@ class LLMClient:
                 )
                 stream_succeeded = True
                 return
-            async with self._circuit_breaker._lock:
-                self._circuit_breaker.record_failure()
+            self._circuit_breaker.record_failure(breaker_admission)
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "timeout"}
             raise LLMError(f"Streaming request timed out after {self.timeout}s") from e
         except httpx.HTTPStatusError as e:
@@ -1686,8 +1682,7 @@ class LLMClient:
                 "status_code": e.response.status_code,
             }
             if is_outage_status(e.response.status_code):
-                async with self._circuit_breaker._lock:
-                    self._circuit_breaker.record_failure()
+                self._circuit_breaker.record_failure(breaker_admission)
             # Read response content first to avoid ResponseNotRead error in streaming context
             try:
                 response_text = (await e.response.aread()).decode(
@@ -1713,31 +1708,26 @@ class LLMClient:
                 )
                 stream_succeeded = True
                 return
-            async with self._circuit_breaker._lock:
-                self._circuit_breaker.record_failure()
+            self._circuit_breaker.record_failure(breaker_admission)
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "request_error"}
             raise LLMError(f"Streaming request failed: {str(e)}") from e
         except URLBlocked as e:
             # SSRF request-time re-resolution failure during the streamed
             # POST: an outage-class transport failure — charge the breaker
             # and surface LLMError (issue #717).
-            async with self._circuit_breaker._lock:
-                self._circuit_breaker.record_failure()
+            self._circuit_breaker.record_failure(breaker_admission)
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "url_blocked"}
             raise LLMError(f"LLM provider URL blocked: {e}") from e
         except json.JSONDecodeError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
         finally:
+            self._circuit_breaker.finish(
+                breaker_admission, succeeded=True if stream_succeeded else None
+            )
             if _genai_stream_cm is not None:
                 _genai_stream_cm.__exit__(*sys.exc_info())
-            if _holds_breaker_trial:
-                # Release the HALF_OPEN trial slot on BOTH outcomes — a
-                # wedged slot would reject every later admission (issue #717).
-                self._circuit_breaker.release_trial()
             if stream_succeeded:
-                async with self._circuit_breaker._lock:
-                    self._circuit_breaker.record_success()
                 self.last_metrics = {
                     "provider_url": self.base_url,
                     "model": self.model,

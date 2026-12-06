@@ -170,9 +170,8 @@ class TestStreamCircuitOpenMetrics(_SSRFPatchedTestCase):
         """
         client = _client(FakeAsyncHTTP())
         client.last_metrics = {"status": "ok", "latency_ms": 5}
-        async with client._circuit_breaker._lock:
-            for _ in range(5):
-                client._circuit_breaker.record_failure()
+        for _ in range(client._circuit_breaker.fail_max):
+            client._circuit_breaker.record_failure()
         assert client._circuit_breaker.current_state == CircuitBreakerState.OPEN
         with pytest.raises(LLMError):
             async for _ in client.chat_completion_stream(
