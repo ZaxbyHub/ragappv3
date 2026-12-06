@@ -163,6 +163,9 @@ def test_fold_title_separators_folds_drive_prefix_only():
     assert fold_title_separators("C:notes") == "Cnotes"
     assert fold_title_separators("C:") == "C"
     assert fold_title_separators("Q:: notes") == "Q notes"
+    # Non-letter first characters fold too (CPython 3.12+ ntpath drives).
+    assert fold_title_separators("1: intro") == "1 intro"
+    assert fold_title_separators("é:x") == "éx"
     assert fold_title_separators("A:Q: notes") == "AQ: notes"
     assert fold_title_separators("C:/") == "C_"
     assert fold_title_separators("Note: plan") == "Note: plan"
