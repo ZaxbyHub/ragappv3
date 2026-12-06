@@ -26,6 +26,10 @@ from app.services.job_lease import (
 WIKI_QUEUE = "wiki"
 
 
+class WikiLintSchemaError(sqlite3.OperationalError):
+    """The lint findings schema must be upgraded before writing findings."""
+
+
 def _lease_enabled() -> bool:
     """Stage-2 lease switch (issue #559): env-only, process-start-stable."""
     return bool(getattr(settings, "wiki_kms_job_lease_enabled", False))
@@ -562,10 +566,17 @@ class WikiStore:
         self._db.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self._db.commit()
         except BaseException:
             self._db.rollback()
             raise
-        self._db.commit()
+
+    def _require_lint_origin(self) -> None:
+        columns = self._db.execute("PRAGMA table_info(wiki_lint_findings)").fetchall()
+        if not columns:
+            raise WikiLintSchemaError("wiki_lint_findings table is missing")
+        if not any(column[1] == "origin" for column in columns):
+            raise WikiLintSchemaError("wiki_lint_findings schema is missing origin")
 
     # -----------------------------------------------------------------------
     # Pages
@@ -1643,19 +1654,17 @@ class WikiStore:
         weak_count = 0
         now = datetime.utcnow().isoformat()
 
-        source_rows = self._db.execute(
-            "SELECT DISTINCT claim_id FROM wiki_claim_sources WHERE file_id = ? AND claim_id IS NOT NULL",
-            (file_id,),
+        claim_rows = self._db.execute(
+            "SELECT DISTINCT c.id, c.claim_text FROM wiki_claim_sources AS s "
+            "JOIN wiki_claims AS c ON c.id = s.claim_id "
+            "WHERE s.file_id = ? AND c.vault_id = ?",
+            (file_id, vault_id),
         ).fetchall()
+        if claim_rows:
+            self._require_lint_origin()
 
-        for sr in source_rows:
-            claim_id = dict(sr)["claim_id"]
-            claim_row = self._db.execute(
-                "SELECT vault_id, status, claim_text FROM wiki_claims WHERE id = ? AND vault_id = ?",
-                (claim_id, vault_id),
-            ).fetchone()
-            if not claim_row:
-                continue
+        for claim_row in claim_rows:
+            claim_id = claim_row["id"]
             other_sources = self._db.execute(
                 "SELECT COUNT(*) FROM wiki_claim_sources WHERE claim_id = ? AND (file_id != ? OR file_id IS NULL)",
                 (claim_id, file_id),
@@ -1673,7 +1682,7 @@ class WikiStore:
                     (
                         vault_id,
                         f"Claim stale: source document deleted (file_id={file_id})",
-                        dict(claim_row)["claim_text"][:200],
+                        claim_row["claim_text"][:200],
                         json.dumps([claim_id]),
                         now, now,
                     ),
@@ -1688,7 +1697,7 @@ class WikiStore:
                     (
                         vault_id,
                         f"Weak provenance: source document deleted (file_id={file_id})",
-                        dict(claim_row)["claim_text"][:200],
+                        claim_row["claim_text"][:200],
                         json.dumps([claim_id]),
                         now, now,
                     ),
@@ -1841,6 +1850,7 @@ class WikiStore:
                 # fail open.
                 continue
 
+            self._require_lint_origin()
             # Independent support only: chat-synthesis usage echoes do not
             # keep a stale document claim co-serving next to its replacement
             # (F-1). Other files, memories and non-echo manual sources do.
@@ -1950,19 +1960,17 @@ class WikiStore:
         weak_count = 0
         now = datetime.utcnow().isoformat()
 
-        source_rows = self._db.execute(
-            "SELECT DISTINCT claim_id FROM wiki_claim_sources WHERE memory_id = ? AND claim_id IS NOT NULL",
-            (memory_id,),
+        claim_rows = self._db.execute(
+            "SELECT DISTINCT c.id, c.claim_text FROM wiki_claim_sources AS s "
+            "JOIN wiki_claims AS c ON c.id = s.claim_id "
+            "WHERE s.memory_id = ? AND c.vault_id = ?",
+            (memory_id, vault_id),
         ).fetchall()
+        if claim_rows:
+            self._require_lint_origin()
 
-        for sr in source_rows:
-            claim_id = dict(sr)["claim_id"]
-            claim_row = self._db.execute(
-                "SELECT vault_id, status, claim_text FROM wiki_claims WHERE id = ? AND vault_id = ?",
-                (claim_id, vault_id),
-            ).fetchone()
-            if not claim_row:
-                continue
+        for claim_row in claim_rows:
+            claim_id = claim_row["id"]
             other_sources = self._db.execute(
                 "SELECT COUNT(*) FROM wiki_claim_sources WHERE claim_id = ? AND (memory_id != ? OR memory_id IS NULL)",
                 (claim_id, memory_id),
@@ -1980,7 +1988,7 @@ class WikiStore:
                     (
                         vault_id,
                         f"Claim stale: source memory edited/deleted (memory_id={memory_id})",
-                        dict(claim_row)["claim_text"][:200],
+                        claim_row["claim_text"][:200],
                         json.dumps([claim_id]),
                         now, now,
                     ),
@@ -1995,7 +2003,7 @@ class WikiStore:
                     (
                         vault_id,
                         f"Weak provenance: source memory edited/deleted (memory_id={memory_id})",
-                        dict(claim_row)["claim_text"][:200],
+                        claim_row["claim_text"][:200],
                         json.dumps([claim_id]),
                         now, now,
                     ),
@@ -2012,6 +2020,7 @@ class WikiStore:
         """Resolve or dismiss a lint finding. Returns updated finding or None."""
         if status not in ("resolved", "dismissed", "acknowledged"):
             raise ValueError(f"Invalid lint finding status: {status!r}")
+        self._require_lint_origin()
         now = datetime.utcnow().isoformat()
         cur = self._db.execute(
             "UPDATE wiki_lint_findings SET status = ?, updated_at = ? WHERE id = ? AND vault_id = ?",
@@ -2057,6 +2066,7 @@ class WikiStore:
         curator onto the upsert path, this method's remaining callers are
         one-off seeders and tests.
         """
+        self._require_lint_origin()
         return self._insert_lint_finding_row(
             vault_id=vault_id,
             finding_type=finding_type,
@@ -2068,6 +2078,40 @@ class WikiStore:
             origin=origin,
             commit=True,
         )
+
+    def ensure_unverified_query_lint_finding(
+        self, vault_id: int, claim_id: int, sentence: str,
+    ) -> None:
+        """Persist the compiler's finding once across job and worker retries."""
+        with self.transaction():
+            claim = self._db.execute(
+                "SELECT 1 FROM wiki_claims WHERE id = ? AND vault_id = ? "
+                "AND status = 'unverified' AND source_type = 'chat_synthesis'",
+                (claim_id, vault_id),
+            ).fetchone()
+            if claim is None:
+                return
+
+            self._require_lint_origin()
+            existing = self._db.execute(
+                "SELECT 1 FROM wiki_lint_findings AS finding "
+                "WHERE finding.vault_id = ? AND finding.origin = 'compiler' "
+                "AND finding.finding_type = 'unsupported_claim' "
+                "AND EXISTS (SELECT 1 FROM json_each(finding.related_claim_ids_json) "
+                "WHERE value = ?) LIMIT 1",
+                (vault_id, claim_id),
+            ).fetchone()
+            if existing is None:
+                self._insert_lint_finding_row(
+                    vault_id=vault_id,
+                    finding_type="unsupported_claim",
+                    severity="low",
+                    title="Unverified claim: extracted from query answer with no per-claim citations",
+                    details=sentence[:200],
+                    related_claim_ids=[claim_id],
+                    origin="compiler",
+                    commit=False,
+                )
 
     def list_lint_findings(
         self,
@@ -2230,6 +2274,7 @@ class WikiStore:
         now = datetime.utcnow().isoformat()
         result: list = []
         with self.transaction():
+            self._require_lint_origin()
             # Issue #932: the snapshot read lives INSIDE the BEGIN
             # IMMEDIATE so the write lock serializes snapshot + decisions
             # + writes as one unit — a user disposition committed between
