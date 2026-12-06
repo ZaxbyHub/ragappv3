@@ -3489,7 +3489,13 @@ async def _purge_file_vectors(vector_store: VectorStore, file_id: int) -> bool:
                 file_id,
             )
     except Exception as exc:
-        logger.warning("Error deleting chunks from vector store: %s", exc)
+        # LanceDB exceptions can include storage paths and raw upstream details.
+        logger.warning(
+            "Error deleting chunks from vector store for file_id=%d (error=%s)",
+            file_id,
+            type(exc).__name__,
+        )
+        logger.debug("Vector cleanup traceback for file_id=%d", file_id, exc_info=True)
         return True
     return False
 

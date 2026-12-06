@@ -271,7 +271,7 @@ def test_delete_with_legacy_lint_schema_preserves_sole_source_claim(
 
 @pytest.mark.parametrize("vector_outcome", ["success", "failure", "offline"])
 def test_single_delete_commits_pending_vector_tombstone_before_cleanup(
-    permission_client, vector_outcome
+    permission_client, vector_outcome, caplog
 ):
     """Vector cleanup observes committed DB state and a durable retry intent."""
     from app.services.wiki_store import WikiStore
@@ -300,6 +300,7 @@ def test_single_delete_commits_pending_vector_tombstone_before_cleanup(
         pool.release_connection(conn)
 
     observed = []
+    private_error_hint = "simulated vector store outage at /tenant/private/index"
 
     async def inspect_committed_state_then_delete(_file_id):
         external_conn = sqlite3.connect(db_path)
@@ -321,16 +322,34 @@ def test_single_delete_commits_pending_vector_tombstone_before_cleanup(
         # intent were committed before the external vector-store call began.
         observed.append((file_row is None, claim_row["status"] if claim_row else None, len(pending_rows)))
         if vector_outcome == "failure":
-            raise RuntimeError("simulated vector store outage")
+            raise RuntimeError(private_error_hint)
         return 1
 
     vector_store.delete_by_file.side_effect = inspect_committed_state_then_delete
     if vector_outcome == "offline":
         vector_store.db = None
+    caplog.set_level("DEBUG", logger="app.api.routes.documents")
     response = client.delete("/api/documents/1")
 
     assert response.status_code == 200
     assert observed == ([] if vector_outcome == "offline" else [(True, "superseded", 1)])
+    if vector_outcome == "failure":
+        route_logs = [record for record in caplog.records if record.name == "app.api.routes.documents"]
+        warnings = [record for record in route_logs if record.levelname == "WARNING"]
+        assert any(
+            "file_id=1" in record.getMessage() and "RuntimeError" in record.getMessage()
+            for record in warnings
+        )
+        assert all(
+            private_error_hint not in record.getMessage() and record.exc_info is None
+            for record in warnings
+        )
+        assert any(
+            record.levelname == "DEBUG"
+            and record.exc_info
+            and str(record.exc_info[1]) == private_error_hint
+            for record in route_logs
+        )
     conn = pool.get_connection()
     try:
         remaining_pending = conn.execute(
