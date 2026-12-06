@@ -11,6 +11,7 @@ A step-by-step guide for setting up KnowledgeVault without technical expertise.
 - [ ] A computer running Windows 10/11, macOS, or Linux
 - [ ] At least 8GB of RAM (16GB recommended)
 - [ ] At least 10GB of free disk space
+- [ ] An NVIDIA GPU with Docker GPU support for the default Compose stack, or the CPU-only Compose override in [INSTALLATION.md](../INSTALLATION.md)
 - [ ] Internet connection
 - [ ] Documents you want to upload (Word, PDF, Excel, etc.)
 
@@ -89,14 +90,7 @@ This model helps understand your documents.
 
 **[SCREENSHOT PLACEHOLDER: Terminal showing model download]**
 
-The embedding service (Harrier) is automatically downloaded and started by Docker Compose on first launch — you do not need to install it manually.
-
-1. Open your terminal/command prompt
-2. Start KnowledgeVault and Harrier will download automatically:
-   ```
-   docker compose up -d
-   ```
-3. The first startup may take a few minutes while Harrier (~1.2GB) downloads
+Docker Compose downloads and starts the Harrier embedding service in Step 6, after you have the project files and have configured the stack. The first startup may take a few minutes.
 
 #### Model 2: Chat Model (Choose One)
 
@@ -199,6 +193,12 @@ cd /Users/YourName/ragappv3
 3. Type this command:
    ```
    docker compose up -d --build
+   ```
+   For a computer without an NVIDIA GPU, use the CPU-only Compose override.
+   It requires Docker Compose v2.19 or newer for `!reset` support. Check your
+   version with `docker compose version`.
+   ```
+   docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build
    ```
 4. Press Enter
 5. Wait for the command to finish (this may take a few minutes the first time)
@@ -392,9 +392,13 @@ If you encounter problems:
 
 ### Important Commands
 
+The CPU-only startup command requires Docker Compose v2.19 or newer for
+`!reset` support.
+
 | What You Want | Command |
 |---------------|---------|
 | Start KnowledgeVault | `docker compose up -d --build` |
+| Start on a CPU-only computer | `docker compose -f docker-compose.yml -f docker-compose.cpu.yml up -d --build` |
 | Stop KnowledgeVault | `docker compose down` |
 | Restart KnowledgeVault | `docker compose restart` |
 | View logs | `docker compose logs` |
