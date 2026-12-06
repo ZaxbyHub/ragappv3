@@ -422,7 +422,8 @@ function WikiCuratorSettingsContent({
             )}
             <p className="text-xs text-muted-foreground">
               OpenAI-compatible /v1/chat/completions base URL. Local
-              endpoints (loopback / RFC1918) require{" "}
+              endpoints (loopback / RFC1918 / CGNAT 100.64.0.0/10, e.g.
+              Tailscale) require{" "}
               <code className="rounded-sm bg-muted px-1">ALLOW_LOCAL_CURATOR=1</code>.
             </p>
           </div>
