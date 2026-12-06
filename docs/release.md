@@ -245,21 +245,39 @@ When maintenance mode is enabled:
 Note: this write-blocking maintenance flag is stored in `system_flags` and is
 separate from the RAG engine's memory-only fallback setting.
 
+### Preparing the Maintenance Request
+
+Run these examples in one shell. Set `API_BASE_URL` to the application URL,
+including any deployment prefix. Set `ADMIN_TOKEN` from your configured
+admin token with the `admin:config` scope. Keep the cookie jar and response
+token together, and fetch them again if the token expires.
+
+```bash
+API_BASE_URL="${API_BASE_URL:-http://localhost:9090}"
+ADMIN_TOKEN="${ADMIN_TOKEN:?set ADMIN_TOKEN to an admin:config token}"
+cookie_jar=$(mktemp)
+csrf_token=$(curl -fsS --max-time 15 -c "$cookie_jar" \
+  "$API_BASE_URL/api/csrf-token" | \
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["csrf_token"])')
+```
+
 ### Enabling Maintenance Mode
 
 ```bash
 # Via API (requires admin scope)
-curl -X POST http://localhost:9090/api/admin/maintenance \
+curl -fsS --max-time 15 -X POST "$API_BASE_URL/api/admin/maintenance" \
+  -b "$cookie_jar" \
   -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: <csrf-token>" \
-  -H "Authorization: Bearer <admin-token>" \
+  -H "X-CSRF-Token: $csrf_token" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{"enabled": true, "reason": "Database migration in progress"}'
 ```
 
 ### Checking Maintenance Status
 
 ```bash
-curl http://localhost:9090/api/admin/maintenance
+curl -fsS --max-time 15 -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$API_BASE_URL/api/admin/maintenance"
 ```
 
 Response:
@@ -275,11 +293,13 @@ Response:
 ### Disabling Maintenance Mode
 
 ```bash
-curl -X POST http://localhost:9090/api/admin/maintenance \
+curl -fsS --max-time 15 -X POST "$API_BASE_URL/api/admin/maintenance" \
+  -b "$cookie_jar" \
   -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: <csrf-token>" \
-  -H "Authorization: Bearer <admin-token>" \
+  -H "X-CSRF-Token: $csrf_token" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{"enabled": false}'
+rm -f -- "$cookie_jar"
 ```
 
 ### Maintenance Mode Best Practices
@@ -329,31 +349,33 @@ done
 #### 2. Embedding Service Test
 
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
 # test-embedding.sh
+set -euo pipefail
 
 EMBEDDING_URL="${OLLAMA_EMBEDDING_URL:-http://localhost:8080/v1/embeddings}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-microsoft/harrier-oss-v1-0.6b}"
 
 echo "Testing embedding service at $EMBEDDING_URL..."
+payload=$(python3 -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "input": "test"}))' "$EMBEDDING_MODEL")
+body=$(curl -fsS --max-time 15 -X POST "$EMBEDDING_URL" \
+  -H "Content-Type: application/json" -d "$payload")
 
-response=$(curl -s -X POST "$EMBEDDING_URL" \
-  -H "Content-Type: application/json" \
-  -d "{\"model\": \"$EMBEDDING_MODEL\", \"input\": \"test\"}" \
-  -w "\n%{http_code}")
+dim=$(printf '%s\n' "$body" | python3 -c '
+import json
+import sys
 
-http_code=$(echo "$response" | tail -n1)
-body=$(echo "$response" | sed '$d')
-
-if [ "$http_code" = "200" ]; then
-    echo "✓ Embedding service OK"
-    # Verify embedding dimension
-    dim=$(echo "$body" | python3 -c "import sys,json; print(len(json.load(sys.stdin)['embedding']))")
-    echo "  Embedding dimension: $dim"
-else
-    echo "✗ Embedding service FAILED (HTTP $http_code)"
-    echo "  Response: $body"
-fi
+try:
+    response = json.load(sys.stdin)
+    vector = response["data"][0]["embedding"] if "data" in response else response["embedding"]
+except (KeyError, IndexError, TypeError, ValueError):
+    raise SystemExit("Embedding response has no usable vector")
+if not isinstance(vector, list) or not vector or any(type(value) not in (int, float) for value in vector):
+    raise SystemExit("Embedding response has no usable vector")
+print(len(vector))
+')
+echo "Embedding service OK"
+echo "Embedding dimension: $dim"
 ```
 
 #### 3. LLM Chat Service Test
@@ -636,7 +658,7 @@ The application emits structured JSON logs to stdout (captured by Docker — the
 docker compose logs --no-log-prefix knowledgevault | grep "request_id.*req-123-abc"
 
 # Or using structured logging (JSON)
-docker compose logs --no-log-prefix knowledgevault | jq 'select(.request_id == "req-123-abc")'
+docker compose logs --no-log-prefix knowledgevault | jq -R 'fromjson? | objects | select(.request_id == "req-123-abc")'
 ```
 
 ### Log Redaction Fields
@@ -725,14 +747,14 @@ application and dependency health.
 
 ```bash
 # Using jq with structured logs (stdout captured by Docker)
-docker compose logs --no-log-prefix knowledgevault | jq 'select(.duration_ms > 5000) | {path, method, duration_ms, request_id}'
+docker compose logs --no-log-prefix knowledgevault | jq -R 'fromjson? | objects | select(.duration_ms > 5000) | {path, method, duration_ms, request_id}'
 ```
 
 #### Error Rate by Endpoint
 
 ```bash
 # Count errors by endpoint
-docker compose logs --no-log-prefix knowledgevault | jq -r 'select(.status_code >= 400) | "\(.status_code) \(.method) \(.path)"' | \
+docker compose logs --no-log-prefix knowledgevault | jq -Rr 'fromjson? | objects | select(.status_code >= 400) | "\(.status_code) \(.method) \(.path)"' | \
   sort | uniq -c | sort -rn | head -20
 ```
 
@@ -740,8 +762,10 @@ docker compose logs --no-log-prefix knowledgevault | jq -r 'select(.status_code 
 
 ```bash
 # Extract RAG query timings from logs
-docker compose logs --no-log-prefix knowledgevault | grep "rag_query" | \
-  jq -s 'map(.duration_ms) | {count: length, avg: (add/length), max: max}'
+docker compose logs --no-log-prefix knowledgevault | \
+  jq -Rn '[inputs | select(contains("rag_query")) | fromjson? | objects |
+           .duration_ms | numbers] |
+          {count: length, avg: (if length > 0 then add / length else null end), max: max}'
 ```
 
 ### Health Check Endpoints
