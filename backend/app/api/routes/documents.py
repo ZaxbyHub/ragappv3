@@ -3471,32 +3471,8 @@ def _record_pending_vector_delete(
         )
 
 
-async def _purge_file_derived_data(
-    conn: sqlite3.Connection,
-    vector_store: VectorStore,
-    file_id: int,
-    vault_id: int,
-) -> tuple[Optional[str], bool]:
-    """Best-effort cleanup of a file's derived data, without deleting its row.
-
-    Removes vector chunks and marks dependent wiki claims stale (both external
-    to the files-table transaction and best-effort), then returns the resolved
-    on-disk path so the caller can GC it after the row is gone, plus whether
-    the vector-store chunk deletion failed (so the caller can durably record
-    the failure for retry). Does NOT delete the files row and does NOT commit.
-    """
-    stored_path: Optional[str] = None
-    vector_delete_failed = False
-    try:
-        path_cursor = await asyncio.to_thread(
-            conn.execute, "SELECT file_path FROM files WHERE id = ?", (file_id,)
-        )
-        path_row = await asyncio.to_thread(path_cursor.fetchone)
-        if path_row is not None:
-            stored_path = path_row["file_path"]
-    except sqlite3.Error:
-        stored_path = None
-
+async def _purge_file_vectors(vector_store: VectorStore, file_id: int) -> bool:
+    """Return whether vector cleanup failed and should be retried."""
     try:
         db = vector_store.db
         if db is not None and "chunks" in await _list_table_names(db):
@@ -3512,9 +3488,44 @@ async def _purge_file_derived_data(
                 "Chunks table not found, skipping vector store deletion for file_id %s",
                 file_id,
             )
-    except Exception as e:
-        logger.warning("Error deleting chunks from vector store: %s", e)
-        vector_delete_failed = True
+    except Exception as exc:
+        # LanceDB exceptions can include storage paths and raw upstream details.
+        logger.warning(
+            "Error deleting chunks from vector store for file_id=%d (error=%s)",
+            file_id,
+            type(exc).__name__,
+        )
+        logger.debug("Vector cleanup traceback for file_id=%d", file_id, exc_info=True)
+        return True
+    return False
+
+
+async def _purge_file_derived_data(
+    conn: sqlite3.Connection,
+    vector_store: VectorStore,
+    file_id: int,
+    vault_id: int,
+) -> tuple[Optional[str], bool]:
+    """Best-effort cleanup of a file's derived data, without deleting its row.
+
+    Removes vector chunks and marks dependent wiki claims stale (both external
+    to the files-table transaction and best-effort), then returns the resolved
+    on-disk path so the caller can GC it after the row is gone, plus whether
+    the vector-store chunk deletion failed (so the caller can durably record
+    the failure for retry). Does NOT delete the files row and does NOT commit.
+    """
+    stored_path: Optional[str] = None
+    try:
+        path_cursor = await asyncio.to_thread(
+            conn.execute, "SELECT file_path FROM files WHERE id = ?", (file_id,)
+        )
+        path_row = await asyncio.to_thread(path_cursor.fetchone)
+        if path_row is not None:
+            stored_path = path_row["file_path"]
+    except sqlite3.Error:
+        stored_path = None
+
+    vector_delete_failed = await _purge_file_vectors(vector_store, file_id)
 
     try:
         from app.services.wiki_store import WikiStore as _WikiStore
@@ -3536,73 +3547,77 @@ async def _delete_file_record(
     vault_id: int,
 ) -> None:
     """Delete one file and its derived data with consistent cleanup."""
-    try:
-        # Resolve the on-disk path and purge derived data before deleting the
-        # row so the file can be garbage-collected from disk afterwards (DD-C003).
-        stored_path, vector_delete_failed = await _purge_file_derived_data(
-            conn, vector_store, file_id, vault_id
-        )
+    from app.services import artifact_store
+    from app.services.draft_evidence_freshness import on_document_changed
+    from app.services.task_drain import drain_await, drained_unit
+    from app.services.wiki_store import WikiStore
 
-        # Record the failed chunk delete in the same transaction as the row
-        # delete so the background sweep can retry it (Issue #219). The user-
-        # facing delete is never blocked on this.
-        if vector_delete_failed:
-            await asyncio.to_thread(
-                _record_pending_vector_delete, conn, file_id, vault_id
+    def _delete_with_cleanup_intent() -> tuple[str | None, int]:
+        if conn.in_transaction:
+            # A failed best-effort audit on an earlier batch item may leave
+            # an uncommitted statement on this request connection.
+            conn.rollback()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            WikiStore(conn).mark_claims_stale_by_file(file_id, vault_id)
+
+            asset_paths = artifact_store.collect_asset_rel_paths_for_file(conn, file_id)
+            if asset_paths:
+                artifact_store.enqueue_asset_cleanup(
+                    conn,
+                    file_id=file_id,
+                    vault_id=vault_id,
+                    rel_paths=asset_paths,
+                    generation_hash=None,
+                )
+
+            deleted = conn.execute(
+                "DELETE FROM files WHERE id = ? RETURNING file_path", (file_id,)
+            ).fetchone()
+            _clear_near_duplicate_centroid(conn, file_id)
+            on_document_changed(conn, file_id=file_id, new_content_sha256=None)
+
+            # Commit the retry intent before touching LanceDB. Besides
+            # surviving cancellation, this avoids taking its write lock
+            # while holding the SQLite writer lock.
+            pending_id = conn.execute(
+                "INSERT INTO vector_delete_pending (file_id, vault_id) "
+                "VALUES (?, ?) RETURNING id",
+                (file_id, vault_id),
+            ).fetchone()[0]
+            conn.commit()
+            return (deleted[0] if deleted is not None else None), pending_id
+        except Exception:
+            conn.rollback()
+            raise
+
+    delete_task = asyncio.create_task(asyncio.to_thread(_delete_with_cleanup_intent))
+    cancelled, error = await drain_await(delete_task)
+    if cancelled:
+        raise asyncio.CancelledError
+    if error is not None:
+        raise error
+    stored_path, pending_id = delete_task.result()
+    logger.info("Deleted document (id: %d, name_len=%d)", file_id, len(file_name))
+    logger.debug("Deleted document name (id: %d): %r", file_id, file_name)
+
+    if stored_path:
+        await asyncio.to_thread(_unlink_document_file, stored_path, vault_id)
+    if vector_store.db is None or await _purge_file_vectors(vector_store, file_id):
+        return
+
+    def _clear_completed_vector_delete() -> None:
+        try:
+            conn.execute("DELETE FROM vector_delete_pending WHERE id = ?", (pending_id,))
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            logger.warning(
+                "Failed to clear completed vector delete for file_id=%s", file_id,
+                exc_info=True,
             )
 
-        # Collect and tombstone the file's confined asset paths in the SAME
-        # transaction as the row delete, so the background artifact sweep can
-        # retry confined filesystem cleanup after commit (issue #460). Rows
-        # cascade from files on commit; the tombstone survives a crash.
-        from app.services import artifact_store as _artifact_store
-
-        asset_paths = await asyncio.to_thread(
-            _artifact_store.collect_asset_rel_paths_for_file, conn, file_id
-        )
-        if asset_paths:
-            await asyncio.to_thread(
-                _artifact_store.enqueue_asset_cleanup,
-                conn,
-                file_id=file_id,
-                vault_id=vault_id,
-                rel_paths=asset_paths,
-                generation_hash=None,
-            )
-
-        await asyncio.to_thread(
-            conn.execute, "DELETE FROM files WHERE id = ?", (file_id,)
-        )
-
-        # W26: the advisory near-duplicate centroid row is keyed to the file;
-        # drop it in the same transaction so no stale group survives the
-        # delete (SQLite can reuse rowids, which would otherwise let a future
-        # file inherit a bogus group). Best-effort — never blocks the delete.
-        await asyncio.to_thread(_clear_near_duplicate_centroid, conn, file_id)
-
-        # Draft Room evidence freshness (SPEC section 12.6): a deleted document
-        # invalidates every draft_evidence row citing it. Called after the row
-        # delete and before the commit so the invalidation lands in the *same*
-        # transaction — if the delete rolls back, so does the invalidation.
-        # Best effort by construction: the hook cannot raise into this path.
-        from app.services.draft_evidence_freshness import on_document_changed
-
-        await asyncio.to_thread(
-            on_document_changed, conn, file_id=file_id, new_content_sha256=None
-        )
-
-        await asyncio.to_thread(conn.commit)
-        logger.info(
-            "Deleted document (id: %d, name_len=%d)", file_id, len(file_name)
-        )
-        logger.debug("Deleted document name (id: %d): %r", file_id, file_name)
-
-        # GC the original file from disk after the row is committed.
-        if stored_path:
-            await asyncio.to_thread(_unlink_document_file, stored_path, vault_id)
-    except Exception:
-        await asyncio.to_thread(conn.rollback)
-        raise
+    await drained_unit(asyncio.to_thread(_clear_completed_vector_delete))
 
 
 @router.delete("/{file_id}", response_model=DeleteResponse)

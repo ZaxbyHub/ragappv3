@@ -7629,6 +7629,9 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
     _journal = "migrate_wiki_lint_findings_origin_auto_resolved"
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
+        # The recovery and schema probes must observe the same writer snapshot
+        # as the swap. A second startup sees the committed, upgraded schema.
+        conn.execute("BEGIN IMMEDIATE")
         recovered = False
 
         # Recovery prologue: disposition a leftover backup table the same way
@@ -7704,9 +7707,9 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
             "WHERE type='table' AND name='wiki_lint_findings'"
         ).fetchone()
         # Journal-silent no-op probes (issue #699 AC2).
-        if not row:
-            return
-        if "CHECK (origin IN" in row[0]:
+        if not row or "CHECK (origin IN" in row[0]:
+            # The backup recovery above may have made changes.
+            conn.commit()
             return
 
         record_migration_outcome(
@@ -7716,98 +7719,79 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
             "SELECT COUNT(*) FROM wiki_lint_findings"
         ).fetchone()[0]
 
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "ALTER TABLE wiki_lint_findings RENAME TO _wiki_lint_findings_old"
-            )
-            # Canonical shape (must match the fresh-schema CREATE exactly,
-            # including both json CHECKs — the json_check migration's own
-            # idempotence marker greps for json_type(related_page_ids_json)):
-            # 5-value status CHECK + origin CHECK.
-            conn.execute("""
-                CREATE TABLE wiki_lint_findings (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    vault_id INTEGER NOT NULL,
-                    finding_type TEXT NOT NULL CHECK (finding_type IN (
-                        'contradiction','stale','orphan','missing_page',
-                        'unsupported_claim','duplicate_entity','weak_provenance')),
-                    severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN (
-                        'low','medium','high','critical')),
-                    title TEXT NOT NULL,
-                    details TEXT DEFAULT '',
-                    related_page_ids_json TEXT NOT NULL DEFAULT '[]'
-                        CHECK (json_type(related_page_ids_json) = 'array'),
-                    related_claim_ids_json TEXT NOT NULL DEFAULT '[]'
-                        CHECK (json_type(related_claim_ids_json) = 'array'),
-                    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
-                        'open','acknowledged','resolved','dismissed','auto_resolved')),
-                    origin TEXT NOT NULL DEFAULT 'linter' CHECK (origin IN (
-                        'linter','invalidation','compiler','curator')),
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            conn.execute("""
-                INSERT INTO wiki_lint_findings
-                    (id, vault_id, finding_type, severity, title, details,
-                     related_page_ids_json, related_claim_ids_json,
-                     status, origin, created_at, updated_at)
-                SELECT
-                    id, vault_id, finding_type, severity, title, details,
-                    related_page_ids_json, related_claim_ids_json,
-                    status,
-                    CASE
-                        WHEN title LIKE 'Unverified claim: extracted from query answer%'
-                            THEN 'compiler'
-                        WHEN finding_type IN ('stale','weak_provenance')
-                            THEN 'invalidation'
-                        ELSE 'linter'
-                    END,
-                    created_at, updated_at
-                FROM _wiki_lint_findings_old
-            """)
-            after_count = conn.execute(
-                "SELECT COUNT(*) FROM wiki_lint_findings"
-            ).fetchone()[0]
-            if after_count != before_count:
-                raise RuntimeError(
-                    f"migrate_wiki_lint_findings_origin_auto_resolved: "
-                    f"row-count parity failed ({before_count} -> {after_count}). "
-                    f"_wiki_lint_findings_old has been preserved."
-                )
-            _preserve_autoincrement_high_water(
-                conn, "_wiki_lint_findings_old", "wiki_lint_findings"
-            )
-            conn.execute("DROP TABLE _wiki_lint_findings_old")
-            conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_wiki_lint_findings_vault_status_severity
-                ON wiki_lint_findings(vault_id, status, severity)
-            """)
-            conn.commit()
-        except Exception as exc:
-            conn.rollback()
-            record_migration_outcome(
-                conn, migration_name=_journal, phase="failed", outcome="error",
-                detail=f"{type(exc).__name__}: {exc}",
-            )
-            raise
-        logger.info(
-            "Added origin provenance and auto_resolved status to wiki_lint_findings"
+        conn.execute(
+            "ALTER TABLE wiki_lint_findings RENAME TO _wiki_lint_findings_old"
         )
-
+        # Canonical shape (must match the fresh-schema CREATE exactly,
+        # including both json CHECKs — the json_check migration's own
+        # idempotence marker greps for json_type(related_page_ids_json)):
+        # 5-value status CHECK + origin CHECK.
+        conn.execute("""
+            CREATE TABLE wiki_lint_findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vault_id INTEGER NOT NULL,
+                finding_type TEXT NOT NULL CHECK (finding_type IN (
+                    'contradiction','stale','orphan','missing_page',
+                    'unsupported_claim','duplicate_entity','weak_provenance')),
+                severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN (
+                    'low','medium','high','critical')),
+                title TEXT NOT NULL,
+                details TEXT DEFAULT '',
+                related_page_ids_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_type(related_page_ids_json) = 'array'),
+                related_claim_ids_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_type(related_claim_ids_json) = 'array'),
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                    'open','acknowledged','resolved','dismissed','auto_resolved')),
+                origin TEXT NOT NULL DEFAULT 'linter' CHECK (origin IN (
+                    'linter','invalidation','compiler','curator')),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            INSERT INTO wiki_lint_findings
+                (id, vault_id, finding_type, severity, title, details,
+                 related_page_ids_json, related_claim_ids_json,
+                 status, origin, created_at, updated_at)
+            SELECT
+                id, vault_id, finding_type, severity, title, details,
+                related_page_ids_json, related_claim_ids_json,
+                status,
+                CASE
+                    WHEN title LIKE 'Unverified claim: extracted from query answer%'
+                        THEN 'compiler'
+                    WHEN finding_type IN ('stale','weak_provenance')
+                        THEN 'invalidation'
+                    ELSE 'linter'
+                END,
+                created_at, updated_at
+            FROM _wiki_lint_findings_old
+        """)
+        after_count = conn.execute(
+            "SELECT COUNT(*) FROM wiki_lint_findings"
+        ).fetchone()[0]
+        if after_count != before_count:
+            raise RuntimeError(
+                f"migrate_wiki_lint_findings_origin_auto_resolved: "
+                f"row-count parity failed ({before_count} -> {after_count})."
+            )
+        _preserve_autoincrement_high_water(
+            conn, "_wiki_lint_findings_old", "wiki_lint_findings"
+        )
+        conn.execute("DROP TABLE _wiki_lint_findings_old")
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_wiki_lint_findings_vault_status_severity
+            ON wiki_lint_findings(vault_id, status, severity)
+        """)
         violations = conn.execute(
             "PRAGMA foreign_key_check(wiki_lint_findings)"
         ).fetchall()
         if violations:
-            record_migration_outcome(
-                conn, migration_name=_journal, phase="failed", outcome="error",
-                detail=f"foreign_key_check(wiki_lint_findings) violations: {len(violations)}",
-            )
             raise RuntimeError(
                 f"migrate_wiki_lint_findings_origin_auto_resolved: "
                 f"foreign_key_check(wiki_lint_findings) reported "
-                f"{len(violations)} violation(s) post-swap: {violations[:5]}"
+                f"{len(violations)} violation(s): {violations[:5]}"
             )
 
         invalidate_derived_data(
@@ -7825,6 +7809,15 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
             conn, migration_name=_journal, phase="succeeded", outcome="ok",
             detail=f"rows={before_count}",
         )
+        conn.commit()
+        logger.info("Added origin provenance and auto_resolved status to wiki_lint_findings")
+    except Exception as exc:
+        conn.rollback()
+        record_migration_outcome(
+            conn, migration_name=_journal, phase="failed", outcome="error",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+        raise
     finally:
         conn.close()
 
