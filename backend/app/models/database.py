@@ -5,6 +5,7 @@ This module provides the database schema and initialization helper for the appli
 """
 
 import asyncio
+import contextvars
 import logging
 import shutil
 import sqlite3
@@ -6869,8 +6870,12 @@ class SQLiteConnectionPool:
             # awaiting task cancels run_in_executor's asyncio wrapper even
             # while the worker keeps running, which would hide the acquired
             # connection from any cancellation handling (#592 review PRR-003).
+            # Run in a copy of the caller's context: submit() does not
+            # propagate contextvars, so the worker's pool_exhausted event
+            # would otherwise lose the request_id (PR #1293 R-002).
             work = executor.submit(
-                partial(self.get_connection, max_wait_attempts, deadline=deadline)
+                contextvars.copy_context().run,
+                partial(self.get_connection, max_wait_attempts, deadline=deadline),
             )
         except RuntimeError as exc:
             # A cross-thread close_all() can shut the executor down between

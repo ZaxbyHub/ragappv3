@@ -2071,7 +2071,7 @@
   },
   "results": [
     {
-      "code": "436     if not settings.users_enabled:\n437         DEFAULT_TOKEN = \"admin-secret-token\"\n438 \n",
+      "code": "462     if not settings.users_enabled:\n463         DEFAULT_TOKEN = \"admin-secret-token\"\n464 \n",
       "col_offset": 24,
       "end_col_offset": 44,
       "filename": "backend/app/api/deps.py",
@@ -2082,16 +2082,16 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'admin-secret-token'",
-      "line_number": 437,
+      "line_number": 463,
       "line_range": [
-        437
+        463
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "455             \"is_active\": True,\n456             \"must_change_password\": False,\n457         }\n458 \n459     # User authentication enabled - validate JWT token\n460     try:\n461         payload = decode_access_token(token)\n462     except TokenExpiredError:\n463         raise HTTPException(\n464             status_code=401,\n",
+      "code": "481             \"is_active\": True,\n482             \"must_change_password\": False,\n483         }\n484 \n485     # User authentication enabled - validate JWT token\n486     try:\n487         payload = decode_access_token(token)\n488     except TokenExpiredError:\n489         raise HTTPException(\n490             status_code=401,\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/api/deps.py",
@@ -2102,16 +2102,16 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'False'",
-      "line_number": 456,
+      "line_number": 482,
       "line_range": [
-        450,
-        451,
-        452,
-        453,
-        454,
-        455,
-        456,
-        457
+        476,
+        477,
+        478,
+        479,
+        480,
+        481,
+        482,
+        483
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",

@@ -79,7 +79,7 @@ def exhaustible_pool(tmp_path, monkeypatch):
     pool.close_all()
 
 
-def _build_app(release_holders: asyncio.Event) -> FastAPI:
+def _build_app(release_holders: asyncio.Event, held: list[int]) -> FastAPI:
     app = FastAPI()
     app.state.csrf_manager = CSRFManager(redis_url="", ttl=900)
 
@@ -93,6 +93,8 @@ def _build_app(release_holders: asyncio.Event) -> FastAPI:
 
     @app.get("/hold")
     async def hold(db=Depends(deps.get_db)):
+        # Counted inside the handler: get_db has fully checked out by now.
+        held[0] += 1
         await release_holders.wait()
         return {"held": True}
 
@@ -121,7 +123,8 @@ async def _wait_until(predicate, timeout: float) -> bool:
 async def test_sync_dependency_not_starved_by_exhausted_pool(exhaustible_pool):
     pool = exhaustible_pool
     release_holders = asyncio.Event()
-    app = _build_app(release_holders)
+    held = [0]
+    app = _build_app(release_holders, held)
     tokens = int(anyio.to_thread.current_default_thread_limiter().total_tokens)
     csrf_token = app.state.csrf_manager.generate_token()
 
@@ -141,8 +144,7 @@ async def test_sync_dependency_not_starved_by_exhausted_pool(exhaustible_pool):
         # L2: exhaust the pool with holders that keep their get_db connection.
         holders = [asyncio.create_task(client.get("/hold")) for _ in range(_POOL_SIZE)]
         assert await _wait_until(
-            lambda: pool.entered >= _POOL_SIZE and pool._pool.qsize() == 0,
-            timeout=10,
+            lambda: held[0] == _POOL_SIZE, timeout=10
         ), "holders never checked out the pool's connections"
         assert pool._created_count == _POOL_SIZE
 
