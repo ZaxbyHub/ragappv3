@@ -57,7 +57,10 @@ Contracts enforced:
       ``create_task``, ``ensure_future`` or ``add_task`` (e.g.
       ``asyncio.create_task(helper(...))``, ``background_tasks.add_task``):
       a fire-and-forget task whose connection lifetime is independent of the
-      request, e.g. chat.py ``_auto_name_session``.
+      request, e.g. chat.py ``_auto_name_session``. A spawner call that is
+      itself awaited inline (``await asyncio.create_task(helper(...))``)
+      runs within the request and is followed; a task bound to a name and
+      awaited later is not tracked.
       Helper acquisitions are counted UNCONDITIONALLY (fail-closed): the
       scan does not evaluate control flow, so a pooled fallback guarded by
       ``if conn is None:`` inside a followed helper still counts as a
@@ -195,13 +198,24 @@ def _inline_helpers(
     """Same-module functions ``fn`` calls during the request, sorted.
 
     Only a call passed directly as an argument to a task spawner
-    (``create_task`` / ``ensure_future`` / ``add_task``) is skipped: its
-    connection lifetime belongs to the spawned task, not to the request.
+    (``create_task`` / ``ensure_future`` / ``add_task``) that is NOT itself
+    awaited inline is skipped: a fire-and-forget task's connection lifetime
+    belongs to the task, not to the request. ``await create_task(helper())``
+    runs the helper within the request and is followed. A spawned task bound
+    to a name and awaited later (``t = create_task(...); await t``) is not
+    tracked and stays exempt.
     """
+    awaited = {
+        id(node.value)
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Await) and isinstance(node.value, ast.Call)
+    }
     nested = {
         id(arg)
         for call in ast.walk(fn)
-        if isinstance(call, ast.Call) and _call_name(call) in SPAWN_CALLS
+        if isinstance(call, ast.Call)
+        and _call_name(call) in SPAWN_CALLS
+        and id(call) not in awaited
         for arg in list(call.args) + [kw.value for kw in call.keywords]
     }
     return sorted(

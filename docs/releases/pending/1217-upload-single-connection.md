@@ -51,16 +51,12 @@ already holds — and thread it through the whole upload path:
   miss the flag SELECT runs on that connection with no checkout or release.
   Cache, generation and lock handling are unchanged. The read commits
   nothing, and under the pool's default legacy isolation a SELECT opens no
-  transaction. The keyword is only passed when a connection is given, so
-  providers and test fakes without it are called exactly as before ONLY on
-  paths that pass no connection (scan, email, retry). On the upload path a
-  connection is always passed: a provider whose read lacks the keyword raises
-  `TypeError`, which `check_enqueue_maintenance`'s existing broad handler
-  logs as a failed read and fails open, so enqueue-time maintenance is not
-  enforced for uploads with such a provider. `MaintenanceMiddleware` still
+  transaction. The keyword is only passed to a read whose signature accepts
+  it (`conn` or `**kwargs`); a provider or test fake without it is called
+  exactly as before, with its own checkout, so enqueue-time maintenance stays
+  enforced for every provider on every path. `MaintenanceMiddleware` also
   rejects the upload POST with 503 at the HTTP layer before the handler runs.
-  The shipped `MaintenanceService` accepts the keyword. Both behaviours are
-  pinned by tests.
+  Both behaviours are pinned by tests.
 
 Commit discipline is unchanged: the row insert, queued phase, job row, audit
 row and compensation delete each still commit (or roll back) on their own, as
@@ -126,8 +122,8 @@ upload routes are unchanged.
   - a Phase-1 failure after a real files INSERT: 500, and no row is left;
   - a transaction already open before `_do_upload`: rolled back at Phase-1
     entry rather than committed.
-  Two more tests pin the provider-without-`conn` fail-open on the upload path
-  and the `MaintenanceMiddleware` 503.
+  Two more tests pin that a provider without the `conn` keyword still blocks
+  the upload (503, compensated) and the `MaintenanceMiddleware` 503.
 - `backend/tests/test_double_hold_guardrail.py`: helper-lane contract tests.
   Awaited and bare sync helpers are attributed, as are helpers nested in
   `wait_for` / `gather` / `shield`. Helpers handed to `create_task` /

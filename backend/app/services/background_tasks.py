@@ -61,6 +61,18 @@ from .vector_store import (
 logger = logging.getLogger(__name__)
 
 
+def _accepts_conn_kwarg(fn) -> bool:
+    """True when ``fn`` can take a ``conn=`` keyword (issue #1217)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "conn" or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
 class ReindexOperatorGuidance(VectorStoreError):
     """Hand-written operator guidance raised on the reindex path (issue #702).
 
@@ -3885,13 +3897,9 @@ class BackgroundProcessor:
 
         ``conn``: a connection the caller already holds (issue #1217); a
         cache-miss flag read runs on it instead of a pooled checkout. It is
-        only forwarded when given, so providers without the keyword are
-        called exactly as before ONLY when no ``conn`` is passed. With a
-        ``conn`` (the upload route), a provider whose read lacks the keyword
-        raises TypeError, which the broad handler below treats as a failed
-        read and FAILS OPEN: enqueue-time maintenance is then not enforced
-        for uploads; ``MaintenanceMiddleware`` still rejects the upload POST
-        at the HTTP layer. The shipped ``MaintenanceService`` accepts it.
+        only forwarded to a read whose signature accepts it; a provider
+        whose read lacks the keyword is called exactly as before (its own
+        checkout), so maintenance stays enforced for every provider.
         """
         if not self.maintenance_service:
             return
@@ -3902,7 +3910,7 @@ class BackgroundProcessor:
                 getattr(self.maintenance_service, "get_flag_cached", None)
                 or self.maintenance_service.get_flag
             )
-            if conn is not None:
+            if conn is not None and _accepts_conn_kwarg(read):
                 flag = await asyncio.to_thread(read, conn=conn)
             else:
                 flag = await asyncio.to_thread(read)

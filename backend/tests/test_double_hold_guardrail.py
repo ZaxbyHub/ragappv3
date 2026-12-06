@@ -586,6 +586,8 @@ def test_helper_taking_the_request_connection_passes():
         "return await asyncio.wait_for(_do_work(pool), 5)",
         "return await asyncio.gather(_do_work(pool))",
         "return await asyncio.shield(_do_work(pool))",
+        "return await asyncio.create_task(_do_work(pool))",
+        "return await asyncio.ensure_future(_do_work(pool))",
     ],
 )
 def test_helper_nested_in_awaited_wrapper_is_followed(handler_body):
@@ -608,6 +610,8 @@ def test_helper_nested_in_awaited_wrapper_is_followed(handler_body):
         "asyncio.ensure_future(_do_work(pool))\n    return 1",
         "loop.create_task(_do_work(pool))\n    return 1",
         "create_task(_do_work(pool))\n    return 1",
+        "background_tasks.add_task(_do_work, pool)\n    return 1",
+        "background_tasks.add_task(_do_work(pool))\n    return 1",
     ],
 )
 def test_only_task_spawners_exempt_a_helper(handler_body):

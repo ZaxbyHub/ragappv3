@@ -211,7 +211,9 @@ async def test_sql_dispatch_prompt_during_real_adversarial_passes():
             completions = [_completion(raw) for _ in range(CONCURRENCY)]
             samples = []
             try:
+                deadline = time.perf_counter() + 30
                 while not in_flight.is_set():
+                    assert time.perf_counter() < deadline, "no sanitizer pass started"
                     await asyncio.sleep(0.001)
                 # Sample handler-style SQL dispatches, starting once a pass
                 # has begun, for as long as any completion is outstanding.

@@ -575,31 +575,30 @@ class _LegacyMaintenanceOn:
         return SimpleNamespace(enabled=True)
 
 
-def test_legacy_provider_without_conn_fails_open_on_upload_path(
+def test_legacy_provider_without_conn_still_enforces_maintenance(
     counting_pool, caplog
 ):
-    """Pins U-03: with ``conn`` passed (the upload path), a provider whose
-    read lacks the keyword raises TypeError, which the enqueue maintenance
-    check treats as a failed read and FAILS OPEN — the upload is queued
-    despite the provider reporting maintenance. The HTTP-layer
-    ``MaintenanceMiddleware`` is what blocks writes (next test)."""
+    """U-03: a provider whose read lacks the ``conn`` keyword is called
+    without it, so enqueue-time maintenance is still enforced on the upload
+    path (no TypeError, no fail-open): the upload is refused and
+    compensated, with no job row and one checkout/release."""
     client = _build_client(counting_pool, maintenance_service=_LegacyMaintenanceOn())
+    _reset(counting_pool)
+    body = b"1217 legacy"
 
     with caplog.at_level("WARNING"):
-        response = _post(
-            client, "/api/documents/upload", "legacy_1217.txt", b"1217 legacy"
-        )
+        response = _post(client, "/api/documents/upload", "legacy_1217.txt", body)
 
-    assert response.status_code == 200, response.text
-    failed_open = [
-        r
-        for r in caplog.records
-        if "failing open" in r.getMessage()
-    ]
-    assert failed_open and isinstance(failed_open[0].exc_info[1], TypeError)
-    assert _jobs_for(counting_pool["db_path"], response.json()["file_id"]) == [
-        "pending"
-    ]
+    assert response.status_code == 503, response.text
+    assert not [r for r in caplog.records if "failing open" in r.getMessage()]
+    _assert_single_checkout_release(counting_pool)
+    db_path = counting_pool["db_path"]
+    assert _query(
+        db_path,
+        "SELECT id FROM files WHERE file_hash = ?",
+        (hashlib.sha256(body).hexdigest(),),
+    ) == []
+    assert _query(db_path, "SELECT id FROM jobs") == []
 
 
 def test_maintenance_middleware_blocks_upload_at_http_layer(counting_pool):
