@@ -440,6 +440,8 @@ jobs:
             native_lock:
               - backend/requirements*.txt
               - scripts/update-lock.sh
+              - scripts/update-lock.ps1
+              - scripts/p05_wheel_sources.py
               - .github/workflows/ci.yml
 
   runbook-smoke:
@@ -540,25 +542,9 @@ jobs:
       # The install commands mirror the documented recipes (no --only-binary),
       # so pip could silently compile a native package whose wheel is missing.
       # This step fails on any sdist install except the pure-Python packages
-      # that publish no wheel at all.
+      # that publish no wheel at all (scripts/p05_wheel_sources.py).
       - name: Every install came from a publisher wheel (sdist-only allowlist)
-        run: |
-          python - pip-report-lock-ci.json pip-report-lock.json <<'PY'
-          import json, sys
-          SDIST_ONLY = {"langdetect"}  # pure Python; PyPI lists no wheel
-          bad = []
-          for path in sys.argv[1:]:
-              with open(path, encoding="utf-8") as fh:
-                  for item in json.load(fh)["install"]:
-                      name, version = item["metadata"]["name"], item["metadata"]["version"]
-                      filename = item["download_info"]["url"].rsplit("/", 1)[-1]
-                      if not filename.endswith(".whl") and name.lower() not in SDIST_ONLY:
-                          bad.append(f"{path}: {name}=={version} installed from {filename}")
-          if bad:
-              print("\n".join(bad))
-              sys.exit("FAIL: a locked package installed from an sdist instead of a wheel")
-          print("OK: every locked package installed from a wheel (sdist-only allowlist:", sorted(SDIST_ONLY), ")")
-          PY
+        run: python scripts/p05_wheel_sources.py pip-report-lock-ci.json pip-report-lock.json
 
   sast:
     name: SAST (bandit)

@@ -353,3 +353,64 @@ def test_undecodable_requirement_file_fails_without_traceback(tmp_path):
     assert line.startswith(
         "FAIL: ci.yml installs from unreadable requirements file backend/requirements-dev.txt (job 'a' step '<unnamed>': "
     ), line
+
+
+# ── review follow-ups, round 2 (PR #1293 cubic) ─────────────────────────────
+
+
+def _install_value_options() -> set[str]:
+    install = pytest.importorskip("pip._internal.commands.install")
+    command = install.InstallCommand("install", "summary")
+    return {
+        name
+        for option in command.parser._get_all_options()
+        if option.takes_value()
+        for name in option._short_opts + option._long_opts
+    }
+
+
+def test_install_value_options_match_pip():
+    """Every value-taking ``pip install`` option of the installed pip is known."""
+    assert _install_value_options() <= gate._VALUE_OPTIONS
+
+
+def test_install_value_options_after_install_are_skipped(tmp_path):
+    run = (
+        "pip install --src d --abi cp311 --implementation cp --global-option x -C k=v "
+        "--config-settings k=v --root-user-action ignore --pypi-url u ruff==1.0"
+    )
+    proc = _run(_one_step(tmp_path, run))
+    assert proc.returncode == 0, proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "shown"),
+    [("--group dev", "--group dev"), ("--group=dev", "--group dev"),
+     ("--requirements-from-script tool.py", "--requirements-from-script tool.py")],
+)
+def test_group_and_script_requirements_fail_as_unprovable(tmp_path, args, shown):
+    proc = _run(_one_step(tmp_path, f"pip install {args} ruff==1.0"))
+    assert proc.returncode == 1
+    assert proc.stdout == f"FAIL: ci.yml installs unpinned requirement {shown} (job 'a' step '<unnamed>')\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ("jobs: foo\n", "jobs is not a block mapping ('foo')"),
+        ("jobs:\n  a: foo\n", "job 'a' is not a block mapping"),
+        ("jobs:\n  a:\n    steps: foo\n", "job 'a' steps is not a block sequence"),
+        ("jobs:\n  a:\n    steps:\n      run: pip install ruff\n", "job 'a' steps is not a block sequence"),
+        ("jobs:\n  a:\n    steps:\n      - pip install ruff\n", "job 'a' steps[0] is not a block mapping"),
+        ("jobs:\n  a:\n    steps:\n      - run:\n          x: pip install ruff\n", "job 'a' steps[0] run is not a string"),
+        (
+            "jobs:\n  a:\n    steps:\n      - run: pip install ruff==1.0\n        working-directory:\n          x: y\n",
+            "job 'a' steps[0] working-directory is not a string",
+        ),
+    ],
+)
+def test_wrong_workflow_shapes_fail_loud_without_traceback(tmp_path, body, reason):
+    proc = _run(_mini(tmp_path, body))
+    assert proc.returncode == 1
+    assert proc.stderr == ""
+    assert proc.stdout == f"FAIL: .github/workflows/ci.yml is unreadable by this gate ({reason})\n"

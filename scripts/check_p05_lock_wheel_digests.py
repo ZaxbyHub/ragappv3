@@ -72,8 +72,24 @@ PYPI_URL = "https://pypi.org/pypi/{name}/{version}/json"
 FETCH_ATTEMPTS = 3
 FETCH_TIMEOUT_SECONDS = 30
 
-_ENTRY_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==([^\s;]+)")
-_HASH_RE = re.compile(r"--hash=sha256:([0-9a-fA-F]+)")
+# PEP 440 version (packaging's VERSION_PATTERN, condensed; case-insensitive).
+_VERSION = (
+    r"v?(?:\d+!)?\d+(?:\.\d+)*(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?\d*)?"
+    r"(?:-\d+|[-_.]?(?:post|rev|r)[-_.]?\d*)?(?:[-_.]?dev[-_.]?\d*)?"
+    r"(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?"
+)
+# One whole lock entry (continuations joined): name[extras]==version, an
+# optional ``; marker``, only ``--hash=sha256:<64 hex>`` options, and an
+# optional trailing comment. Anything else -- trailing text, another option,
+# a sha384/sha512 hash pip would also accept -- makes the entry uncheckable.
+_ENTRY_RE = re.compile(
+    rf"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==({_VERSION})"
+    r"(?:\s*;(?:(?!\s--)[^#])*)?"
+    r"((?:\s+--hash[= ]sha256:[0-9a-fA-F]{64})*)"
+    r"\s*(?:#.*)?$",
+    re.IGNORECASE,
+)
+_HASH_RE = re.compile(r"sha256:([0-9a-fA-F]{64})")
 
 
 class FetchError(Exception):
@@ -100,8 +116,9 @@ def _read_text(path: Path, what: str) -> str:
 def parse_lock(path: Path) -> tuple[list[tuple[str, str, set[str]]], list[str]]:
     """((normalized name, version, sha256 set) per entry, uncheckable lines).
 
-    A line that is not blank, a comment or an option and does not match
-    ``name[extras]==version`` is returned as uncheckable rather than skipped.
+    A line that is not blank, a comment or an option and is not exactly
+    ``name[extras]==version [; marker] [--hash=sha256:<hex> ...] [# comment]``
+    is returned as uncheckable rather than skipped.
     """
     text = _read_text(path, "lock").replace("\\\n", " ")
     entries = []
@@ -110,11 +127,11 @@ def parse_lock(path: Path) -> tuple[list[tuple[str, str, set[str]]], list[str]]:
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "-")):
             continue
-        match = _ENTRY_RE.match(line)
+        match = _ENTRY_RE.match(stripped)
         if not match:
             uncheckable.append(" ".join(stripped.split()))
             continue
-        hashes = {h.lower() for h in _HASH_RE.findall(line)}
+        hashes = {h.lower() for h in _HASH_RE.findall(match.group(3))}
         entries.append((normalize(match.group(1)), match.group(2), hashes))
     return entries, uncheckable
 
@@ -152,6 +169,10 @@ def _platform_ok(plat_tags: list[str]) -> bool:
             return True
         if plat.startswith("manylinux") and plat.endswith(("_x86_64", "_aarch64")):
             return True
+        # pip on a manylinux host also installs the generic tag (the last
+        # entry of packaging's sys_tags()); PyPI rejects new uploads of it.
+        if plat in ("linux_x86_64", "linux_aarch64"):
+            return True
     return False
 
 
@@ -176,7 +197,13 @@ def required_files(files: dict[str, str]) -> dict[str, str]:
 
 def compare_entry(lock: str, name: str, version: str, hashes: set[str], files: dict[str, str]) -> list[str]:
     failures = []
-    for filename, digest in sorted(required_files(files).items()):
+    required = required_files(files)
+    if not required:
+        failures.append(
+            f"FAIL: {lock} {name}=={version}: the publisher lists no covered-platform "
+            "wheel and no sdist, so no digest proves the entry installable"
+        )
+    for filename, digest in sorted(required.items()):
         if digest.lower() not in hashes:
             failures.append(
                 f"FAIL: {lock} {name}=={version} is missing the publisher digest for "
@@ -220,11 +247,26 @@ def _read_snapshot(path: Path) -> dict:
         for r in packages.values()
     ):
         raise InputError(f"publisher snapshot {path} has no packages -> {{version, files}} mapping")
+    for name, record in packages.items():
+        for filename, digest in record["files"].items():
+            if not (isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+                raise InputError(
+                    f"publisher snapshot {path} {name} file {filename!r} has digest {digest!r}, "
+                    "not a SHA-256 hex string"
+                )
     return data
 
 
 def load_snapshot(path: Path) -> dict:
-    return _read_snapshot(path)["packages"]
+    """The snapshot's packages; every SNAPSHOT_PACKAGES entry must be present."""
+    packages = _read_snapshot(path)["packages"]
+    missing = [name for name in SNAPSHOT_PACKAGES if name not in packages]
+    if missing:
+        raise InputError(
+            f"publisher snapshot {path} has no record for {', '.join(missing)}; "
+            "run `python scripts/check_p05_lock_wheel_digests.py --refresh`"
+        )
+    return packages
 
 
 def _lock_paths(root: Path, overrides: list[str] | None) -> list[tuple[str, Path]]:

@@ -10,9 +10,7 @@ goes through this path.
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import time
 
 import pytest
 
@@ -29,16 +27,6 @@ class _Capture(logging.Handler):
 
     def emit(self, record):
         self.records.append(record)
-
-
-class _CountingReleasePool(SQLiteConnectionPool):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.releases = 0
-
-    def release_connection(self, conn):
-        super().release_connection(conn)
-        self.releases += 1
 
 
 @pytest.fixture
@@ -69,25 +57,3 @@ async def test_pool_exhausted_log_carries_request_id(tmp_path, monkeypatch, capt
     assert exhausted, "no pool_exhausted event was logged"
     assert [r.request_id for r in exhausted] == ["req-1293"] * len(exhausted)
 
-
-async def test_cancelled_checkout_still_released(tmp_path, monkeypatch):
-    monkeypatch.setattr(app_database, "CHECKOUT_WAIT_SECONDS", 2.0)
-    pool = _CountingReleasePool(str(tmp_path / "cancel.db"), max_size=1)
-    held = pool.get_connection()
-    try:
-        task = asyncio.ensure_future(pool.get_connection_async())
-        await asyncio.sleep(0.05)  # the worker is now blocked in the checkout
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        # The worker obtains the connection after the cancel; its
-        # done-callback must return it to the pool.
-        pool.release_connection(held)
-        deadline = time.monotonic() + 5
-        while pool.releases < 2 and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        assert pool.releases == 2, "cancelled checkout's connection was not released"
-        assert pool._pool.qsize() == 1
-        assert pool._created_count == 1
-    finally:
-        pool.close_all()

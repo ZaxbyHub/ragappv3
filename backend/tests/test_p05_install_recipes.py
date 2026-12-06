@@ -209,3 +209,60 @@ def test_unlocked_requirement_file_allowed_outside_installation_guide(tmp_path):
     root = _checkout(tmp_path)
     _append(root, README, "\n```\npip install -r backend/requirements-dev.txt\n```\n")
     assert _run(root).returncode == 0
+
+
+# ── review follow-ups, round 2 (PR #1293 cubic) ─────────────────────────────
+
+
+def test_install_value_options_match_pip():
+    """Every value-taking ``pip install`` option of the installed pip is known."""
+    import importlib.util
+
+    install = pytest.importorskip("pip._internal.commands.install")
+    command = install.InstallCommand("install", "summary")
+    taking = {
+        name
+        for option in command.parser._get_all_options()
+        if option.takes_value()
+        for name in option._short_opts + option._long_opts
+    }
+    spec = importlib.util.spec_from_file_location("check_p05_install_recipes", SCRIPT)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    assert taking <= gate._VALUE_OPTIONS
+
+
+@pytest.mark.parametrize(
+    "options",
+    ["--src d", "--abi cp311", "--implementation cp", "--global-option x", "-C k=v",
+     "--config-settings k=v", "--root-user-action ignore", "--build-constraint b.txt"],
+)
+def test_install_option_values_are_not_counted_as_requirements(tmp_path, options):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\npip install --require-hashes {options} -r backend/requirements-lock.txt\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 0, proc.stdout
+
+
+@pytest.mark.parametrize(
+    "unhashed", ["--editable=.", "--editable .", "-e .", "-e./backend", "--group dev", "--group=dev",
+                 "--requirements-from-script tool.py"],
+)
+def test_editable_group_and_script_requirements_beside_a_lock_fail(tmp_path, unhashed):
+    root = _checkout(tmp_path)
+    _append(root, README, f"\n```\npip install -r backend/requirements-lock.txt {unhashed}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1, proc.stdout
+    assert proc.stdout.startswith("FAIL: backend/README.md mixes hashed and unhashed requirement files"), proc.stdout
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    ["pip install -r requirements.in", "pip install -r backend/requirements", "pip install --requirement=reqs.lock"],
+)
+def test_installation_guide_any_non_lock_requirement_file_fails(tmp_path, recipe):
+    root = _checkout(tmp_path)
+    _append(root, INSTALL, f"\n```bash\n{recipe}\n```\n")
+    proc = _run(root)
+    assert proc.returncode == 1, proc.stdout
+    assert proc.stdout.startswith("FAIL: INSTALLATION.md installs from an unlocked requirement file"), proc.stdout

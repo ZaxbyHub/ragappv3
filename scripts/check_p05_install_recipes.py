@@ -18,7 +18,12 @@ Contract enforced:
 
   C-INSTALL-RECIPE-2: every ``pip install -r`` in ``INSTALLATION.md`` (the
       native setup guide) names a hash-pinned ``requirements-lock*.txt``
-      file, never an unlocked requirement file such as ``requirements.txt``.
+      file, never any other requirement file (``requirements.txt``,
+      ``requirements.in``, ...).
+
+Editables (``-e``, ``-eDIR``, ``--editable=DIR``) and ``--group`` /
+``--requirements-from-script`` values count as unhashed requirements; the
+values of every other value-taking ``pip install`` option are skipped.
 
 Commands are read from fenced code blocks and inline code spans alike; a
 trailing backslash continues the command onto the next line. ``pip``,
@@ -58,13 +63,26 @@ _GLOBAL_VALUE_OPTIONS = {
     "--log-file", "--proxy", "--python", "--resume-retries", "--retries",
     "--timeout", "--trusted-host", "--use-deprecated", "--use-feature",
 }
-# install options whose value is skipped (it names nothing to install).
+# pip install options that consume the following argument (or carry it
+# after "="): every option of ``pip install`` whose optparse
+# ``takes_value()`` is true in pip 24.0, 25.0.1, 25.3 or 26.3 (the general
+# options above included). Most values name nothing to install and are
+# skipped; classify() handles the requirement-carrying ones below.
 _VALUE_OPTIONS = _GLOBAL_VALUE_OPTIONS | {
-    "-c", "--constraint", "-i", "--index-url", "--extra-index-url",
-    "-f", "--find-links", "-t", "--target", "--prefix", "--root",
-    "--python-version", "--platform", "--only-binary",
-    "--no-binary", "--progress-bar", "--report", "--upgrade-strategy",
+    "-r", "--requirement", "-c", "--constraint", "-e", "--editable",
+    "-i", "--index-url", "--extra-index-url", "--pypi-url", "-f", "--find-links",
+    "-t", "--target", "--prefix", "--root", "--src", "--source",
+    "--source-dir", "--source-directory", "--root-user-action",
+    "--python-version", "--platform", "--abi", "--implementation",
+    "--only-binary", "--no-binary", "--progress-bar", "--report",
+    "--upgrade-strategy", "--global-option", "-C", "--config-settings",
+    "--build-constraint", "--group", "--requirements-from-script",
+    "--all-releases", "--only-final", "--refresh-package", "--uploaded-prior-to",
 }
+_REQUIREMENT_FILE_OPTIONS = {"-r", "--requirement"}
+# Value options that install something carrying no --hash: an editable, a
+# pyproject dependency group, a script's inline dependencies.
+_UNHASHED_VALUE_OPTIONS = {"-e", "--editable", "--group", "--requirements-from-script"}
 _SHELL_OPERATORS = set("();<>|&")
 
 
@@ -135,26 +153,24 @@ def pip_install_commands(text: str) -> list[tuple[int, list[str]]]:
     return out
 
 
-def classify(args: list[str]) -> tuple[list[str], list[str]]:
-    """Split install arguments into (hashed lock files, unhashed requirements)."""
+def classify(args: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Split install arguments into (hashed lock files, unhashed requirements,
+    every ``-r``/``--requirement`` value)."""
     hashed: list[str] = []
     unhashed: list[str] = []
+    requirement_files: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
-        value = None
-        if arg in ("-r", "--requirement"):
-            value = args[i + 1] if i + 1 < len(args) else ""
-            i += 2
-        elif arg.startswith("--requirement="):
-            value = arg.split("=", 1)[1]
-            i += 1
-        elif arg.startswith("-r") and len(arg) > 2 and not arg.startswith("--"):
-            value = arg[2:]
+        if arg.startswith("--") and "=" in arg:
+            opt, value = arg.split("=", 1)
             i += 1
         elif arg in _VALUE_OPTIONS:
+            opt, value = arg, args[i + 1] if i + 1 < len(args) else ""
             i += 2
-            continue
+        elif re.match(r"^-[re]\S", arg):
+            opt, value = arg[:2], arg[2:]
+            i += 1
         elif arg.startswith("-"):
             i += 1
             continue
@@ -162,11 +178,15 @@ def classify(args: list[str]) -> tuple[list[str], list[str]]:
             unhashed.append(arg)
             i += 1
             continue
-        if fnmatch.fnmatch(PurePosixPath(value).name, LOCK_GLOB):
-            hashed.append(value)
-        else:
-            unhashed.append(value)
-    return hashed, unhashed
+        if opt in _REQUIREMENT_FILE_OPTIONS:
+            requirement_files.append(value)
+            if fnmatch.fnmatch(PurePosixPath(value).name, LOCK_GLOB):
+                hashed.append(value)
+            else:
+                unhashed.append(value)
+        elif opt in _UNHASHED_VALUE_OPTIONS:
+            unhashed.append(f"{opt} {value}")
+    return hashed, unhashed, requirement_files
 
 
 def check(root: Path) -> list[str]:
@@ -182,14 +202,14 @@ def check(root: Path) -> list[str]:
             failures.append(f"FAIL: {doc} is unreadable ({exc})")
             continue
         for lineno, args in pip_install_commands(text):
-            hashed, unhashed = classify(args)
+            hashed, unhashed, requirement_files = classify(args)
             if hashed and unhashed:
                 failures.append(
                     f"FAIL: {doc} mixes hashed and unhashed requirement files in one pip install"
                     f" (line {lineno}: pip install {' '.join(args)})"
                 )
             elif doc in LOCK_ONLY_DOCS and any(
-                value.endswith(".txt") for value in unhashed
+                not fnmatch.fnmatch(PurePosixPath(value).name, LOCK_GLOB) for value in requirement_files
             ):
                 failures.append(
                     f"FAIL: {doc} installs from an unlocked requirement file"

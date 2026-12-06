@@ -56,14 +56,16 @@ Backend job:
 
 Native lock install job (issue #801; `windows-latest` + `macos-latest`,
 armed by the Detect docker scope job's `native_lock` filter:
-`backend/requirements*.txt`, `scripts/update-lock.sh`, `ci.yml`):
+`backend/requirements*.txt`, `scripts/update-lock.sh`,
+`scripts/update-lock.ps1`, `scripts/p05_wheel_sources.py`, `ci.yml`):
 
 - per lock, in a fresh Python 3.11 venv:
   `python -m pip install --require-hashes -r backend/requirements-lock-ci.txt`
   and `python -m pip install --require-hashes -r backend/requirements-lock.txt`,
   each followed by `pip check`
 - a `lancedb`/`pyarrow` round-trip smoke in both venvs
-- fails if a package installed from an sdist (allowlist: `langdetect`)
+- `python scripts/p05_wheel_sources.py <reports>`: fails if a package
+  installed from an sdist (allowlist: `langdetect`)
 - Cannot run on a Linux host. To pre-check a relock, dry-run each lock for
   `--platform win_amd64` and `--platform macosx_15_0_arm64` with
   `--no-deps --python-version 3.11.9 --implementation cp --abi cp311` after

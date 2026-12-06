@@ -5,23 +5,30 @@ hash-pinned locks install on Windows x64 and macOS, but every other CI job
 installs them on Linux only. These structural tests pin the
 ``native-lock-install`` job in ``.github/workflows/ci.yml``: a Windows +
 macOS matrix, a fresh venv per documented lock, ``--require-hashes``,
-``pip check`` after each install, a native ``lancedb`` import smoke, a
-bounded timeout, and a paths filter that arms the job whenever a lock (or
-the job itself) changes.
+``pip check`` after each install, a native ``lancedb`` import smoke, the
+wheel-source check (``scripts/p05_wheel_sources.py``, executed here against
+sample ``pip --report`` files), a bounded timeout, and a paths filter that
+arms the job whenever a lock, an update script, the check (or the job
+itself) changes.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 CI = REPO / ".github" / "workflows" / "ci.yml"
 JOB = "native-lock-install"
 LOCKS = ("backend/requirements-lock.txt", "backend/requirements-lock-ci.txt")
+WHEEL_SOURCES = REPO / "scripts" / "p05_wheel_sources.py"
 
 
 def _workflow() -> dict:
@@ -73,9 +80,54 @@ def test_native_import_smoke_and_wheel_only_check():
     scripts = "\n".join(_run_scripts(_job()))
     assert "import tempfile, lancedb, pyarrow" in scripts
     assert "for venv in venv-lock-ci venv-lock" in scripts, "the smoke must cover both venvs"
-    assert "pip-report-lock-ci.json pip-report-lock.json" in scripts, (
-        "the sdist allowlist step must read both install reports"
+    assert "python scripts/p05_wheel_sources.py pip-report-lock-ci.json pip-report-lock.json" in [
+        s.strip() for s in _run_scripts(_job())
+    ], "the sdist allowlist step must run the wheel-source check on both install reports"
+
+
+def _report(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
+    path = tmp_path / name
+    path.write_text(json.dumps({"install": [
+        {"metadata": {"name": pkg, "version": "1.0"},
+         "download_info": {"url": f"https://files.pythonhosted.org/packages/ab/cd/{filename}"}}
+        for pkg, filename in files.items()
+    ]}), encoding="utf-8")
+    return path
+
+
+def _wheel_sources(*reports: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(WHEEL_SOURCES), *map(str, reports)],
+        cwd=REPO, capture_output=True, text=True, timeout=60,
     )
+
+
+def test_wheel_source_check_passes_wheels_and_the_sdist_only_allowlist(tmp_path):
+    ci = _report(tmp_path, "ci.json", {"lancedb": "lancedb-1.0-cp39-abi3-win_amd64.whl"})
+    shipped = _report(tmp_path, "lock.json", {
+        "pyarrow": "pyarrow-1.0-cp311-cp311-macosx_12_0_arm64.whl",
+        "LangDetect": "langdetect-1.0.tar.gz",  # the allowlist ignores name case
+    })
+    proc = _wheel_sources(ci, shipped)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout == "OK: every locked package installed from a wheel (sdist-only allowlist: ['langdetect'] )\n"
+
+
+@pytest.mark.parametrize("sdist", ["lancedb-1.0.tar.gz", "lancedb-1.0.zip"])
+def test_wheel_source_check_fails_on_an_sdist_install(tmp_path, sdist):
+    ok = _report(tmp_path, "ci.json", {"pyarrow": "pyarrow-1.0-cp311-cp311-win_amd64.whl"})
+    bad = _report(tmp_path, "lock.json", {"LanceDB": sdist, "langdetect": "langdetect-1.0.tar.gz"})
+    proc = _wheel_sources(ok, bad)
+    assert proc.returncode == 1
+    assert proc.stdout == f"{bad}: LanceDB==1.0 installed from {sdist}\n"
+    assert proc.stderr == "FAIL: a locked package installed from an sdist instead of a wheel\n"
+
+
+def test_wheel_source_check_without_reports_fails():
+    proc = _wheel_sources()
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr.startswith("usage: python scripts/p05_wheel_sources.py")
 
 
 def test_job_is_armed_by_the_lock_paths_filter():
@@ -88,7 +140,8 @@ def test_job_is_armed_by_the_lock_paths_filter():
     filter_step = next(s for s in changes["steps"] if s.get("id") == "filter")
     patterns = yaml.safe_load(filter_step["with"]["filters"])["native_lock"]
     for path in (*LOCKS, "backend/requirements.txt", "backend/requirements-ci.txt",
-                 "scripts/update-lock.sh", ".github/workflows/ci.yml"):
+                 "scripts/update-lock.sh", "scripts/update-lock.ps1",
+                 "scripts/p05_wheel_sources.py", ".github/workflows/ci.yml"):
         assert any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns), (
             f"{path} must arm the native lock install: {patterns}"
         )

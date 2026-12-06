@@ -142,6 +142,10 @@ def test_version_move_without_snapshot_refresh_fails(tmp_path):
         ("numpy-2.4.6-cp311-cp311-win32.whl", False),
         ("numpy-2.4.6-cp311-cp311-win_arm64.whl", False),
         ("numpy-2.4.6-cp311-cp311-musllinux_1_2_x86_64.whl", False),
+        # generic tags pip installs on a manylinux host (PyPI rejects new uploads)
+        ("pkg-1.0-cp311-cp311-linux_x86_64.whl", True),
+        ("pkg-1.0-cp311-cp311-linux_aarch64.whl", True),
+        ("pkg-1.0-cp311-cp311-linux_i686.whl", False),
         ("lancedb-0.42.1.tar.gz", False),
     ],
 )
@@ -267,7 +271,8 @@ def test_uncheckable_lock_line_fails_offline_and_online(tmp_path):
 
     published = {}
     for name, version, hashes in gate.parse_lock(REPO / LOCKS[1])[0]:
-        published[(name, version)] = {f"{name}-{h}.whl": h for h in hashes}
+        # sdist-named files: a listing with no covered wheel and no sdist fails closed
+        published[(name, version)] = {f"{name}-{version}-{h[:8]}.tar.gz": h for h in hashes}
     failures = gate.check_online([(str(lock), lock)], {}, fetch=lambda n, v: published[(n, v)])
     assert failures == [expected]
 
@@ -375,16 +380,23 @@ def test_online_checks_snapshot_version_absent_from_the_locks(tmp_path):
         (["--root", "{nosnap}"], "FAIL: publisher snapshot {nosnap}/scripts/p05_lock_wheel_digests.json does not exist"),
         (["--root", "{badjson}"], "FAIL: publisher snapshot {badjson}/scripts/p05_lock_wheel_digests.json is not valid JSON"),
         (["--root", "{badshape}"], "FAIL: publisher snapshot {badshape}/scripts/p05_lock_wheel_digests.json has no packages"),
+        (["--root", "{baddigest}"], "FAIL: publisher snapshot {baddigest}/scripts/p05_lock_wheel_digests.json lancedb file 'x.whl' has digest 5,"),
+        (["--root", "{strdigest}"], "FAIL: publisher snapshot {strdigest}/scripts/p05_lock_wheel_digests.json lancedb file 'x.whl' has digest 'abc',"),
         (["--root", "{nolock}"], "FAIL: lock {nolock}/backend/requirements-lock.txt does not exist"),
         (["--lock", "{binlock}"], "FAIL: lock {binlock} is unreadable"),
     ],
 )
 @pytest.mark.parametrize("mode", [[], ["--online"], ["--refresh"]])
 def test_missing_or_malformed_inputs_fail_without_traceback(tmp_path, args, expected, mode):
-    dirs = {name: tmp_path / name for name in ("empty", "nosnap", "badjson", "badshape", "nolock")}
+    dirs = {name: tmp_path / name for name in ("empty", "nosnap", "badjson", "badshape", "nolock", "baddigest", "strdigest")}
     for d in dirs.values():
         d.mkdir()
-    for name, body in (("badjson", "{not json"), ("badshape", '{"packages": {"lancedb": {"version": "1"}}}')):
+    for name, body in (
+        ("badjson", "{not json"),
+        ("badshape", '{"packages": {"lancedb": {"version": "1"}}}'),
+        ("baddigest", '{"packages": {"lancedb": {"version": "1", "files": {"x.whl": 5}}}}'),
+        ("strdigest", '{"packages": {"lancedb": {"version": "1", "files": {"x.whl": "abc"}}}}'),
+    ):
         (dirs[name] / "scripts").mkdir()
         (dirs[name] / "scripts" / "p05_lock_wheel_digests.json").write_text(body, encoding="utf-8")
     (dirs["nosnap"] / "backend").mkdir()
@@ -436,3 +448,83 @@ def test_online_success_message_states_both_contracts(monkeypatch, capsys):
         f"OK: every entry of {', '.join(LOCKS)} carries every covered-platform publisher digest "
         "and only digests the publisher lists (live PyPI)\n"
     )
+
+
+# ── review follow-ups, round 2 (PR #1293 cubic) ─────────────────────────────
+
+
+@pytest.mark.parametrize("packages", [{}, {"other": {"version": "1", "files": {}}}])
+@pytest.mark.parametrize("mode", [[], ["--online"]])
+def test_snapshot_without_a_lancedb_record_fails(tmp_path, packages, mode):
+    """An empty packages mapping must not let the offline gate check nothing."""
+    root = tmp_path / "root"
+    (root / "scripts").mkdir(parents=True)
+    path = root / "scripts" / "p05_lock_wheel_digests.json"
+    path.write_text(json.dumps({"packages": packages}), encoding="utf-8")
+    proc = _run(*mode, "--root", str(root), "--lock", str(REPO / LOCKS[1]))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert proc.stderr == ""
+    assert proc.stdout == (
+        f"FAIL: publisher snapshot {path} has no record for lancedb; "
+        "run `python scripts/check_p05_lock_wheel_digests.py --refresh`\n"
+    )
+
+
+_H = "5" * 64
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"pure==2.0 garbage --hash=sha256:{_H}",
+        f"pure==2.0junk --hash=sha256:{_H}",
+        f"pure==2.0 --hash=sha256:{_H} trailing",
+        f"pure==2.0 --index-url https://example.invalid --hash=sha256:{_H}",
+        f"pure==2.0 --hash=sha256:{_H} --hash=sha512:{'f' * 128}",
+        f"pure==2.0 --hash=sha384:{'f' * 96}",
+        f"pure==2.0 --hash=md5:{'f' * 32}",
+        "pure==2.0 --hash=sha256:abc",
+    ],
+)
+def test_entry_with_anything_but_pin_marker_and_sha256_hashes_is_uncheckable(tmp_path, line):
+    lock = tmp_path / "lock.txt"
+    lock.write_text(line.replace(" --", " \\\n    --") + "\n", encoding="utf-8")
+    entries, uncheckable = gate.parse_lock(lock)
+    assert entries == []
+    assert uncheckable == [line]
+
+
+@pytest.mark.parametrize(
+    ("line", "version"),
+    [
+        (f"pure==2.0 ; python_full_version < '3.12' --hash=sha256:{_H}", "2.0"),
+        (f"pure[x, y]==2.0rc1.post2.dev3+local.1 --hash sha256:{_H}  # pinned", "2.0rc1.post2.dev3+local.1"),
+        (f"pure==2.0 ; sys_platform == 'win32' or sys_platform == 'emscripten' --hash=sha256:{_H}", "2.0"),
+    ],
+)
+def test_entry_with_marker_comment_and_sha256_hashes_parses(tmp_path, line, version):
+    lock = tmp_path / "lock.txt"
+    lock.write_text(line.replace(" --", " \\\n    --") + "\n", encoding="utf-8")
+    assert gate.parse_lock(lock) == ([("pure", version, {_H})], [])
+
+
+def test_sha512_hash_beside_the_publisher_digest_fails_online(tmp_path):
+    """pip accepts any listed algorithm, so an unchecked sha512 could admit a foreign file."""
+    lock = tmp_path / "lock.txt"
+    lock.write_text(f"pure==2.0 \\\n    --hash=sha256:{_H} \\\n    --hash=sha512:{'f' * 128}\n", encoding="utf-8")
+    failures = gate.check_online([("lock.txt", lock)], {}, fetch=lambda n, v: {"pure-2.0-py3-none-any.whl": _H})
+    assert failures == [
+        f"FAIL: lock.txt has an entry the gate cannot check: pure==2.0 --hash=sha256:{_H} --hash=sha512:{'f' * 128}"
+    ]
+
+
+@pytest.mark.parametrize("hashes", [[], ["7" * 64]])
+def test_release_with_no_covered_wheel_and_no_sdist_fails_closed(tmp_path, hashes):
+    lock = tmp_path / "lock.txt"
+    lock.write_text("odd==1.0" + "".join(f" \\\n    --hash=sha256:{h}" for h in hashes) + "\n", encoding="utf-8")
+    listing = {"odd-1.0-cp311-cp311-musllinux_1_2_x86_64.whl": "7" * 64}
+    failures = gate.check_online([("lock.txt", lock)], {}, fetch=lambda n, v: listing)
+    assert failures == [
+        "FAIL: lock.txt odd==1.0: the publisher lists no covered-platform wheel and no sdist, "
+        "so no digest proves the entry installable"
+    ]

@@ -9,8 +9,8 @@
   worker pool (40 tokens by default), so every request waiting on an
   exhausted pool held one worker token for up to the full checkout budget
   (3 × `CHECKOUT_WAIT_SECONDS`). With enough waiters, every other sync
-  dependency queued behind them. `csrf_protect` guards every mutating route,
-  so those routes stalled for seconds even when they needed no connection.
+  dependency queued behind them, so the routes that depend on
+  `csrf_protect` stalled for seconds even when they needed no connection.
   The wait now occupies a worker of the pool's dedicated checkout executor,
   and sync dependencies keep their worker tokens.
 - The connection is released on a worker thread, as the old sync
@@ -36,7 +36,8 @@
   (a blocked dirty release does not stall the event loop, and a cancel during
   teardown does not leak the connection) and
   `backend/tests/test_pool_checkout_async_context.py` (`pool_exhausted`
-  keeps the `request_id`, and a cancelled checkout is still released).
+  keeps the `request_id`). The cancelled-checkout release stays covered by
+  `test_issue592_checkout_executor_convoy.py`.
 
 ## Migration
 

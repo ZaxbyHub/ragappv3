@@ -24,7 +24,9 @@ locally before re-pushing, use `ci-compatibility-audit`.
 ## The CI surface (what can go red)
 
 CI is a single PR-triggered workflow (`.github/workflows/ci.yml`, triggered on
-`pull_request` against `master`) with **exactly four jobs**, all Ubuntu-only:
+`pull_request` against `master`) with **exactly four required jobs**, all on
+Ubuntu (the path-filtered Native lock install job, issue #801, runs on Windows
+and macOS):
 
 | Job | Steps that can fail | Run locally from |
 |-----|--------------------|------------------|
@@ -207,7 +209,11 @@ contracts, SAST) are green. A `skipped` check is acceptable only if it is skippe
 - Do NOT raise the eslint `--max-warnings` threshold to dodge a warning.
 - Do NOT look for dist-check, biome, bun, or a per-OS test matrix — this repo
   has none of them. (The Native lock install job runs on Windows and macOS,
-  but it only installs the locks; issue #801.)
+  but it runs no tests: per lock it installs into a fresh venv with
+  `--require-hashes` and runs `pip check`, then a native `lancedb`/`pyarrow`
+  table round-trip in both venvs and `scripts/p05_wheel_sources.py`, which
+  fails if any package installed from an sdist other than `langdetect`;
+  issue #801.)
 - Do NOT stack pushes on un-confirmed CI. Wait for the next result.
 - Do NOT make speculative fixes without reading the log — pytest-timeout
   doesn't fire on C-level hangs; the actual hang may be a different mechanism

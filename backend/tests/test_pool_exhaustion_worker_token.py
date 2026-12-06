@@ -4,8 +4,8 @@
 blocked inside a plain ``def`` generator, FastAPI ran it on the anyio worker
 pool, so every request waiting on an exhausted SQLite pool parked one worker
 token for the whole checkout budget. Once the waiters held every token, any
-other synchronous dependency -- ``csrf_protect`` guards every mutating
-route -- queued behind them, even on a route that needs no connection.
+other synchronous dependency -- such as ``csrf_protect`` on the routes that
+depend on it -- queued behind them, even on a route that needs no connection.
 
 This spec drives the REAL ``get_db`` and the REAL ``csrf_protect`` (the
 double-submit validator, not the test bypass) through ASGI on a minimal app:

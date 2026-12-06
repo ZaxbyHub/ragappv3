@@ -63,15 +63,24 @@ _GLOBAL_VALUE_OPTIONS = {
     "--timeout", "--trusted-host", "--use-deprecated", "--use-feature",
 }
 
-# pip install options that consume the following argument (or carry it after "=").
+# pip install options that consume the following argument (or carry it
+# after "="): every option of ``pip install`` whose optparse
+# ``takes_value()`` is true in pip 24.0, 25.0.1, 25.3 or 26.3 (the general
+# options above included).
 _VALUE_OPTIONS = _GLOBAL_VALUE_OPTIONS | {
     "-r", "--requirement", "-c", "--constraint", "-e", "--editable",
-    "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
-    "-t", "--target", "--prefix", "--root", "--src",
+    "-i", "--index-url", "--extra-index-url", "--pypi-url", "-f", "--find-links",
+    "-t", "--target", "--prefix", "--root", "--src", "--source",
+    "--source-dir", "--source-directory", "--root-user-action",
     "--python-version", "--platform", "--abi", "--implementation",
     "--only-binary", "--no-binary", "--progress-bar", "--report",
     "--upgrade-strategy", "--global-option", "-C", "--config-settings",
+    "--build-constraint", "--group", "--requirements-from-script",
+    "--all-releases", "--only-final", "--refresh-package", "--uploaded-prior-to",
 }
+# Value options whose value is itself something to install that the gate
+# cannot prove pinned (a pyproject dependency group, a script's inline deps).
+_OPAQUE_REQUIREMENT_OPTIONS = {"--group", "--requirements-from-script"}
 _SHELL_OPERATORS = set("();<>|&")
 
 # name[extras]==version [; marker] — a single exact pin, no wildcard.
@@ -302,7 +311,7 @@ def pip_install_args(script: str) -> list[list[str]]:
 
 
 def _split_args(args: list[str]):
-    """Yield ("req"|"file"|"editable", value) from pip install arguments."""
+    """Yield ("req"|"file"|"editable"|"opaque", value) from pip install arguments."""
     i = 0
     while i < len(args):
         arg = args[i]
@@ -326,6 +335,8 @@ def _split_args(args: list[str]):
             yield "file", value
         elif opt in ("-e", "--editable"):
             yield "editable", value
+        elif opt in _OPAQUE_REQUIREMENT_OPTIONS:
+            yield "opaque", f"{opt} {value}"
 
 
 def _requirement_lines(path: Path) -> list[str]:
@@ -370,9 +381,10 @@ def check_requirement_file(root: Path, path: Path, where: str, seen: set, out: l
             for kind, value in _split_args(toks):
                 if kind == "file":
                     check_requirement_file(root, path.parent / value, where, seen, out)
-                elif kind == "editable":
+                elif kind in ("editable", "opaque"):
+                    shown = f"-e {value}" if kind == "editable" else value
                     out.append(
-                        f"FAIL: ci.yml installs unpinned requirement -e {value} "
+                        f"FAIL: ci.yml installs unpinned requirement {shown} "
                         f"({where} via {label})"
                     )
             continue
@@ -417,6 +429,8 @@ def check(root: Path) -> tuple[list[str], int]:
         raise UnreadableWorkflow(f"{workflow} cannot be read: {exc}") from None
     data = load_workflow(text)
     jobs = data.get("jobs") or {}
+    if not isinstance(jobs, dict):
+        raise UnreadableWorkflow(f"jobs is not a block mapping ({jobs!r:.40})")
     _reject_flow(jobs, "jobs")
     workflow_wd = _defaults_wd(data, "workflow")
     failures: list[str] = []
@@ -424,24 +438,34 @@ def check(root: Path) -> tuple[list[str], int]:
     installs = 0
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
-            continue
+            raise UnreadableWorkflow(f"job {job_id!r} is not a block mapping")
         job_wd = _defaults_wd(job, f"job {job_id!r}") or workflow_wd or "."
-        for step in job.get("steps") or []:
-            if not isinstance(step, dict) or not step.get("run"):
+        steps = job.get("steps") or []
+        if not isinstance(steps, list):
+            raise UnreadableWorkflow(f"job {job_id!r} steps is not a block sequence")
+        for n, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise UnreadableWorkflow(f"job {job_id!r} steps[{n}] is not a block mapping")
+            run = step.get("run")
+            if run is not None and not isinstance(run, str):
+                raise UnreadableWorkflow(f"job {job_id!r} steps[{n}] run is not a string")
+            if not run:
                 continue
             step_wd = step.get("working-directory")
+            if step_wd is not None and not isinstance(step_wd, str):
+                raise UnreadableWorkflow(f"job {job_id!r} steps[{n}] working-directory is not a string")
             if step_wd is not None and ("${{" in step_wd or not step_wd.strip()):
                 raise UnreadableWorkflow(f"job {job_id!r} step working-directory {step_wd!r} is not a literal path")
             wd = root / (step_wd or job_wd)
             where = f"job {job_id!r} step {step.get('name') or '<unnamed>'!r}"
-            for args in pip_install_args(step["run"]):
+            for args in pip_install_args(run):
                 installs += 1
                 for kind, value in _split_args(args):
                     if kind == "file":
                         check_requirement_file(root, wd / value, where, seen_files, failures)
                     elif kind == "editable":
                         failures.append(f"FAIL: ci.yml installs unpinned requirement -e {value} ({where})")
-                    elif not _is_pinned(value):
+                    elif kind == "opaque" or not _is_pinned(value):
                         failures.append(f"FAIL: ci.yml installs unpinned requirement {value} ({where})")
     return failures, installs
 

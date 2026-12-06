@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -39,9 +40,17 @@ _TEARDOWN_CANCEL_GAPS = range(30)
 
 
 class _SlowReleasePool(SQLiteConnectionPool):
-    """Real pool whose release takes long enough for a cancel to land in it."""
+    """Real pool whose release takes long enough for a cancel to land in it.
+
+    ``release_entered`` is set as the release starts on its worker thread.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.release_entered = threading.Event()
 
     def release_connection(self, conn):
+        self.release_entered.set()
         time.sleep(0.02)
         super().release_connection(conn)
 
@@ -98,17 +107,33 @@ async def _wait_until(predicate, timeout: float) -> bool:
 
 async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monkeypatch):
     pool, path = _make_pool(tmp_path, monkeypatch)
-    writing = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    insert_stepping = asyncio.Event()
+    insert_outcome: list[BaseException | None] = []
+
+    def _trace(statement: str) -> None:
+        # Called by sqlite3_step on the worker thread with the connection
+        # mutex held, as the INSERT starts executing (before its lock wait).
+        if statement.startswith("INSERT"):
+            loop.call_soon_threadsafe(insert_stepping.set)
+
+    def _insert(db) -> None:
+        try:
+            db.execute("INSERT INTO t VALUES (2)")
+        except sqlite3.OperationalError as exc:
+            insert_outcome.append(exc)
+        else:
+            insert_outcome.append(None)
 
     app = FastAPI()
 
     @app.get("/write")
     async def write(db=Depends(deps.get_db)):
         db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-        writing.set()
+        db.set_trace_callback(_trace)
         # Blocks in SQLite's busy handler (holding the connection mutex)
         # because ``other`` owns the write lock.
-        await asyncio.to_thread(db.execute, "INSERT INTO t VALUES (2)")
+        await asyncio.to_thread(_insert, db)
         return {"ok": True}
 
     other = sqlite3.connect(path)
@@ -125,9 +150,9 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
     tick = asyncio.ensure_future(ticker())
     try:
         request = asyncio.ensure_future(app(_scope("/write"), _receive, _send))
-        await asyncio.wait_for(writing.wait(), timeout=5)
-        # Let the worker enter the INSERT and its busy wait.
-        await asyncio.sleep(0.1)
+        # The worker is inside sqlite3_step for the INSERT, holding the mutex.
+        await asyncio.wait_for(insert_stepping.wait(), timeout=5)
+        returned_before_cancel = bool(insert_outcome)
         gaps.clear()
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -146,35 +171,65 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
         f"event loop stalled {max(gaps):.2f}s during the dirty release"
     )
     assert released, "cancelled request leaked its get_db connection"
+    # The dirty release really raced a blocked write: the INSERT had not
+    # returned at the cancel and then gave up in the busy wait ("database is
+    # locked"), because ``other`` held the write lock throughout.
+    assert not returned_before_cancel, "INSERT returned before the cancel"
+    assert len(insert_outcome) == 1, insert_outcome
+    assert isinstance(insert_outcome[0], sqlite3.OperationalError), insert_outcome
+    assert "locked" in str(insert_outcome[0]), insert_outcome
 
 
 async def test_cancel_during_teardown_still_releases(tmp_path, monkeypatch):
     pool, _path = _make_pool(tmp_path, monkeypatch, cls=_SlowReleasePool)
 
+    yielded = asyncio.Event()
+    handler_cancelled = asyncio.Event()
+
     app = FastAPI()
 
     @app.get("/hold")
     async def hold(db=Depends(deps.get_db)):
-        await asyncio.sleep(60)
+        yielded.set()  # get_db has checked out and yielded
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            # The first cancel reached the handler; unwinding into get_db's
+            # teardown follows in this same task step.
+            handler_cancelled.set()
+            raise
         return {"ok": True}
 
-    leaked: list[int] = []
+    leaked_gap: int | None = None
+    # Gaps whose second cancel landed inside get_db's teardown before the
+    # release started on its thread: the window a bare ``await`` leaks in.
+    pre_release_teardown_gaps: list[int] = []
     try:
         for gap in _TEARDOWN_CANCEL_GAPS:
+            yielded.clear()
+            handler_cancelled.clear()
+            pool.release_entered.clear()
             request = asyncio.ensure_future(app(_scope("/hold"), _receive, _send))
-            assert await _wait_until(lambda: pool._pool.qsize() == pool._created_count - 1, 5)
+            # Cancel only after the checkout finished, never during it.
+            await asyncio.wait_for(yielded.wait(), timeout=5)
             request.cancel()
             for _ in range(gap):
                 await asyncio.sleep(0)
+            if handler_cancelled.is_set() and not pool.release_entered.is_set():
+                pre_release_teardown_gaps.append(gap)
             # A second cancel arriving while get_db's teardown is running.
             request.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await request
             if not await _wait_until(lambda: _all_returned(pool), timeout=2):
-                leaked.append(gap)
-                # Recover so later gaps measure independently.
-                pool._created_count = pool._pool.qsize()
+                # The pool is now short a connection; later gaps would not
+                # measure independently, so stop at the first leak.
+                leaked_gap = gap
+                break
     finally:
         pool.close_all()
 
-    assert not leaked, f"connection leaked for second-cancel gaps {leaked}"
+    assert leaked_gap is None, f"connection leaked for second-cancel gap {leaked_gap}"
+    assert pre_release_teardown_gaps, (
+        "no second cancel landed in get_db's teardown before the release started"
+    )

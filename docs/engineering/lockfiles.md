@@ -64,9 +64,16 @@ the publisher (PyPI) lists for the locked version:
   Windows x64 (`win_amd64`) and macOS (the native setup in
   `INSTALLATION.md`) — and rejects any lock hash that matches no published
   file, so a substituted digest fails even when the hash count is unchanged.
+  An entry whose publisher lists neither a covered-platform wheel nor an
+  sdist fails. In every mode, a lock line must be exactly
+  `name[extras]==version [; marker] [--hash=sha256:<64 hex> ...] [# comment]`;
+  trailing text after the pin, any other option, or a non-SHA-256 hash
+  (pip also accepts sha384/sha512) fails as an entry the gate cannot check.
 - `python scripts/check_p05_lock_wheel_digests.py` (no flag, offline) runs in
   the Quality contracts job against the committed publisher snapshot
-  `scripts/p05_lock_wheel_digests.json` for the native `lancedb` wheels. A
+  `scripts/p05_lock_wheel_digests.json` for the native `lancedb` wheels
+  (a snapshot without a `lancedb` record, or with a digest that is not a
+  SHA-256 hex string, fails). A
   relock that moves `lancedb` must refresh it in the same commit:
   `python scripts/check_p05_lock_wheel_digests.py --refresh`, then review the
   diff (the `--online` run re-verifies the snapshot against PyPI).
@@ -80,8 +87,10 @@ covered by the Backend job, nightly and the Docker build smoke). It runs a
 `windows-latest` (Windows x64) and a `macos-latest` (Apple silicon) leg,
 armed by the `native_lock` paths filter of the Detect docker scope job
 (`backend/requirements*.txt`, `scripts/update-lock.sh`,
+`scripts/update-lock.ps1`, `scripts/p05_wheel_sources.py`,
 `.github/workflows/ci.yml`), so it runs on every PR or push that touches a
-lock, a source spec, the update script or the workflow. Each leg, on
+lock, a source spec, an update script, the wheel-source check or the
+workflow. Each leg, on
 CPython 3.11:
 
 1. creates a fresh venv per lock and installs it exactly as documented,
@@ -91,7 +100,8 @@ CPython 3.11:
 2. runs `pip check` in each venv;
 3. imports `lancedb` and `pyarrow` in both venvs and round-trips a table
    (connect, create, count rows), so the native libraries load;
-4. reads both installs' `pip --report` output and fails if any package
+4. reads both installs' `pip --report` output
+   (`scripts/p05_wheel_sources.py`) and fails if any package
    came from an sdist rather than a publisher wheel, except `langdetect`
    (pure Python; PyPI publishes no wheel for 1.0.9). A missing native wheel
    therefore fails the job instead of compiling on the runner.
@@ -113,7 +123,9 @@ range or bare name. `scripts/check_p05_install_recipes.py` keeps the
 documented recipes in `backend/README.md`, `INSTALLATION.md` and this file
 from mixing a hash-pinned lock and unhashed requirements in one
 `pip install`, and requires every `pip install -r` in `INSTALLATION.md` (the
-native Windows/macOS/Linux setup) to install from a `requirements-lock*.txt`.
+native Windows/macOS/Linux setup) to install from a `requirements-lock*.txt`
+(any other `-r` file fails, whatever its extension). Editables and
+`--group`/`--requirements-from-script` values count as unhashed requirements.
 
 ## Regeneration procedure (any platform)
 
