@@ -145,10 +145,25 @@ if TYPE_CHECKING:
     from app.services.vector_store import VectorStore
 
 
-def get_db():
-    """Yield a database connection from the pool, releasing it when done."""
+async def get_db():
+    """Yield a database connection from the pool, releasing it when done.
+
+    An ``async`` generator so the checkout runs on the pool's dedicated
+    checkout executor (``get_connection_async``) instead of the anyio worker
+    pool: a sync generator held a worker token for the whole wait on an
+    exhausted pool, starving every sync dependency such as ``csrf_protect``
+    (issue #1220). ``get_connection_async`` keeps the exhaustion
+    ``RuntimeError`` and returns a connection whose checkout completes after
+    the awaiting request was cancelled.
+
+    The release stays synchronous and is not awaited, matching the other
+    ``get_connection_async`` callers: ``release_connection`` never waits on
+    the pool (``put_nowait``; only a dirty connection's local rollback does
+    I/O) and never raises, and an awaited release inside ``finally`` could be
+    interrupted when the request is cancelled, leaking the connection.
+    """
     pool = get_pool(str(settings.sqlite_path))
-    conn = pool.get_connection()
+    conn = await pool.get_connection_async()
     try:
         yield conn
     finally:

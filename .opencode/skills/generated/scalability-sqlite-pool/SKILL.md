@@ -27,9 +27,9 @@ The most common scalability trap is a dependency that opens its **own** pool con
 
 ### Reuse the request connection
 
-- `get_evaluate_policy` at `backend/app/api/deps.py:804` returns a policy evaluator bound to the injected SQLite connection.
-- `require_vault_permission` at `backend/app/api/deps.py:854` injects `get_db` and passes the connection to that factory. FastAPI can share the connection with other dependencies that inject the same `get_db`.
-- The standalone `evaluate_policy` at `backend/app/api/deps.py:826` obtains its own connection. Confirm that callers inside request dependency chains reuse a connection they already hold.
+- `get_evaluate_policy` at `backend/app/api/deps.py:819` returns a policy evaluator bound to the injected SQLite connection.
+- `require_vault_permission` at `backend/app/api/deps.py:869` injects `get_db` and passes the connection to that factory. FastAPI can share the connection with other dependencies that inject the same `get_db`.
+- The standalone `evaluate_policy` at `backend/app/api/deps.py:841` obtains its own connection. Confirm that callers inside request dependency chains reuse a connection they already hold.
 
 ### Detection heuristics
 
@@ -39,7 +39,7 @@ The most common scalability trap is a dependency that opens its **own** pool con
 
 ## Active-user cache
 
-`get_current_active_user` at `backend/app/api/deps.py:614` delegates to the active-user resolver. Measure cache hits and misses separately. The resolver uses a process-local TTL cache and checks the generation before publishing a refreshed entry.
+`get_current_active_user` at `backend/app/api/deps.py:629` delegates to the active-user resolver. Measure cache hits and misses separately. The resolver uses a process-local TTL cache and checks the generation before publishing a refreshed entry.
 
 ## Semaphore & Lock Inventory
 
