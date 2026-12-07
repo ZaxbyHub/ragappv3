@@ -166,4 +166,112 @@ describe("DraftFindingsPanel (issue #517)", () => {
     // The row's default visible copy is no longer just the raw codes.
     expect(row.textContent).not.toMatch(/boilerplate\s*·\s*BP-001/);
   });
+  it("prevents row dispositions while a selected-warning bulk dismiss is pending", async () => {
+    const findings = [
+      makeFinding({ id: 1, severity: "warning", can_dismiss: true }),
+      makeFinding({ id: 2, severity: "warning", can_dismiss: true }),
+      makeFinding({ id: 3, severity: "warning", can_dismiss: true }),
+    ];
+    listDraftFindingsMock.mockImplementation(async () => paginated([...findings]));
+
+    let resolveFirst: ((value: { finding: DraftFinding }) => void) | undefined;
+    const firstResponse = new Promise<{ finding: DraftFinding }>((resolve) => {
+      resolveFirst = resolve;
+    });
+    let currentLockVersion = defaultProps.lockVersion;
+    setDraftFindingDispositionMock.mockImplementation(
+      async (
+        _draftId: number,
+        findingId: number,
+        request: { action: string; base_revision_id: number; lock_version: number },
+      ) => {
+        expect(request).toEqual({
+          action: "dismiss",
+          base_revision_id: defaultProps.baseRevisionId,
+          lock_version: currentLockVersion,
+        });
+        const finding = findings.find((item) => item.id === findingId);
+        if (!finding) throw new Error("Unknown finding " + findingId);
+        if (findingId === 1) return firstResponse;
+        finding.status = "dismissed";
+        currentLockVersion += 1;
+        return { finding: { ...finding } };
+      },
+    );
+
+    render(<DraftFindingsPanel {...defaultProps} />, { wrapper });
+
+    const rows = await screen.findAllByRole("listitem");
+    fireEvent.click(within(rows[0]).getByRole("checkbox"));
+    fireEvent.click(within(rows[1]).getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /dismiss selected warnings/i }));
+
+    await waitFor(() => expect(setDraftFindingDispositionMock).toHaveBeenCalledTimes(1));
+    expect(within(rows[2]).getByRole("button", { name: "Dismiss" })).toBeDisabled();
+    fireEvent.click(within(rows[2]).getByRole("button", { name: "Dismiss" }));
+    expect(setDraftFindingDispositionMock).toHaveBeenCalledTimes(1);
+
+    const first = findings[0];
+    first.status = "dismissed";
+    currentLockVersion += 1;
+    resolveFirst?.({ finding: { ...first } });
+    await waitFor(() => expect(setDraftFindingDispositionMock).toHaveBeenCalledTimes(2));
+    expect(setDraftFindingDispositionMock.mock.calls.map((call) => call[1])).toEqual([1, 2]);
+  });
+
+  it("stops bulk dismiss after a conflict and keeps unconfirmed warnings open", async () => {
+    const findings = [
+      makeFinding({ id: 1, severity: "warning", can_dismiss: true }),
+      makeFinding({ id: 2, severity: "warning", can_dismiss: true }),
+      makeFinding({ id: 3, severity: "warning", can_dismiss: true }),
+    ];
+    listDraftFindingsMock.mockImplementation(async () => paginated([...findings]));
+    let currentLockVersion = defaultProps.lockVersion;
+    setDraftFindingDispositionMock.mockImplementation(
+      async (
+        _draftId: number,
+        findingId: number,
+        request: { action: string; base_revision_id: number; lock_version: number },
+      ) => {
+        expect(request).toEqual({
+          action: "dismiss",
+          base_revision_id: defaultProps.baseRevisionId,
+          lock_version: currentLockVersion,
+        });
+        if (findingId === 2) {
+          throw {
+            message: "conflict",
+            status: 409,
+            originalError: {
+              response: { data: { detail: "stale", code: "stale_lock_version" } },
+            },
+          };
+        }
+        const finding = findings.find((item) => item.id === findingId);
+        if (!finding) throw new Error("Unknown finding " + findingId);
+        finding.status = "dismissed";
+        currentLockVersion += 1;
+        return { finding: { ...finding } };
+      },
+    );
+
+    render(<DraftFindingsPanel {...defaultProps} />, { wrapper });
+
+    const rows = await screen.findAllByRole("listitem");
+    fireEvent.click(within(rows[0]).getByRole("checkbox"));
+    fireEvent.click(within(rows[1]).getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /dismiss selected warnings/i }));
+
+    expect(await screen.findByRole("button", { name: /reload/i })).toBeInTheDocument();
+    await waitFor(() => expect(setDraftFindingDispositionMock).toHaveBeenCalledTimes(2));
+    expect(setDraftFindingDispositionMock.mock.calls.map((call) => call[1])).toEqual([1, 2]);
+
+    await waitFor(() => {
+      const updatedRows = screen.getAllByRole("listitem");
+      expect(within(updatedRows[0]).getByText("Dismissed")).toBeInTheDocument();
+      expect(within(updatedRows[1]).getByText("Open")).toBeInTheDocument();
+      expect(within(updatedRows[2]).getByText("Open")).toBeInTheDocument();
+    });
+  });
+
 });

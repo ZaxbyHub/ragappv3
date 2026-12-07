@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Loader2, XCircle } from "lucide-react";
+import { Loader2, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -13,7 +13,6 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { cn } from "@/lib/utils";
 import {
   markDraftRevisionReady,
   parseDraftRoomError,
@@ -81,15 +80,15 @@ export function DraftReadyDialog({
     }
   }, [open]);
 
-  const blockers = serverError
-    ? Array.from(new Set([...eligibility.blockers, serverError.code]))
-    : eligibility.blockers;
-  const isBlocked = (code: string) => blockers.includes(code);
+  const blockers = new Set(eligibility.blockers);
+  const serverCodeIsChecklistCondition =
+    serverError && (CHECKLIST_CODES as readonly string[]).includes(serverError.code);
+  if (serverError && serverCodeIsChecklistCondition) blockers.add(serverError.code);
   const canSubmit =
     eligibility.ok && serverError === null && (!requiresSourceOnlyAck || ack) && !submitting;
   const shaPrefix = revision.content_sha256 ? revision.content_sha256.slice(0, 12) : "";
   const fallbackServerMessage =
-    serverError && !(CHECKLIST_CODES as readonly string[]).includes(serverError.code)
+    serverError && !serverCodeIsChecklistCondition && !blockers.has(serverError.code)
       ? (READY_BLOCKER_LABELS[serverError.code] ?? serverError.detail)
       : null;
 
@@ -135,26 +134,19 @@ export function DraftReadyDialog({
           </span>
         </p>
 
-        <ul className="space-y-2" aria-label="Ready eligibility checklist">
-          {CHECKLIST_CODES.map((code) => {
-            const failed = isBlocked(code);
-            return (
+        {blockers.size > 0 && (
+          <ul className="space-y-2" aria-label="Ready eligibility checklist">
+            {Array.from(blockers, (code) => (
               <li key={code} className="flex items-start gap-2 text-sm">
-                {failed ? (
-                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
-                ) : (
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden="true" />
-                )}
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
                 <span>
-                  <span className={cn("font-medium", failed ? "text-destructive" : "text-success")}>
-                    {failed ? "Blocked:" : "Clear:"}
-                  </span>{" "}
-                  {READY_BLOCKER_LABELS[code]}
+                  <span className="font-medium text-destructive">Blocked:</span>{" "}
+                  {READY_BLOCKER_LABELS[code] ?? "Resolve this condition before marking the draft ready."}
                 </span>
               </li>
-            );
-          })}
-        </ul>
+            ))}
+          </ul>
+        )}
 
         {fallbackServerMessage ? (
           <Alert variant="destructive">

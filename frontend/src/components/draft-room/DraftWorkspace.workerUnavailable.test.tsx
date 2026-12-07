@@ -30,6 +30,7 @@
 // partially-mocked draftRoom API, ui store reset, make* fixtures), plus a
 // capabilities-query probe mounted in the same QueryClient.
 import { describe, expect, it, vi, beforeEach } from "vitest";
+import { useState, type ComponentProps, type ComponentType } from "react";
 import { render as rtlRender, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -37,6 +38,7 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { toast } from "sonner";
 
 import { DraftWorkspace } from "./DraftWorkspace";
+import { DraftStatusBanner } from "./DraftStatusBanner";
 import { useDraftRoomUiStore } from "@/stores/useDraftRoomUiStore";
 import { draftRoomKeys } from "@/lib/api/draftRoom";
 import type {
@@ -44,6 +46,7 @@ import type {
   DraftInput,
   DraftJob,
   DraftRoomCapabilities,
+  DraftStage,
   DraftSummary,
 } from "@/lib/api/draftRoom";
 
@@ -321,6 +324,48 @@ function renderWorkspace(detail: DraftDetail) {
   );
 }
 
+const DraftStatusBannerWithStageFailure = DraftStatusBanner as ComponentType<
+  ComponentProps<typeof DraftStatusBanner> & { stageFailure?: string }
+>;
+
+function renderWorkspaceWithFailureBanner(detail: DraftDetail) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function WorkspaceAndBanner() {
+    const [stageFailure, setStageFailure] = useState<string | undefined>();
+    return (
+      <>
+        <DraftStatusBannerWithStageFailure
+          draft={detail.summary}
+          factStatus={null}
+          sourceOnly={false}
+          retrievalPartial={false}
+          evidenceInvalidated={false}
+          vaultAccess="write"
+          stageFailure={stageFailure}
+        />
+        <DraftWorkspace
+          draftId={42}
+          draft={detail.summary}
+          detail={detail}
+          capabilities={makeCapabilities()}
+          vaultAccess="write"
+          onDerivedStatus={(status) => {
+            setStageFailure(
+              (status as typeof status & { stageFailure?: string }).stageFailure,
+            );
+          }}
+        />
+      </>
+    );
+  }
+  const utils = render(
+    <QueryClientProvider client={queryClient}>
+      <WorkspaceAndBanner />
+    </QueryClientProvider>,
+  );
+  return { ...utils, queryClient };
+}
+
 /** True when the capabilities queryFn ran again after the mount-time
  * baseline. The baseline MUST be captured right after the initial mount
  * fetch, BEFORE the mutation is triggered — the implementation
@@ -372,6 +417,93 @@ function otherCodeError(): Error {
 }
 
 describe("DraftWorkspace worker_unavailable invalidation (C19)", () => {
+  it("reports an asynchronous failed research stage in both the toast and persistent status banner", async () => {
+    const user = userEvent.setup();
+    const failureMessage =
+      "Research failed. Review the stage in the newsroom before retrying.";
+    let finishCompile!: (job: DraftJob) => void;
+    mockListDraftJobs.mockResolvedValue({ items: [], total: 0, page: 1, per_page: 10 });
+    mockGetDraftStages.mockResolvedValue({
+      items: [
+        {
+          id: 17,
+          job_id: 9,
+          stage: "research",
+          attempt: 1,
+          status: "failed",
+          input_sha256: "input-sha",
+          artifact_sha256: null,
+          candidate_sha256: null,
+          semantic_changed: false,
+          prompt_id: null,
+          prompt_version: null,
+          prompt_sha256: null,
+          model_name: null,
+          temperature: null,
+          input_tokens: null,
+          output_tokens: null,
+          error_code: "research_unavailable",
+          error_message: "The research provider timed out.",
+          started_at: "2026-01-01T00:00:00Z",
+          completed_at: "2026-01-01T00:01:00Z",
+          artifact: null,
+          content_md: null,
+        } satisfies DraftStage,
+      ],
+      total: 1,
+      page: 1,
+      per_page: 100,
+    });
+    mockCompileDraft.mockImplementation(
+      () => new Promise((resolve) => { finishCompile = resolve; }),
+    );
+    const { queryClient } = renderWorkspaceWithFailureBanner(makeDetail());
+
+    await user.click(await screen.findByRole("button", { name: "Create draft" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Create draft" }));
+    await waitFor(() => expect(mockCompileDraft).toHaveBeenCalledTimes(1));
+
+    // The request is accepted first. The later failed job/stage result arrives
+    // through the same query cache used by the live event/refetch path.
+    finishCompile(makeJob({ status: "pending", completed_at: null }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    queryClient.setQueryData(draftRoomKeys.jobs(42, { per_page: 10 }), {
+      items: [
+        makeJob({
+          status: "failed",
+          active_stage: null,
+          error_code: "research_unavailable",
+          error_message: "The research provider timed out.",
+        }),
+      ],
+      total: 1,
+      page: 1,
+      per_page: 10,
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(failureMessage);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(failureMessage));
+
+    // Re-delivery of the same terminal state must not duplicate its toast;
+    // the banner remains visible while the failed job is still current.
+    queryClient.setQueryData(draftRoomKeys.jobs(42, { per_page: 10 }), {
+      items: [
+        makeJob({
+          status: "failed",
+          active_stage: null,
+          error_code: "research_unavailable",
+          error_message: "The research provider timed out.",
+        }),
+      ],
+      total: 1,
+      page: 1,
+      per_page: 10,
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(failureMessage);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
   it("refetches the capabilities query when a compile rejects with worker_unavailable", async () => {
     const user = userEvent.setup();
     mockCompileDraft.mockRejectedValue(workerUnavailableError());

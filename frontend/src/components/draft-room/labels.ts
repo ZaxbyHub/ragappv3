@@ -320,6 +320,8 @@ export const READY_BLOCKER_LABELS: Record<string, string> = {
   invalid_state: "This project is not awaiting review.",
   not_current_revision: "This is not the current revision.",
   fact_not_current: "This revision has no current fact-check result.",
+  ready_research_loading: "Checking research for this revision.",
+  ready_research_unavailable: "Could not check research for this revision.",
   fact_candidate_mismatch:
     "The fact-check was run against different text. Run the newsroom again on this revision.",
   non_waivable_blocker: "This revision has factual blockers that cannot be waived.",
