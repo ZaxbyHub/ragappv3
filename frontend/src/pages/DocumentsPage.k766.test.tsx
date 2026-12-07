@@ -479,7 +479,12 @@ describe('DocumentsPage K766 acceptance checks', () => {
     // Discriminating assertion: the 404 (delete already landed via the
     // keepalive dispatch in production) surfaces SUCCESS, and no error toast
     // fires — deleting this branch reintroduces the false failure toast.
-    expect(vi.mocked(toast.success)).toHaveBeenCalledWith('Deleted document');
+    // (Critic NEW-1: the replay settles the original "Deleting" toast by id,
+    // naming the document.)
+    expect(vi.mocked(toast.success)).toHaveBeenCalledWith(
+      expect.stringMatching(/^Deleted /),
+      expect.objectContaining({ duration: 4000 }),
+    );
     expect(vi.mocked(toast.error)).not.toHaveBeenCalled();
     await act(async () => {
       utils.unmount();

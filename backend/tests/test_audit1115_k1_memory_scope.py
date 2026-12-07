@@ -719,3 +719,692 @@ class TestScopeMigrationOnUnindexedLegacyRows(unittest.TestCase):
             self.assertIn(("legacy memory rows scoped: 2",), journal)
         finally:
             conn.close()
+
+    def test_failed_backfill_is_journalled_reraised_and_keeps_fts_trigger(self):
+        """A backfill failure inside the BEGIN IMMEDIATE transaction rolls back
+        (the suspended FTS update trigger is restored with it), journals a
+        ``failed`` outcome and re-raises so boot reports it; the next run
+        converges."""
+        from app.models.database import migrate_add_memory_scope
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        db_path = str(Path(tmp) / "app.db")
+        run_migrations(db_path)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            trigger_before = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='memories_fts_update'"
+            ).fetchone()[0]
+            conn.execute("ALTER TABLE memories DROP COLUMN created_by")
+            conn.execute("ALTER TABLE memories DROP COLUMN scope")
+            conn.execute(
+                "INSERT INTO memories (id, content, vault_id) "
+                "VALUES (1, 'failing vault row', 10), (2, 'failing global row', NULL)"
+            )
+            conn.execute(
+                "CREATE TRIGGER fail_scope_backfill BEFORE UPDATE OF scope ON memories "
+                "BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with self.assertRaises(sqlite3.Error):
+            migrate_add_memory_scope(db_path)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT id, scope FROM memories ORDER BY id").fetchall(),
+                [(1, None), (2, None)],
+            )
+            trigger_after = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='memories_fts_update'"
+            ).fetchone()
+            self.assertIsNotNone(trigger_after, "FTS update trigger was lost")
+            self.assertEqual(trigger_after[0], trigger_before)
+            journal = conn.execute(
+                "SELECT phase, outcome, detail FROM migration_journal "
+                "WHERE migration_name = 'migrate_add_memory_scope'"
+            ).fetchall()
+            self.assertEqual(len(journal), 1, journal)
+            self.assertEqual(journal[0][:2], ("failed", "error"))
+            self.assertIn("injected backfill failure", journal[0][2])
+            conn.execute("DROP TRIGGER fail_scope_backfill")
+            conn.commit()
+        finally:
+            conn.close()
+
+        migrate_add_memory_scope(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT id, scope FROM memories ORDER BY id").fetchall(),
+                [(1, "vault"), (2, "global")],
+            )
+        finally:
+            conn.close()
+
+
+class TestScopeMutationRaces(_MemoryScopeBase):
+    """Edit/delete authorization must hold against the row as it is under
+    the write lock, not as it was read before the lock: a concurrent
+    re-scope to personal must not let a vault writer/admin overwrite or
+    delete the author's now-personal memory."""
+
+    def _rescope_to_personal_before_lock(self, memory_id: int):
+        import contextlib
+
+        import app.api.routes.memories as mroutes
+
+        original = mroutes._atomic_memory_write
+        db_path = self._db_path
+
+        @contextlib.asynccontextmanager
+        async def racing(conn):
+            # The author's concurrent re-scope commits between this request's
+            # authorization read and its write lock.
+            other = sqlite3.connect(db_path)
+            try:
+                other.execute(
+                    "UPDATE memories SET scope = 'personal' WHERE id = ?", (memory_id,)
+                )
+                other.commit()
+            finally:
+                other.close()
+            async with original(conn):
+                yield
+
+        return patch.object(mroutes, "_atomic_memory_write", racing)
+
+    def test_update_rechecks_authorization_under_the_lock(self):
+        resp = self._create(ALICE, "race original alice note", "vault", ALPHA)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        mem_id = int(resp.json()["id"])
+        with self._rescope_to_personal_before_lock(mem_id):
+            resp = self.client.put(
+                f"/api/memories/{mem_id}",
+                json={"content": "bob overwrote it"},
+                headers=_h(BOB),
+            )
+        # Same answer a fresh request against the personal row gets.
+        self.assertEqual(resp.status_code, 404, resp.text)
+        self.assertEqual(
+            self._row(mem_id),
+            {
+                "id": mem_id,
+                "content": "race original alice note",
+                "vault_id": ALPHA,
+                "scope": "personal",
+                "created_by": ALICE,
+            },
+        )
+
+    def test_delete_rechecks_authorization_under_the_lock(self):
+        resp = self._create(ALICE, "race delete alice note", "vault", ALPHA)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        mem_id = int(resp.json()["id"])
+        with self._rescope_to_personal_before_lock(mem_id):
+            resp = self.client.delete(f"/api/memories/{mem_id}", headers=_h(SUPERADMIN))
+        self.assertEqual(resp.status_code, 404, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "personal")
+        self.assertEqual(self._row(mem_id)["content"], "race delete alice note")
+
+    def test_update_by_the_author_still_succeeds_after_a_concurrent_rescope(self):
+        resp = self._create(ALICE, "race author note", "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        with self._rescope_to_personal_before_lock(mem_id):
+            resp = self.client.put(
+                f"/api/memories/{mem_id}",
+                json={"content": "race author note edited"},
+                headers=_h(ALICE),
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["scope"], "personal")
+        self.assertEqual(self._row(mem_id)["content"], "race author note edited")
+
+
+class TestRescopeToPersonalRules(_MemoryScopeBase):
+    """Only the author may make a memory personal (vault admins and app
+    admins included are refused, and an authorless legacy row cannot become
+    personal), and a memory published into any vault wiki cannot become
+    personal until it is removed from the wiki."""
+
+    def _claims_from(self, memory_id: int):
+        conn = sqlite3.connect(self._db_path)
+        try:
+            return conn.execute(
+                "SELECT c.id, c.vault_id, c.status FROM wiki_claims c "
+                "JOIN wiki_claim_sources s ON s.claim_id = c.id "
+                "WHERE s.memory_id = ? ORDER BY c.id",
+                (memory_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_only_the_author_can_make_a_memory_personal(self):
+        resp = self._create(ALICE, "alice authored vault fact", "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        for non_author in (SUPERADMIN, ADMIN, BOB):
+            resp = self.client.put(
+                f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(non_author)
+            )
+            self.assertEqual(resp.status_code, 403, f"user {non_author}: {resp.text}")
+        self.assertEqual(
+            self._row(mem_id),
+            {
+                "id": mem_id,
+                "content": "alice authored vault fact",
+                "vault_id": ALPHA,
+                "scope": "vault",
+                "created_by": ALICE,
+            },
+        )
+        # Legacy rows carry no author: nobody can make them personal.
+        for caller in (SUPERADMIN, ADMIN):
+            for legacy in (LEGACY_ALPHA, LEGACY_GLOBAL):
+                resp = self.client.put(
+                    f"/api/memories/{legacy}", json={"scope": "personal"}, headers=_h(caller)
+                )
+                self.assertEqual(resp.status_code, 403, resp.text)
+                self.assertIn("author", resp.json()["detail"])
+        self.assertEqual(self._row(LEGACY_ALPHA)["scope"], "vault")
+        self.assertIsNone(self._row(LEGACY_ALPHA)["created_by"])
+        self.assertEqual(self._row(LEGACY_GLOBAL)["scope"], "global")
+        # Admins keep their vault-policy powers: the superadmin can still
+        # delete alice's vault memory.
+        resp = self.client.delete(f"/api/memories/{mem_id}", headers=_h(SUPERADMIN))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertIsNone(self._row(mem_id))
+        # The author can.
+        resp = self._create(ALICE, "alice second vault fact", "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        resp = self.client.put(
+            f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(ALICE)
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self._row(mem_id)["created_by"], ALICE)
+
+    def test_global_memory_in_a_wiki_cannot_become_personal(self):
+        content = "Justice Sakyi is the AFOMIS Chief."
+        resp = self._create(ADMIN, content, "global")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        mem_id = int(resp.json()["id"])
+        resp = self.client.post(
+            "/api/wiki/promote-memory",
+            json={"memory_id": mem_id, "vault_id": ALPHA, "status": "verified"},
+            headers=_h(ADMIN),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        claims = self._claims_from(mem_id)
+        self.assertTrue(claims)
+
+        resp = self.client.put(
+            f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(ADMIN)
+        )
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertIn("wiki", resp.json()["detail"])
+        self.assertEqual(self._row(mem_id)["scope"], "global")
+        self.assertEqual(self._claims_from(mem_id), claims)
+
+    def test_vault_memory_in_a_wiki_cannot_become_personal_until_removed(self):
+        content = "Justice Sakyi is the AFOMIS Chief. Secret plan zebra."
+        resp = self._create(ALICE, content, "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        resp = self.client.post(
+            "/api/wiki/promote-memory",
+            json={"memory_id": mem_id, "vault_id": ALPHA},
+            headers=_h(ALICE),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        page_id = resp.json()["page"]["id"]
+        claims = self._claims_from(mem_id)
+        self.assertTrue(claims)
+
+        def rescope():
+            return self.client.put(
+                f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(ALICE)
+            )
+
+        resp = rescope()
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "vault")
+        self.assertEqual(self._claims_from(mem_id), claims)
+
+        # Removing the claims is not enough while the page holding the
+        # memory's text remains readable by the vault.
+        for claim_id, _vault, _status in claims:
+            resp = self.client.delete(f"/api/wiki/claims/{claim_id}", headers=_h(ALICE))
+            self.assertEqual(resp.status_code, 204, resp.text)
+        resp = rescope()
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "vault")
+        resp = self.client.get(f"/api/wiki/pages/{page_id}?vault_id={ALPHA}", headers=_h(CAROL))
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        resp = self.client.delete(
+            f"/api/wiki/pages/{page_id}?vault_id={ALPHA}", headers=_h(SUPERADMIN)
+        )
+        self.assertEqual(resp.status_code, 204, resp.text)
+        resp = rescope()
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "personal")
+        # And a personal memory still cannot be promoted back.
+        resp = self.client.post(
+            "/api/wiki/promote-memory",
+            json={"memory_id": mem_id, "vault_id": ALPHA},
+            headers=_h(ALICE),
+        )
+        self.assertEqual(resp.status_code, 404, resp.text)
+        self.assertEqual(self._claims_from(mem_id), [])
+
+
+    def test_page_created_record_alone_blocks_rescope_after_page_edit(self):
+        """A promoted page whose body was later edited (and whose claims were
+        removed) is still traced to the memory by its page_created record."""
+        content = "The orchid team ships on fridays only."
+        resp = self._create(ALICE, content, "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        resp = self.client.post(
+            "/api/wiki/promote-memory",
+            json={"memory_id": mem_id, "vault_id": ALPHA},
+            headers=_h(ALICE),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        page_id = resp.json()["page"]["id"]
+        for claim_id, _vault, _status in self._claims_from(mem_id):
+            resp = self.client.delete(f"/api/wiki/claims/{claim_id}", headers=_h(ALICE))
+            self.assertEqual(resp.status_code, 204, resp.text)
+        conn = sqlite3.connect(self._db_path)
+        try:
+            conn.execute(
+                "UPDATE wiki_pages SET markdown = ? WHERE id = ?",
+                ("Edited by a curator after promotion.", page_id),
+            )
+            conn.commit()
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM wiki_claim_sources WHERE memory_id = ?", (mem_id,)
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            conn.close()
+
+        resp = self.client.put(
+            f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(ALICE)
+        )
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "vault")
+
+    def test_page_matching_memory_text_alone_blocks_rescope(self):
+        """A legacy page (no claims, no page_created record) whose body is
+        exactly the memory's text blocks the re-scope."""
+        content = "The heron project budget is frozen until audit."
+        resp = self._create(ALICE, content, "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        conn = sqlite3.connect(self._db_path)
+        try:
+            from app.services.wiki_store import WikiStore
+
+            WikiStore(conn).create_page(
+                vault_id=BETA, title="Heron", page_type="entity", markdown=content
+            )
+        finally:
+            conn.close()
+
+        resp = self.client.put(
+            f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(ALICE)
+        )
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "vault")
+
+
+class TestUserDeletionRemovesPersonalMemories(_MemoryScopeBase):
+    """Deleting a user deletes that user's personal memories in the same
+    transaction (FTS kept consistent by the triggers); their vault and global
+    memories, and everyone else's personal memories, are untouched."""
+
+    def _seed(self):
+        ids = {}
+        for key, user, content, scope, vault in (
+            ("alice_p_alpha", ALICE, "nebula alice personal alpha", "personal", ALPHA),
+            ("alice_p_any", ALICE, "nebula alice personal anywhere", "personal", None),
+            ("alice_vault", ALICE, "nebula alice vault fact", "vault", ALPHA),
+            ("bob_p", BOB, "nebula bob personal", "personal", ALPHA),
+            ("admin_global", ADMIN, "nebula admin global", "global", None),
+        ):
+            resp = self._create(user, content, scope, vault)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            ids[key] = int(resp.json()["id"])
+        return ids
+
+    def _fts_ids(self, term: str):
+        conn = sqlite3.connect(self._db_path)
+        try:
+            return {
+                r[0]
+                for r in conn.execute(
+                    "SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", (term,)
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+
+    def test_deleting_a_user_deletes_only_their_personal_memories(self):
+        ids = self._seed()
+        resp = self.client.delete(f"/api/users/{ALICE}", headers=_h(SUPERADMIN))
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        self.assertIsNone(self._row(ids["alice_p_alpha"]))
+        self.assertIsNone(self._row(ids["alice_p_any"]))
+        # Her vault memory stays a vault memory, authorship kept as recorded.
+        self.assertEqual(
+            self._row(ids["alice_vault"]),
+            {
+                "id": ids["alice_vault"],
+                "content": "nebula alice vault fact",
+                "vault_id": ALPHA,
+                "scope": "vault",
+                "created_by": ALICE,
+            },
+        )
+        self.assertEqual(self._row(ids["bob_p"])["scope"], "personal")
+        self.assertEqual(self._row(ids["admin_global"])["scope"], "global")
+        self.assertEqual(self._row(LEGACY_ALPHA)["content"], "legacy quasar alpha note")
+        # FTS follows the rows.
+        self.assertEqual(
+            self._fts_ids("nebula"),
+            {ids["alice_vault"], ids["bob_p"], ids["admin_global"]},
+        )
+        conn = sqlite3.connect(self._db_path)
+        try:
+            conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')")
+        finally:
+            conn.close()
+
+    def test_refused_user_deletion_keeps_their_personal_memories(self):
+        import app.api.routes.users as users_routes
+
+        ids = self._seed()
+        # The in-transaction recheck refuses after the fast-path passed: the
+        # personal-memory delete must roll back with the user delete.
+        with patch.object(
+            users_routes, "_vaults_orphaned_by_user_delete", side_effect=[[], [ALPHA]]
+        ):
+            resp = self.client.delete(f"/api/users/{ALICE}", headers=_h(SUPERADMIN))
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertEqual(self._row(ids["alice_p_alpha"])["scope"], "personal")
+        self.assertEqual(self._row(ids["alice_p_any"])["scope"], "personal")
+        self.assertIn(ids["alice_p_any"], self._fts_ids("nebula"))
+
+
+class TestPromoteRacesRescopeToPersonal(_MemoryScopeBase):
+    """A promotion that read the memory while it was still a vault memory
+    must not publish it once its author has re-scoped it to personal: the
+    scope is re-checked under the write lock that first writes wiki rows
+    (and again before each later write), so the promotion refuses with the
+    same not-found answer and writes nothing."""
+
+    CONTENT = "Justice Sakyi is the AFOMIS Chief. Major Justin Woods is the AFOMIS Director."
+
+    def _wiki_counts(self):
+        conn = sqlite3.connect(self._db_path)
+        try:
+            return {
+                table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+                for table in (
+                    "wiki_pages",
+                    "wiki_claims",
+                    "wiki_claim_sources",
+                    "wiki_entities",
+                    "wiki_relations",
+                    "wiki_activity_log",
+                )
+            }
+        finally:
+            conn.close()
+
+    def _rescope_after_promote_reads(self, memory_id: int):
+        """Commit the author's re-scope right after promote_memory has read the
+        memory (it extracts entities from the content it read) and before
+        its first wiki write."""
+        import app.services.wiki_compiler as compiler_module
+
+        original = compiler_module.extract_entities_from_text
+        db_path = self._db_path
+        fired = []
+
+        def racing(text):
+            if not fired:
+                fired.append(True)
+                other = sqlite3.connect(db_path)
+                try:
+                    other.execute(
+                        "UPDATE memories SET scope = 'personal' WHERE id = ?", (memory_id,)
+                    )
+                    other.commit()
+                finally:
+                    other.close()
+            return original(text)
+
+        return patch.object(compiler_module, "extract_entities_from_text", racing), fired
+
+    def _assert_promote_refused(self, memory_id: int, body_extra: dict):
+        before = self._wiki_counts()
+        racer, fired = self._rescope_after_promote_reads(memory_id)
+        with racer:
+            resp = self.client.post(
+                "/api/wiki/promote-memory",
+                json={"memory_id": memory_id, "vault_id": ALPHA, **body_extra},
+                headers=_h(ALICE),
+            )
+        self.assertEqual(fired, [True], "the race was not injected")
+        self.assertEqual(resp.status_code, 404, resp.text)
+        self.assertEqual(self._wiki_counts(), before)
+        self.assertEqual(self._row(memory_id)["scope"], "personal")
+        conn = sqlite3.connect(self._db_path)
+        try:
+            sources = conn.execute(
+                "SELECT COUNT(*) FROM wiki_claim_sources WHERE memory_id = ?", (memory_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(sources, 0)
+
+    def test_promote_creating_a_page_refuses_after_concurrent_rescope(self):
+        resp = self._create(ALICE, self.CONTENT, "vault", ALPHA)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self._assert_promote_refused(int(resp.json()["id"]), {})
+
+    def test_promote_into_an_existing_page_refuses_after_concurrent_rescope(self):
+        conn = sqlite3.connect(self._db_path)
+        try:
+            from app.services.wiki_store import WikiStore
+
+            page = WikiStore(conn).create_page(
+                vault_id=ALPHA, title="AFOMIS", page_type="entity", markdown="AFOMIS"
+            )
+        finally:
+            conn.close()
+        resp = self._create(ALICE, self.CONTENT, "vault", ALPHA)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self._assert_promote_refused(int(resp.json()["id"]), {"target_page_id": page.id})
+
+    def test_promote_without_a_race_still_publishes(self):
+        resp = self._create(ALICE, self.CONTENT, "vault", ALPHA)
+        mem_id = int(resp.json()["id"])
+        resp = self.client.post(
+            "/api/wiki/promote-memory",
+            json={"memory_id": mem_id, "vault_id": ALPHA},
+            headers=_h(ALICE),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(len(resp.json()["claims"]), 2)
+        # Page creation and its provenance record commit together.
+        conn = sqlite3.connect(self._db_path)
+        try:
+            provenance = conn.execute(
+                "SELECT COUNT(*) FROM wiki_activity_log WHERE action = 'page_created' "
+                "AND target_id = ? AND json_extract(details_json, '$.source_memory_id') = ?",
+                (resp.json()["page"]["id"], mem_id),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(provenance, 1)
+
+
+class TestCuratorClaimsFromPromotedMemory(_MemoryScopeBase):
+    """Curator claims written while promoting a memory carry that memory as a
+    source (the direct promote's source shape), so the memory cannot then be
+    re-scoped to personal while they remain in the wiki."""
+
+    CONTENT = "the nimbus rollout starts in march for every regional office."
+    CLAIM = "the nimbus rollout starts in march"
+
+    def setUp(self):
+        super().setUp()
+        keys = (
+            "wiki_llm_curator_enabled",
+            "wiki_llm_curator_url",
+            "wiki_llm_curator_model",
+            "wiki_llm_curator_mode",
+            "wiki_llm_curator_require_quote_match",
+            "wiki_llm_curator_require_chunk_id",
+            "wiki_llm_curator_run_on_manual",
+        )
+        saved = {k: getattr(settings, k) for k in keys}
+        self.addCleanup(lambda: [setattr(settings, k, v) for k, v in saved.items()])
+        settings.wiki_llm_curator_enabled = True
+        settings.wiki_llm_curator_url = "https://curator-invalid.example"
+        settings.wiki_llm_curator_model = "stub-model"
+        settings.wiki_llm_curator_mode = "active_if_verified"
+        settings.wiki_llm_curator_require_quote_match = True
+        settings.wiki_llm_curator_require_chunk_id = True
+        settings.wiki_llm_curator_run_on_manual = True
+
+    def test_curator_claims_block_a_rescope_to_personal(self):
+        import json
+
+        payload = json.dumps({"claims": [{
+            "claim_text": self.CLAIM,
+            "claim_type": "fact",
+            "subject": "nimbus rollout",
+            "source_quote": self.CLAIM,
+            "chunk_id": "text_0",
+            "confidence": 0.9,
+        }]})
+
+        class _StubCuratorClient:
+            def __init__(self, *a, **k):
+                pass
+
+            async def propose(self, *_a, **_k):
+                return payload
+
+        conn = sqlite3.connect(self._db_path)
+        try:
+            from app.services.wiki_store import WikiStore
+
+            page = WikiStore(conn).create_page(
+                vault_id=ALPHA, title="Rollouts", page_type="entity", markdown="Rollouts"
+            )
+        finally:
+            conn.close()
+        resp = self._create(ALICE, self.CONTENT, "vault", ALPHA)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        mem_id = int(resp.json()["id"])
+
+        with patch("app.services.wiki_compiler.CuratorClient", _StubCuratorClient):
+            resp = self.client.post(
+                "/api/wiki/promote-memory",
+                json={"memory_id": mem_id, "vault_id": ALPHA, "target_page_id": page.id},
+                headers=_h(ALICE),
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        conn = sqlite3.connect(self._db_path)
+        try:
+            claims = conn.execute(
+                "SELECT id, created_by_kind FROM wiki_claims WHERE vault_id = ? AND claim_text = ?",
+                (ALPHA, self.CLAIM),
+            ).fetchall()
+            self.assertEqual(len(claims), 1, claims)
+            self.assertEqual(claims[0][1], "llm_curator")
+            memory_sources = conn.execute(
+                "SELECT source_kind, memory_id, source_label, quote FROM wiki_claim_sources "
+                "WHERE claim_id = ? AND memory_id IS NOT NULL",
+                (claims[0][0],),
+            ).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(
+            memory_sources, [("memory", mem_id, f"memory:{mem_id}", self.CONTENT)]
+        )
+
+        resp = self.client.put(
+            f"/api/memories/{mem_id}", json={"scope": "personal"}, headers=_h(ALICE)
+        )
+        self.assertEqual(resp.status_code, 409, resp.text)
+        self.assertEqual(self._row(mem_id)["scope"], "vault")
+
+    def test_curator_writes_nothing_after_a_concurrent_rescope(self):
+        """A re-scope to personal landing while the curator runs refuses the
+        promote before any curator claim is written."""
+        import json
+
+        payload = json.dumps({"claims": [{
+            "claim_text": self.CLAIM,
+            "claim_type": "fact",
+            "subject": "nimbus rollout",
+            "source_quote": self.CLAIM,
+            "chunk_id": "text_0",
+            "confidence": 0.9,
+        }]})
+        resp = self._create(ALICE, self.CONTENT, "vault", ALPHA)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        mem_id = int(resp.json()["id"])
+        db_path = self._db_path
+
+        class _RescopingCuratorClient:
+            def __init__(self, *a, **k):
+                pass
+
+            async def propose(self, *_a, **_k):
+                c = sqlite3.connect(db_path)
+                try:
+                    c.execute("UPDATE memories SET scope = 'personal' WHERE id = ?", (mem_id,))
+                    c.commit()
+                finally:
+                    c.close()
+                return payload
+
+        conn = sqlite3.connect(self._db_path)
+        try:
+            from app.services.wiki_store import WikiStore
+
+            page = WikiStore(conn).create_page(
+                vault_id=ALPHA, title="Rollouts", page_type="entity", markdown="Rollouts"
+            )
+        finally:
+            conn.close()
+        with patch("app.services.wiki_compiler.CuratorClient", _RescopingCuratorClient):
+            resp = self.client.post(
+                "/api/wiki/promote-memory",
+                json={"memory_id": mem_id, "vault_id": ALPHA, "target_page_id": page.id},
+                headers=_h(ALICE),
+            )
+        self.assertEqual(resp.status_code, 404, resp.text)
+        conn = sqlite3.connect(self._db_path)
+        try:
+            curator_claims = conn.execute(
+                "SELECT COUNT(*) FROM wiki_claims WHERE vault_id = ? AND claim_text = ?",
+                (ALPHA, self.CLAIM),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(curator_claims, 0)

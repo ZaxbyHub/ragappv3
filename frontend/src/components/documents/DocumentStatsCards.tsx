@@ -1,5 +1,6 @@
+import type { ReactNode } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { FileText, Layers, HardDrive, CheckCircle } from "lucide-react";
+import { FileText, Layers, HardDrive, CheckCircle, Loader, XCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatFileSize } from "@/lib/formatters";
 import type { DocumentStatsResponse } from "@/lib/api";
@@ -18,7 +19,46 @@ interface DocumentStatsCardsProps {
   statusFilter?: DocumentStatusFilter;
   /** When provided, the document-count tiles become filter toggles. */
   onStatusFilterChange?: (filter: DocumentStatusFilter) => void;
+  /**
+   * True while a search, tag or folder filter also narrows the table (review
+   * F5). The tiles count the whole vault, so no tile then claims (via
+   * aria-pressed) that the table shows exactly what it counts.
+   */
+  narrowedByOtherFilters?: boolean;
 }
+
+/**
+ * Status tiles (issue #1166 AC3 + maintainer extra X4). Each counts ONE exact
+ * `files.status` value from the stats endpoint's GROUP BY and filters the
+ * table with the list route's `status = ?` equality, so the tile's number is
+ * exactly the filtered row count. `error` is the files table's failure
+ * status (its CHECK constraint has no `failed`).
+ */
+const STATUS_TILES: ReadonlyArray<{
+  status: string;
+  label: string;
+  action: string;
+  icon: ReactNode;
+}> = [
+  {
+    status: "indexed",
+    label: "Indexed",
+    action: "show only indexed documents",
+    icon: <CheckCircle className="h-6 w-6 text-muted-foreground" />,
+  },
+  {
+    status: "processing",
+    label: "Processing",
+    action: "show only documents being processed",
+    icon: <Loader className="h-6 w-6 text-muted-foreground" />,
+  },
+  {
+    status: "error",
+    label: "Failed",
+    action: "show only documents that failed to process",
+    icon: <XCircle className="h-6 w-6 text-muted-foreground" />,
+  },
+];
 
 /**
  * Stretched toggle over a tile (the card keeps its heading structure; the
@@ -45,76 +85,94 @@ function TileToggle({
   );
 }
 
+function StatTile({
+  icon,
+  label,
+  value,
+  toggle,
+}: {
+  icon: ReactNode;
+  label: string;
+  value: ReactNode;
+  toggle?: { name: string; pressed: boolean; onActivate: () => void };
+}) {
+  return (
+    <Card className={cn(toggle && "relative", toggle?.pressed && "ring-2 ring-primary")}>
+      <CardContent className="pt-6">
+        <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3" aria-hidden="true">
+          {icon}
+        </div>
+        <CardHeader className="pt-0 pb-2">
+          <CardDescription>{label}</CardDescription>
+          <CardTitle className="text-3xl">{value}</CardTitle>
+        </CardHeader>
+      </CardContent>
+      {toggle && (
+        <TileToggle label={toggle.name} pressed={toggle.pressed} onActivate={toggle.onActivate} />
+      )}
+    </Card>
+  );
+}
+
 export function DocumentStatsCards({
   stats,
   statusFilter = null,
   onStatusFilterChange,
+  narrowedByOtherFilters = false,
 }: DocumentStatsCardsProps) {
-  const indexedCount = stats.documents_by_status?.indexed || 0;
   const interactive = onStatusFilterChange != null;
-  const allPressed = interactive && statusFilter == null;
-  const indexedPressed = interactive && statusFilter === "indexed";
+  // A tile is pressed only when the table shows exactly what it counts.
+  const isPressed = (filter: DocumentStatusFilter) =>
+    interactive && !narrowedByOtherFilters && statusFilter === filter;
+  const allPressed = isPressed(null);
   return (
-    <div className="grid gap-4 md:grid-cols-4">
-      <Card className={cn(interactive && "relative", allPressed && "ring-2 ring-primary")}>
-        <CardContent className="pt-6">
-          <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3" aria-hidden="true">
-            <FileText className="h-6 w-6 text-muted-foreground" />
-          </div>
-          <CardHeader className="pt-0 pb-2">
-            <CardDescription>Total Documents</CardDescription>
-            <CardTitle className="text-3xl">{stats.total_documents}</CardTitle>
-          </CardHeader>
-        </CardContent>
-        {interactive && (
-          <TileToggle
-            label={`Total Documents (${stats.total_documents}): show all documents`}
-            pressed={allPressed}
-            onActivate={() => onStatusFilterChange(null)}
+    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+      <StatTile
+        icon={<FileText className="h-6 w-6 text-muted-foreground" />}
+        label="Total Documents"
+        value={stats.total_documents}
+        toggle={
+          interactive
+            ? {
+                name: `Total Documents (${stats.total_documents}): show all documents`,
+                pressed: allPressed,
+                onActivate: () => onStatusFilterChange(null),
+              }
+            : undefined
+        }
+      />
+      <StatTile
+        icon={<Layers className="h-6 w-6 text-muted-foreground" />}
+        label="Total Chunks"
+        value={stats.total_chunks}
+      />
+      <StatTile
+        icon={<HardDrive className="h-6 w-6 text-muted-foreground" />}
+        label="Total Size"
+        value={formatFileSize(stats.total_size_bytes)}
+      />
+      {STATUS_TILES.map((tile) => {
+        const count = stats.documents_by_status?.[tile.status] || 0;
+        const pressed = isPressed(tile.status);
+        return (
+          <StatTile
+            key={tile.status}
+            icon={tile.icon}
+            label={tile.label}
+            value={count}
+            toggle={
+              interactive
+                ? {
+                    name: `${tile.label} (${count}): ${tile.action}`,
+                    pressed,
+                    // Toggle: activating the pressed tile returns to all documents.
+                    onActivate: () => onStatusFilterChange(pressed ? null : tile.status),
+                  }
+                : undefined
+            }
           />
-        )}
-      </Card>
-      <Card>
-        <CardContent className="pt-6">
-          <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3" aria-hidden="true">
-            <Layers className="h-6 w-6 text-muted-foreground" />
-          </div>
-          <CardHeader className="pt-0 pb-2">
-            <CardDescription>Total Chunks</CardDescription>
-            <CardTitle className="text-3xl">{stats.total_chunks}</CardTitle>
-          </CardHeader>
-        </CardContent>
-      </Card>
-      <Card>
-        <CardContent className="pt-6">
-          <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3" aria-hidden="true">
-            <HardDrive className="h-6 w-6 text-muted-foreground" />
-          </div>
-          <CardHeader className="pt-0 pb-2">
-            <CardDescription>Total Size</CardDescription>
-            <CardTitle className="text-3xl">{formatFileSize(stats.total_size_bytes)}</CardTitle>
-          </CardHeader>
-        </CardContent>
-      </Card>
-      <Card className={cn(interactive && "relative", indexedPressed && "ring-2 ring-primary")}>
-        <CardContent className="pt-6">
-          <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3" aria-hidden="true">
-            <CheckCircle className="h-6 w-6 text-muted-foreground" />
-          </div>
-          <CardHeader className="pt-0 pb-2">
-            <CardDescription>Indexed</CardDescription>
-            <CardTitle className="text-3xl">{indexedCount}</CardTitle>
-          </CardHeader>
-        </CardContent>
-        {interactive && (
-          <TileToggle
-            label={`Indexed (${indexedCount}): show only indexed documents`}
-            pressed={indexedPressed}
-            // Toggle: activating the pressed tile returns to all documents.
-            onActivate={() => onStatusFilterChange(indexedPressed ? null : "indexed")}
-          />
-        )}
-      </Card>
+        );
+      })}
     </div>
   );
 }

@@ -26,7 +26,13 @@ vault, and a deleted vault's memories have a stated fate).
   choice is made, and the choice is cleared after each add. Memory cards show
   a Personal / Vault / Global badge; Promote to Wiki is disabled for personal
   memories (the backend refuses them too, so a vault writer cannot publish
-  another user's personal memory into the shared wiki).
+  another user's personal memory into the shared wiki). A vault memory needs
+  write access to the vault, so a member with read-only access sees "This
+  vault" disabled, with a note that they can add personal memories only.
+  The selected option is now visibly marked: the shared radio button
+  (`components/ui/radio-group.tsx`) draws a filled dot for the checked
+  option. Before this change the checked and unchecked options looked the
+  same, here and in the draft-room promote dialog.
 - **Memories API.** `POST /api/memories` accepts `scope`
   (`personal` | `vault` | `global`) and `PUT /api/memories/{id}` accepts
   `scope` plus an optional `vault_id` for a re-scope:
@@ -37,10 +43,36 @@ vault, and a deleted vault's memories have a stated fate).
   - taking a vault memory away from its vault's readers (re-scoping it to
     personal/global or moving it) needs vault admin unless the caller
     authored it — the same bar as deleting it;
+  - only the memory's **author** can re-scope it to personal (`403` for
+    everyone else, vault admins and app admins included — a re-scope never
+    transfers ownership; admins can still delete it under the vault policy).
+    A pre-#1168 memory has no recorded author and cannot be made personal
+    (`403`);
+  - a memory that is still published in any vault wiki — a wiki claim citing
+    it (any status), a page promotion created from it, or a page whose body is
+    exactly its text — cannot be re-scoped to personal (`409`); remove its
+    claims and pages from the wiki first. Promoting a personal memory stays
+    refused (`404`), including a promotion already in progress when the
+    author re-scopes: promotion re-checks the memory under the write lock of
+    each wiki write (a new claim now commits together with its memory
+    source, and a new page with its provenance record) and writes nothing
+    once the memory is personal. Claims the LLM curator writes while
+    promoting a memory also cite that memory as a source, so they block the
+    re-scope the same way;
   - `vault_id` without `scope` on update is rejected (`422`).
   Omitting `scope` on create keeps the previous behaviour (vault memory when
   `vault_id` is set, global otherwise). Memory responses gain `scope` and
   `vault_id`.
+  Edits and deletes re-check the row's vault, scope and author under the
+  write lock and authorize again when a concurrent request changed them, so a
+  concurrent re-scope to personal cannot let a vault writer or admin
+  overwrite or delete the author's now-personal memory (they get the `404` a
+  fresh request would).
+- **Deleting a user account deletes that user's personal memories**
+  (maintainer decision) in the same transaction as the user row, keeping
+  `memories_fts` in step through its triggers; a refused or failed deletion
+  keeps them. Their vault and global memories stay, with `created_by` left
+  as recorded (user ids are `AUTOINCREMENT`, never reused).
 - **Vault deletion (maintainer decision, November 18, 2026; supersedes the
   PR #1013 / #723 reassign-to-global policy).** A confirmed
   `DELETE /api/vaults/{id}` now, in its single transaction:
@@ -79,15 +111,14 @@ constraint failed") on rows that predate the earlier `importance NOT NULL
 DEFAULT` column, which would abort boot. Every write path validates the scope
 in application code. The backfill only writes `scope`, so it suspends the
 `memories_fts_update` trigger for its transaction and restores the trigger's
-exact SQL. The trigger would otherwise issue an FTS5 delete for legacy rows
+exact SQL; a failure rolls the transaction back (trigger included), is
+journalled as `failed` and aborts boot. The trigger would otherwise issue an FTS5 delete for legacy rows
 the FTS index never held, which errors.
 
 ## Known boundaries (disclosed)
 
-- `memories.created_by` has no foreign key to `users`: deleting a user leaves
-  their personal memories in place and unreachable by anyone (no other user or
-  admin can list or delete them). Their fate on user deletion is not part of
-  the November 18 decision.
+- `memories.created_by` has no foreign key to `users`; the user-deletion
+  route removes the user's personal memories explicitly (above).
 - Personal memories are excluded from the admin "all vaults" memory list and
   search, except the admin's own.
 
@@ -99,5 +130,8 @@ the FTS index never held, which errors.
 - `backend/tests/test_qualification_approved_policies.py`
   (`TestVaultDeletionMemoryPolicy`) — exact post-delete row set, retrieval,
   retry and rollback controls, and preview-vs-persisted count parity.
-- `frontend/src/pages/MemoryPage.scope.test.tsx` — the required scope choice.
+- `frontend/src/pages/MemoryPage.scope.test.tsx` — the required scope choice,
+  and "This vault" disabled for a read-only member.
+- `frontend/src/components/ui/radio-group.test.tsx` — the checked option is
+  marked.
 - Regression floor: `backend/tests/test_memory_global_authz.py`.

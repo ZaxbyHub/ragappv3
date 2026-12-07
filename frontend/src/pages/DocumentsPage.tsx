@@ -109,6 +109,10 @@ export default function DocumentsPage() {
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearchQuery, isSearching] = useDebounce(searchQuery, 300);
+  // Review F5: clearing the search (a stat tile, "Clear filters") applies at
+  // once — only a non-empty query waits for the debounce, so the first fetch
+  // after a clear never carries the old search.
+  const listSearch = searchQuery.trim() === "" ? "" : debouncedSearchQuery;
   const [isScanning, setIsScanning] = useState(false);
   const [rejectedFiles, setRejectedFiles] = useState<string[]>([]);
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
@@ -242,6 +246,21 @@ export default function DocumentsPage() {
   // replays them through the normal path so an Undo click can never re-show
   // a document whose delete already survived teardown.
   const dispatchedPagehideDeletesRef = useRef<Set<string>>(new Set());
+  // Doc ids whose DELETE has been SENT by any path (undo-window timer,
+  // SPA-unmount / before-logout flush, pagehide keepalive). Undo is a lie
+  // once the request is out, so the Undo action consults this set.
+  const sentDeletesRef = useRef<Set<string>>(new Set());
+  // The undo-window toast of each pending delete (issue #1160 AC1 / review
+  // F1): a flush updates it in place so it never keeps offering Undo for a
+  // delete that was already sent.
+  const pendingDeleteToastsRef = useRef<Map<string, { toastId: string | number; target: string }>>(
+    new Map()
+  );
+  // The "Deleting" toast of each pagehide-flushed delete (critic NEW-1): the
+  // bfcache replay settles that same toast by id so it can never linger.
+  const pagehideDeleteToastsRef = useRef<Map<string, { toastId: string | number; target: string }>>(
+    new Map()
+  );
 
   useEffect(
     () => () => {
@@ -277,8 +296,11 @@ export default function DocumentsPage() {
       clearTimeout(timer);
       const confirmedOwner = pendingDeleteOwnersRef.current.get(docId);
       pendingDeleteOwnersRef.current.delete(docId);
+      const pendingToast = pendingDeleteToastsRef.current.get(docId);
+      pendingDeleteToastsRef.current.delete(docId);
       if (confirmedOwner && ownerNow !== confirmedOwner) {
         // The confirming principal is gone; the intent dies with it.
+        if (pendingToast) toast.dismiss(pendingToast.toastId);
         setOptimisticallyDeletedIds((previous) => {
           const next = new Set(previous);
           next.delete(docId);
@@ -286,17 +308,44 @@ export default function DocumentsPage() {
         });
         return;
       }
+      // From here the delete is sent (or, for a no-credential pagehide,
+      // committed to the pageshow replay): Undo is no longer offered and
+      // the toast says so (review F1).
+      sentDeletesRef.current.add(docId);
+      if (pendingToast) {
+        toast(`Deleting "${pendingToast.target}"`, {
+          id: pendingToast.toastId,
+          description: "Delete sent. Waiting for the server to confirm.",
+          duration: Infinity,
+          action: undefined,
+        });
+      }
       if (pagehide) {
         dispatchedPagehideDeletesRef.current.add(docId);
+        if (pendingToast) pagehideDeleteToastsRef.current.set(docId, pendingToast);
         if (deleteDocumentKeepalive(docId)) return;
         // No CSRF credential: the keepalive channel never fired. Leave the
         // id in the replay registry — pageshow (bfcache return) replays it.
         return;
       }
       inflight.push(
-        deleteDocument(docId).catch(() => {
-          failed += 1;
-        })
+        deleteDocument(docId).then(
+          () => {
+            if (pendingToast) {
+              toast.success(`Deleted "${pendingToast.target}"`, {
+                id: pendingToast.toastId,
+                description: undefined,
+                duration: 4000,
+              });
+            }
+          },
+          () => {
+            failed += 1;
+            // The aggregate failure toast below reports it; drop the
+            // per-document "Deleting" toast so it cannot linger.
+            if (pendingToast) toast.dismiss(pendingToast.toastId);
+          }
+        )
       );
     });
     if (inflight.length > 0) {
@@ -332,19 +381,31 @@ export default function DocumentsPage() {
       if (!event.persisted) return;
       const replay = Array.from(dispatchedPagehideDeletesRef.current);
       replay.forEach((docId) => {
-        void deleteDocument(docId)
-          .then(() => {
+        const pendingToast = pagehideDeleteToastsRef.current.get(docId);
+        pagehideDeleteToastsRef.current.delete(docId);
+        const succeed = () => {
+          if (pendingToast) {
+            toast.success(`Deleted "${pendingToast.target}"`, {
+              id: pendingToast.toastId,
+              description: undefined,
+              duration: 4000,
+            });
+          } else {
             toast.success("Deleted document");
-          })
+          }
+        };
+        void deleteDocument(docId)
+          .then(succeed)
           .catch((err: unknown) => {
             const status =
               (err as { status?: number } | null)?.status ??
               (err as { response?: { status?: number } } | null)?.response?.status;
             if (status === 404) {
               // Already deleted by the keepalive dispatch.
-              toast.success("Deleted document");
+              succeed();
               return;
             }
+            if (pendingToast) toast.dismiss(pendingToast.toastId);
             toast.error("Failed to delete document", { id: "delete-flush-failure" });
           });
       });
@@ -416,7 +477,7 @@ export default function DocumentsPage() {
     loadMore,
   } = useDocumentPolling({
     activeVaultId,
-    search: debouncedSearchQuery,
+    search: listSearch,
     sortBy,
     sortOrder,
     tagFilterId,
@@ -424,6 +485,10 @@ export default function DocumentsPage() {
     statusFilter,
     uploads,
   });
+  // Latest committed rows, read when a delete is confirmed by the server
+  // (review F6): the row may have changed status since the dialog opened.
+  const latestDocumentsRef = useRef(documents);
+  latestDocumentsRef.current = documents;
 
   const { selectedIds, setSelectedIds, clear: clearSelection, selectMany, selectOne } =
     useBulkSelection(canOrganizeDocuments);
@@ -891,9 +956,10 @@ export default function DocumentsPage() {
     confirmVaultRef.current = activeVaultId;
     confirmVaultGenRef.current = vaultSwitchGenRef.current;
     const target = filename ?? `document ${docId}`;
-    // The row as the user saw it when confirming: used to reconcile the stat
-    // tiles once the server confirms the delete (issue #1166 AC2).
-    const deletedDoc = documents.find((doc) => String(doc.id) === docId);
+    // The row as the user saw it when confirming: the fallback for
+    // reconciling the stat tiles once the server confirms the delete (issue
+    // #1166 AC2) if the row is no longer in the latest list.
+    const deletedDocAtConfirm = documents.find((doc) => String(doc.id) === docId);
     setConfirmDialog({
       open: true,
       title: "Delete Document",
@@ -903,6 +969,9 @@ export default function DocumentsPage() {
       confirmLabel: "Delete",
       onConfirm: () => {
         if (pendingDeleteTimersRef.current.has(docId)) return;
+        // A fresh confirmation (e.g. after a rejected earlier delete
+        // restored the row) starts a new, not-yet-sent undo window.
+        sentDeletesRef.current.delete(docId);
         // Owner at confirm time (review round 1 PRR-015): the flush never
         // dispatches another principal's confirmed intent.
         pendingDeleteOwnersRef.current.set(docId, captureAuthOwner());
@@ -917,20 +986,25 @@ export default function DocumentsPage() {
           action: {
             label: "Undo",
             onClick: () => {
+              // If any path already SENT this delete (the undo timer, an
+              // SPA-unmount / before-logout flush, or a pagehide keepalive —
+              // review round 1 PRR-008, review F1), Undo must not resurrect
+              // the row or close silently: the request is out, and its
+              // outcome is reported on this same toast.
+              if (
+                sentDeletesRef.current.has(docId) ||
+                dispatchedPagehideDeletesRef.current.has(docId)
+              ) {
+                toast.info("Delete already sent — the document will be removed");
+                return;
+              }
               const timer = pendingDeleteTimersRef.current.get(docId);
               if (timer) {
                 clearTimeout(timer);
                 pendingDeleteTimersRef.current.delete(docId);
               }
-              // If a teardown flush already dispatched this delete
-              // (review round 1 PRR-008), Undo must not resurrect the
-              // row: the destructive intent is already in flight and the
-              // pageshow replay (bfcache) completes it.
-              if (dispatchedPagehideDeletesRef.current.has(docId)) {
-                toast.dismiss(toastId);
-                toast.info("Delete already sent — the document will be removed");
-                return;
-              }
+              pendingDeleteOwnersRef.current.delete(docId);
+              pendingDeleteToastsRef.current.delete(docId);
               setOptimisticallyDeletedIds((prev) => {
                 const next = new Set(prev);
                 next.delete(docId);
@@ -941,9 +1015,13 @@ export default function DocumentsPage() {
           },
         });
 
+        pendingDeleteToastsRef.current.set(docId, { toastId, target });
+
         const timer = setTimeout(async () => {
           pendingDeleteTimersRef.current.delete(docId);
           pendingDeleteOwnersRef.current.delete(docId);
+          pendingDeleteToastsRef.current.delete(docId);
+          sentDeletesRef.current.add(docId);
           // The request is in flight: keep the same toast, still truthful
           // ("Deleting"), with no Undo action, until the server answers.
           toast(`Deleting "${target}"`, {
@@ -974,6 +1052,12 @@ export default function DocumentsPage() {
             description: undefined,
             duration: 4000,
           });
+          // Review F6: reconcile with the row's CURRENT status (a poll may
+          // have moved it, e.g. processing -> indexed, since the dialog
+          // opened), not the dialog-open snapshot.
+          const deletedDoc =
+            latestDocumentsRef.current.find((doc) => String(doc.id) === docId) ??
+            deletedDocAtConfirm;
           if (deletedDoc) {
             setStats((prev) => (prev ? statsWithoutDocument(prev, deletedDoc) : prev));
           }
@@ -1111,6 +1195,21 @@ export default function DocumentsPage() {
     setFolderFilterId(null);
     setStatusFilter(filter);
   }, []);
+  // Review F5, the converse: applying a search, tag or folder filter
+  // releases the tile's status filter, so the table never stays narrowed by
+  // a status no pressed tile shows.
+  const handleSearchQueryChange = useCallback((value: string) => {
+    setSearchQuery(value);
+    if (value.trim() !== "") setStatusFilter(null);
+  }, []);
+  const handleTagFilterChange = useCallback((tagId: number | null) => {
+    setTagFilterId(tagId);
+    if (tagId != null) setStatusFilter(null);
+  }, []);
+  const handleFolderFilterChange = useCallback((folderId: number | null) => {
+    setFolderFilterId(folderId);
+    if (folderId != null) setStatusFilter(null);
+  }, []);
 
   const retryLoadDocuments = useCallback(() => {
     void fetchDocuments();
@@ -1160,6 +1259,9 @@ export default function DocumentsPage() {
           stats={stats}
           statusFilter={statusFilter}
           onStatusFilterChange={handleStatusFilterChange}
+          narrowedByOtherFilters={
+            hasActiveSearch || tagFilterId != null || folderFilterId != null
+          }
         />
       )}
 
@@ -1188,13 +1290,13 @@ export default function DocumentsPage() {
             placeholder="Search documents and metadata..."
             className="pl-10"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => handleSearchQueryChange(e.target.value)}
           />
           {isSearching && (
             <Loader2 className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground animate-spin" />
           )}
         </div>
-        <TagFilter tags={tags} value={tagFilterId} onChange={setTagFilterId} />
+        <TagFilter tags={tags} value={tagFilterId} onChange={handleTagFilterChange} />
         <div className="flex items-center gap-2">
           {selectedIds.size > 0 && canOrganizeDocuments && (
             <>
@@ -1237,7 +1339,7 @@ export default function DocumentsPage() {
           <FolderTree
             folders={folders}
             selectedFolderId={folderFilterId}
-            onSelect={setFolderFilterId}
+            onSelect={handleFolderFilterChange}
             canMutate={canOrganizeDocuments}
             onCreate={handleCreateFolder}
             onRename={handleRenameFolder}

@@ -869,6 +869,10 @@ export interface Document {
   folder_id?: number | null;
   /** Parse-quality diagnostics persisted on files.extraction_diagnostics (issue #514). Matches the backend wire field name. */
   extraction_diagnostics?: ExtractionDiagnostics | null;
+  /** Detail route only (issue #1166 X3): the document's vault name. */
+  vault_name?: string | null;
+  /** Detail route only (issue #1166 X3): who uploaded it; null when not recorded. */
+  uploaded_by?: { username: string; full_name: string } | null;
 }
 
 export interface Folder {

@@ -399,7 +399,9 @@ describe('DocumentsPage - Drag to Resize Filename Column', () => {
         expect(screen.getByText('Parsing failed - 1 / 4 pages')).toBeInTheDocument();
       });
       expect(screen.getByText('25%')).toBeInTheDocument();
-      expect(screen.getByText('embedding - 0 / 0 chunks')).toBeInTheDocument();
+      // #1166 maintainer extra X2: a bare phase is shown as words (it used
+      // to pin the raw 'embedding').
+      expect(screen.getByText('Embedding - 0 / 0 chunks')).toBeInTheDocument();
       expect(screen.queryByText('NaN%')).not.toBeInTheDocument();
       expect(container.querySelector('[title="Parser could not read the file"]')).toBeInTheDocument();
     });

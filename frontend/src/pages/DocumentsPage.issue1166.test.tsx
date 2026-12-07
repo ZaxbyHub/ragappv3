@@ -177,6 +177,7 @@ vi.mock('@/components/documents/RejectedFilesBanner', () => ({
 
 import DocumentsPage from '@/pages/DocumentsPage';
 import { useVaultStore } from '@/stores/useVaultStore';
+import { useDebounce } from '@/hooks/useDebounce';
 import { deleteDocument, getDocumentStats, listDocuments } from '@/lib/api';
 import type { Document, DocumentStatsResponse } from '@/lib/api';
 
@@ -365,6 +366,180 @@ describe('Issue #1166 DocumentsPage acceptance checks', () => {
       expect(Number(tileValue('Indexed'))).toBe(tableRowIds().length);
       expect(screen.getByPlaceholderText('Search documents and metadata...')).toHaveValue('');
       expect(indexedTile).toHaveAttribute('aria-pressed', 'true');
+    });
+  });
+
+  // Review F5 + maintainer extra X4: tiles stay truthful when other filters
+  // narrow the table, a cleared search applies at once, a status filter
+  // still picks up finishing ingests, and Processing / Failed tiles filter to
+  // exactly what they count.
+  describe('AC3 follow-up — tile state is exact (review F5, X4)', () => {
+    const DOCS = [doc('1', 'indexed', 2, 10), doc('2', 'error', 0, 20), doc('3', 'indexed', 4, 30), doc('4', 'processing', 0, 40)];
+    const STATS: DocumentStatsResponse = {
+      total_documents: 4,
+      total_chunks: 6,
+      total_size_bytes: 100,
+      documents_by_status: { indexed: 2, error: 1, processing: 1 },
+    };
+    let rowsNow: Document[];
+    let statsNow: DocumentStatsResponse;
+
+    beforeEach(() => {
+      // Undo a lagging-debounce override from an earlier test.
+      vi.mocked(useDebounce).mockImplementation(<T,>(value: T) => [value, false] as [T, boolean]);
+      rowsNow = DOCS;
+      statsNow = STATS;
+      vi.mocked(listDocuments).mockImplementation(async (options = {}) => {
+        let rows = rowsNow;
+        if (options.status) rows = rows.filter((d) => d.metadata?.status === options.status);
+        if (options.search) rows = rows.filter((d) => d.filename.includes(options.search as string));
+        return { documents: rows, total: rows.length };
+      });
+      vi.mocked(getDocumentStats).mockImplementation(async () => statsNow);
+    });
+
+    const searchBox = () => screen.getByPlaceholderText('Search documents and metadata...');
+
+    it('no tile claims to be pressed while a search narrows the table', { timeout: 30_000 }, async () => {
+      await act(async () => {
+        render(<DocumentsPage />);
+      });
+      await waitFor(() => expect(tableRowIds()).toHaveLength(4));
+      const allTile = screen.getByRole('button', { name: /^Total Documents/ });
+      const indexedTile = screen.getByRole('button', { name: /^Indexed/ });
+      expect(allTile).toHaveAttribute('aria-pressed', 'true');
+
+      fireEvent.change(searchBox(), { target: { value: '3.pdf' } });
+      await waitFor(() => expect(tableRowIds()).toEqual(['3']));
+      // "Show all documents" is not what the table shows.
+      expect(allTile).toHaveAttribute('aria-pressed', 'false');
+
+      // Tile first, then a search: the tile no longer claims exactness and
+      // the status filter is released with it (no hidden filter remains).
+      await act(async () => {
+        fireEvent.click(indexedTile);
+      });
+      await waitFor(() => expect(tableRowIds()).toEqual(['1', '3']));
+      expect(indexedTile).toHaveAttribute('aria-pressed', 'true');
+      fireEvent.change(searchBox(), { target: { value: '2.pdf' } });
+      await waitFor(() => expect(tableRowIds()).toEqual(['2']));
+      expect(indexedTile).toHaveAttribute('aria-pressed', 'false');
+      expect(allTile).toHaveAttribute('aria-pressed', 'false');
+      expect(vi.mocked(listDocuments)).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ status: 'indexed' })
+      );
+    });
+
+    it('activating a tile applies the cleared search immediately, not after the debounce', { timeout: 30_000 }, async () => {
+      await act(async () => {
+        render(<DocumentsPage />);
+      });
+      await waitFor(() => expect(tableRowIds()).toHaveLength(4));
+      fireEvent.change(searchBox(), { target: { value: '3.pdf' } });
+      await waitFor(() => expect(tableRowIds()).toEqual(['3']));
+
+      // From here the debounced value lags: it still holds the old search.
+      vi.mocked(useDebounce).mockImplementation(() => ['3.pdf', true]);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^Indexed/ }));
+      });
+      await waitFor(() => expect(tableRowIds()).toEqual(['1', '3']));
+      for (const [options] of vi.mocked(listDocuments).mock.calls.filter(
+        ([options]) => options?.status === 'indexed'
+      )) {
+        expect(options?.search).toBeUndefined();
+      }
+    });
+
+    it('with a status filter hiding in-flight rows, polling still picks up a finished ingest', { timeout: 30_000 }, async () => {
+      await act(async () => {
+        render(<DocumentsPage />);
+      });
+      await waitFor(() => expect(tableRowIds()).toHaveLength(4));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^Indexed/ }));
+      });
+      await waitFor(() => expect(tableRowIds()).toEqual(['1', '3']));
+
+      // Document 4 finishes server-side; nothing in the filtered table is
+      // processing, but the stats still count one in-flight document.
+      rowsNow = [DOCS[0], DOCS[1], DOCS[2], doc('4', 'indexed', 1, 40)];
+      const callsBefore = vi.mocked(listDocuments).mock.calls.length;
+      await waitFor(() => expect(tableRowIds()).toEqual(['1', '3', '4']), { timeout: 8_000 });
+      expect(vi.mocked(listDocuments).mock.calls.length).toBeGreaterThan(callsBefore);
+      expect(vi.mocked(listDocuments)).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'indexed' }));
+    });
+
+    it.each([
+      ['Processing', 'processing', ['4']],
+      ['Failed', 'error', ['2']],
+    ])('the %s tile filters to exactly the rows it counts', { timeout: 30_000 }, async (label, status, ids) => {
+      await act(async () => {
+        render(<DocumentsPage />);
+      });
+      await waitFor(() => expect(tableRowIds()).toHaveLength(4));
+      const tile = screen.getByRole('button', { name: new RegExp(`^${label}`) });
+      expect(tile).toHaveAttribute('aria-pressed', 'false');
+      await act(async () => {
+        fireEvent.click(tile);
+      });
+      await waitFor(() => expect(tableRowIds()).toEqual(ids));
+      expect(tile).toHaveAttribute('aria-pressed', 'true');
+      expect(Number(tileValue(label))).toBe(tableRowIds().length);
+      expect(vi.mocked(listDocuments)).toHaveBeenLastCalledWith(expect.objectContaining({ status }));
+      // Toggle off: back to every document.
+      await act(async () => {
+        fireEvent.click(tile);
+      });
+      await waitFor(() => expect(tableRowIds()).toHaveLength(4));
+      expect(tile).toHaveAttribute('aria-pressed', 'false');
+    });
+  });
+
+  // Review F6: the optimistic stats reconciliation uses the document's
+  // status when the server confirms the delete, not the dialog-open snapshot.
+  describe('AC2 follow-up — reconciliation uses the current status (review F6)', () => {
+    it('a document that finished indexing while the dialog was open is removed from Indexed', { timeout: 30_000 }, async () => {
+      let finished = false;
+      let deleted = false;
+      vi.mocked(deleteDocument).mockImplementation(async () => {
+        deleted = true;
+      });
+      vi.mocked(listDocuments).mockImplementation(async () => {
+        if (deleted) return { documents: [doc('102', 'indexed', 5, 2000)], total: 1 };
+        return {
+          documents: [doc('101', finished ? 'indexed' : 'processing', 3, 1000), doc('102', 'indexed', 5, 2000)],
+          total: 2,
+        };
+      });
+      vi.mocked(getDocumentStats).mockImplementation(async () => {
+        if (deleted) throw new Error('stats unavailable');
+        return {
+          total_documents: 2,
+          total_chunks: 8,
+          total_size_bytes: 3000,
+          documents_by_status: finished ? { indexed: 2 } : { indexed: 1, processing: 1 },
+        };
+      });
+      await act(async () => {
+        render(<DocumentsPage />);
+      });
+      await waitFor(() => expect(tileValue('Processing')).toBe('1'));
+
+      const link = await screen.findByRole('link', { name: '101.pdf' }, { timeout: 10_000 });
+      await act(async () => {
+        fireEvent.click(within(link.closest('tr') as HTMLElement).getByLabelText('Delete document'));
+      });
+      const dialog = await screen.findByRole('dialog', {}, { timeout: 10_000 });
+      // While the dialog is open the ingest finishes and the poll sees it.
+      finished = true;
+      await waitFor(() => expect(tileValue('Indexed')).toBe('2'), { timeout: 8_000 });
+      await act(async () => {
+        fireEvent.click(within(dialog).getByRole('button', { name: /delete/i }));
+      });
+      await waitFor(() => expect(vi.mocked(deleteDocument)).toHaveBeenCalledWith('101'), { timeout: 6_000 });
+      await waitFor(() => expect(tileValue('Total Documents')).toBe('1'), { timeout: 6_000 });
+      expect(tileValue('Indexed')).toBe('1');
     });
   });
 

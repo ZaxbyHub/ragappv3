@@ -5,7 +5,8 @@ Import this instead of duplicating TEST_SCHEMA across multiple test files.
 
 Tables included:
     users, organizations, org_members, groups, group_members,
-    vaults, vault_members, vault_group_access, access_token_denylist
+    vaults, vault_members, vault_group_access, access_token_denylist,
+    memories (minimal)
 
 Indexes included for all tables that are referenced in WHERE/JOIN clauses.
 
@@ -281,6 +282,16 @@ CREATE TABLE IF NOT EXISTS files (
     enrichment_enabled INTEGER,
     -- NULL = inherit vault/global; 1 = on; 0 = off (per-file override)
     folder_id INTEGER
+);
+
+-- Memories table (minimal: DELETE /users/{id} removes the user's personal
+-- memories in its transaction, issue #1168)
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vault_id INTEGER,
+    content TEXT NOT NULL,
+    scope TEXT CHECK (scope IS NULL OR scope IN ('personal', 'vault', 'global')),
+    created_by INTEGER
 );
 """
 

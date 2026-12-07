@@ -36,11 +36,15 @@ export function UploadQueue({
               ).length
             }{" "}
             processing,{" "}
-            {uploads.filter((u) => u.status === "indexed").length} done
+            {uploads.filter((u) => u.status === "indexed" || u.status === "partial").length} done
           </CardDescription>
         </div>
         {uploads.some(
-          (u) => u.status === "indexed" || u.status === "error" || u.status === "cancelled"
+          (u) =>
+            u.status === "indexed" ||
+            u.status === "partial" ||
+            u.status === "error" ||
+            u.status === "cancelled"
         ) && (
           <Button variant="ghost" size="sm" onClick={onClearCompleted}>
             Clear Completed
@@ -83,7 +87,9 @@ export function UploadQueue({
                         ? "text-destructive text-xs"
                         : upload.status === "indexed"
                           ? "text-success text-xs"
-                          : "text-muted-foreground text-xs"
+                          : upload.status === "partial"
+                            ? "text-warning text-xs"
+                            : "text-muted-foreground text-xs"
                     }
                     title={upload.error ?? upload.phaseMessage ?? undefined}
                   >
@@ -118,6 +124,7 @@ export function UploadQueue({
                     </Button>
                   )}
                   {(upload.status === "indexed" ||
+                    upload.status === "partial" ||
                     upload.status === "cancelled" ||
                     upload.status === "error") && (
                     <Button

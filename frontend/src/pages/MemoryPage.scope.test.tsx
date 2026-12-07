@@ -21,6 +21,7 @@ vi.mock("@/lib/api", () => ({
 }));
 
 const mockMemories = vi.hoisted(() => ({ current: [] as unknown[] }));
+const mockVaults = vi.hoisted(() => ({ current: undefined as unknown[] | undefined }));
 
 vi.mock("@/hooks/useMemorySearch", () => ({
   useMemorySearch: vi.fn(() => ({
@@ -33,7 +34,7 @@ vi.mock("@/hooks/useMemorySearch", () => ({
 }));
 
 vi.mock("@/stores/useVaultStore", () => ({
-  useVaultStore: () => ({ activeVaultId: 7 }),
+  useVaultStore: () => ({ activeVaultId: 7, vaults: mockVaults.current }),
 }));
 
 vi.mock("@/components/vault/VaultSelector", () => ({
@@ -53,6 +54,7 @@ const flush = () => act(async () => {});
 beforeEach(() => {
   vi.clearAllMocks();
   mockMemories.current = [];
+  mockVaults.current = undefined;
   addMock.mockResolvedValue({ id: "m-1", content: "x" });
 });
 
@@ -148,5 +150,39 @@ describe("MemoryPage scope choice (#1168 AC3)", () => {
     fireEvent.click(promoteButtons[0]);
     await flush();
     expect(vi.mocked(promoteMemoryToWiki)).not.toHaveBeenCalled();
+  });
+});
+
+// Review finding F3: a vault memory needs WRITE on the vault (the backend
+// answers 403 otherwise), so a read-only member must not be offered it.
+describe("MemoryPage scope choice for a read-only vault member (review F3)", () => {
+  it("disables 'This vault' with an explanation and still allows a personal memory", async () => {
+    mockVaults.current = [{ id: 7, name: "Docs", current_user_permission: "read" }];
+    const { group, submit } = openForm("My own note");
+
+    const vault = within(group).getByRole("radio", { name: /this vault/i });
+    expect(vault).toBeDisabled();
+    // The reason is announced with the option, not left to a 403 toast.
+    const explanation = screen.getByText(/read-only access/i);
+    expect(vault).toHaveAttribute("aria-describedby", explanation.id);
+    fireEvent.click(vault);
+    expect(vault).not.toBeChecked();
+
+    const personal = within(group).getByRole("radio", { name: /only me \(personal\)/i });
+    expect(personal).toBeEnabled();
+    fireEvent.click(personal);
+    fireEvent.click(submit);
+    await flush();
+    expect(addMock).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "My own note", scope: "personal" }),
+      7
+    );
+  });
+
+  it.each(["write", "admin"])("keeps 'This vault' available with %s permission", (permission) => {
+    mockVaults.current = [{ id: 7, name: "Docs", current_user_permission: permission }];
+    const { group } = openForm("Shared note");
+    expect(within(group).getByRole("radio", { name: /this vault/i })).toBeEnabled();
+    expect(screen.queryByText(/read-only access/i)).toBeNull();
   });
 });

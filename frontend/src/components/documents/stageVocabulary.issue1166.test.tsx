@@ -11,12 +11,18 @@
 // the documentProgress vocabulary (phase_message ?? phase ?? "Waiting" /
 // "Failed"), so every case below disagrees.
 import { describe, expect, it, vi } from "vitest";
-import { render, within } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { MemoryRouter } from "react-router-dom";
 import { UploadQueue } from "./UploadQueue";
 import { DocumentTable } from "./DocumentTable";
-import { phaseLabelFor, type UploadFile } from "@/stores/useUploadStore";
+import {
+  phaseLabelFor,
+  uploadNeedsMonitoring,
+  useUploadStore,
+  type UploadFile,
+} from "@/stores/useUploadStore";
+import { UploadIndicator } from "@/components/shared/UploadIndicator";
 import type { Document } from "@/lib/api";
 
 interface Snapshot {
@@ -123,5 +129,147 @@ describe("Issue #1166 AC1 — one stage vocabulary for the queue and the table",
     const queue = queueStageLabel(snapshot);
     expect(table).not.toBe("");
     expect(queue).toBe(table);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Review F7 + maintainer extras X1/X2: the global upload indicator speaks the
+// same vocabulary; raw phase names become human labels on every surface; a
+// `partial` document is a terminal "completed with failures" state in the
+// queue too (and stops polling).
+// ---------------------------------------------------------------------------
+
+interface StoreSnapshot {
+  status: string;
+  phase: string | null;
+  phase_message: string | null;
+  error_message?: string | null;
+}
+
+/** The upload as the REAL store maps a server snapshot onto it. */
+function storeUploadFrom(snapshot: StoreSnapshot): UploadFile {
+  useUploadStore.setState({
+    uploads: [
+      {
+        id: "u1",
+        file: new File(["x"], FILE_NAME, { type: "application/pdf" }),
+        uploadProgress: 100,
+        progress: 100,
+        status: "processing",
+        documentId: "42",
+      },
+    ],
+  });
+  useUploadStore.getState().applyStatusSnapshot("u1", { id: 42, ...snapshot });
+  return useUploadStore.getState().uploads[0];
+}
+
+function documentFromStore(snapshot: StoreSnapshot): Document {
+  return {
+    id: "42",
+    filename: FILE_NAME,
+    size: 1024,
+    created_at: "2026-01-01",
+    phase: snapshot.phase,
+    phase_message: snapshot.phase_message,
+    error_message: snapshot.error_message ?? null,
+    metadata: { status: snapshot.status, chunk_count: 0 },
+  } as unknown as Document;
+}
+
+function queueLabelFor(upload: UploadFile): string {
+  const view = render(
+    <UploadQueue
+      uploads={[upload]}
+      onClearCompleted={vi.fn()}
+      onCancel={vi.fn()}
+      onRetry={vi.fn()}
+      onRemove={vi.fn()}
+    />
+  );
+  const text = view.getByTitle(FILE_NAME).nextElementSibling?.querySelector("span")?.textContent ?? "";
+  view.unmount();
+  return text;
+}
+
+function tableLabelFor(doc: Document): string {
+  const view = render(
+    <MemoryRouter>
+      <DocumentTable
+        documents={[doc]}
+        selectedIds={new Set()}
+        canOrganizeDocuments
+        canMutateDocuments
+        filenameColWidth={240}
+        onResizeMouseDown={vi.fn()}
+        onResizeKeyDown={vi.fn()}
+        onResizeTouchStart={vi.fn()}
+        onSelectAll={vi.fn()}
+        onSelectOne={vi.fn()}
+        wikiStatusMap={{}}
+        compilingDocIds={new Set()}
+        onCompileDocument={vi.fn()}
+        onDownload={vi.fn()}
+        onDelete={vi.fn()}
+        sortBy="created_at"
+        sortOrder="desc"
+        onSort={vi.fn()}
+      />
+    </MemoryRouter>
+  );
+  const row = view.getByRole("link", { name: FILE_NAME }).closest("tr") as HTMLElement;
+  const text = within(row).getAllByRole("cell")[3].querySelector("span")?.textContent ?? "";
+  view.unmount();
+  return text;
+}
+
+/** The stage the global upload indicator shows for the store's upload row. */
+function indicatorLabel(): string {
+  const view = render(<UploadIndicator />);
+  act(() => {
+    fireEvent.click(view.getByRole("button", { name: /expand upload details/i }));
+  });
+  const name = view.getAllByTitle(FILE_NAME)[0];
+  const text = name.nextElementSibling?.textContent ?? "";
+  view.unmount();
+  return text;
+}
+
+describe("One stage vocabulary across queue, table and upload indicator (review F7, X1, X2)", () => {
+  const cases: Array<[string, StoreSnapshot, string]> = [
+    ["embedding, no message", { status: "processing", phase: "embedding", phase_message: null }, "Embedding"],
+    ["writing_index, no message", { status: "processing", phase: "writing_index", phase_message: null }, "Writing index"],
+    ["extracting_text, no message", { status: "processing", phase: "extracting_text", phase_message: null }, "Extracting text"],
+    ["server message wins", { status: "processing", phase: "embedding", phase_message: "Embedding 12 chunks" }, "Embedding 12 chunks"],
+    ["failed with a reason", { status: "error", phase: "error", phase_message: "Parsing failed" }, "Parsing failed"],
+    [
+      "partial with a reason",
+      { status: "partial", phase: "indexed", phase_message: null, error_message: "3 chunks failed to embed" },
+      "3 chunks failed to embed",
+    ],
+    ["partial without a reason", { status: "partial", phase: null, phase_message: null }, "Completed with failures"],
+  ];
+
+  it.each(cases)("%s: queue, table and indicator agree on a human label", (_name, snapshot, expected) => {
+    const upload = storeUploadFrom(snapshot);
+    expect(tableLabelFor(documentFromStore(snapshot))).toBe(expected);
+    expect(queueLabelFor(upload)).toBe(expected);
+    expect(indicatorLabel()).toBe(expected);
+  });
+
+  it("a partial snapshot is terminal in the store and stops polling (X1)", () => {
+    const upload = storeUploadFrom({ status: "partial", phase: "indexed", phase_message: null });
+    expect(upload.status).toBe("partial");
+    expect(uploadNeedsMonitoring(upload)).toBe(false);
+    // Sticky like the other terminal states: a late non-terminal snapshot
+    // does not regress it back to processing.
+    useUploadStore.getState().applyStatusSnapshot("u1", { id: 42, status: "processing", phase: "embedding" });
+    expect(useUploadStore.getState().uploads[0].status).toBe("partial");
+  });
+
+  it("phaseLabelFor is the shared human vocabulary", () => {
+    expect(phaseLabelFor("embedding")).toBe("Embedding");
+    expect(phaseLabelFor("writing_index")).toBe("Writing index");
+    expect(phaseLabelFor(null)).toBeNull();
   });
 });

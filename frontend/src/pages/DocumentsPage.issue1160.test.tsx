@@ -289,3 +289,137 @@ describe('Issue #1160 AC1 — a document delete is not reported before the serve
     expect(claimsDeleted()).toEqual([]);
   });
 });
+
+// Review finding F1: a teardown flush (SPA unmount, before-logout) SENDS the
+// DELETE during the undo window. Undo must then never be offered or silently
+// "succeed": the toast is updated in place (no Undo action) to say the delete
+// was sent, then completed; an Undo click racing the update says it was sent.
+describe('Issue #1160 AC1 — a flushed delete never offers a silent Undo', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(useVaultStore).mockReturnValue({
+      activeVaultId: 1,
+      vaults: [{ id: 1, name: 'Vault 1', current_user_permission: 'admin' }],
+    } as ReturnType<typeof useVaultStore>);
+    vi.mocked(listDocuments).mockResolvedValue({ documents: [A], total: 1 });
+    vi.mocked(getDocumentStats).mockResolvedValue({
+      total_documents: 1,
+      total_chunks: 3,
+      total_size_bytes: 1000,
+      documents_by_status: { indexed: 1 },
+    });
+    vi.mocked(deleteDocument).mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The undo-window toast call: [title, options] with its toast id. */
+  function undoToast() {
+    const call = vi.mocked(toast).mock.calls.find(
+      ([, options]) => (options as { action?: unknown } | undefined)?.action != null
+    );
+    expect(call).toBeDefined();
+    return call as unknown as [string, { id?: string | number; action: { onClick: () => void } }];
+  }
+
+  /** Every toast update addressed to `id` (any toast variant). */
+  function updatesFor(id: unknown) {
+    const fns = [toast, toast.success, toast.error, toast.info] as unknown as Array<{
+      mock: { calls: unknown[][] };
+    }>;
+    return fns.flatMap((fn) =>
+      fn.mock.calls.filter(([, options]) => (options as { id?: unknown } | undefined)?.id === id)
+    ) as Array<[string, { description?: string; action?: unknown }]>;
+  }
+
+  for (const flush of ['unmount', 'before-logout'] as const) {
+    it(`${flush} flush: the toast drops Undo, says the delete was sent, then that it completed`, { timeout: 30_000 }, async () => {
+      let view!: ReturnType<typeof render>;
+      await act(async () => {
+        view = render(<DocumentsPage />);
+      });
+      // toast() returns the id sonner assigns; the page must address its
+      // in-place updates by that id.
+      vi.mocked(toast).mockReturnValue('t-1' as unknown as ReturnType<typeof toast>);
+      await confirmDelete();
+      const [, undoOptions] = undoToast();
+      const toastId = 't-1';
+
+      await act(async () => {
+        if (flush === 'unmount') view.unmount();
+        else fireEvent(window, new Event('ragapp:before-logout'));
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(vi.mocked(deleteDocument)).toHaveBeenCalledTimes(1);
+
+      const updates = updatesFor(toastId);
+      // The toast was updated in place to a no-Undo "sent" state ...
+      const sent = updates.find(([title, opts]) => /sent/i.test(`${title} ${opts.description ?? ''}`));
+      expect(sent).toBeDefined();
+      expect(sent![1].action).toBeUndefined();
+      // ... and then to the server-confirmed outcome.
+      expect(vi.mocked(toast.success)).toHaveBeenCalledWith(
+        'Deleted "contract.pdf"',
+        expect.objectContaining({ id: toastId })
+      );
+
+      // A racing Undo click must not pretend to undo: it says it was sent.
+      vi.mocked(toast.dismiss).mockClear();
+      await act(async () => {
+        undoOptions.action.onClick();
+      });
+      expect(vi.mocked(toast.info)).toHaveBeenCalledWith(expect.stringMatching(/already sent/i));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 3_300));
+      });
+      // Exactly one DELETE: neither Undo nor the old timer re-sent it.
+      expect(vi.mocked(deleteDocument)).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  // Critic NEW-1: a pagehide flush marks the toast "sent" with no expiry; the
+  // bfcache replay must settle that same toast, or it lingers forever.
+  async function pagehideThenRestore() {
+    await act(async () => {
+      render(<DocumentsPage />);
+    });
+    vi.mocked(toast).mockReturnValue('t-1' as unknown as ReturnType<typeof toast>);
+    await confirmDelete();
+    await act(async () => {
+      fireEvent(window, new Event('pagehide'));
+    });
+    expect(updatesFor('t-1').some(([, o]) => /sent/i.test(o.description ?? ''))).toBe(true);
+    await act(async () => {
+      const show = new Event('pageshow') as PageTransitionEvent;
+      Object.defineProperty(show, 'persisted', { value: true });
+      fireEvent(window, show);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+  }
+
+  for (const outcome of ['ok', '404'] as const) {
+    it(`pagehide then bfcache restore (${outcome}): the sent toast resolves to Deleted by id`, { timeout: 30_000 }, async () => {
+      if (outcome === '404') {
+        vi.mocked(deleteDocument).mockRejectedValue(Object.assign(new Error('gone'), { status: 404 }));
+      }
+      await pagehideThenRestore();
+      expect(vi.mocked(deleteDocument)).toHaveBeenCalledWith('101');
+      expect(vi.mocked(toast.success)).toHaveBeenCalledWith(
+        'Deleted "contract.pdf"',
+        expect.objectContaining({ id: 't-1', duration: 4000 })
+      );
+    });
+  }
+
+  it('pagehide then bfcache restore (failure): the sent toast is dismissed and the failure reported', { timeout: 30_000 }, async () => {
+    vi.mocked(deleteDocument).mockRejectedValue(Object.assign(new Error('boom'), { status: 500 }));
+    await pagehideThenRestore();
+    expect(vi.mocked(toast.dismiss)).toHaveBeenCalledWith('t-1');
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith(
+      'Failed to delete document',
+      expect.objectContaining({ id: 'delete-flush-failure' })
+    );
+  });
+});

@@ -8,6 +8,7 @@ import {
   uploadSizeExceededMessage,
 } from "@/lib/uploadLimits";
 import { toast } from "sonner";
+import { phaseLabelFor } from "@/components/documents/documentProgress";
 
 /**
  * UploadFile state machine
@@ -36,6 +37,12 @@ export type UploadStatus =
   | "processing"
   | "indexing"
   | "indexed"
+  /**
+   * Terminal completed-with-failures (maintainer extra X1): the pipeline
+   * finished but some chunks failed to embed. Mirrors files.status
+   * 'partial', which retrieval admits like 'indexed'.
+   */
+  | "partial"
   | "error"
   | "cancelled";
 
@@ -156,28 +163,15 @@ interface UploadState {
   processQueue: () => Promise<void>;
 }
 
-// Phase wire-value -> user-facing label map. Keep in sync with
-// backend `services/document_progress.py::ALL_PHASES`.
-const PHASE_LABELS: Record<string, string> = {
-  queued: "Queued",
-  parsing: "Parsing",
-  extracting_text: "Extracting text",
-  chunking: "Chunking",
-  embedding: "Embedding",
-  writing_index: "Writing index",
-  indexed: "Indexed",
-  error: "Error",
-  cancelled: "Cancelled",
-};
-
-export function phaseLabelFor(phase?: string | null): string | null {
-  if (!phase) return null;
-  return PHASE_LABELS[phase] ?? phase;
-}
+// The phase vocabulary lives in documentProgress (one vocabulary for the
+// queue, the table, the Activity tray and the upload indicator — #1166 X2);
+// re-exported here for existing callers.
+export { phaseLabelFor };
 
 /** Terminal upload states — once reached, non-terminal snapshots cannot regress them. */
 const TERMINAL_UPLOAD_STATUSES: ReadonlySet<UploadStatus> = new Set([
   "indexed",
+  "partial",
   "error",
   "cancelled",
 ]);
@@ -198,7 +192,11 @@ function isTransientWikiStatus(wikiStatus?: string | null): boolean {
  */
 export function uploadNeedsMonitoring(upload: UploadFile): boolean {
   if (!upload.documentId || upload.pollingStopped) return false;
-  if (upload.status === "indexed") return isTransientWikiStatus(upload.wikiStatus);
+  // A finished document (fully or partially indexed) is monitored only while
+  // its wiki compile is still in flight.
+  if (upload.status === "indexed" || upload.status === "partial") {
+    return isTransientWikiStatus(upload.wikiStatus);
+  }
   return upload.status === "processing" || upload.status === "indexing";
 }
 
@@ -263,6 +261,11 @@ function snapshotToPatch(
   switch (snapshot.status) {
     case "indexed":
       patch.status = "indexed";
+      break;
+    case "partial":
+      // X1: terminal, not "processing" — the queue must agree with the
+      // table and polling must stop.
+      patch.status = "partial";
       break;
     case "error":
       patch.status = "error";

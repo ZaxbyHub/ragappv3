@@ -2363,7 +2363,22 @@ async def get_document_stats(
     )
 
 
-@router.get("/{file_id}", response_model=DocumentResponse)
+class DocumentUploader(BaseModel):
+    """Who uploaded a document (issue #1166 X3): display fields only."""
+
+    username: str
+    full_name: str = ""
+
+
+class DocumentDetailResponse(DocumentResponse):
+    """Single-document detail (issue #1166 X3): adds the document's vault name
+    and its uploader, for a caller already authorized to read that vault."""
+
+    vault_name: Optional[str] = None
+    uploaded_by: Optional[DocumentUploader] = None
+
+
+@router.get("/{file_id}", response_model=DocumentDetailResponse)
 async def get_document(
     file_id: int,
     conn: sqlite3.Connection = Depends(get_db),
@@ -2409,7 +2424,47 @@ async def get_document(
 
     tags = await asyncio.to_thread(TagStore(conn).get_tags_for_document, file_id)
     document.tags = [asdict(t) for t in tags]
-    return document
+    # Issue #1166 X3 — read only AFTER the vault read check above.
+    vault_name, uploaded_by = await asyncio.to_thread(
+        _vault_name_and_uploader, conn, file_id, row["vault_id"]
+    )
+    return DocumentDetailResponse(
+        **document.model_dump(), vault_name=vault_name, uploaded_by=uploaded_by
+    )
+
+
+def _vault_name_and_uploader(
+    conn: sqlite3.Connection, file_id: int, vault_id: int
+) -> tuple[Optional[str], Optional[DocumentUploader]]:
+    """The document's vault name and uploader (issue #1166 X3).
+
+    The uploader is the user on the FIRST successful upload audit row
+    (``document_actions``, written by ``_record_upload_audit``). Files carry
+    no uploader column, so a file ingested without that row (scan/sync, audit
+    unavailable) has no uploader. Only an all-digit ``user_id`` is matched to
+    ``users.id``: a service account is recorded as ``sa:<id>`` and must never
+    be attributed to the user that happens to share its number.
+    """
+    vault_row = conn.execute("SELECT name FROM vaults WHERE id = ?", (vault_id,)).fetchone()
+    uploader_row = conn.execute(
+        """
+        SELECT u.username, u.full_name
+        FROM document_actions da
+        JOIN users u ON u.id = CAST(da.user_id AS INTEGER)
+        WHERE da.file_id = ? AND da.action = 'upload' AND da.status = 'success'
+          AND da.user_id <> '' AND da.user_id NOT GLOB '*[^0-9]*'
+        ORDER BY da.id ASC
+        LIMIT 1
+        """,
+        (file_id,),
+    ).fetchone()
+    vault_name = vault_row[0] if vault_row is not None else None
+    uploader = (
+        DocumentUploader(username=uploader_row[0], full_name=uploader_row[1] or "")
+        if uploader_row is not None
+        else None
+    )
+    return vault_name, uploader
 
 
 @router.put("/{file_id}/enrichment-toggle", response_model=DocumentResponse)

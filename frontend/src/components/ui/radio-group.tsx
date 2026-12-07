@@ -106,6 +106,7 @@ const RadioGroupItem = React.forwardRef<
   const context = useRadioGroup()
   const finalId = id || `radio-${context.name}-${value}`
   const isDisabled = itemDisabled !== undefined ? itemDisabled : context.disabled
+  const checked = context.value === value
 
   return (
     <label
@@ -118,8 +119,12 @@ const RadioGroupItem = React.forwardRef<
         id={finalId}
         name={context.name}
         value={value}
-        checked={context.value === value}
-        onChange={() => context.onValueChange?.(value)}
+        checked={checked}
+        onChange={() => {
+          // A disabled option never changes the value, whatever dispatched
+          // the event (review F3).
+          if (!isDisabled) context.onValueChange?.(value)
+        }}
         disabled={isDisabled}
         className={cn(
           "sr-only peer",
@@ -127,21 +132,25 @@ const RadioGroupItem = React.forwardRef<
         )}
         {...props}
       />
+      {/* Visual indicator (review F2): driven by React state via data-state,
+          not by a peer-checked variant on the dot, which could never match
+          because the dot is not a sibling of the sr-only input. The checked
+          item renders a filled dot; peer-* variants stay on this element,
+          which IS the input's sibling. It stays a <div>: the e2e focus-outline
+          gate measures `input[type="radio"] ~ div`. */}
       <div
+        aria-hidden="true"
+        data-slot="radio-indicator"
+        data-state={checked ? "checked" : "unchecked"}
         className={cn(
-          "size-4 rounded-full border-2 border-primary ring-offset-background transition-all",
-          "peer-checked:border-primary peer-checked:bg-primary",
+          "flex size-4 shrink-0 items-center justify-center rounded-full border-2 border-primary ring-offset-background transition-all",
           "peer-focus-visible:outline-hidden peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2",
-          "peer-disabled:opacity-50 peer-disabled:cursor-not-allowed",
-          "relative"
+          "peer-disabled:opacity-50 peer-disabled:cursor-not-allowed"
         )}
       >
-        <div
-          className={cn(
-            "absolute inset-0 rounded-full bg-background transition-all pointer-events-none",
-            "peer-checked:inset-1"
-          )}
-        />
+        {checked && (
+          <span data-slot="radio-dot" className="size-2 rounded-full bg-primary" />
+        )}
       </div>
     </label>
   )

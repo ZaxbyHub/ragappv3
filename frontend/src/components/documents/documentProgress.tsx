@@ -12,6 +12,28 @@ export function documentField<T>(doc: Document, key: string): T | null {
   return metadataValue === undefined || metadataValue === null ? null : (metadataValue as T);
 }
 
+// Phase wire-value -> user-facing label map: the ONE phase vocabulary (issue
+// #1166 AC1, maintainer extra X2). Keep in sync with backend
+// `services/document_progress.py::ALL_PHASES`. The upload store derives its
+// `phaseLabel` from here too.
+const PHASE_LABELS: Record<string, string> = {
+  queued: "Queued",
+  parsing: "Parsing",
+  extracting_text: "Extracting text",
+  chunking: "Chunking",
+  embedding: "Embedding",
+  writing_index: "Writing index",
+  indexed: "Indexed",
+  error: "Error",
+  cancelled: "Cancelled",
+};
+
+/** Human label for a raw backend phase (an unknown phase passes through). */
+export function phaseLabelFor(phase?: string | null): string | null {
+  if (!phase) return null;
+  return PHASE_LABELS[phase] ?? phase;
+}
+
 interface StageFields {
   /** Document status vocabulary (pending / processing / indexed / partial / error / failed). */
   status: string;
@@ -44,9 +66,10 @@ export function stageLabel(fields: StageFields): string {
     return failureDescriptionFor(fields) ?? "Completed with failures";
   }
   const isFailed = status === "error" || status === "failed";
+  // A server message is already human; a bare phase is humanized (X2).
   return (
     phaseMessage ??
-    phase ??
+    phaseLabelFor(phase) ??
     (isFailed ? "Failed" : status === "indexed" ? "Complete" : "Waiting")
   );
 }
@@ -63,6 +86,10 @@ export function uploadStageLabel(upload: UploadFile): string {
       return "Pending";
     case "uploading":
       return "Uploading";
+    case "partial":
+      // Terminal completed-with-failures (X1): the same words as the table
+      // row, which reads the document's error_message.
+      return stageLabel({ status: "partial", errorMessage: upload.error ?? null });
     case "cancelled":
       // A server-side cancel lands phase "cancelled" + its message on the
       // document row; a queue-only cancel (never sent) has no server stage.

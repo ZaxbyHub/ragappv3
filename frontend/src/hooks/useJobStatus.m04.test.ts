@@ -238,7 +238,9 @@ describe("useActivityJobs aggregate seam (issues #784 / #1157)", () => {
     const ingest = result.current.rows.filter((r) => r.family === "ingest");
     expect(ingest.map((r) => r.key).sort()).toEqual(["ingest-42", "ingest-43", "ingest-44"]);
     const phaseRow = ingest.find((r) => r.fileId === "42");
-    expect(phaseRow?.phase).toBe("embedding"); // real documentProgress vocabulary
+    // Maintainer extra X2 (#1166): the shared vocabulary humanizes a raw
+    // phase when there is no server message ("embedding" -> "Embedding").
+    expect(phaseRow?.phase).toBe("Embedding"); // real documentProgress vocabulary
     expect(phaseRow?.cancellable).toBe(true);
     expect(phaseRow?.retryable).toBe(false);
     expect(ingest.find((r) => r.fileId === "43")?.phase).toBe("Chunking document"); // message outranks phase

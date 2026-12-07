@@ -17,7 +17,7 @@ import sqlite3
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from app.config import settings as _app_settings
 from app.services.content_classifiers import (
@@ -341,6 +341,7 @@ class WikiCompiler:
         claim_text: str,
         source_kind: str,
         source_identity: dict,
+        write_guard: Optional[Callable[[], None]] = None,
         **create_kwargs,
     ) -> tuple:
         """Return (claim, created). If claim exists, attach missing source; otherwise create.
@@ -349,7 +350,12 @@ class WikiCompiler:
           document → file_id (int)
           memory   → memory_id (int)
           manual   → source_label (str)
+
+        ``write_guard`` (promote_memory, issue #1168) runs before each write
+        and opens the write transaction that write commits in, so it can
+        refuse under the lock.
         """
+        guard = write_guard or (lambda: None)
         # Exact match first; fall back to normalized (fuzzy) match so claims that
         # differ only in punctuation/whitespace/case are deduped (DD-C011).
         exact = self._store.find_claim_by_text(vault_id, claim_text)
@@ -379,6 +385,7 @@ class WikiCompiler:
                 and new_status == "active"
                 and liftable
             ):
+                guard()
                 self._db.execute(
                     "UPDATE wiki_claims SET status = 'active', source_type = ?, confidence = ?, "
                     "updated_at = datetime('now') WHERE id = ?",
@@ -403,6 +410,7 @@ class WikiCompiler:
                 and new_status == "active"
                 and liftable
             ):
+                guard()
                 if self._store.reactivate_claim(existing.id):
                     existing.status = "active"
             # Attach dedup source if not already present
@@ -411,6 +419,7 @@ class WikiCompiler:
                 for s in existing.sources
             )
             if not already:
+                guard()
                 self._store.attach_source(
                     claim_id=existing.id,
                     source_kind=source_kind,
@@ -426,6 +435,7 @@ class WikiCompiler:
             k: v for k, v in create_kwargs.items()
             if k not in ("quote", "chunk_id")
         }
+        guard()
         claim = self._store.create_claim(
             vault_id=vault_id,
             claim_text=claim_text,
@@ -460,6 +470,37 @@ class WikiCompiler:
             object_entity_id=object_entity_id,
             **create_kwargs,
         )
+
+    def _begin_promote_write(self, memory_id: int) -> None:
+        """Open the write transaction for promote_memory's next write and
+        re-check the memory under its lock (issue #1168).
+
+        promote_memory reads the memory before writing and its store writes
+        commit one by one, so a re-scope to personal can commit in between.
+        ``BEGIN IMMEDIATE`` takes the same database write lock the memory
+        routes take; the next write joins this transaction and commits with
+        it. A memory that is gone or now personal refuses with the same
+        not-found ``ValueError`` as the initial check, writing nothing.
+        """
+        if self._db.in_transaction:
+            # A previous guarded step opened the transaction and wrote
+            # nothing it committed (e.g. reactivate_claim found no
+            # superseded claim): close it before taking the lock again.
+            self._db.commit()
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._check_memory_promotable(memory_id)
+        except ValueError:
+            self._db.rollback()
+            raise
+
+    def _check_memory_promotable(self, memory_id: int) -> None:
+        """Refuse (not-found ``ValueError``) a memory that is gone or personal."""
+        row = self._db.execute(
+            "SELECT scope FROM memories WHERE id = ?", (memory_id,)
+        ).fetchone()
+        if row is None or row[0] == "personal":
+            raise ValueError(f"Memory {memory_id} not found")
 
     def promote_memory(
         self,
@@ -527,6 +568,9 @@ class WikiCompiler:
         content: str = memory["content"]
         extraction = extract_entities_from_text(content)
 
+        def guard() -> None:
+            self._begin_promote_write(memory_id)
+
         entities_created: list = []
         claims_created: list = []
         relations_created: list = []
@@ -554,6 +598,7 @@ class WikiCompiler:
             if existing_row:
                 page = self._store.get_page(existing_row[0], load_relations=False)
             else:
+                guard()
                 page = self._store.create_page(
                     vault_id=vault_id,
                     title=title,
@@ -562,12 +607,17 @@ class WikiCompiler:
                     markdown=content,
                     status=status,
                     created_by=created_by,
+                    # Provenance of a page whose body is the memory's text:
+                    # it keeps the memory from becoming personal while the
+                    # page exists (issue #1168).
+                    activity_details={"source_memory_id": memory_id},
                 )
 
         page_id = page.id  # type: ignore[union-attr]
 
         # Create/upsert acronym entities
         for acronym_info in extraction.acronyms:
+            guard()
             entity = self._store.upsert_entity(
                 vault_id=vault_id,
                 canonical_name=acronym_info["acronym"],
@@ -584,6 +634,7 @@ class WikiCompiler:
             if person_name in seen_persons:
                 continue
             seen_persons.add(person_name)
+            guard()
             entity = self._store.upsert_entity(
                 vault_id=vault_id,
                 canonical_name=person_name,
@@ -619,6 +670,11 @@ class WikiCompiler:
                 confidence=0.8,
                 created_by=created_by,
                 quote=sentence,
+                write_guard=guard,
+                # A new claim and its memory source commit together, inside
+                # the guarded transaction (create_claim would otherwise
+                # commit the claim alone, before its provenance).
+                commit=False,
             )
             if _created:
                 self._store.attach_source(
@@ -646,12 +702,16 @@ class WikiCompiler:
             )
             relations_created.append(relation)
 
+        if self._db.in_transaction:
+            # Close a guarded transaction a no-op step left open.
+            self._db.commit()
+
         # Reload page with all relations
         page = self._store.get_page(page_id)
 
         # PR C: optional curator on the manual / promote_memory path.
         # Gated by wiki_llm_curator_run_on_manual.
-        curator_summary = self._maybe_run_curator(
+        curator_out = self._maybe_run_curator(
             vault_id=vault_id,
             file_id=None,
             text=content,
@@ -659,6 +719,21 @@ class WikiCompiler:
             deterministic_extraction=extraction,
             page_id=page_id,
             existing_entities=entities_created,
+            defer_persist=True,
+        )
+        # Persist with the memory re-checked under the persist transaction's
+        # lock: the curator call can take long enough for a re-scope to
+        # personal to commit (issue #1168).
+        curator_summary = (
+            self._persist_curator_result(
+                curator_out,
+                vault_id=vault_id,
+                page_id=page_id,
+                write_check=lambda: self._check_memory_promotable(memory_id),
+                memory_source={"memory_id": memory_id, "quote": content},
+            )
+            if curator_out is not None
+            else None
         )
 
         result_dict: dict = {
@@ -1519,8 +1594,18 @@ class WikiCompiler:
         vault_id: int,
         page_id: Optional[int],
         lint_only: bool = False,
+        write_check: Optional[Callable[[], None]] = None,
+        memory_source: Optional[dict] = None,
     ) -> Optional[dict]:
         """Persist curator output (accepted claims + sources, lint findings).
+
+        ``write_check`` (promote_memory, issue #1168) runs first inside the
+        claims transaction, under its write lock; raising there rolls back
+        and persists nothing. ``memory_source`` (promote_memory) is the
+        promoted memory's ``{"memory_id", "quote"}``: every accepted claim
+        also gets that memory as a source in the same claim+source pair, the
+        shape the deterministic promote attaches, so the memory's wiki
+        provenance covers curator claims derived from it.
 
         Issue #1162 split: analysis lives in ``_maybe_run_curator``; this
         helper owns persistence. The DEFAULT mode is the exact legacy
@@ -1552,6 +1637,8 @@ class WikiCompiler:
         # statements run on self._db, the SAME connection WikiStore wraps (its
         # transaction() opened the surrounding BEGIN IMMEDIATE on it).
         with self._store.transaction():
+            if write_check is not None:
+                write_check()
             for accepted in cur_result.accepted:
                 self._db.execute("SAVEPOINT claim_pair")
                 try:
@@ -1682,6 +1769,19 @@ class WikiCompiler:
                                 f"file:{accepted.file_id}" if accepted.file_id else "curator"
                             ),
                             quote=accepted.source_quote,
+                            confidence=accepted.confidence,
+                        )
+                    if memory_source is not None and not any(
+                        s.source_kind == "memory"
+                        and s.memory_id == memory_source["memory_id"]
+                        for s in (claim.sources or [])
+                    ):
+                        self._store.attach_source(
+                            claim_id=claim.id,
+                            source_kind="memory",
+                            memory_id=memory_source["memory_id"],
+                            source_label=f"memory:{memory_source['memory_id']}",
+                            quote=memory_source["quote"],
                             confidence=accepted.confidence,
                         )
                     self._db.execute("RELEASE claim_pair")

@@ -1005,6 +1005,15 @@ async def delete_user(
                     _refuse_user_delete_orphaning_vaults(
                         _vaults_orphaned_by_user_delete(conn, user_id)
                     )
+                    # Issue #1168: the user's personal memories are usable by
+                    # no one else, so they go with the account (same
+                    # transaction; the memories_fts delete trigger keeps the
+                    # FTS index in step). Their vault and global memories
+                    # stay, with created_by left as recorded.
+                    conn.execute(
+                        "DELETE FROM memories WHERE scope = 'personal' AND created_by = ?",
+                        (user_id,),
+                    )
                     if target_role == "superadmin":
                         # Atomic guard: only delete if there are other active superadmins
                         guard_cursor = conn.execute(

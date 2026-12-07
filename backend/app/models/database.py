@@ -2934,34 +2934,47 @@ def migrate_add_memory_scope(sqlite_path: str) -> None:
         # never held those rows and would abort boot. Suspend that trigger for
         # the backfill and restore its exact stored SQL in the same explicit
         # transaction (Python 3.11 sqlite3 autocommits bare DDL), so a failure
-        # rolls back to the original trigger.
+        # rolls back to the original trigger. A failure (the lock error at
+        # BEGIN IMMEDIATE included) is journalled as ``failed`` and re-raised.
         trigger_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='trigger' "
             "AND name='memories_fts_update'"
         ).fetchone()
-        conn.execute("BEGIN IMMEDIATE")
-        if trigger_row is not None:
-            conn.execute("DROP TRIGGER memories_fts_update")
-        cursor = conn.execute(
-            "UPDATE memories SET scope = CASE WHEN vault_id IS NULL "
-            "THEN 'global' ELSE 'vault' END WHERE scope IS NULL"
-        )
-        if trigger_row is not None:
-            conn.execute(trigger_row[0])
-        backfilled = int(cursor.rowcount or 0)
-        if backfilled:
-            logger.info(
-                "migrate_add_memory_scope: backfilled scope on %d legacy memory row(s)",
-                backfilled,
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if trigger_row is not None:
+                conn.execute("DROP TRIGGER memories_fts_update")
+            cursor = conn.execute(
+                "UPDATE memories SET scope = CASE WHEN vault_id IS NULL "
+                "THEN 'global' ELSE 'vault' END WHERE scope IS NULL"
             )
+            if trigger_row is not None:
+                conn.execute(trigger_row[0])
+            backfilled = int(cursor.rowcount or 0)
+            if backfilled:
+                logger.info(
+                    "migrate_add_memory_scope: backfilled scope on %d legacy memory row(s)",
+                    backfilled,
+                )
+                record_migration_outcome(
+                    conn,
+                    migration_name="migrate_add_memory_scope",
+                    phase="succeeded",
+                    outcome="ok",
+                    detail=f"legacy memory rows scoped: {backfilled}",
+                )
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
             record_migration_outcome(
                 conn,
                 migration_name="migrate_add_memory_scope",
-                phase="succeeded",
-                outcome="ok",
-                detail=f"legacy memory rows scoped: {backfilled}",
+                phase="failed",
+                outcome="error",
+                detail=f"{type(exc).__name__}: {exc}",
             )
-        conn.commit()
+            conn.commit()
+            raise
     finally:
         conn.close()
 

@@ -66,6 +66,12 @@ export default function MemoryPage() {
 
 function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
   const { memories, searchQuery, setSearchQuery, loading, handleSearch } = useMemorySearch(activeVaultId);
+  // Review F3: a vault memory needs WRITE on the vault (memories.py answers
+  // 403 otherwise), so a read-only member is offered personal only.
+  const { vaults } = useVaultStore();
+  const activeVaultPermission =
+    vaults?.find((vault) => vault.id === activeVaultId)?.current_user_permission ?? null;
+  const vaultScopeReadOnly = activeVaultPermission === "read";
 
   const {
     isAddDialogOpen,
@@ -299,11 +305,25 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                   </Label>
                 </div>
                 <div className="flex items-center gap-2">
-                  <RadioGroupItem value="vault" id="memory-scope-vault" />
-                  <Label htmlFor="memory-scope-vault" className="font-normal">
+                  <RadioGroupItem
+                    value="vault"
+                    id="memory-scope-vault"
+                    disabled={vaultScopeReadOnly}
+                    aria-describedby={vaultScopeReadOnly ? "memory-scope-vault-readonly" : undefined}
+                  />
+                  <Label
+                    htmlFor="memory-scope-vault"
+                    className={vaultScopeReadOnly ? "font-normal text-muted-foreground" : "font-normal"}
+                  >
                     This vault — used in answers to everyone who can read it
                   </Label>
                 </div>
+                {vaultScopeReadOnly && (
+                  <p id="memory-scope-vault-readonly" className="text-xs text-muted-foreground">
+                    You have read-only access to this vault, so you can add personal memories only.
+                    Ask a vault admin for write access to share a memory with the vault.
+                  </p>
+                )}
               </RadioGroup>
             </div>
             <div className="flex justify-end gap-2">

@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { X, Upload } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
+import { uploadStageLabel } from "@/components/documents/documentProgress";
 
 export function UploadIndicator() {
   const { uploads, clearCompleted } = useUploadStore();
@@ -16,9 +17,16 @@ export function UploadIndicator() {
       u.status === "processing" ||
       u.status === "indexing"
   );
-  const completedCount = uploads.filter((u) => u.status === "indexed").length;
+  // "partial" finished with some chunk failures — completed, not active.
+  const completedCount = uploads.filter(
+    (u) => u.status === "indexed" || u.status === "partial"
+  ).length;
   const hasCompleted = uploads.some(
-    (u) => u.status === "indexed" || u.status === "error" || u.status === "cancelled"
+    (u) =>
+      u.status === "indexed" ||
+      u.status === "partial" ||
+      u.status === "error" ||
+      u.status === "cancelled"
   );
 
   // Only show if there are active uploads or completed uploads that haven't been cleared
@@ -95,19 +103,18 @@ export function UploadIndicator() {
                   className={cn(
                     "shrink-0",
                     upload.status === "indexed" && "text-success",
+                    upload.status === "partial" && "text-warning",
                     upload.status === "error" && "text-destructive",
                     upload.status === "cancelled" && "text-muted-foreground",
                     (upload.status === "indexing" || upload.status === "processing") && "text-primary"
                   )}
+                  title={upload.error ?? upload.phaseMessage ?? undefined}
                 >
-                  {upload.status === "indexed" && "Done"}
-                  {upload.status === "error" && "Error"}
-                  {upload.status === "cancelled" && "Cancelled"}
-                  {upload.status === "pending" && "Pending"}
+                  {/* Review F7: the shared stage vocabulary — the same label
+                      the upload queue and the documents table show. */}
+                  {uploadStageLabel(upload)}
                   {upload.status === "uploading" &&
-                    `${upload.uploadProgress > 0 ? upload.uploadProgress : 0}%`}
-                  {(upload.status === "indexing" || upload.status === "processing") &&
-                    (upload.phaseLabel ?? "Processing…")}
+                    ` ${upload.uploadProgress > 0 ? upload.uploadProgress : 0}%`}
                 </span>
               </div>
             ))}

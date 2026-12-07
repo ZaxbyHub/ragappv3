@@ -175,6 +175,10 @@ function announceTransitions(previousById: Map<string, UploadFile>): void {
     if (uploadNeedsMonitoring(u)) continue;
     if (u.status === "indexed") {
       toast.success(`${u.file.name} indexed`);
+    } else if (u.status === "partial") {
+      toast.warning(`${u.file.name} indexed with failures`, {
+        description: u.error ?? undefined,
+      });
     } else if (u.status === "error") {
       toast.error(`Failed to index ${u.file.name}`, {
         description: u.error ?? undefined,
