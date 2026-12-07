@@ -3,7 +3,7 @@
 ## Overview
 
 RAGAPPv3 is a Retrieval-Augmented Generation (RAG) knowledge base application with the following stack:
-- **Backend**: FastAPI (Python 3.11+)
+- **Backend**: FastAPI (Python 3.11.5+)
 - **Frontend**: React + TypeScript + Vite
 - **Database**: SQLite with connection pooling
 - **Vector Store**: LanceDB
@@ -31,7 +31,7 @@ RAGAPPv3 is a Retrieval-Augmented Generation (RAG) knowledge base application wi
 
 | Component | Minimum Version | Purpose |
 |-----------|----------------|---------|
-| Python | >=3.11, <3.14 | Backend runtime |
+| Python | >=3.11.5, <3.14 | Backend runtime |
 | Node.js | >= 22.22.2 (LTS) | Frontend build |
 | npm | Bundled with Node.js 22 | Package management |
 | Git | 2.40+ | Source control |
@@ -57,7 +57,7 @@ RAGAPPv3 is a Retrieval-Augmented Generation (RAG) knowledge base application wi
 
 ### Windows 11
 
-#### Step 1: Install Python 3.11+
+#### Step 1: Install Python 3.11.5+
 
 ```powershell
 # Download from https://python.org/downloads/windows
@@ -65,7 +65,7 @@ RAGAPPv3 is a Retrieval-Augmented Generation (RAG) knowledge base application wi
 
 # Verify installation
 python --version
-# Expected: Python 3.11.x or higher
+# Expected: Python 3.11.5 or higher (the hash-pinned lockfile needs 3.11.5+)
 
 # Verify pip
 pip --version

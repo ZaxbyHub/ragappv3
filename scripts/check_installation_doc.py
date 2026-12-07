@@ -63,7 +63,7 @@ NODE_MAJOR_PATTERNS = (
 
 PYTHON_MENTION_RE = re.compile(r"(?i)\bpython[^\d\n]{0,4}(\d+\.\d+)")
 PYTHON_TABLE_RE = re.compile(
-    r"(?m)^\|\s*Python\s*\|\s*(?:>=\s*)?(\d+\.\d+)(?:\+|(?=\s*[,|]))"
+    r"(?m)^\|\s*Python\s*\|\s*(?:>=\s*)?(\d+\.\d+)(?:\.\d+)?(?:\+|(?=\s*[,|]))"
 )
 
 # #746 AC3 (T1-29-KR-09): commented example lines (`# CHAT_MODEL=x`) are
