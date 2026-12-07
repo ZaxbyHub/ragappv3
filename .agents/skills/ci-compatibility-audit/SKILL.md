@@ -34,13 +34,15 @@ Backend job:
   committed lock, re-resolve with
   `uv pip compile --universal --generate-hashes --no-strip-extras --no-header --python-version 3.11`,
   and byte-compare (`git diff --no-index --exit-code`) — run from the REPO
-  ROOT so the `# via` annotations match (see `just backend-verify-locks`)
+  ROOT so the `# via` annotations match (see `just backend-verify-locks`),
+  then `python scripts/check_p05_lock_wheel_digests.py --online` (every lock
+  entry's hashes against live PyPI publisher metadata, issue #801)
 - `pip install --require-hashes -r requirements-lock-ci.txt` (universal lock;
   excludes the stubbed heavy packages — `lancedb`, `pyarrow` come from the
   lock, `unstructured[all-docs]`/`sentence-transformers` are stubbed at test
   time, see caveats below)
 - `pip install -r requirements-dev.txt`
-- `pip install pytest-xdist`
+- `pip install pytest-xdist==3.8.0`
 - `ruff check .`
 - `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` — **full backend suite (9,866 tests in the recorded 2026-10-28 Backend run; FR-4 made it the full suite)**.
   Job timeout is **60m** (raised from 30m in PR #215 to accommodate the 3918-test full suite + coverage step on slow CI Linux runners; local baseline is ~3-5m, CI is ~18m, plus coverage runs another ~18m).
@@ -51,6 +53,24 @@ Backend job:
   interrupt starved-pool joins; a GIL-held hang starves both methods and is the
   disclosed residual class. The dedicated canary step re-proves this every CI
   run. The conftest.py has 4 fixtures (CSRF bypass, rate-limiter reset, SQLite pool reset, bcrypt cache for 'pass123' test password) that the test suite relies on.
+
+Native lock install job (issue #801; `windows-latest` + `macos-latest`,
+armed by the Detect docker scope job's `native_lock` filter:
+`backend/requirements*.txt`, `scripts/update-lock.sh`,
+`scripts/update-lock.ps1`, `scripts/p05_wheel_sources.py`, `ci.yml`):
+
+- per lock, in a fresh Python 3.11 venv:
+  `python -m pip install --require-hashes -r backend/requirements-lock-ci.txt`
+  and `python -m pip install --require-hashes -r backend/requirements-lock.txt`,
+  each followed by `pip check`
+- a `lancedb`/`pyarrow` round-trip smoke in both venvs
+- `python scripts/p05_wheel_sources.py <reports>`: fails if a package
+  installed from an sdist (allowlist: `langdetect`)
+- Cannot run on a Linux host. To pre-check a relock, dry-run each lock for
+  `--platform win_amd64` and `--platform macosx_15_0_arm64` with
+  `--no-deps --python-version 3.11.9 --implementation cp --abi cp311` after
+  dropping the entries whose environment markers fail for that target (pip
+  evaluates markers against the HOST, not `--platform`).
 
 Repository contract job:
 
@@ -146,6 +166,20 @@ Repository contract job:
   (100 s enforced + 35 s allowance), an enforced component drifts in the code
   that enforces it, or a surface stops quoting that derivation verbatim
   (issues #854/#799).
+- `python scripts/check_p05_lock_wheel_digests.py` — fails if a lock's
+  `lancedb` hashes stop matching the committed publisher snapshot
+  (`scripts/p05_lock_wheel_digests.json`): a covered-platform wheel digest is
+  missing, a hash matches no published file, or a lock line is not a
+  `name[extras]==version` entry the gate can parse. `--online` (Backend job,
+  Verify lockfiles step) checks every lock entry against live PyPI; after a
+  relock that moves `lancedb`, run `--refresh` (issue #801).
+- `python scripts/check_p05_ci_tool_pins.py` — fails if any `pip install` in
+  `ci.yml`, or any `-r` file it follows, installs a requirement that is not
+  `==`-pinned (issue #801).
+- `python scripts/check_p05_install_recipes.py` — fails if `backend/README.md`,
+  `docs/engineering/lockfiles.md` or `INSTALLATION.md` mixes a hash-pinned lock
+  and unhashed requirements in one `pip install`, or if `INSTALLATION.md`
+  installs from an unlocked requirement file (issue #801).
 
 SAST job:
 
@@ -228,6 +262,9 @@ python scripts/check_l09_memory_response_fields.py
 python scripts/check_n05_draftclaim_nullable.py
 python scripts/check_p03_graceful_shutdown.py
 python scripts/check_p03_shutdown_envelope.py
+python scripts/check_p05_lock_wheel_digests.py
+python scripts/check_p05_ci_tool_pins.py
+python scripts/check_p05_install_recipes.py
 python scripts/run_bandit.py
 ```
 

@@ -80,14 +80,14 @@ reading the dependency sources):
     require_document_admin, get_current_active_user,
     get_current_user_or_service_account, _optional_current_user
     (backend/app/api/routes/documents.py:97),
-    get_evaluate_policy (backend/app/api/deps.py:804), and a direct
+    get_evaluate_policy (backend/app/api/deps.py:845), and a direct
     ``Depends(get_db)`` default.
   - NON-HOLDING: require_scope, require_service_account
     (backend/app/security/__init__.py: header-only or
     acquire-and-release-inside-the-dependency), require_model_ready /
-    require_ingest_ready (deps.py:199/:228, get_vector_store only),
+    require_ingest_ready (deps.py:240/:269, get_vector_store only),
     require_kms_enabled (kms.py:29, no deps), require_health_probe_auth /
-    require_deep_health_probe_auth (deps.py:722/:778 — they acquire and
+    require_deep_health_probe_auth (deps.py:763/:819 — they acquire and
     release a connection inside the dependency on the user path, so they
     hold nothing across the handler).
 

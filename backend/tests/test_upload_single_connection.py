@@ -31,7 +31,9 @@ transaction still open) while the REAL upload routes run through
 (enqueue refused under maintenance mode -> 503, row deleted, bytes removed).
 ``get_connection_async`` funnels into exactly one ``get_connection`` call,
 so ``checkout`` counts each checkout once; ``checkout_async`` only
-attributes the off-loop entry and must be zero after the fix.
+attributes the off-loop entry. Since issue #1220 the request-scoped
+``get_db`` dependency itself checks out through ``get_connection_async``,
+so that entry must be exactly one: the ``get_db`` checkout, and no other.
 
 AC2 (structural, test names contain ``acquisition``): an AST walk over the
 upload call chain proves no standalone pool acquisition is reachable — the
@@ -224,9 +226,12 @@ def _assert_single_checkout_release(counts):
         f"{counts['release']} (checkout={counts['checkout']}, "
         f"checkout_async={counts['checkout_async']})"
     )
-    assert counts["checkout_async"] == 0, (
-        f"1217: no off-loop pool checkout may remain on the upload path; got "
-        f"{counts['checkout_async']}"
+    # The one async checkout is get_db's own (issue #1220: get_db awaits
+    # get_connection_async). Any upload helper checking out on its own would
+    # raise this above one, and checkout above one too.
+    assert counts["checkout_async"] == 1, (
+        f"1217: the only off-loop pool checkout on the upload path must be the "
+        f"request-scoped get_db one; got {counts['checkout_async']}"
     )
     assert counts["dirty_release"] == 0, (
         "1217: the request connection was released mid-transaction — an "

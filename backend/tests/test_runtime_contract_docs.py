@@ -370,6 +370,7 @@ def test_ci_job_display_names_parser():
         "Detect docker scope",
         "CPU operator runbook smoke",
         "Docker build smoke",
+        "Native lock install",
         "SAST (bandit)",
         "Backend",
     ], f"real ci.yml ground truth changed or the parser regressed: {real}"

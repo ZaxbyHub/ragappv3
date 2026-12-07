@@ -232,9 +232,10 @@ frontend, and embedding/LLM services together.
 
 ## Before you push — run the CI gates locally
 
-CI (`.github/workflows/ci.yml`) runs nine jobs — Frontend, Playwright e2e
+CI (`.github/workflows/ci.yml`) runs eleven jobs — Frontend, Playwright e2e
 smoke, Playwright a11y matrix, Playwright a11y gate extensions, Quality
-contracts, Detect docker scope, Docker build smoke, SAST (bandit), and
+contracts, Detect docker scope, CPU operator runbook smoke, Docker build
+smoke, Native lock install (Windows + macOS), SAST (bandit), and
 Backend (full inventory:
 `docs/engineering/testing.md`, section 4). Reproduce them locally so your PR
 goes green on the first try:
@@ -263,6 +264,7 @@ python scripts/check_runtime_contract.py   # runtime pins: Docker/CI/engines/doc
 python scripts/check_config_contract.py
 python scripts/check_double_hold_routes.py
 python scripts/check_g06_setup_docs.py --check all   # .env.example/setup docs match code and compose (#738)
+python scripts/check_p01_email_docs.py   # docs/email-ingestion.md: untagged mail is rejected, not routed to Default
 python scripts/check_settings_consumers.py   # every Settings field has a production read site
 python scripts/check_g02_connection_result_type.py  # the reranker connection result is optional and typed
 python scripts/check_batch_mock_seq.py   # send-path batch mocks mirror the save response contract
@@ -281,6 +283,9 @@ python scripts/check_l09_memory_response_fields.py   # no phantom fields in AddM
 python scripts/check_n05_draftclaim_nullable.py   # DraftClaim TS nullability matches the backend claim model
 python scripts/check_p03_graceful_shutdown.py     # the bounded uvicorn grace and the compose stop grace
 python scripts/check_p03_shutdown_envelope.py     # the ONE shutdown-envelope derivation and its force limits
+python scripts/check_p05_lock_wheel_digests.py    # lancedb lock hashes equal the publisher snapshot (--online: every entry vs live PyPI)
+python scripts/check_p05_ci_tool_pins.py          # every pip install in ci.yml (and its -r files) is ==-pinned
+python scripts/check_p05_install_recipes.py       # documented recipes never mix a hashed lock and unhashed requirements
 ```
 
 **Closure evidence gate** (from repo root; standalone workflow

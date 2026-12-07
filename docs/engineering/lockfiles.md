@@ -50,6 +50,83 @@ A lock-only push also triggers docker-smoke because the docker-scope path
 filter includes both `backend/requirements.txt` and
 `backend/requirements-lock.txt`.
 
+### Publisher digest identity (issue #801)
+
+A fixed point is not proof of coverage: the pinned uv reads the existing lock
+as preferences, so a regeneration can reproduce an entry that is MISSING a
+wheel digest byte for byte. Two gates compare the hashes against the files
+the publisher (PyPI) lists for the locked version:
+
+- `python scripts/check_p05_lock_wheel_digests.py --online` runs in the same
+  Verify lockfiles step, right after the byte diff. For every entry of both
+  locks it requires the SHA-256 of every publisher wheel that CPython 3.11
+  installs on a covered platform — Linux x86_64/aarch64 (CI, Docker),
+  Windows x64 (`win_amd64`) and macOS (the native setup in
+  `INSTALLATION.md`) — and rejects any lock hash that matches no published
+  file, so a substituted digest fails even when the hash count is unchanged.
+  An entry whose publisher lists neither a covered-platform wheel nor an
+  sdist fails. In every mode, a lock line must be exactly
+  `name[extras]==version [; marker] [--hash=sha256:<64 hex> ...] [# comment]`;
+  trailing text after the pin, any other option, or a non-SHA-256 hash
+  (pip also accepts sha384/sha512) fails as an entry the gate cannot check.
+- `python scripts/check_p05_lock_wheel_digests.py` (no flag, offline) runs in
+  the Quality contracts job against the committed publisher snapshot
+  `scripts/p05_lock_wheel_digests.json` for the native `lancedb` wheels
+  (a snapshot without a `lancedb` record, or with a digest that is not a
+  SHA-256 hex string, fails). A
+  relock that moves `lancedb` must refresh it in the same commit:
+  `python scripts/check_p05_lock_wheel_digests.py --refresh`, then review the
+  diff (the `--online` run re-verifies the snapshot against PyPI).
+
+### Native lock install on Windows and macOS (issue #801)
+
+The digest gates prove the lock NAMES the right files; they do not prove the
+files install. The **Native lock install** job in `ci.yml` does, on the
+non-Linux OSes this file and `backend/README.md` promise (Linux is already
+covered by the Backend job, nightly and the Docker build smoke). It runs a
+`windows-latest` (Windows x64) and a `macos-latest` (Apple silicon) leg,
+armed by the `native_lock` paths filter of the Detect docker scope job
+(`backend/requirements*.txt`, `scripts/update-lock.sh`,
+`scripts/update-lock.ps1`, `scripts/p05_wheel_sources.py`,
+`.github/workflows/ci.yml`), so it runs on every PR or push that touches a
+lock, a source spec, an update script, the wheel-source check or the
+workflow. Each leg, on
+CPython 3.11:
+
+1. creates a fresh venv per lock and installs it exactly as documented,
+   `python -m pip install --require-hashes -r backend/requirements-lock-ci.txt`
+   and `python -m pip install --require-hashes -r backend/requirements-lock.txt`
+   (no `--only-binary`, no cache, no pip upgrade);
+2. runs `pip check` in each venv;
+3. imports `lancedb` and `pyarrow` in both venvs and round-trips a table
+   (connect, create, count rows), so the native libraries load;
+4. reads both installs' `pip --report` output
+   (`scripts/p05_wheel_sources.py`) and fails if any package
+   came from an sdist rather than a publisher wheel, except `langdetect`
+   (pure Python; PyPI publishes no wheel for 1.0.9). A missing native wheel
+   therefore fails the job instead of compiling on the runner.
+
+What it does not cover: macOS on Intel (x86_64). `lancedb` 0.42.1 and
+`argon2-cffi-bindings` 26.2.0 publish no macOS x86_64 wheel, so `macos-13`
+is not in the matrix. On Apple silicon, the shipped lock's `opencv-python`
+5.1.0.95 and `pikepdf` 10.18.3 publish only `macosx_15_0` wheels; on
+macOS 14 or older, pip builds them from source. Some shipped-lock entries
+also need Python 3.11.5 or newer (for example `soupsieve` 4.1.4 requires
+`>=3.11.5`).
+
+CI's own tool installs are `==`-pinned too: `backend/requirements-dev.txt`
+pins every direct tool requirement with `==` at the version CI resolved (their
+transitive dependencies are not locked or hash-pinned), and
+`scripts/check_p05_ci_tool_pins.py` (Quality contracts) follows every
+`pip install` and `-r` file in `.github/workflows/ci.yml` and fails on any
+range or bare name. `scripts/check_p05_install_recipes.py` keeps the
+documented recipes in `backend/README.md`, `INSTALLATION.md` and this file
+from mixing a hash-pinned lock and unhashed requirements in one
+`pip install`, and requires every `pip install -r` in `INSTALLATION.md` (the
+native Windows/macOS/Linux setup) to install from a `requirements-lock*.txt`
+(any other `-r` file fails, whatever its extension). Editables and
+`--group`/`--requirements-from-script` values count as unhashed requirements.
+
 ## Regeneration procedure (any platform)
 
 Universal locks resolve for all platforms at once, so regeneration no longer
@@ -113,10 +190,11 @@ above closes that class: regenerate anywhere, install anywhere.
    ```bash
    cd backend
    # Hash-checking applies to EVERY requirement in the command, so the lock
-   # installs separately from the unlocked dev tooling (as CI does).
+   # installs separately from the dev tooling (as CI does), whose direct
+   # requirements are ==-pinned but carry no hashes.
    pip install --require-hashes -r requirements-lock-ci.txt
    pip install -r requirements-dev.txt
-   pip install pytest-xdist
+   pip install pytest-xdist==3.8.0
    pytest --tb=short -q tests/
    ```
 4. Commit source spec + both lockfiles together in one commit (a lockfile
