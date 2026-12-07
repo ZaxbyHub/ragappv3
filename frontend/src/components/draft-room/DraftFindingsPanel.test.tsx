@@ -233,4 +233,53 @@ describe("DraftFindingsPanel", () => {
     const applyButton = await screen.findByRole("button", { name: "Apply" });
     expect(applyButton).toBeDisabled();
   });
+  it("bulk dismisses only selected warnings and advances the lock version between them", async () => {
+    const findings = [
+      makeFinding({ id: 1, message: "Selected warning one." }),
+      makeFinding({ id: 2, message: "Selected warning two." }),
+      makeFinding({ id: 3, message: "Warning left open." }),
+    ];
+    listDraftFindingsMock.mockImplementation(async () => paginated([...findings]));
+    let currentLockVersion = defaultProps.lockVersion;
+    setDraftFindingDispositionMock.mockImplementation(
+      async (
+        _draftId: number,
+        findingId: number,
+        request: { action: string; base_revision_id: number; lock_version: number },
+      ) => {
+        expect(request).toEqual({
+          action: "dismiss",
+          base_revision_id: defaultProps.baseRevisionId,
+          lock_version: currentLockVersion,
+        });
+        currentLockVersion += 1;
+        const finding = findings.find((item) => item.id === findingId);
+        if (!finding) throw new Error("Unknown finding " + findingId);
+        finding.status = "dismissed";
+        return { finding: { ...finding } };
+      },
+    );
+
+    render(<DraftFindingsPanel {...defaultProps} />, { wrapper });
+
+    const rows = await screen.findAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    fireEvent.click(within(rows[0]).getByRole("checkbox"));
+    fireEvent.click(within(rows[1]).getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /dismiss selected warnings/i }));
+
+    await waitFor(() => expect(setDraftFindingDispositionMock).toHaveBeenCalledTimes(2));
+    expect(setDraftFindingDispositionMock.mock.calls).toEqual([
+      [42, 1, { action: "dismiss", base_revision_id: 6, lock_version: 3 }],
+      [42, 2, { action: "dismiss", base_revision_id: 6, lock_version: 4 }],
+    ]);
+
+    await waitFor(() => {
+      const updatedRows = screen.getAllByRole("listitem");
+      expect(updatedRows).toHaveLength(3);
+      expect(within(updatedRows[0]).getByText("Dismissed")).toBeInTheDocument();
+      expect(within(updatedRows[1]).getByText("Dismissed")).toBeInTheDocument();
+      expect(within(updatedRows[2]).getByText("Open")).toBeInTheDocument();
+    });
+  });
 });

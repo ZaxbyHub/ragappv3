@@ -878,6 +878,62 @@ describe("DraftWorkspace", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("natively disables Mark Ready and describes the first source-driven blocker", async () => {
+    renderWorkspace({
+      detail: makeDetail({
+        active_compile_job: makeJob({ id: 77, status: "running" }),
+      }),
+    });
+
+    const readyButton = await screen.findByRole("button", {
+      name: "Mark Ready",
+    });
+    expect(readyButton).toBeDisabled();
+
+    const describedBy = readyButton.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    const reason = describedBy ? document.getElementById(describedBy) : null;
+    expect(reason).toBeInTheDocument();
+    expect(reason).toHaveTextContent(READY_BLOCKER_LABELS.active_job);
+  });
+
+  it("opens the Ready dialog when the source-driven eligibility checks pass", async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+
+    const readyButton = await screen.findByRole("button", {
+      name: "Mark Ready",
+    });
+    await waitFor(() => expect(readyButton).toBeEnabled());
+    await user.click(readyButton);
+
+    expect(await screen.findByTestId("ready-dialog")).toHaveTextContent(
+      "ok:true",
+    );
+  });
+
+  it("keeps deletion behind confirmation for a Ready project", async () => {
+    const user = userEvent.setup();
+    const readyDraft = makeDraft({ status: "ready" });
+    renderWorkspace({
+      draft: readyDraft,
+      detail: makeDetail({ summary: readyDraft }),
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Delete project" }));
+    let dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(mockDeleteDraft).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Delete project" }));
+    dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete project" }));
+
+    expect(mockDeleteDraft).toHaveBeenCalledTimes(1);
+    expect(mockDeleteDraft).toHaveBeenCalledWith(42);
+  });
+
   it("offers compile, retry, Mark Ready and Promote to vault with vault write access", async () => {
     mockListDraftJobs.mockReset().mockResolvedValue({
       items: [makeJob({ status: "failed" })],

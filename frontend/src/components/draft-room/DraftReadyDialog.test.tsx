@@ -148,22 +148,21 @@ describe("DraftReadyDialog", () => {
     }
   });
 
-  it("renders one checklist row per eligibility condition with pass/fail as icon + text", () => {
-    renderDialog({ eligibility: { ok: false, blockers: ["fact_not_current", "evidence_changed"] } });
+  it("renders only unique active blockers and omits clear checklist rows", () => {
+    renderDialog({
+      eligibility: {
+        ok: false,
+        blockers: ["fact_not_current", "evidence_changed", "fact_not_current"],
+      },
+    });
 
     const list = screen.getByRole("list", { name: "Ready eligibility checklist" });
     const rows = Array.from(list.querySelectorAll("li"));
-    expect(rows).toHaveLength(ALL_CHECKLIST_CODES.length);
-    ALL_CHECKLIST_CODES.forEach((code, i) => {
-      expect(rows[i]).toHaveTextContent(READY_BLOCKER_LABELS[code]);
-    });
-
-    // evidence_changed and source_deleted intentionally share the same wording
-    // (EVIDENCE_INVALIDATED_WARNING) — assert by row position, not by text.
-    expect(rows[ALL_CHECKLIST_CODES.indexOf("fact_not_current")]).toHaveTextContent("Blocked:");
-    expect(rows[ALL_CHECKLIST_CODES.indexOf("evidence_changed")]).toHaveTextContent("Blocked:");
-    expect(rows[ALL_CHECKLIST_CODES.indexOf("source_deleted")]).toHaveTextContent("Clear:");
-    expect(rows[ALL_CHECKLIST_CODES.indexOf("active_job")]).toHaveTextContent("Clear:");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent(READY_BLOCKER_LABELS.fact_not_current);
+    expect(rows[1]).toHaveTextContent(READY_BLOCKER_LABELS.evidence_changed);
+    expect(list).toHaveTextContent("Blocked:");
+    expect(list).not.toHaveTextContent("Clear:");
   });
 
   it("disables submit while a blocker exists", () => {
@@ -228,9 +227,9 @@ describe("DraftReadyDialog", () => {
       await waitFor(() => {
         const list = screen.getByRole("list", { name: "Ready eligibility checklist" });
         const rows = Array.from(list.querySelectorAll("li"));
-        const row = rows[ALL_CHECKLIST_CODES.indexOf(code)];
-        expect(row).toHaveTextContent("Blocked:");
-        expect(row).toHaveTextContent(READY_BLOCKER_LABELS[code]);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toHaveTextContent("Blocked:");
+        expect(rows[0]).toHaveTextContent(READY_BLOCKER_LABELS[code]);
       });
     });
   }

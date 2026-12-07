@@ -20,6 +20,7 @@ export interface DraftStatusBannerProps {
   sourceOnly: boolean;
   retrievalPartial: boolean;
   evidenceInvalidated: boolean;
+  stageFailure?: string;
   vaultAccess: DraftVaultAccess;
   onRerunResearch?: () => void;
   onRerunNewsroom?: () => void;
@@ -48,6 +49,7 @@ export function DraftStatusBanner({
   sourceOnly,
   retrievalPartial,
   evidenceInvalidated,
+  stageFailure,
   vaultAccess,
   onRerunResearch,
   onRerunNewsroom,
@@ -99,6 +101,15 @@ export function DraftStatusBanner({
       icon: Archive,
       message: ARCHIVED_READ_ONLY_WARNING,
       className: "border-muted bg-muted/30 text-muted-foreground [&>svg]:text-muted-foreground",
+    });
+  }
+
+  if (stageFailure) {
+    banners.push({
+      key: "stage-failure",
+      variant: "destructive",
+      icon: AlertOctagon,
+      message: stageFailure,
     });
   }
 

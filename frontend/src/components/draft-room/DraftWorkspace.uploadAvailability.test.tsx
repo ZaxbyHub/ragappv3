@@ -21,7 +21,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { DraftWorkspace } from "./DraftWorkspace";
 import { useDraftRoomUiStore } from "@/stores/useDraftRoomUiStore";
-import type { DraftRoomCapabilities } from "@/lib/api/draftRoom";
+import type {
+  DraftDetail,
+  DraftInput,
+  DraftInputRole,
+  DraftRoomCapabilities,
+  DraftSummary,
+} from "@/lib/api/draftRoom";
 
 // jsdom has no ResizeObserver; several unmocked Radix primitives need it.
 class MockResizeObserver {
@@ -29,9 +35,7 @@ class MockResizeObserver {
   unobserve = vi.fn();
   disconnect = vi.fn();
 }
-global.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
-
-const render: typeof rtlRender = (ui, options) => rtlRender(ui, { wrapper: MemoryRouter, ...options });
+globalThis.ResizeObserver = MockResizeObserver;
 
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
@@ -48,11 +52,12 @@ vi.mock("./DraftSourceUpload", () => ({
   DraftSourceUpload: (props: {
     disabled?: boolean;
     disabledReason?: string;
+    defaultRole?: string;
     maxInputs: number;
     currentInputCount: number;
   }) => (
     <div data-testid="source-upload">
-      disabled:{String(props.disabled)}|reason:{props.disabledReason ?? "none"}|max:{props.maxInputs}|count:
+      disabled:{String(props.disabled)}|reason:{props.disabledReason ?? "none"}|defaultRole:{props.defaultRole ?? "none"}|max:{props.maxInputs}|count:
       {props.currentInputCount}
     </div>
   ),
@@ -162,7 +167,7 @@ function makeCapabilities(overrides: Partial<DraftRoomCapabilities> = {}): Draft
   };
 }
 
-const DETAIL = {
+const DETAIL: DraftDetail = {
   summary: {
     id: 42,
     vault_id: 7,
@@ -172,15 +177,30 @@ const DETAIL = {
     status: "draft",
     tier: "standard",
     lock_version: 3,
-    current_revision_id: 100,
+    current_revision_id: null,
     active_job_id: null,
-    input_count: 1,
+    input_count: 0,
     open_blocker_count: 0,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     ready_at: null,
   },
-  brief: {},
+  brief: {
+    piece_type: "article",
+    audience: "general readers",
+    purpose: "inform",
+    tone: "clear",
+    target_words: 800,
+    transformation_strength: "moderate",
+    primary_input_id: null,
+    must_include: [],
+    must_avoid: [],
+    preserve_quotes: true,
+    preserve_numbers: true,
+    preserve_uncertainty: true,
+    drafting_priority: "accuracy",
+    additional_instructions: "",
+  },
   inputs: [],
   current_revision_summary: null,
   active_compile_job: null,
@@ -188,22 +208,49 @@ const DETAIL = {
   evidence_count: 0,
   claim_counts_by_status: {},
   finding_counts_by_severity: {},
-} as never;
+};
 
 const initialUiState = useDraftRoomUiStore.getState();
 
-function renderWorkspace(capabilities: DraftRoomCapabilities) {
+function renderWorkspace(
+  capabilities: DraftRoomCapabilities,
+  options: { mode?: "rewrite" | "compose"; inputRoles?: DraftInputRole[] } = {},
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const inputs: DraftInput[] = (options.inputRoles ?? []).map((role, index) => ({
+    id: index + 1,
+    role,
+    authority: "primary",
+    as_of_date: null,
+    original_name: `${role}.md`,
+    extension: ".md",
+    media_type: "text/markdown",
+    size_bytes: 0,
+    content_sha256: "0".repeat(64),
+    parse_status: "ready",
+    parse_error: null,
+    parsed_char_count: 0,
+    active_parse_job_id: null,
+    last_parse_job_id: null,
+    created_at: "2026-01-01T00:00:00Z",
+  }));
+  const summary: DraftSummary = { ...DETAIL.summary, mode: options.mode ?? "compose", input_count: inputs.length };
+  const detail: DraftDetail = {
+    ...DETAIL,
+    summary,
+    inputs,
+  };
+  return rtlRender(
     <QueryClientProvider client={queryClient}>
       <DraftWorkspace
         draftId={42}
-        draft={DETAIL.summary}
-        detail={DETAIL}
+        draft={summary}
+        detail={detail}
         capabilities={capabilities}
         vaultAccess="write"
       />
-    </QueryClientProvider>
+    </QueryClientProvider>,
+    { wrapper: MemoryRouter },
   );
 }
 
@@ -242,5 +289,32 @@ describe("DraftWorkspace upload availability (C12)", () => {
     const upload = await screen.findByTestId("source-upload");
     expect(upload).toHaveTextContent("disabled:false");
     expect(upload).toHaveTextContent("reason:none");
+  });
+
+  it("defaults rewrites without a manuscript input to the manuscript role", async () => {
+    renderWorkspace(makeCapabilities(), { mode: "rewrite" });
+
+    expect(await screen.findByTestId("source-upload")).toHaveTextContent(
+      "defaultRole:manuscript",
+    );
+  });
+
+  it("defaults additional rewrite sources to reference when a manuscript already exists", async () => {
+    renderWorkspace(makeCapabilities(), {
+      mode: "rewrite",
+      inputRoles: ["manuscript"],
+    });
+
+    expect(await screen.findByTestId("source-upload")).toHaveTextContent(
+      "defaultRole:reference",
+    );
+  });
+
+  it("defaults compose sources to reference", async () => {
+    renderWorkspace(makeCapabilities(), { mode: "compose" });
+
+    expect(await screen.findByTestId("source-upload")).toHaveTextContent(
+      "defaultRole:reference",
+    );
   });
 });
