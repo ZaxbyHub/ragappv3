@@ -98,14 +98,18 @@ function StatTile({
 }) {
   return (
     <Card className={cn(toggle && "relative", toggle?.pressed && "ring-2 ring-primary")}>
-      <CardContent className="pt-6">
-        <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3" aria-hidden="true">
-          {icon}
-        </div>
-        <CardHeader className="pt-0 pb-2">
+      {/* Icon beside the label, not stacked above it: six tiles must fit one
+          row no taller than the four-tile row they replaced, or the table
+          (and its row actions) drops under the Activity tray at 1366x768
+          (k06 e2e, issue #769). */}
+      <CardContent className="flex items-start justify-between gap-3 pt-6">
+        <CardHeader className="min-w-0 p-0">
           <CardDescription>{label}</CardDescription>
           <CardTitle className="text-3xl">{value}</CardTitle>
         </CardHeader>
+        <div className="w-10 h-10 shrink-0 rounded-full bg-muted flex items-center justify-center" aria-hidden="true">
+          {icon}
+        </div>
       </CardContent>
       {toggle && (
         <TileToggle label={toggle.name} pressed={toggle.pressed} onActivate={toggle.onActivate} />
@@ -126,7 +130,7 @@ export function DocumentStatsCards({
     interactive && !narrowedByOtherFilters && statusFilter === filter;
   const allPressed = isPressed(null);
   return (
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+    <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
       <StatTile
         icon={<FileText className="h-6 w-6 text-muted-foreground" />}
         label="Total Documents"
