@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { X, RotateCcw } from "lucide-react";
 import type { UploadFile } from "@/stores/useUploadStore";
+import { uploadStageLabel } from "./documentProgress";
 
 interface UploadQueueProps {
   uploads: UploadFile[];
@@ -61,23 +62,8 @@ export function UploadQueue({
               : upload.startedAt
                 ? Math.round((Date.now() - upload.startedAt) / 1000)
                 : null;
-          const phaseLabel =
-            upload.phaseLabel ??
-            (isUploading
-              ? "Uploading"
-              : isProcessing
-                ? "Processing"
-                : upload.status === "indexed"
-                  ? wikiActive
-                    ? "Ready for search · Wiki building"
-                    : wikiTerminal && upload.wikiStatus === "completed"
-                      ? "Ready with wiki"
-                      : "Ready"
-                  : upload.status === "error"
-                    ? "Error"
-                    : upload.status === "cancelled"
-                      ? "Cancelled"
-                      : "Pending");
+          // Issue #1166 AC1: the same stage vocabulary as the table row.
+          const phaseLabel = uploadStageLabel(upload);
           const unitsText =
             upload.processedUnits != null && upload.totalUnits != null
               ? `${upload.processedUnits.toLocaleString()} / ${upload.totalUnits.toLocaleString()} ${

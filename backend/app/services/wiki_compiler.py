@@ -498,6 +498,13 @@ class WikiCompiler:
         memory = dict(row)
         memory_vault_id = memory.get("vault_id")
 
+        # Personal memories (issue #1168) are used only for their author, so
+        # no caller — system jobs included — may publish one into a shared
+        # vault wiki. Same not-found shape as the global gate below so the
+        # route is no existence oracle for another user's personal memory.
+        if memory.get("scope") == "personal":
+            raise ValueError(f"Memory {memory_id} not found")
+
         # Vault scope enforcement
         if memory_vault_id is not None and memory_vault_id != vault_id:
             raise PermissionError(

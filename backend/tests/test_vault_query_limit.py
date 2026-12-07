@@ -390,7 +390,8 @@ class TestVaultQueryLimitSQLiteVerification(unittest.TestCase):
             CREATE TABLE memories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 vault_id INTEGER,
-                content TEXT
+                content TEXT,
+                scope TEXT
             );
             CREATE TABLE chat_sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -510,6 +511,10 @@ class TestVaultQueryLimitSQLiteVerification(unittest.TestCase):
         self.assertEqual(row[5], 5)  # file_count
         self.assertEqual(row[6], 3)  # memory_count
         self.assertEqual(row[7], 2)  # session_count
+        # Issue #1168: unscoped (legacy) rows with a vault_id are vault
+        # memories — all deleted with the vault, none personal.
+        self.assertEqual(row[13], 3)  # vault_memory_count
+        self.assertEqual(row[14], 0)  # personal_memory_count
 
 
 if __name__ == "__main__":

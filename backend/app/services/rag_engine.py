@@ -1297,11 +1297,22 @@ class RAGEngine:
                     vault_id,
                 )
                 if memory is None:
+                    # Authorship (issue #1168): the directive writes a vault
+                    # (or, vault-less admin chat, global) memory and records
+                    # the asking user as its author. The kwarg is only sent
+                    # when a user id is known (an int: a service-account
+                    # principal has no author identity) so store doubles
+                    # that predate authorship keep their signature.
+                    add_kwargs: Dict[str, Any] = {
+                        "source": "chat",
+                        "vault_id": vault_id,
+                    }
+                    if isinstance(user_id, int) and not isinstance(user_id, bool):
+                        add_kwargs["created_by"] = user_id
                     memory = await asyncio.to_thread(
                         self.memory_store.add_memory,
                         memory_content,
-                        source="chat",
-                        vault_id=vault_id,
+                        **add_kwargs,
                     )
                     # Embed on THIS loop right after the insert (issue #712):
                     # add_memory no longer bridges into the embedding service
@@ -1638,6 +1649,12 @@ class RAGEngine:
                     }
                     if has_embedder:
                         search_kwargs["query_embedding"] = query_embedding
+                    # Personal memories (issue #1168) are eligible only for
+                    # their author: thread the asking user. Omitted when no
+                    # user is known, which the store reads as "no personal
+                    # memories" (fail-closed).
+                    if user_id is not None:
+                        search_kwargs["user_id"] = user_id
                     candidates = await asyncio.to_thread(
                         self.memory_store.search_memories,
                         user_input,

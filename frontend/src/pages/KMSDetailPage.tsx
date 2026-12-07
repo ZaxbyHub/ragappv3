@@ -26,6 +26,7 @@ import {
 } from "@/lib/api";
 import { MarkdownMessage } from "@/components/chat/MarkdownMessage";
 import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
+import { ConfirmDialog } from "@/components/documents/ConfirmDialog";
 
 const STATUS_VALUES = ["draft", "published", "archived"] as const;
 
@@ -45,6 +46,8 @@ export default function KMSDetailPage() {
   const [tags, setTags] = useState("");
   const [status, setStatus] = useState<string>("draft");
   const [saving, setSaving] = useState(false);
+  // Issue #1160 AC3: the in-app confirmation dialog, not window.confirm.
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   // Generation token (issue #514 / UI-011): a late getKMSEntry response for a
   // previously-navigated entry id must never commit state for the entry
@@ -104,9 +107,13 @@ export default function KMSDetailPage() {
     }
   }
 
-  async function handleDelete() {
+  function handleDelete() {
     if (!entry) return;
-    if (!window.confirm(`Delete "${entry.title}"?`)) return;
+    setConfirmDeleteOpen(true);
+  }
+
+  async function executeDelete() {
+    if (!entry) return;
     try {
       await deleteKMSEntry(entry.id);
       toast.success("Entry deleted");
@@ -319,6 +326,17 @@ export default function KMSDetailPage() {
           </CardContent>
         </Card>
       </div>
+      <ConfirmDialog
+        state={{
+          open: confirmDeleteOpen,
+          title: "Delete Entry",
+          description: `Delete "${entry.title}"? This action cannot be undone.`,
+          confirmLabel: "Delete",
+          variant: "destructive",
+          onConfirm: () => void executeDelete(),
+        }}
+        onOpenChange={setConfirmDeleteOpen}
+      />
     </ScrollArea>
   );
 }

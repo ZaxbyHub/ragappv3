@@ -4,12 +4,31 @@ import { addMemory, deleteMemory, type MemoryResult } from "@/lib/api";
 
 export const MAX_MEMORY_CONTENT_LENGTH = 10000;
 
+/**
+ * The scope the user picked for a new memory (issue #1168). "" means no
+ * choice yet: the add form starts there and returns there after every
+ * successful add, so a memory is never submitted with a silent default.
+ */
+export type NewMemoryScope = "" | "personal" | "vault";
+
+export const MEMORY_SCOPE_REQUIRED_MESSAGE =
+  "Choose who can use this memory: only you, or everyone who can read this vault";
+
 export interface NewMemory {
   content: string;
   category: string;
   tags: string;
   source: string;
+  scope: NewMemoryScope;
 }
+
+const EMPTY_NEW_MEMORY: NewMemory = {
+  content: "",
+  category: "",
+  tags: "",
+  source: "",
+  scope: "",
+};
 
 export interface UseMemoryCrudReturn {
   isAddDialogOpen: boolean;
@@ -31,12 +50,7 @@ export function useMemoryCrud(
   refreshMemories: () => Promise<void>
 ): UseMemoryCrudReturn {
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
-  const [newMemory, setNewMemory] = useState<NewMemory>({
-    content: "",
-    category: "",
-    tags: "",
-    source: "",
-  });
+  const [newMemory, setNewMemory] = useState<NewMemory>(EMPTY_NEW_MEMORY);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isDeleting, setIsDeleting] = useState<string | null>(null);
   const [contentError, setContentError] = useState<string | null>(null);
@@ -74,6 +88,13 @@ export function useMemoryCrud(
       return;
     }
     if (!validateContent(newMemory.content)) return;
+    // Issue #1168: personal vs vault is an explicit choice. Both the button
+    // (disabled) and the Ctrl+Enter path stop here without one.
+    if (newMemory.scope === "") {
+      toast.error(MEMORY_SCOPE_REQUIRED_MESSAGE);
+      return;
+    }
+    const scope = newMemory.scope;
     // C41: drop repeated submits (Ctrl+Enter spam / double click) while the
     // create request is in flight instead of queueing duplicate memories.
     if (submittingRef.current) return;
@@ -87,12 +108,17 @@ export function useMemoryCrud(
           category: newMemory.category || undefined,
           tags: newMemory.tags ? newMemory.tags.split(",").map((t) => t.trim()).filter(Boolean) : [],
           source: newMemory.source || undefined,
+          scope,
         },
+        // Both scopes carry the active vault: a vault memory is shared with
+        // that vault's readers, a personal one is used in its author's
+        // answers in that vault.
         activeVaultId ?? undefined
       );
       toast.success("Memory added successfully");
-      // Reset form and close dialog only on success
-      setNewMemory({ content: "", category: "", tags: "", source: "" });
+      // Reset form (scope included — the next add needs a fresh choice) and
+      // close dialog only on success
+      setNewMemory(EMPTY_NEW_MEMORY);
       setContentError(null);
       setIsAddDialogOpen(false);
       await refreshMemories();

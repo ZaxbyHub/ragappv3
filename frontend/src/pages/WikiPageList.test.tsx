@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render as rtlRender, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render as rtlRender, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { MemoryRouter } from "react-router-dom";
 
@@ -83,21 +83,26 @@ describe("WikiPageList", () => {
     expect(screen.getByText("2 selected")).toBeInTheDocument();
   });
 
-  it("Delete with confirm=true calls bulkWikiPageAction(vaultId, ids, 'delete')", async () => {
-    (window.confirm as ReturnType<typeof vi.fn>).mockReturnValueOnce(true);
+  // Issue #1160 AC3: the confirmation is the in-app dialog, not window.confirm.
+  it("Delete confirmed in the dialog calls bulkWikiPageAction(vaultId, ids, 'delete')", async () => {
     render(<WikiPageList {...defaultProps()} />);
     fireEvent.click(screen.getByLabelText("Select Page One"));
     fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => {
       expect(bulkWikiPageAction).toHaveBeenCalledWith(7, [1], "delete");
     });
+    expect(window.confirm).not.toHaveBeenCalled();
   });
 
-  it("Delete with confirm=false does NOT call bulkWikiPageAction", () => {
-    (window.confirm as ReturnType<typeof vi.fn>).mockReturnValueOnce(false);
+  it("Delete cancelled in the dialog does NOT call bulkWikiPageAction", async () => {
     render(<WikiPageList {...defaultProps()} />);
     fireEvent.click(screen.getByLabelText("Select Page One"));
     fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(bulkWikiPageAction).not.toHaveBeenCalled();
   });
 

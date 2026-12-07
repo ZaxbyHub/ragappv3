@@ -834,7 +834,13 @@ CREATE TABLE IF NOT EXISTS memories (
     importance REAL NOT NULL DEFAULT 0.5,
     expires_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- Memory scope (issue #1168): 'personal' (used only for its author,
+    -- created_by), 'vault' (used for every reader of vault_id) or 'global'
+    -- (vault_id NULL, admin-only). NULL is a legacy row not yet backfilled by
+    -- migrate_add_memory_scope and is read as vault (vault_id set) or global.
+    scope TEXT CHECK (scope IS NULL OR scope IN ('personal', 'vault', 'global')),
+    created_by INTEGER  -- author user id (NULL on rows written before #1168)
 );
 
 -- Full-text search virtual table for memories content
@@ -2007,6 +2013,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_chat_mode_column(sqlite_path)
     migrate_add_memory_embedding_column(sqlite_path)
     migrate_add_memory_retention_columns(sqlite_path)
+    migrate_add_memory_scope(sqlite_path)
     migrate_sanitize_existing_chat_messages_once(sqlite_path)
     migrate_add_wiki_tables(sqlite_path)
     migrate_add_wiki_refs_and_job_input(sqlite_path)
@@ -2882,6 +2889,78 @@ def migrate_add_memory_retention_columns(sqlite_path: str) -> None:
             CREATE INDEX IF NOT EXISTS idx_memories_expires_at
             ON memories(expires_at)
         """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate_add_memory_scope(sqlite_path: str) -> None:
+    """Migration: add memory ``scope`` + ``created_by`` and backfill scope (issue #1168).
+
+    Pre-existing rows carry no author, so none of them can become personal:
+    a row with a vault (``vault_id IS NOT NULL``) becomes a ``'vault'`` memory
+    (a "migrated Vault memory" — used for every reader of that vault and
+    deleted with it), and a row without one stays ``'global'`` (admin-only,
+    unchanged #404 semantics). Idempotent: the ALTERs are column-guarded and
+    the backfill only touches ``scope IS NULL`` rows, so a converged database
+    is a no-op and writes no journal row.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if not existing_cols:
+            return
+        if "scope" not in existing_cols:
+            # No CHECK here (fresh databases get it from SCHEMA): an ADD COLUMN
+            # carrying a CHECK makes SQLite re-verify every existing row, and
+            # that verification fails with "NOT NULL constraint failed" on rows
+            # predating an earlier ``ADD COLUMN ... NOT NULL DEFAULT`` (e.g.
+            # importance), which would abort boot on upgraded databases. Every
+            # write path validates scope via resolve_memory_scope.
+            conn.execute("ALTER TABLE memories ADD COLUMN scope TEXT")
+        if "created_by" not in existing_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN created_by INTEGER")
+        conn.commit()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE scope IS NULL"
+        ).fetchone()[0]
+        if not pending:
+            return
+        # The backfill changes only ``scope``, which memories_fts does not
+        # index, but the AFTER UPDATE FTS trigger would still issue an FTS5
+        # 'delete' per row — which errors on a legacy database whose FTS index
+        # never held those rows and would abort boot. Suspend that trigger for
+        # the backfill and restore its exact stored SQL in the same explicit
+        # transaction (Python 3.11 sqlite3 autocommits bare DDL), so a failure
+        # rolls back to the original trigger.
+        trigger_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='memories_fts_update'"
+        ).fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        if trigger_row is not None:
+            conn.execute("DROP TRIGGER memories_fts_update")
+        cursor = conn.execute(
+            "UPDATE memories SET scope = CASE WHEN vault_id IS NULL "
+            "THEN 'global' ELSE 'vault' END WHERE scope IS NULL"
+        )
+        if trigger_row is not None:
+            conn.execute(trigger_row[0])
+        backfilled = int(cursor.rowcount or 0)
+        if backfilled:
+            logger.info(
+                "migrate_add_memory_scope: backfilled scope on %d legacy memory row(s)",
+                backfilled,
+            )
+            record_migration_outcome(
+                conn,
+                migration_name="migrate_add_memory_scope",
+                phase="succeeded",
+                outcome="ok",
+                detail=f"legacy memory rows scoped: {backfilled}",
+            )
         conn.commit()
     finally:
         conn.close()

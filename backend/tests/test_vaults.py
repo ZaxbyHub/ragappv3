@@ -394,12 +394,21 @@ class TestVaultEndpoints(unittest.TestCase):
         finally:
             self._connection_pool.release_connection(conn)
 
-    def test_delete_vault_cascade_memories_reassigned(self):
-        """Create vault, insert memory, delete vault -> memory has vault_id=NULL."""
+    def test_delete_vault_cascade_memories_deleted_personal_detached(self):
+        """Delete vault -> its vault memories are deleted, a personal memory
+        carrying the vault is preserved and detached (issue #1168 AC4,
+        maintainer decision 2026-11-18; superseded the reassign-to-global
+        policy this test pinned before)."""
         vault_id = self._create_vault_via_api("Research")
         conn = self._get_db_conn()
         try:
             self._insert_memory(conn, vault_id, "test memory content")
+            conn.execute(
+                "INSERT INTO memories (content, vault_id, scope, created_by) "
+                "VALUES (?, ?, 'personal', 1)",
+                ("personal memory content", vault_id),
+            )
+            conn.commit()
             # Verify memory exists with vault_id
             cursor = conn.execute("SELECT vault_id FROM memories WHERE content = ?", ("test memory content",))
             row = cursor.fetchone()
@@ -408,15 +417,22 @@ class TestVaultEndpoints(unittest.TestCase):
             self._connection_pool.release_connection(conn)
 
         # Delete vault
-        self.client.delete(f"/api/vaults/{vault_id}")
+        resp = self.client.delete(f"/api/vaults/{vault_id}")
+        self.assertEqual(resp.status_code, 200, resp.text)
 
-        # Verify memory still exists but vault_id is NULL
         conn = self._get_db_conn()
         try:
             cursor = conn.execute("SELECT vault_id FROM memories WHERE content = ?", ("test memory content",))
+            self.assertIsNone(cursor.fetchone())  # Vault memory deleted
+            cursor = conn.execute(
+                "SELECT vault_id, scope, created_by FROM memories WHERE content = ?",
+                ("personal memory content",),
+            )
             row = cursor.fetchone()
-            self.assertIsNotNone(row)  # Memory still exists
-            self.assertIsNone(row["vault_id"])  # Reassigned to global
+            self.assertIsNotNone(row)  # Personal memory preserved
+            self.assertIsNone(row["vault_id"])  # ...and detached
+            self.assertEqual(row["scope"], "personal")
+            self.assertEqual(row["created_by"], 1)
         finally:
             self._connection_pool.release_connection(conn)
 

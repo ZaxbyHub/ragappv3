@@ -6,6 +6,13 @@ export interface SearchMemoriesRequest {
   filter?: Record<string, unknown>;
 }
 
+/**
+ * Memory scope (issue #1168): "personal" memories are used only in answers to
+ * their author; "vault" memories in answers to every reader of their vault;
+ * "global" memories (no vault) are admin-only.
+ */
+export type MemoryScope = "personal" | "vault" | "global";
+
 export interface MemoryResult {
   id: string;
   content: string;
@@ -14,6 +21,8 @@ export interface MemoryResult {
   metadata?: Record<string, unknown> | null;
   score?: number;
   updated_at?: string | null;
+  scope?: MemoryScope | null;
+  vault_id?: number | null;
 }
 
 export interface AddMemoryRequest {
@@ -21,6 +30,8 @@ export interface AddMemoryRequest {
   category?: string;
   tags?: string[];
   source?: string;
+  /** Required explicit choice (issue #1168) — never defaulted client-side. */
+  scope: MemoryScope;
 }
 
 // #780 (L09): POST /memories is typed by the backend MemoryResponse

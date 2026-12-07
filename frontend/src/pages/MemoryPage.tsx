@@ -6,6 +6,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import {
   Dialog,
   DialogContent,
@@ -22,8 +23,15 @@ import { VaultSelector } from "@/components/vault/VaultSelector";
 import { VaultGate } from "@/components/vault/VaultGate";
 import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
 import { useMemorySearch } from "@/hooks/useMemorySearch";
-import { useMemoryCrud, getCategoryFromMetadata, getTagsFromMetadata, getSourceFromMetadata, MAX_MEMORY_CONTENT_LENGTH } from "@/hooks/useMemoryCrud";
+import { useMemoryCrud, getCategoryFromMetadata, getTagsFromMetadata, getSourceFromMetadata, MAX_MEMORY_CONTENT_LENGTH, type NewMemoryScope } from "@/hooks/useMemoryCrud";
 import { updateMemory, promoteMemoryToWiki, batchMemoryWikiStatus, type MemoryResult, type MemoryWikiStatus } from "@/lib/api";
+
+// Issue #1168: user-facing names for a memory's scope.
+const SCOPE_BADGE_LABEL: Record<string, string> = {
+  personal: "Personal",
+  vault: "Vault",
+  global: "Global",
+};
 
 export default function MemoryPage() {
   const { activeVaultId } = useVaultStore();
@@ -267,9 +275,40 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                 onChange={(e) => setNewMemory({ ...newMemory, tags: e.target.value })}
               />
             </div>
+            {/* Issue #1168: an explicit personal-vs-vault choice is required;
+                nothing is pre-selected and the form cannot submit without one. */}
+            <div className="space-y-2">
+              <span id="memory-scope-label" className="text-sm font-medium leading-none">
+                Who can use this memory? *
+              </span>
+              <RadioGroup
+                aria-labelledby="memory-scope-label"
+                aria-required="true"
+                orientation="vertical"
+                className="gap-2"
+                name="memory-scope"
+                value={newMemory.scope}
+                onValueChange={(value) =>
+                  setNewMemory({ ...newMemory, scope: value as NewMemoryScope })
+                }
+              >
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="personal" id="memory-scope-personal" />
+                  <Label htmlFor="memory-scope-personal" className="font-normal">
+                    Only me (personal) — used only in answers to you
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <RadioGroupItem value="vault" id="memory-scope-vault" />
+                  <Label htmlFor="memory-scope-vault" className="font-normal">
+                    This vault — used in answers to everyone who can read it
+                  </Label>
+                </div>
+              </RadioGroup>
+            </div>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setIsAddDialogOpen(false)}>Cancel</Button>
-              <Button onClick={handleAddMemory} disabled={isSubmitting || !newMemory.content.trim()}>
+              <Button onClick={handleAddMemory} disabled={isSubmitting || !newMemory.content.trim() || !newMemory.scope}>
                 {isSubmitting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Plus className="w-4 h-4 mr-2" />}
                 Add Memory
               </Button>
@@ -319,6 +358,9 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                   <div className="flex-1 space-y-2">
                     <p className="text-sm whitespace-pre-wrap break-words max-w-[80ch]">{memory.content}</p>
                     <div className="flex flex-wrap items-center gap-2">
+                      {memory.scope && SCOPE_BADGE_LABEL[memory.scope] && (
+                        <Badge variant="secondary">{SCOPE_BADGE_LABEL[memory.scope]}</Badge>
+                      )}
                       <Badge variant="outline">{getCategoryFromMetadata(memory.metadata)}</Badge>
                       {getTagsFromMetadata(memory.metadata).map((tag, idx) => (
                         <Badge key={idx} variant="secondary" className="text-xs">{tag}</Badge>
@@ -358,9 +400,15 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                       size="icon"
                       className="h-8 w-8"
                       onClick={() => handlePromoteToWiki(memory)}
-                      disabled={promotingId === memory.id}
+                      // Personal memories never enter the shared vault wiki
+                      // (issue #1168; the backend refuses them too).
+                      disabled={promotingId === memory.id || memory.scope === "personal"}
                       aria-label="Promote to Wiki"
-                      title="Promote to Wiki"
+                      title={
+                        memory.scope === "personal"
+                          ? "Personal memories can't be promoted to the vault wiki"
+                          : "Promote to Wiki"
+                      }
                     >
                       {promotingId === memory.id ? (
                         <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />

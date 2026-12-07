@@ -9,6 +9,7 @@ import { WikiEditDialog } from "./WikiEditDialog";
 import { WikiLintPanel } from "./WikiLintPanel";
 import { WikiJobsPanel } from "./WikiJobsPanel";
 import { useWikiData } from "@/hooks/useWikiData";
+import { ConfirmDialog } from "@/components/documents/ConfirmDialog";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -256,11 +257,22 @@ export default function WikiPage() {
     await fetchPages({ page_type: activeType || undefined, search: search || undefined });
   }
 
-  async function handleDelete() {
+  // Issue #1160 AC3: delete is confirmed in the in-app dialog (not
+  // window.confirm); the page targeted is captured when the dialog opens.
+  const [pendingDelete, setPendingDelete] = useState<{ id: number; title: string } | null>(null);
+
+  function handleDelete() {
     if (!selectedPage) return;
-    if (!window.confirm(`Delete "${selectedPage.title}"?`)) return;
-    await removePage(selectedPage.id);
-    toast.success("Page deleted");
+    setPendingDelete({ id: selectedPage.id, title: selectedPage.title });
+  }
+
+  async function executeDelete(target: { id: number; title: string }) {
+    try {
+      await removePage(target.id);
+      toast.success("Page deleted");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to delete page");
+    }
   }
 
   async function handleRunLint() {
@@ -529,6 +541,22 @@ export default function WikiPage() {
           </p>
         </CardContent>
       </Card>
+
+      <ConfirmDialog
+        state={{
+          open: pendingDelete != null,
+          title: "Delete Page",
+          description: `Delete "${pendingDelete?.title ?? ""}"? This action cannot be undone.`,
+          confirmLabel: "Delete",
+          variant: "destructive",
+          onConfirm: () => {
+            if (pendingDelete) void executeDelete(pendingDelete);
+          },
+        }}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+      />
 
       {/* Edit / Create dialog */}
       {activeVaultId && (

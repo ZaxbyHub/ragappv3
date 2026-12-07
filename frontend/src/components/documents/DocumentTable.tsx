@@ -29,6 +29,12 @@ interface DocumentTableProps {
   canOrganizeDocuments: boolean;
   /** Admin-level capability (vault admin): destructive actions only (issue #767). */
   canMutateDocuments: boolean;
+  /**
+   * False while no single vault is selected (issue #1166 AC4): the compile
+   * affordance then names the missing selection, not write access. Optional
+   * (default true) so existing renderers keep compiling.
+   */
+  hasSelectedVault?: boolean;
   filenameColWidth: number;
   onResizeMouseDown: (e: React.MouseEvent<HTMLDivElement>) => void;
   onResizeKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => void;
@@ -87,6 +93,7 @@ export function DocumentTable({
   selectedIds,
   canOrganizeDocuments,
   canMutateDocuments,
+  hasSelectedVault = true,
   filenameColWidth,
   onResizeMouseDown,
   onResizeKeyDown,
@@ -108,6 +115,12 @@ export function DocumentTable({
 }: DocumentTableProps) {
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
+  const compileBlockedReason = hasSelectedVault
+    ? "Write access to this vault is required to compile the wiki"
+    : "Select a vault to compile the wiki";
+  const recompileBlockedReason = hasSelectedVault
+    ? " Write access to this vault is required to recompile."
+    : " Select a vault to recompile.";
 
   // Issue #1256 (U-01), layout only: publish the distance from the viewport
   // bottom to this table's top edge (+8px) as `--documents-clearance`, so the
@@ -383,7 +396,7 @@ export function DocumentTable({
                               className={`text-xs text-muted-foreground underline ${canOrganizeDocuments ? "hover:text-foreground cursor-pointer" : "cursor-not-allowed"}`}
                               onClick={() => onCompileDocument(docId)}
                               disabled={!canOrganizeDocuments || isCompiling}
-                              title={canOrganizeDocuments ? "Compile wiki for this document" : "Write access to this vault is required to compile the wiki"}
+                              title={canOrganizeDocuments ? "Compile wiki for this document" : compileBlockedReason}
                             >
                               {isCompiling ? "Queuing…" : "Compile"}
                             </button>
@@ -407,7 +420,7 @@ export function DocumentTable({
                             className={`text-xs font-mono bg-transparent border-0 p-0 ${color} ${canOrganizeDocuments ? "cursor-pointer" : "cursor-not-allowed"}`}
                             onClick={() => onCompileDocument(docId)}
                             disabled={!canOrganizeDocuments}
-                            title={`Wiki: ${ws.wiki_status} — ${ws.pages_count} pages, ${ws.claims_count} claims, ${ws.lint_count} lint issues.${canOrganizeDocuments ? " Click to recompile." : " Write access to this vault is required to recompile."}`}
+                            title={`Wiki: ${ws.wiki_status} — ${ws.pages_count} pages, ${ws.claims_count} claims, ${ws.lint_count} lint issues.${canOrganizeDocuments ? " Click to recompile." : recompileBlockedReason}`}
                             aria-label={`Recompile wiki for ${doc.filename}. Status: ${ws.wiki_status}.`}
                           >
                             {label}

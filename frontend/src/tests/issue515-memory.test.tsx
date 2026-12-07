@@ -140,6 +140,8 @@ describe("issue515 ac41", () => {
 
     const { textarea } = openAddMemoryForm();
     fireEvent.change(textarea, { target: { value: "Ctrl+Enter must submit once" } });
+    // Issue #1168: a scope choice is required before any submit path fires.
+    fireEvent.click(screen.getByRole("radio", { name: /only me \(personal\)/i }));
 
     // Fire the keyboard shortcut twice while the first request is in flight.
     fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });

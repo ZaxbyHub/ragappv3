@@ -10,6 +10,7 @@ import { CheckCircle2, FileText, Trash2, RefreshCw } from "lucide-react";
 import type { WikiPage } from "@/lib/api";
 import { bulkWikiPageAction } from "@/lib/api";
 import { formatDate } from "@/lib/formatters";
+import { ConfirmDialog } from "@/components/documents/ConfirmDialog";
 
 export const PAGE_TYPES = [
   { value: "", label: "All" },
@@ -49,6 +50,8 @@ interface WikiPageListProps {
 export function WikiPageList({ pages, loading, onSelect, vaultId, onRefresh, hasMore, loadingMore, onLoadMore }: WikiPageListProps) {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkLoading, setBulkLoading] = useState(false);
+  // Issue #1160 AC3: the in-app confirmation dialog, not window.confirm.
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
   // Clear selection when pages change
   useEffect(() => {
@@ -63,9 +66,13 @@ export function WikiPageList({ pages, loading, onSelect, vaultId, onRefresh, has
     }
   }
 
-  async function handleBulkDelete() {
+  function handleBulkDelete() {
     if (!vaultId || selectedIds.length === 0) return;
-    if (!window.confirm(`Delete ${selectedIds.length} selected page(s)?`)) return;
+    setConfirmDeleteOpen(true);
+  }
+
+  async function executeBulkDelete() {
+    if (!vaultId || selectedIds.length === 0) return;
     setBulkLoading(true);
     try {
       await bulkWikiPageAction(vaultId, selectedIds, "delete");
@@ -255,6 +262,18 @@ export function WikiPageList({ pages, loading, onSelect, vaultId, onRefresh, has
           {loadingMore ? "Loading…" : "Load more"}
         </Button>
       )}
+
+      <ConfirmDialog
+        state={{
+          open: confirmDeleteOpen,
+          title: "Delete Pages",
+          description: `Delete ${selectedIds.length} selected page(s)? This action cannot be undone.`,
+          confirmLabel: "Delete",
+          variant: "destructive",
+          onConfirm: () => void executeBulkDelete(),
+        }}
+        onOpenChange={setConfirmDeleteOpen}
+      />
     </div>
   );
 }

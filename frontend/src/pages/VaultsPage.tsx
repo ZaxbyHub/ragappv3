@@ -29,6 +29,12 @@ import type { Vault, Organization, VaultUpdateRequest } from "@/lib/api";
 import { useTestMode } from "@/fixtures/TestModeContext";
 import { mockVaults, mockOrganizations } from "@/fixtures/vaults";
 import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
+import { VaultMembersPanel } from "@/components/VaultMembersPanel";
+import { VaultGroupAccessPanel } from "@/components/VaultGroupAccessPanel";
+
+function countMemories(count: number, kind: string): string {
+  return `${count} ${kind} ${count === 1 ? "memory" : "memories"}`;
+}
 
 export default function VaultsPage() {
   const testMode = useTestMode();
@@ -44,6 +50,10 @@ export default function VaultsPage() {
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  // Typed-name confirmation for vault deletion (#1160 AC4).
+  const [deleteConfirmName, setDeleteConfirmName] = useState("");
+  // Vault whose member/group access panels are open (#1168 AC6 / #800 AC8).
+  const [accessVault, setAccessVault] = useState<Vault | null>(null);
 
   useEffect(() => {
     if (testMode) {
@@ -87,6 +97,7 @@ export default function VaultsPage() {
 
   function openDeleteDialog(vault: Vault) {
     setSelectedVault(vault);
+    setDeleteConfirmName("");
     setDeleteDialogOpen(true);
   }
 
@@ -143,13 +154,16 @@ export default function VaultsPage() {
   }
 
   async function handleDelete() {
-    if (!selectedVault) return;
+    if (!selectedVault || deleteConfirmName !== selectedVault.name) return;
     setDeleting(true);
     try {
+      // removeVault resolves only after the server confirmed the delete; the
+      // success toast must never precede that confirmation (#1160).
       await removeVault(selectedVault.id);
       toast.success("Vault deleted successfully");
       setDeleteDialogOpen(false);
       setSelectedVault(null);
+      setDeleteConfirmName("");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to delete vault");
     } finally {
@@ -255,7 +269,7 @@ export default function VaultsPage() {
                 </div>
 
                 {/* Action Buttons */}
-                <div className="flex items-center gap-2 pt-2">
+                <div className="flex flex-wrap items-center gap-2 pt-2">
                   <Button
                     variant="outline"
                     size="sm"
@@ -265,6 +279,20 @@ export default function VaultsPage() {
                   >
                     Set Active
                   </Button>
+                  {/* Member/group access management is admin-only, matching
+                      the backend: every member and group-access mutation and
+                      the group-access listing require vault admin. */}
+                  {canEditVault && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setAccessVault(vault)}
+                      aria-label={`Manage access for ${vault.name}`}
+                      title="Manage access"
+                    >
+                      Access
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="sm"
@@ -449,29 +477,104 @@ export default function VaultsPage() {
       </Dialog>
 
       {/* Delete Confirmation Dialog */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-<DialogContent aria-labelledby="delete-vault-title" aria-describedby="delete-vault-desc">
-        <DialogHeader>
-          <DialogTitle id="delete-vault-title">Delete Vault</DialogTitle>
-          <DialogDescription id="delete-vault-desc">
-            Are you sure you want to delete "{selectedVault?.name}"? This will permanently delete all documents and chat sessions in this vault. Memories will be kept and moved to global memories. This action cannot be undone.
-          </DialogDescription>
-        </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={handleDelete} disabled={deleting}>
-              {deleting ? (
-                <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Deleting...
-                </>
-              ) : (
-                "Delete"
-              )}
-            </Button>
-          </DialogFooter>
+      <Dialog
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          setDeleteDialogOpen(open);
+          if (!open) setDeleteConfirmName("");
+        }}
+      >
+        <DialogContent aria-labelledby="delete-vault-title" aria-describedby="delete-vault-desc">
+          <DialogHeader>
+            <DialogTitle id="delete-vault-title">Delete Vault</DialogTitle>
+            <DialogDescription id="delete-vault-desc">
+              Are you sure you want to delete "{selectedVault?.name}"? This will permanently delete all documents and chat sessions in this vault. This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          {selectedVault && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleDelete();
+              }}
+              className="space-y-4"
+            >
+              {/* Memory-fate prediction, shown before confirmation. Matches
+                  the approved deletion policy (maintainer decision
+                  2026-11-18, #1160 AC5 / #1168 AC4): vault-scoped memories
+                  (including migrated vault memories) are deleted with the
+                  vault; personal memories are kept and detached from it;
+                  global and other-vault memories are untouched. */}
+              <div aria-labelledby="delete-vault-memory-fate-title" role="group" className="space-y-1 rounded-sm border p-3 text-sm">
+                <p id="delete-vault-memory-fate-title" className="font-medium">What happens to memories</p>
+                <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
+                  <li data-testid="delete-vault-memory-fate-vault">
+                    {countMemories(selectedVault.vault_memory_count, "vault")} will be permanently deleted with this vault.
+                  </li>
+                  <li data-testid="delete-vault-memory-fate-personal">
+                    {countMemories(selectedVault.personal_memory_count, "personal")} will be kept for their authors and detached from this vault.
+                  </li>
+                  <li data-testid="delete-vault-memory-fate-other">
+                    Global memories and memories in other vaults are not affected.
+                  </li>
+                </ul>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="delete-vault-confirm-name">
+                  Type <span className="font-semibold">{selectedVault.name}</span> to confirm
+                </Label>
+                <Input
+                  id="delete-vault-confirm-name"
+                  value={deleteConfirmName}
+                  onChange={(e) => setDeleteConfirmName(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={deleting}
+                />
+              </div>
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setDeleteDialogOpen(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  variant="destructive"
+                  disabled={deleting || deleteConfirmName !== selectedVault.name}
+                >
+                  {deleting ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Deleting...
+                    </>
+                  ) : (
+                    "Delete"
+                  )}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Member and group access (#1168 AC6 / #800 AC8): vault admins only. */}
+      <Dialog open={accessVault !== null} onOpenChange={(open) => { if (!open) setAccessVault(null); }}>
+        <DialogContent
+          className="max-h-[90vh] max-w-4xl overflow-y-auto"
+          aria-labelledby="vault-access-title"
+          aria-describedby="vault-access-desc"
+        >
+          <DialogHeader>
+            <DialogTitle id="vault-access-title">Manage access: {accessVault?.name}</DialogTitle>
+            <DialogDescription id="vault-access-desc">
+              Grant, change, or revoke member and group access to this vault.
+            </DialogDescription>
+          </DialogHeader>
+          {accessVault && (
+            <div className="space-y-6">
+              <VaultMembersPanel vaultId={accessVault.id} />
+              <VaultGroupAccessPanel vaultId={accessVault.id} />
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </div>

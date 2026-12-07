@@ -356,7 +356,7 @@ describe("UploadDropzone drop acceptance contract (issue #768 AC9)", () => {
       hasActiveVaultId: false,
     });
 
-    const instruction = screen.getByText("Select a writable vault to upload");
+    const instruction = screen.getByText("Uploads are disabled until a vault is selected");
     let dimmedAncestors = 0;
     let element: HTMLElement | null = instruction;
     while (element) {

@@ -37,6 +37,11 @@ interface UseDocumentPollingArgs {
   sortOrder: SortOrder;
   tagFilterId: number | null;
   folderFilterId: number | null;
+  /**
+   * Exact files.status filter from a stat tile (issue #1166 AC3); omitted or
+   * null lists every status.
+   */
+  statusFilter?: string | null;
   uploads: UploadFile[];
 }
 
@@ -157,6 +162,7 @@ export function useDocumentPolling({
   sortOrder,
   tagFilterId,
   folderFilterId,
+  statusFilter = null,
   uploads,
 }: UseDocumentPollingArgs) {
   const authOwner = useAuthOwner();
@@ -241,6 +247,7 @@ export function useDocumentPolling({
     sortOrder,
     tagFilterId,
     folderFilterId,
+    statusFilter,
   ]);
   const queryBaseKeyRef = useRef<string | null>(null);
   queryBaseKeyRef.current = queryBaseKey;
@@ -372,6 +379,7 @@ export function useDocumentPolling({
         sortOrder,
         tagId: tagFilterId ?? undefined,
         folderId: folderFilterId ?? undefined,
+        status: statusFilter ?? undefined,
         perPage: effectivePageSize,
       });
       if (!isReadCurrent(token)) return;
@@ -492,6 +500,7 @@ export function useDocumentPolling({
       search,
       sortBy,
       sortOrder,
+      statusFilter,
       tagFilterId,
     ]
   );

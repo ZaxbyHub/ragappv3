@@ -47,6 +47,37 @@ logger = logging.getLogger(__name__)
 _UNSET_QUERY_EMBEDDING: Any = object()
 
 
+# Memory scopes (issue #1168). ``personal`` memories are used only for their
+# author (``created_by``); ``vault`` memories for every reader of their vault;
+# ``global`` memories (``vault_id IS NULL``) stay admin-only (issue #404). A
+# NULL ``scope`` is a legacy row not yet backfilled by migrate_add_memory_scope
+# and is read by vault_id (vault when set, global otherwise), so every SQL
+# predicate below tests ``scope = 'personal'`` / ``scope IS NOT 'personal'``
+# and never relies on the vault/global label alone.
+MEMORY_SCOPES = ("personal", "vault", "global")
+
+
+def resolve_memory_scope(
+    scope: Optional[str], vault_id: Optional[int], created_by: Optional[int]
+) -> str:
+    """Return the effective scope for a new row, or raise MemoryStoreError.
+
+    An omitted scope keeps the pre-#1168 meaning of ``vault_id``: a vault id
+    means a vault memory, none means a global memory. Personal memories need
+    an author; vault memories need a vault; global memories must have none.
+    """
+    resolved = scope or ("global" if vault_id is None else "vault")
+    if resolved not in MEMORY_SCOPES:
+        raise MemoryStoreError(f"Unknown memory scope: {resolved}")
+    if resolved == "personal" and created_by is None:
+        raise MemoryStoreError("Personal memories require an author")
+    if resolved == "vault" and vault_id is None:
+        raise MemoryStoreError("Vault memories require a vault_id")
+    if resolved == "global" and vault_id is not None:
+        raise MemoryStoreError("Global memories cannot carry a vault_id")
+    return resolved
+
+
 # Stop words stripped before building the FTS5 AND query. Natural-language
 # questions ("who is the afomis chief?") contain these tokens, which are not
 # in memory content and cause implicit-AND matches to fail entirely.
@@ -80,6 +111,10 @@ class MemoryRecord:
     # "dense" — pure embedding similarity
     # "rrf" — Reciprocal Rank Fusion of the two
     score_type: Optional[str] = None
+    # Issue #1168: effective scope ("personal" | "vault" | "global"; None
+    # only on legacy rows not yet backfilled) and the author user id.
+    scope: Optional[str] = None
+    created_by: Optional[int] = None
 
 
 def _cosine_similarity(a: List[float], b: List[float]) -> float:
@@ -796,10 +831,14 @@ class MemoryStore:
         """
         if not content or not content.strip():
             return None
+        # Personal rows never dedupe a directive (issue #1168): the directive
+        # writes a vault/global memory, and confirming someone's personal row
+        # would claim "Memory stored" for a memory no other reader can use.
         sql = (
             "SELECT id, content, category, tags, source, vault_id, importance, "
-            "expires_at, created_at, updated_at FROM memories "
+            "expires_at, created_at, updated_at, scope, created_by FROM memories "
             "WHERE content = ? AND source = ? AND vault_id IS ? "
+            "AND scope IS NOT 'personal' "
             "AND expires_at IS NULL"
         )
         conn = self.pool.get_connection()
@@ -820,6 +859,8 @@ class MemoryStore:
             expires_at=row[7],
             created_at=row[8],
             updated_at=row[9],
+            scope=row[10],
+            created_by=row[11],
         )
 
     def add_memory(
@@ -831,20 +872,26 @@ class MemoryStore:
         vault_id: Optional[int] = None,
         importance: float = 0.5,
         expires_at: Optional[str] = None,
+        scope: Optional[str] = None,
+        created_by: Optional[int] = None,
     ) -> MemoryRecord:
         if not content or not content.strip():
             raise MemoryStoreError("Memory content cannot be empty")
+        resolved_scope = resolve_memory_scope(scope, vault_id, created_by)
 
         sql = """
-        INSERT INTO memories (content, category, tags, source, vault_id, importance, expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO memories (content, category, tags, source, vault_id, importance, expires_at, scope, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
         @with_retry(max_attempts=3, retry_exceptions=(sqlite3.Error,), raise_last_exception=True)
         def _insert_and_commit(conn):
             cursor = conn.execute(
                 sql,
-                (content, category, tags, source, vault_id, importance, expires_at),
+                (
+                    content, category, tags, source, vault_id, importance,
+                    expires_at, resolved_scope, created_by,
+                ),
             )
             conn.commit()
             return cursor.lastrowid
@@ -860,7 +907,9 @@ class MemoryStore:
                 raise MemoryStoreError("Failed to insert memory")
             # Fetch created_at, updated_at, and vault_id for the inserted row
             cursor = conn.execute(
-                "SELECT created_at, updated_at, vault_id, importance, expires_at FROM memories WHERE id = ?", (memory_id,)
+                "SELECT created_at, updated_at, vault_id, importance, expires_at, scope, created_by "
+                "FROM memories WHERE id = ?",
+                (memory_id,),
             )
             row = cursor.fetchone()
             created_at = row[0] if row else None
@@ -868,6 +917,8 @@ class MemoryStore:
             retrieved_vault_id = row[2] if row else None
             retrieved_importance = row[3] if row else importance
             retrieved_expires_at = row[4] if row else expires_at
+            retrieved_scope = row[5] if row else resolved_scope
+            retrieved_created_by = row[6] if row else created_by
         finally:
             self.pool.release_connection(conn)
 
@@ -892,6 +943,8 @@ class MemoryStore:
             expires_at=retrieved_expires_at,
             created_at=created_at,
             updated_at=updated_at,
+            scope=retrieved_scope,
+            created_by=retrieved_created_by,
         )
 
     @with_retry(max_attempts=3, retry_exceptions=(sqlite3.Error,), raise_last_exception=True)
@@ -937,7 +990,12 @@ class MemoryStore:
 
     @with_retry(max_attempts=3, retry_exceptions=(sqlite3.Error,), raise_last_exception=True)
     def _fts_search(
-        self, query: str, limit: int, vault_id: Optional[int], include_global: bool = False
+        self,
+        query: str,
+        limit: int,
+        vault_id: Optional[int],
+        include_global: bool = False,
+        user_id: Optional[int] = None,
     ) -> List[MemoryRecord]:
         """FTS5 lexical search. Returns up to ``limit`` rows ordered by rank.
 
@@ -955,6 +1013,13 @@ class MemoryStore:
             prevents a non-admin member of vault N from reading global
             memories via the ``OR vault_id IS NULL`` union (issue #404,
             MEDIUM-11).
+
+        Personal scope (issue #1168): a ``scope = 'personal'`` row is
+        returned only when ``user_id`` is its author (``created_by``), and —
+        in vault mode — only when it carries this vault or no vault. Its
+        vault_id never makes it visible to other readers of that vault, and
+        global mode excludes every personal row but the caller's own. A
+        ``None`` user_id matches no personal row (fail-closed).
         """
         if not query or not query.strip():
             return []
@@ -986,15 +1051,16 @@ class MemoryStore:
             try:
                 if vault_id is None:
                     sql = """
-                    SELECT m.id, m.content, m.category, m.tags, m.source, m.vault_id, m.importance, m.expires_at, m.created_at, m.updated_at, f.rank
+                    SELECT m.id, m.content, m.category, m.tags, m.source, m.vault_id, m.importance, m.expires_at, m.created_at, m.updated_at, f.rank, m.scope, m.created_by
                     FROM memories_fts f
                     JOIN memories m ON f.rowid = m.id
                     WHERE memories_fts MATCH ?
+                    AND (m.scope IS NOT 'personal' OR m.created_by = ?)
                     AND (m.expires_at IS NULL OR datetime(m.expires_at) > datetime('now'))
                     ORDER BY rank
                     LIMIT ?
                     """
-                    params: tuple = (sanitized_query, limit)
+                    params: tuple = (sanitized_query, user_id, limit)
                 else:
                     # Two static SQL branches (no f-string interpolation) so
                     # bandit B608 does not flag string-based query building.
@@ -1008,27 +1074,35 @@ class MemoryStore:
                     # (issue #404, MEDIUM-11).
                     if include_global:
                         sql = """
-                        SELECT m.id, m.content, m.category, m.tags, m.source, m.vault_id, m.importance, m.expires_at, m.created_at, m.updated_at, f.rank
+                        SELECT m.id, m.content, m.category, m.tags, m.source, m.vault_id, m.importance, m.expires_at, m.created_at, m.updated_at, f.rank, m.scope, m.created_by
                         FROM memories_fts f
                         JOIN memories m ON f.rowid = m.id
                         WHERE memories_fts MATCH ?
-                        AND (m.vault_id = ? OR m.vault_id IS NULL)
+                        AND (
+                            (m.scope IS NOT 'personal' AND (m.vault_id = ? OR m.vault_id IS NULL))
+                            OR (m.scope = 'personal' AND m.created_by = ?
+                                AND (m.vault_id = ? OR m.vault_id IS NULL))
+                        )
                         AND (m.expires_at IS NULL OR datetime(m.expires_at) > datetime('now'))
                         ORDER BY rank
                         LIMIT ?
                         """
                     else:
                         sql = """
-                        SELECT m.id, m.content, m.category, m.tags, m.source, m.vault_id, m.importance, m.expires_at, m.created_at, m.updated_at, f.rank
+                        SELECT m.id, m.content, m.category, m.tags, m.source, m.vault_id, m.importance, m.expires_at, m.created_at, m.updated_at, f.rank, m.scope, m.created_by
                         FROM memories_fts f
                         JOIN memories m ON f.rowid = m.id
                         WHERE memories_fts MATCH ?
-                        AND m.vault_id = ?
+                        AND (
+                            (m.scope IS NOT 'personal' AND m.vault_id = ?)
+                            OR (m.scope = 'personal' AND m.created_by = ?
+                                AND (m.vault_id = ? OR m.vault_id IS NULL))
+                        )
                         AND (m.expires_at IS NULL OR datetime(m.expires_at) > datetime('now'))
                         ORDER BY rank
                         LIMIT ?
                         """
-                    params = (sanitized_query, vault_id, limit)
+                    params = (sanitized_query, vault_id, user_id, vault_id, limit)
 
                 cursor = conn.execute(sql, params)
                 rows = cursor.fetchall()
@@ -1055,6 +1129,8 @@ class MemoryStore:
                 updated_at=row[9],
                 score=row[10],
                 score_type="fts",
+                scope=row[11],
+                created_by=row[12],
             )
             records.append(record)
         return records
@@ -1066,6 +1142,7 @@ class MemoryStore:
         vault_id: Optional[int],
         candidate_ids: Optional[List[int]] = None,
         include_global: bool = False,
+        user_id: Optional[int] = None,
     ) -> List[MemoryRecord]:
         """Cosine-similarity dense search across vault-scoped memories.
 
@@ -1087,6 +1164,10 @@ class MemoryStore:
             vault's own rows are returned (issue #404, MEDIUM-11). The flag
             toggles the identical ``OR vault_id IS NULL`` clause used by
             ``_fts_search`` so RRF fusion sees matching candidate universes.
+
+        Personal scope (issue #1168): identical to ``_fts_search`` — a
+        personal row surfaces only for its author (``user_id``), so both
+        fusion arms see the same candidate universe.
         """
         if not query_embedding:
             return []
@@ -1097,12 +1178,13 @@ class MemoryStore:
                 return []
             if vault_id is None:
                 sql = """
-                SELECT id, content, category, tags, source, vault_id, importance, expires_at, created_at, updated_at, embedding
+                SELECT id, content, category, tags, source, vault_id, importance, expires_at, created_at, updated_at, embedding, scope, created_by
                 FROM memories
                 WHERE embedding IS NOT NULL
+                  AND (scope IS NOT 'personal' OR created_by = ?)
                   AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
                 """
-                params: tuple = ()
+                params: tuple = (user_id,)
             else:
                 # Two static SQL branches (no f-string interpolation) so bandit
                 # B608 is not triggered. The include_global flag toggles the
@@ -1110,21 +1192,29 @@ class MemoryStore:
                 # so RRF fusion sees matching candidate universes.
                 if include_global:
                     sql = """
-                    SELECT id, content, category, tags, source, vault_id, importance, expires_at, created_at, updated_at, embedding
+                    SELECT id, content, category, tags, source, vault_id, importance, expires_at, created_at, updated_at, embedding, scope, created_by
                     FROM memories
                     WHERE embedding IS NOT NULL
-                      AND (vault_id = ? OR vault_id IS NULL)
+                      AND (
+                          (scope IS NOT 'personal' AND (vault_id = ? OR vault_id IS NULL))
+                          OR (scope = 'personal' AND created_by = ?
+                              AND (vault_id = ? OR vault_id IS NULL))
+                      )
                       AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
                     """
                 else:
                     sql = """
-                    SELECT id, content, category, tags, source, vault_id, importance, expires_at, created_at, updated_at, embedding
+                    SELECT id, content, category, tags, source, vault_id, importance, expires_at, created_at, updated_at, embedding, scope, created_by
                     FROM memories
                     WHERE embedding IS NOT NULL
-                      AND vault_id = ?
+                      AND (
+                          (scope IS NOT 'personal' AND vault_id = ?)
+                          OR (scope = 'personal' AND created_by = ?
+                              AND (vault_id = ? OR vault_id IS NULL))
+                      )
                       AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
                     """
-                params = (vault_id,)
+                params = (vault_id, user_id, vault_id)
             if candidate_ids:
                 placeholders = ','.join('?' * len(candidate_ids))
                 sql += f" AND id IN ({placeholders})"
@@ -1195,6 +1285,8 @@ class MemoryStore:
                         updated_at=row[9],
                         score=float(sim),
                         score_type="dense",
+                        scope=row[11],
+                        created_by=row[12],
                     )
                 )
         scored.sort(key=lambda r: (r.score or 0.0), reverse=True)
@@ -1207,6 +1299,7 @@ class MemoryStore:
         vault_id: Optional[int] = None,
         include_global: bool = False,
         query_embedding: Optional[List[float]] = _UNSET_QUERY_EMBEDDING,
+        user_id: Optional[int] = None,
     ) -> List[MemoryRecord]:
         """Hybrid memory retrieval: FTS5 lexical + dense semantic + RRF fusion.
 
@@ -1236,9 +1329,16 @@ class MemoryStore:
         ``True``. The flag is applied identically to both FTS and dense
         arms so RRF fusion sees matching candidate universes (issue #404,
         MEDIUM-11). It has no effect when ``vault_id`` is None.
+
+        ``user_id`` is the asking user (issue #1168): personal memories are
+        returned only to their author, in both arms. Callers that answer for a
+        user MUST pass it; omitting it (``None``) excludes every personal
+        memory — fail-closed, never another user's.
         """
         # FTS results — always run.
-        fts_records = self._fts_search(query, limit, vault_id, include_global)
+        fts_records = self._fts_search(
+            query, limit, vault_id, include_global, user_id=user_id
+        )
 
         # Dense results — best-effort over the PRECOMPUTED query embedding,
         # run on the caller's chosen thread; never embeds here (issue #712).
@@ -1262,7 +1362,13 @@ class MemoryStore:
             # FTS hit set, which made semantic-only recall impossible whenever
             # FTS returned any candidate. RRF fusion below still rewards
             # memories found by both arms.
-            dense_records = self._dense_search(query_embedding, limit, vault_id, include_global=include_global)
+            dense_records = self._dense_search(
+                query_embedding,
+                limit,
+                vault_id,
+                include_global=include_global,
+                user_id=user_id,
+            )
 
         # No dense path → return FTS as-is.
         if not dense_records:

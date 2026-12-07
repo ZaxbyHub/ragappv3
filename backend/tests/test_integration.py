@@ -218,6 +218,8 @@ class FakeMemoryStore:
         vault_id: Optional[int] = None,
         importance: float = 0.5,
         expires_at=None,
+        scope: Optional[str] = None,
+        created_by: Optional[int] = None,
     ):
         self.added_memories.append(
             {
@@ -227,6 +229,8 @@ class FakeMemoryStore:
                 "source": source,
                 "importance": importance,
                 "expires_at": expires_at,
+                "scope": scope,
+                "created_by": created_by,
             }
         )
         # Return a simple dict-like object instead of MemoryRecord
@@ -240,10 +244,17 @@ class FakeMemoryStore:
             expires_at=expires_at,
             created_at=None,
             updated_at=None,
+            scope=scope or ("vault" if vault_id is not None else "global"),
+            vault_id=vault_id,
         )
 
     def search_memories(
-        self, query: str, limit: int = 5, vault_id=None, include_global: bool = False
+        self,
+        query: str,
+        limit: int = 5,
+        vault_id=None,
+        include_global: bool = False,
+        user_id=None,
     ) -> List:
         # include_global accepted (issue #404); global-exclusion behavior is
         # covered by dedicated tests against the real MemoryStore.

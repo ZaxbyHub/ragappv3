@@ -28,6 +28,8 @@ import {
   deleteFolder,
   type Tag,
   type Folder,
+  type Document,
+  type DocumentStatsResponse,
   type DocumentSortBy,
   type SortOrder,
 } from "@/lib/api";
@@ -53,7 +55,10 @@ import {
 } from "@/lib/resizeClamp";
 import { useBulkSelection } from "@/components/documents/useBulkSelection";
 import { useDocumentPolling } from "@/components/documents/useDocumentPolling";
-import { DocumentStatsCards } from "@/components/documents/DocumentStatsCards";
+import {
+  DocumentStatsCards,
+  type DocumentStatusFilter,
+} from "@/components/documents/DocumentStatsCards";
 import { UploadDropzone } from "@/components/documents/UploadDropzone";
 import { UploadQueue } from "@/components/documents/UploadQueue";
 import { RejectedFilesBanner } from "@/components/documents/RejectedFilesBanner";
@@ -76,6 +81,30 @@ import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
 const FILENAME_COL_WIDTH_KEY = "ragapp_doc_table_filename_col";
 const FILENAME_COL_WIDTH_DEFAULT = 250;
 
+/**
+ * Remove one server-confirmed deleted document from the stat tiles (issue
+ * #1166 AC2): the tiles must agree with the table as soon as the server
+ * confirms, not only once a stats refetch succeeds. The authoritative
+ * refetch still runs afterwards and replaces this value.
+ */
+function statsWithoutDocument(
+  stats: DocumentStatsResponse,
+  doc: Document
+): DocumentStatsResponse {
+  const status = typeof doc.metadata?.status === "string" ? doc.metadata.status : null;
+  const byStatus = { ...(stats.documents_by_status ?? {}) };
+  if (status != null && byStatus[status] != null) {
+    byStatus[status] = Math.max(0, byStatus[status] - 1);
+  }
+  return {
+    ...stats,
+    total_documents: Math.max(0, (stats.total_documents ?? 0) - 1),
+    total_chunks: Math.max(0, (stats.total_chunks ?? 0) - Number(doc.metadata?.chunk_count ?? 0)),
+    total_size_bytes: Math.max(0, (stats.total_size_bytes ?? 0) - (doc.size ?? 0)),
+    documents_by_status: byStatus,
+  };
+}
+
 export default function DocumentsPage() {
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
@@ -96,6 +125,8 @@ export default function DocumentsPage() {
   const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
   const [tagFilterId, setTagFilterId] = useState<number | null>(null);
   const [tags, setTags] = useState<Tag[]>([]);
+  // Stat-tile status filter (issue #1166 AC3).
+  const [statusFilter, setStatusFilter] = useState<DocumentStatusFilter>(null);
   const [bulkTagOpen, setBulkTagOpen] = useState(false);
 
   // Folder hierarchy state
@@ -390,6 +421,7 @@ export default function DocumentsPage() {
     sortOrder,
     tagFilterId,
     folderFilterId,
+    statusFilter,
     uploads,
   });
 
@@ -776,7 +808,13 @@ export default function DocumentsPage() {
 
   const handleFiles = useCallback(
     (acceptedFiles: File[]) => {
-      if (!hasSelectedVault || !canWriteActiveVault) {
+      if (!hasSelectedVault) {
+        // Issue #1166 AC4: with no single vault there is nothing to check
+        // write access against — the missing selection is the reason.
+        toast.error("Select a vault to upload documents");
+        return;
+      }
+      if (!canWriteActiveVault) {
         toast.error("Select a vault with write access before uploading");
         return;
       }
@@ -853,6 +891,9 @@ export default function DocumentsPage() {
     confirmVaultRef.current = activeVaultId;
     confirmVaultGenRef.current = vaultSwitchGenRef.current;
     const target = filename ?? `document ${docId}`;
+    // The row as the user saw it when confirming: used to reconcile the stat
+    // tiles once the server confirms the delete (issue #1166 AC2).
+    const deletedDoc = documents.find((doc) => String(doc.id) === docId);
     setConfirmDialog({
       open: true,
       title: "Delete Document",
@@ -868,8 +909,10 @@ export default function DocumentsPage() {
 
         setOptimisticallyDeletedIds((prev) => new Set(prev).add(docId));
 
-        const toastId = toast("Document deleted", {
-          description: "You can undo this action",
+        // Issue #1160 AC1: nothing is deleted yet — the request is only sent
+        // when the undo window closes, so the copy must not claim success.
+        const toastId = toast(`Deleting "${target}"`, {
+          description: "Undo within 3 seconds to keep it.",
           duration: 3000,
           action: {
             label: "Undo",
@@ -901,25 +944,48 @@ export default function DocumentsPage() {
         const timer = setTimeout(async () => {
           pendingDeleteTimersRef.current.delete(docId);
           pendingDeleteOwnersRef.current.delete(docId);
-          toast.dismiss(toastId);
+          // The request is in flight: keep the same toast, still truthful
+          // ("Deleting"), with no Undo action, until the server answers.
+          toast(`Deleting "${target}"`, {
+            id: toastId,
+            description: "Waiting for the server to confirm.",
+            duration: Infinity,
+            action: undefined,
+          });
           try {
             await deleteDocument(docId);
-            toast.success("Document deleted successfully");
-            await Promise.all([fetchDocuments(), fetchStats(), fetchFolders()]);
-            setOptimisticallyDeletedIds((prev) => {
-              const next = new Set(prev);
-              next.delete(docId);
-              return next;
-            });
           } catch (err) {
-            toast.error(err instanceof Error ? err.message : "Failed to delete document");
+            // Rejected: the document still exists — restore its row and say so.
+            toast.error(
+              `Failed to delete "${target}"${err instanceof Error && err.message ? `: ${err.message}` : ""}`,
+              { id: toastId, description: "The document was not deleted.", duration: 6000 }
+            );
             setOptimisticallyDeletedIds((prev) => {
               const next = new Set(prev);
               next.delete(docId);
               return next;
             });
             await fetchDocuments();
+            return;
           }
+          // Only now has the server confirmed the delete.
+          toast.success(`Deleted "${target}"`, {
+            id: toastId,
+            description: undefined,
+            duration: 4000,
+          });
+          if (deletedDoc) {
+            setStats((prev) => (prev ? statsWithoutDocument(prev, deletedDoc) : prev));
+          }
+          await Promise.all([fetchDocuments(), fetchStats(), fetchFolders()]);
+          // Enforce the confirmed delete against the refetched list (a stale
+          // or failed refetch must not resurrect the row), as the bulk path does.
+          setDocuments((prev) => prev.filter((doc) => String(doc.id) !== docId));
+          setOptimisticallyDeletedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(docId);
+            return next;
+          });
         }, 3000);
 
         pendingDeleteTimersRef.current.set(docId, timer);
@@ -983,7 +1049,7 @@ export default function DocumentsPage() {
             // action) inline, unlike the copy-only branch it replaces.
             action: <VaultGate />,
           }
-        : (hasActiveSearch || tagFilterId != null || folderFilterId != null) &&
+        : (hasActiveSearch || tagFilterId != null || folderFilterId != null || statusFilter != null) &&
             totalVaultDocuments > 0
           ? hasActiveSearch
             ? {
@@ -998,6 +1064,7 @@ export default function DocumentsPage() {
                     setSearchQuery("");
                     setTagFilterId(null);
                     setFolderFilterId(null);
+                    setStatusFilter(null);
                   },
                 },
               }
@@ -1005,12 +1072,15 @@ export default function DocumentsPage() {
                 // A tag/folder filter with zero matches in a populated vault is
                 // a filter miss, not an empty vault (issue #768 AC4).
                 title: "No documents match your filters",
-                description: "The selected tag or folder does not match any document in this vault.",
+                description: statusFilter != null
+                  ? "No document in this vault has the selected status."
+                  : "The selected tag or folder does not match any document in this vault.",
                 action: {
                   label: "Clear filters",
                   onClick: () => {
                     setTagFilterId(null);
                     setFolderFilterId(null);
+                    setStatusFilter(null);
                   },
                 },
               }
@@ -1032,6 +1102,16 @@ export default function DocumentsPage() {
   // Retry affordance for a failed list fetch (issue #258 / legacy-14): a
   // network blip or backend restart must be distinguishable from an empty
   // vault, and recoverable without a full page reload.
+  // Issue #1166 AC3: a stat tile filters the table to exactly the documents
+  // it counts. Tiles count the whole vault, so activating one also drops the
+  // search/tag/folder narrowing that the tile's number does not reflect.
+  const handleStatusFilterChange = useCallback((filter: DocumentStatusFilter) => {
+    setSearchQuery("");
+    setTagFilterId(null);
+    setFolderFilterId(null);
+    setStatusFilter(filter);
+  }, []);
+
   const retryLoadDocuments = useCallback(() => {
     void fetchDocuments();
     void fetchStats();
@@ -1075,7 +1155,13 @@ export default function DocumentsPage() {
         }
       />
 
-      {stats && <DocumentStatsCards stats={stats} />}
+      {stats && (
+        <DocumentStatsCards
+          stats={stats}
+          statusFilter={statusFilter}
+          onStatusFilterChange={handleStatusFilterChange}
+        />
+      )}
 
       <UploadDropzone
         hasSelectedVault={hasSelectedVault}
@@ -1187,6 +1273,7 @@ export default function DocumentsPage() {
             selectedIds={selectedIds}
             canOrganizeDocuments={canOrganizeDocuments}
             canMutateDocuments={canMutateDocuments}
+            hasSelectedVault={hasSelectedVault}
             filenameColWidth={filenameColWidth}
             onResizeMouseDown={handleResizeMouseDown}
             onResizeKeyDown={handleResizeKeyDown}
