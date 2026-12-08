@@ -122,16 +122,19 @@ class FeedbackReranker:
                         cm.id AS msg_id,
                         cs.vault_id,
                         cm.feedback,
-                        json_extract(src.value, '$.file_id') AS file_id
+                        CASE WHEN src.type = 'object'
+                             THEN json_extract(src.value, '$.file_id') END AS file_id
                     FROM chat_messages cm
                     JOIN chat_sessions cs ON cs.id = cm.session_id
-                    JOIN json_each(cm.sources) AS src
+                    JOIN json_each(CASE WHEN json_valid(cm.sources)
+                                        THEN cm.sources END) AS src
                     WHERE cm.role = 'assistant'
                       AND cm.feedback IS NOT NULL
                       AND cm.feedback != ''
-                      AND json_extract(src.value, '$.file_id') IS NOT NULL
-                      AND json_extract(src.value, '$.file_id') != ''
+                      AND CASE WHEN json_valid(cm.sources)
+                               THEN json_type(cm.sources) END = 'array'
                 ) AS votes
+                WHERE votes.file_id IS NOT NULL AND votes.file_id != ''
                 GROUP BY votes.vault_id, votes.file_id
             """
         else:
@@ -146,15 +149,18 @@ class FeedbackReranker:
                         cm.id AS msg_id,
                         NULL AS vault_id,
                         cm.feedback,
-                        json_extract(src.value, '$.file_id') AS file_id
+                        CASE WHEN src.type = 'object'
+                             THEN json_extract(src.value, '$.file_id') END AS file_id
                     FROM chat_messages cm
-                    JOIN json_each(cm.sources) AS src
+                    JOIN json_each(CASE WHEN json_valid(cm.sources)
+                                        THEN cm.sources END) AS src
                     WHERE cm.role = 'assistant'
                       AND cm.feedback IS NOT NULL
                       AND cm.feedback != ''
-                      AND json_extract(src.value, '$.file_id') IS NOT NULL
-                      AND json_extract(src.value, '$.file_id') != ''
+                      AND CASE WHEN json_valid(cm.sources)
+                               THEN json_type(cm.sources) END = 'array'
                 ) AS votes
+                WHERE votes.file_id IS NOT NULL AND votes.file_id != ''
                 GROUP BY votes.file_id
             """
         return select_clause, ()
