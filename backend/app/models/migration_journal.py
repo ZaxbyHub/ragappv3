@@ -1738,7 +1738,7 @@ def publish_index_generation(
     store: str,
     table_name: str,
     detail: str,
-    commit: bool = True,
+    commit: bool = False,
 ) -> int:
     """Publish the generation; optionally join the caller's transaction."""
     _validate_swap_scope(store, table_name)

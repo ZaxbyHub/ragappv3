@@ -322,7 +322,7 @@ def live_generation_binding(db_path: Path) -> Optional[dict]:
 
 def _live_generation_and_swap_state(db_path: Path) -> tuple[Optional[dict], dict, dict[int, str]]:
     if not Path(db_path).exists():
-        return live_generation_binding(db_path), {"markers": [], "debts": []}, {}
+        return None, {"markers": [], "debts": []}, {}
 
     def read_state(conn: sqlite3.Connection):
         conn.execute("BEGIN")

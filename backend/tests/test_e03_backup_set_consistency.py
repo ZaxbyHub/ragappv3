@@ -578,6 +578,7 @@ def test_dropped_live_table_returns_restart_verdict(tmp_path, monkeypatch):
     monkeypatch.setattr(backup_set_module, "scan_tagged_refs", scan_tagged_refs)
     monkeypatch.setattr(backup_set_module, "live_generation_binding", lambda path: {"id": 1})
     monkeypatch.setattr(backup_set_module, "live_file_ids", lambda path: set())
+    import sqlite3; sqlite3.connect(str(tmp_path / "app.db")).close()
     state = backup_set_module._WriteState(
         {}, None, [{"table": "chunks", "tag": "tag"}], tmp_path / "staged",
         set(), {"id": 1}, lambda _: None, {"id": 1},
@@ -618,6 +619,7 @@ def test_reconciliation_scans_live_tables_once_for_all_candidates(
     monkeypatch.setattr(backup_set_module, "scan_tagged_refs", scan_tagged_refs)
     monkeypatch.setattr(backup_set_module, "live_generation_binding", lambda path: {"id": 1})
     monkeypatch.setattr(backup_set_module, "live_file_ids", lambda path: set())
+    import sqlite3; sqlite3.connect(str(tmp_path / "app.db")).close()
     state = backup_set_module._WriteState(
         {}, None,
         [{"table": name, "tag": scan.tag} for name, scan in staged.items()],
