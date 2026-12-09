@@ -17,6 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
@@ -39,6 +41,7 @@ from app.services.vector_store import (  # noqa: E402
     VectorStore,
     VectorStoreConnectionError,
     VectorStoreError,
+    _list_table_names,
 )
 
 OLD_DIM = 4
@@ -70,21 +73,50 @@ async def _make_store(tmp: Path, dim: int) -> VectorStore:
     return store
 
 
+async def _make_bound_store(tmp: Path, dim: int) -> VectorStore:
+    from app.models.database import run_migrations
+    from app.models.migration_journal import publish_index_generation
+
+    run_migrations(str(tmp / "app.db"))
+    store = await _make_store(tmp, dim)
+    await store.record_embedding_metadata(
+        dim, model_id="prior-model", prefix_hash="prior-prefix", raise_on_error=True
+    )
+    conn = sqlite3.connect(str(tmp / "app.db"))
+    try:
+        publish_index_generation(
+            conn, store="vector_store", table_name="chunks", detail="test prior binding"
+        )
+    finally:
+        conn.close()
+    return store
+
+
 # ---------------------------------------------------------------------------
 # Dimension-rebuild admission contracts
 # ---------------------------------------------------------------------------
 
 
-def test_waiter_converged_returns_none_and_bare_write_lands(tmp_path) -> None:
+def test_waiter_converged_returns_none_and_bare_write_lands(
+    tmp_path, monkeypatch
+) -> None:
     """A cross-task waiter whose convergence check passes gets None (#706)."""
 
     async def scenario() -> None:
-        store = await _make_store(tmp_path, OLD_DIM)
+        monkeypatch.setattr(settings, "data_dir", tmp_path)
+        store = await _make_bound_store(tmp_path, OLD_DIM)
         try:
-            handle_a = await store.begin_dimension_rebuild(NEW_DIM)
+            handle_a = await store.begin_dimension_rebuild(
+                NEW_DIM, staged_metadata={"model_id": "m", "prefix_hash": "p"}
+            )
             assert isinstance(handle_a, DimensionRebuildHandle)
 
-            waiter = asyncio.create_task(store.begin_dimension_rebuild(NEW_DIM))
+            waiter = asyncio.create_task(
+                store.begin_dimension_rebuild(
+                    NEW_DIM,
+                    staged_metadata={"model_id": "m", "prefix_hash": "p"},
+                )
+            )
             # Let the waiter enter cond.wait() deterministically.
             for _ in range(20):
                 await asyncio.sleep(0)
@@ -109,17 +141,24 @@ def test_waiter_converged_returns_none_and_bare_write_lands(tmp_path) -> None:
     asyncio.run(scenario())
 
 
-def test_waiter_not_converged_opens_own_rebuild(tmp_path) -> None:
+def test_waiter_not_converged_opens_own_rebuild(tmp_path, monkeypatch) -> None:
     """A waiter whose convergence check fails opens its own rebuild (#706)."""
 
     async def scenario() -> None:
-        store = await _make_store(tmp_path, OLD_DIM)
+        monkeypatch.setattr(settings, "data_dir", tmp_path)
+        store = await _make_bound_store(tmp_path, OLD_DIM)
         try:
-            handle_a = await store.begin_dimension_rebuild(NEW_DIM)
+            handle_a = await store.begin_dimension_rebuild(
+                NEW_DIM, staged_metadata={"model_id": "m", "prefix_hash": "p"}
+            )
             # converged=False models a still-differing embedding IDENTITY —
             # the #696 same-dimension rebuild trigger.
             waiter = asyncio.create_task(
-                store.begin_dimension_rebuild(NEW_DIM, converged=lambda: _false())
+                store.begin_dimension_rebuild(
+                    NEW_DIM,
+                    converged=lambda: _false(),
+                    staged_metadata={"model_id": "m", "prefix_hash": "p"},
+                )
             )
             for _ in range(20):
                 await asyncio.sleep(0)
@@ -140,10 +179,11 @@ def test_waiter_not_converged_opens_own_rebuild(tmp_path) -> None:
     asyncio.run(scenario())
 
 
-def test_uncontended_same_dim_begin_returns_handle(tmp_path) -> None:
+def test_uncontended_same_dim_begin_returns_handle(tmp_path, monkeypatch) -> None:
     """The #696 same-dimension identity-rebuild contract is unchanged (#706)."""
 
     async def scenario() -> None:
+        monkeypatch.setattr(settings, "data_dir", tmp_path)
         store = await _make_store(tmp_path, 8)
         try:
             handle = await store.begin_dimension_rebuild(8)
@@ -162,15 +202,31 @@ def test_commit_persists_job_start_identity(tmp_path, monkeypatch) -> None:
     """commit_dimension_rebuild writes handle.staged_metadata to the sidecar."""
 
     async def scenario(monkeypatch) -> dict:
-        from app.models.database import init_db
+        from app.models.database import init_db, run_migrations
 
         # sqlite_path is a derived read-only property (data_dir / "app.db"):
-        # patch data_dir and init the DB at the derived location.
+        # patch data_dir and initialize the DB at the derived location.
         monkeypatch.setattr(settings, "data_dir", tmp_path)
         db_path = tmp_path / "app.db"
         init_db(str(db_path))
+        run_migrations(str(db_path))
 
         store = await _make_store(tmp_path, OLD_DIM)
+        await store.record_embedding_metadata(
+            OLD_DIM, model_id="prior-model", prefix_hash="prior-prefix", raise_on_error=True
+        )
+        from app.models.migration_journal import publish_index_generation
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            publish_index_generation(
+                conn,
+                store="vector_store",
+                table_name="chunks",
+                detail="test prior binding",
+            )
+        finally:
+            conn.close()
         handle = await store.begin_dimension_rebuild(
             NEW_DIM,
             staged_metadata={"model_id": "model-at-job-start", "prefix_hash": "feedface"},
@@ -204,7 +260,8 @@ def test_commit_metadata_failure_is_critical_but_commit_succeeds(
         await store.commit_dimension_rebuild(handle)
 
     async def main(monkeypatch, caplog):
-        store = await _make_store(tmp_path, OLD_DIM)
+        monkeypatch.setattr(settings, "data_dir", tmp_path)
+        store = await _make_bound_store(tmp_path, OLD_DIM)
 
         async def _failing_record(*args, **kwargs):
             raise sqlite3.OperationalError("disk simulated full")
@@ -220,9 +277,11 @@ def test_commit_metadata_failure_is_critical_but_commit_succeeds(
 
     store = asyncio.run(main(monkeypatch, caplog))
     assert any(
-        record.levelno >= logging.CRITICAL and "metadata" in record.getMessage().lower()
+        record.levelno >= logging.CRITICAL
+        and "metadata" in record.getMessage().lower()
+        and "disk simulated full" in record.getMessage()
         for record in caplog.records
-    ), "commit-time sidecar failure must log CRITICAL"
+    ), "injected commit-time sidecar failure must be reached and log CRITICAL"
     # The swap is durable and the admission slot is released (waiters notified).
     assert store._rebuild_slot_open is False
 
@@ -564,46 +623,67 @@ def _read_embedding_sidecar(db_path) -> dict:  # noqa: ANN001
         conn.close()
 
 
-def test_commit_partial_staged_metadata_skips_sidecar_and_warns(
-    tmp_path, monkeypatch, caplog
+def test_commit_partial_staged_metadata_refuses_unbound_replacement(
+    tmp_path, monkeypatch
 ) -> None:
-    """A PARTIAL snapshot (model_id without prefix_hash) must NOT reach the
-    settings_kv sidecar — persisting it would mix generations — and the
-    skip must be visible as a WARNING (PRR-021)."""
+    """A partial staged identity must refuse before canonical mutation and
+    leave the existing SQLite identity binding intact."""
 
-    async def main(monkeypatch, caplog) -> tuple[dict, dict]:
-        from app.models.database import init_db
-
+    async def main(monkeypatch) -> tuple[dict, dict]:
         monkeypatch.setattr(settings, "data_dir", tmp_path)
         db_path = tmp_path / "app.db"
+        from app.models.database import init_db, run_migrations
+
         init_db(str(db_path))
+        run_migrations(str(db_path))
 
         store = await _make_store(tmp_path, OLD_DIM)
+        await store.record_embedding_metadata(
+            OLD_DIM, model_id="prior-model", prefix_hash="prior-prefix", raise_on_error=True
+        )
+        from app.models.migration_journal import publish_index_generation
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            publish_index_generation(
+                conn,
+                store="vector_store",
+                table_name="chunks",
+                detail="test prior binding",
+            )
+        finally:
+            conn.close()
         handle = await store.begin_dimension_rebuild(
             NEW_DIM,
-            staged_metadata={"model_id": "m"},  # no prefix_hash: partial
+            staged_metadata={"model_id": "m"},  # deliberately incomplete identity
         )
         await store.add_chunks([_record("staged-1", NEW_DIM)], target=handle)
         before = _read_embedding_sidecar(db_path)
-        with caplog.at_level(logging.WARNING, logger="app.services.vector_store"):
-            await store.commit_dimension_rebuild(handle)  # must NOT raise
+        canonical_before = await store.table.to_pandas()
+        from app.services.vector_store import VectorStoreError
+
+        with pytest.raises(
+            VectorStoreError, match="refusing an unbound canonical replacement"
+        ):
+            await store.commit_dimension_rebuild(handle)
         after = _read_embedding_sidecar(db_path)
+        canonical_after = await store.table.to_pandas()
+        assert canonical_after.equals(canonical_before)
+        assert await store.count_by_file("1") == 0
+        assert "chunks" in await _list_table_names(store.db)
+        assert "chunks_dim_rebuild" in await _list_table_names(store.db)
         return before, after
 
-    before, after = asyncio.run(main(monkeypatch, caplog))
-    # No sidecar write happened for the partial snapshot.
+    before, after = asyncio.run(main(monkeypatch))
+    assert before.get("embedding_model_id") == "prior-model"
+    assert before.get("embedding_prefix_hash") == "prior-prefix"
+    assert before.get("embedding_dim") == str(OLD_DIM)
+    # The partial identity cannot be published and the old binding stays intact.
     assert after == before, (
-        "commit with a partial staged_metadata must leave the embedding "
+        "refusing a commit with partial staged_metadata must leave the embedding "
         f"sidecar untouched (before={before} after={after})"
     )
-    assert after.get("embedding_model_id") != "m"
-    # The skip is loud.
-    assert any(
-        record.levelno == logging.WARNING
-        and record.name == "app.services.vector_store"
-        and "incomplete" in record.getMessage()
-        for record in caplog.records
-    ), "skipping a partial identity snapshot must log a WARNING"
+    assert after.get("embedding_model_id") == "prior-model"
 
 
 # ---------------------------------------------------------------------------

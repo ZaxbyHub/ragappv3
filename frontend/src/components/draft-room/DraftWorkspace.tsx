@@ -2,6 +2,7 @@ import {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -281,6 +282,7 @@ export interface DraftDerivedStatus {
   sourceOnly: boolean;
   retrievalPartial: boolean;
   evidenceInvalidated: boolean;
+  stageFailure?: string;
 }
 
 export interface DraftWorkspaceProps {
@@ -291,8 +293,7 @@ export interface DraftWorkspaceProps {
   capabilities: DraftRoomCapabilities | undefined;
   vaultAccess: DraftVaultAccess;
   /**
-   * Reports the source-only / retrieval-partial / evidence-invalidated flags
-   * this component already derives from its own stage/revision queries, so
+   * Reports the evidence flags and failed stage from the workspace queries, so
    * the caller (DraftRoomDetailPage) can feed the same values into
    * `DraftStatusBanner` without independently re-fetching or re-deriving
    * them.
@@ -320,6 +321,8 @@ export const DraftWorkspace = forwardRef<
 ) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const readyBlockReasonId = useId();
+  const observedRun = useRef<{ draftId: number; jobId: number; notified: boolean } | null>(null);
 
   const workspaceTab = useDraftRoomUiStore((s) => s.workspaceTab);
   const setWorkspaceTab = useDraftRoomUiStore((s) => s.setWorkspaceTab);
@@ -386,7 +389,10 @@ export const DraftWorkspace = forwardRef<
     );
     if (jobs.length === 0) return null;
     return jobs.reduce((latest, job) =>
-      job.created_at > latest.created_at ? job : latest,
+      job.created_at > latest.created_at ||
+      (job.created_at === latest.created_at && job.id > latest.id)
+        ? job
+        : latest,
     );
   }, [jobsQuery.data]);
 
@@ -395,11 +401,8 @@ export const DraftWorkspace = forwardRef<
   // the older job that produced the current revision). The current revision
   // remains the editor/claim context; its job_id is only the last-resort
   // fallback (issue #516 UI-021).
-  const relevantJobId =
-    activeJob?.id ??
-    latestCompileJob?.id ??
-    detail.current_revision_summary?.job_id ??
-    null;
+  const currentRevisionJobId = detail.current_revision_summary?.job_id ?? null;
+  const relevantJobId = activeJob?.id ?? latestCompileJob?.id ?? currentRevisionJobId;
   const relevantJobStatus =
     activeJob?.status ?? latestCompileJob?.status ?? null;
   const relevantJobActiveStage = activeJob?.active_stage ?? null;
@@ -426,6 +429,17 @@ export const DraftWorkspace = forwardRef<
   });
   const revisions = revisionsQuery.data?.items ?? [];
   const currentRevisionId = detail.current_revision_summary?.id ?? null;
+  // A newer failed run can leave the previous revision current. Fetch that
+  // revision's research separately when the inspector is showing a newer run.
+  const currentRevisionStagesQuery = useQuery({
+    queryKey: draftRoomKeys.stages(draftId, currentRevisionJobId ?? -1, false),
+    queryFn: () =>
+      getDraftStages(draftId, currentRevisionJobId as number, {
+        per_page: STAGES_LOOKUP_PAGE_SIZE,
+      }),
+    enabled: canManageContent && currentRevisionJobId != null &&
+      currentRevisionJobId !== relevantJobId,
+  });
 
   const currentRevisionDetailQuery = useQuery({
     queryKey: draftRoomKeys.revision(draftId, currentRevisionId ?? -1),
@@ -588,9 +602,40 @@ export const DraftWorkspace = forwardRef<
   const evidenceInvalidated =
     detail.current_revision_summary?.fact_status === "invalidated";
 
+  const failedStage =
+    relevantJobStatus && relevantJobStatus !== "completed" && relevantJobStatus !== "cancelled"
+      ? stages.find(
+          (stage) =>
+            stage.status === "failed" &&
+            findLatestStage(stages, stage.stage)?.id === stage.id,
+        )
+      : undefined;
+  const stageFailure = failedStage
+    ? `${STAGE_LABELS[failedStage.stage]} failed. Review the stage in the newsroom before retrying.`
+    : undefined;
+
   useEffect(() => {
-    onDerivedStatus?.({ sourceOnly, retrievalPartial, evidenceInvalidated });
-  }, [sourceOnly, retrievalPartial, evidenceInvalidated, onDerivedStatus]);
+    onDerivedStatus?.({
+      sourceOnly,
+      retrievalPartial,
+      evidenceInvalidated,
+      ...(stageFailure ? { stageFailure } : {}),
+    });
+  }, [sourceOnly, retrievalPartial, evidenceInvalidated, stageFailure, onDerivedStatus]);
+
+  useEffect(() => {
+    if (relevantJobId == null) return;
+    const observed = observedRun.current;
+    const sameRun = observed?.draftId === draftId && observed.jobId === relevantJobId;
+    if (!sameRun && (relevantJobStatus === "pending" || relevantJobStatus === "running")) {
+      observedRun.current = { draftId, jobId: relevantJobId, notified: false };
+      return;
+    }
+    if (stageFailure && sameRun && !observed.notified) {
+      observed.notified = true;
+      toast.error(stageFailure);
+    }
+  }, [draftId, relevantJobId, relevantJobStatus, stageFailure]);
 
   // ---- Assignment (brief) editing -----------------------------------------
   const [assignmentDraft, setAssignmentDraft] =
@@ -693,7 +738,8 @@ export const DraftWorkspace = forwardRef<
   const compileMutation = useMutation({
     mutationFn: (vars: { request: CompileRequest; idempotencyKey: string }) =>
       compileDraft(draftId, vars.request, vars.idempotencyKey),
-    onSuccess: () => {
+    onSuccess: (job) => {
+      observedRun.current = { draftId, jobId: job.id, notified: false };
       toast.success("Compile started.");
       setCompileDialog(null);
       queryClient.invalidateQueries({
@@ -810,6 +856,7 @@ export const DraftWorkspace = forwardRef<
         ),
       ),
     onSuccess: (job, startStage) => {
+      observedRun.current = { draftId, jobId: job.id, notified: false };
       toast.success("Retry started.");
       if (job.start_stage && job.start_stage !== startStage) {
         const normalizedLabel =
@@ -923,6 +970,21 @@ export const DraftWorkspace = forwardRef<
       : null;
 
   const currentRevisionSummary = detail.current_revision_summary;
+  const readyStagesQuery =
+    currentRevisionJobId === relevantJobId ? stagesQuery : currentRevisionStagesQuery;
+  const currentRevisionResearch = readResearchFlags(
+    findLatestStage(readyStagesQuery.data?.items ?? [], "research"),
+  );
+  const { retrievalPartial: revisionRetrievalPartial } = currentRevisionResearch;
+  const readyResearchProblem =
+    currentRevisionJobId != null && !readyStagesQuery.data
+      ? readyStagesQuery.isError && !readyStagesQuery.isFetching
+        ? "ready_research_unavailable"
+        : "ready_research_loading"
+      : undefined;
+  const revisionSourceOnly = currentRevisionDetailQuery.data?.qa_summary?.source_only;
+  const requiresSourceOnlyAck =
+    typeof revisionSourceOnly === "boolean" ? revisionSourceOnly : currentRevisionResearch.sourceOnly;
   const factStatusCurrent =
     currentRevisionSummary != null &&
     FACT_CURRENT.has(currentRevisionSummary.fact_status);
@@ -937,7 +999,7 @@ export const DraftWorkspace = forwardRef<
     // same client-side blocker as "no current fact-check" rather than
     // inventing a code the server (and DraftReadyDialog's checklist) doesn't
     // recognise.
-    if (!factStatusCurrent || retrievalPartial)
+    if (!factStatusCurrent || revisionRetrievalPartial)
       blockers.add("fact_not_current");
     const blockingClaimCount = BLOCKING_CLAIM_STATUSES.reduce(
       (sum, status) => sum + (detail.claim_counts_by_status[status] ?? 0),
@@ -948,17 +1010,23 @@ export const DraftWorkspace = forwardRef<
       blockers.add("unresolved_blocker");
     if (evidenceInvalidated) blockers.add("evidence_changed");
     if (vaultRevoked) blockers.add("vault_access_revoked");
+    if (readyResearchProblem) blockers.add(readyResearchProblem);
     const blockersArray = Array.from(blockers);
     return { ok: blockersArray.length === 0, blockers: blockersArray };
   }, [
     hasActiveJob,
     factStatusCurrent,
-    retrievalPartial,
+    revisionRetrievalPartial,
     detail.claim_counts_by_status,
     detail.finding_counts_by_severity,
     evidenceInvalidated,
     vaultRevoked,
+    readyResearchProblem,
   ]);
+
+  const readyBlockReason = eligibility.blockers[0]
+    ? READY_BLOCKER_LABELS[eligibility.blockers[0]]
+    : undefined;
 
   // ---- Delete / Restore ---------------------------------------------------
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -1073,6 +1141,11 @@ export const DraftWorkspace = forwardRef<
         }
         maxInputs={draftMaxInputs(capabilities)}
         currentInputCount={detail.inputs.length}
+        defaultRole={
+          draft.mode === "rewrite" && !detail.inputs.some((input) => input.role === "manuscript")
+            ? "manuscript"
+            : "reference"
+        }
       />
       <DraftSourceList
         draftId={draftId}
@@ -1255,11 +1328,28 @@ export const DraftWorkspace = forwardRef<
             type="button"
             variant="outline"
             onClick={() => setReadyDialogOpen(true)}
-            disabled={capabilities?.enabled === false}
+            disabled={!eligibility.ok || capabilities?.enabled === false}
+            aria-describedby={
+              readyBlockReason
+                ? readyBlockReasonId
+                : blockedReason === DRAFT_ROOM_DISABLED_MESSAGE
+                  ? CAPABILITY_BLOCK_REASON_ID
+                  : undefined
+            }
           >
             {MARK_READY_CTA}
           </Button>
         )}
+        {currentRevisionSummary && canManageContent &&
+          readyResearchProblem === "ready_research_unavailable" && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void readyStagesQuery.refetch()}
+            >
+              Retry Ready checks
+            </Button>
+          )}
         {currentRevisionSummary && !vaultRevoked && (
           <Button
             type="button"
@@ -1303,6 +1393,11 @@ export const DraftWorkspace = forwardRef<
           className="text-sm text-muted-foreground"
         >
           {blockedReason}
+        </p>
+      )}
+      {currentRevisionSummary && canManageContent && readyBlockReason && (
+        <p id={readyBlockReasonId} className="text-sm text-muted-foreground">
+          {readyBlockReason}
         </p>
       )}
       {archiveBlockedReason != null && (
@@ -1769,7 +1864,7 @@ export const DraftWorkspace = forwardRef<
           draft={draft}
           revision={currentRevisionSummary}
           eligibility={eligibility}
-          requiresSourceOnlyAck={sourceOnly}
+          requiresSourceOnlyAck={requiresSourceOnlyAck}
           onReady={() => {
             queryClient.invalidateQueries({
               queryKey: draftRoomKeys.detail(draftId),

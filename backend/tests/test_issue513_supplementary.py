@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import math
 import sqlite3
 import sys
@@ -258,9 +259,60 @@ class _FakeTable:
         self._schema = schema
         self.rows: list[dict] = []
         self.indices: list[_FakeIndex] = []
+        self._version = 1
 
     async def schema(self):
         return self._schema
+
+    async def update_field_metadata(self, *updates):
+        import pyarrow as pa
+
+        for update in updates:
+            path = update["path"]
+            field = self._schema.field(path)
+            metadata = {} if update.get("replace") else dict(field.metadata or {})
+            for key, value in update.get("metadata", {}).items():
+                key = key.encode("utf-8") if isinstance(key, str) else key
+                value = value.encode("utf-8") if isinstance(value, str) else value
+                if value is None:
+                    metadata.pop(key, None)
+                else:
+                    metadata[key] = value
+            index = self._schema.get_field_index(path)
+            self._schema = self._schema.set(
+                index,
+                pa.field(
+                    field.name,
+                    field.type,
+                    nullable=field.nullable,
+                    metadata=metadata or None,
+                ),
+            )
+        self._version += 1
+        return SimpleNamespace(version=self._version)
+
+    async def to_arrow(self):
+        import pyarrow as pa
+
+        names = _schema_names(self._schema)
+        types = {
+            "chunk_index": pa.int64(),
+            "parent_window_start": pa.int64(),
+            "parent_window_end": pa.int64(),
+            "chunk_position": pa.int64(),
+            "embedding": pa.list_(pa.float32()),
+        }
+        schema = (
+            self._schema
+            if isinstance(self._schema, pa.Schema)
+            else pa.schema(
+                [pa.field(name, types.get(name, pa.string())) for name in names]
+            )
+        )
+        return pa.Table.from_pylist(self.rows, schema=schema)
+
+    async def version(self):
+        return self._version
 
     async def count_rows(self, where=None):
         return len(self.rows)
@@ -764,6 +816,7 @@ class TestDimensionRebuildConcurrentSearchability:
         from app.services.vector_store import DIMENSION_REBUILD_TABLE, VectorStore
 
         vs = VectorStore(db_path=tmp_path / "lancedb")
+        vs.db_path.mkdir(parents=True)
         vs.db = _FakeDB()
         await vs.init_table(8)
 
@@ -791,7 +844,13 @@ class TestDimensionRebuildConcurrentSearchability:
         assert {r["id"] for r in baseline} == {"old-1", "old-2"}
 
         # Begin the dimension-migrating rebuild and fill the temp table.
-        handle = await vs.begin_dimension_rebuild(16)
+        handle = await vs.begin_dimension_rebuild(
+            16,
+            staged_metadata={
+                "model_id": str(settings.embedding_model or "test-model"),
+                "prefix_hash": vs._compute_embedding_prefix_hash(),
+            },
+        )
         assert handle.table_name == DIMENSION_REBUILD_TABLE
         new_emb = [0.9] + [0.1 / 15.0] * 15
         await vs.add_chunks(
@@ -822,6 +881,51 @@ class TestDimensionRebuildConcurrentSearchability:
             bypass_vector_index=True,
         )
         assert {r["id"] for r in after} == {"new-1", "new-2"}
+
+        from app.models import migration_journal
+
+        swap_state = migration_journal.read_index_swap_state_path(
+            tmp_path / "app.db", store="vector_store", table_name="chunks"
+        )
+        assert swap_state["debts"] == []
+        marker = swap_state["markers"][-1]
+        assert marker["active"] is False
+        assert marker["outcome"] == "succeeded"
+
+        with sqlite3.connect(tmp_path / "app.db") as conn:
+            journal_rows = conn.execute(
+                "SELECT migration_name, phase, detail FROM migration_journal "
+                "WHERE migration_name LIKE 'index_swap:vector_store:chunks:%' "
+                "ORDER BY id"
+            ).fetchall()
+            persisted_metadata = dict(
+                conn.execute(
+                    "SELECT key, value FROM settings_kv "
+                    "WHERE key IN ('embedding_model_id', 'embedding_dim', "
+                    "'embedding_prefix_hash')"
+                ).fetchall()
+            )
+        recorded_facts = {
+            payload["fact"]: payload["value"]
+            for name, phase, detail in journal_rows
+            if name.endswith(f":{marker['swap_id']}") and phase == "fact"
+            for payload in [json.loads(detail)]
+        }
+        assert set(recorded_facts) == {"table", "generation", "identity"}
+        assert recorded_facts["table"]["row_count"] == 2
+        assert recorded_facts["table"]["table_version"] >= 1
+        assert recorded_facts["table"]["schema_sha256"]
+        assert recorded_facts["table"]["content_sha256"]
+        assert recorded_facts["identity"] == {
+            "model_id": str(settings.embedding_model or "test-model"),
+            "prefix_hash": vs._compute_embedding_prefix_hash(),
+            "dim": 16,
+        }
+        assert persisted_metadata == {
+            "embedding_model_id": recorded_facts["identity"]["model_id"],
+            "embedding_dim": "16",
+            "embedding_prefix_hash": recorded_facts["identity"]["prefix_hash"],
+        }
 
 
 # ---------------------------------------------------------------------------

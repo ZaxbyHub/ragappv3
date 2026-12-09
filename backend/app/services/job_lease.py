@@ -632,7 +632,7 @@ class JobLease:
                     SELECT 1 FROM jobs
                     WHERE queue = ?
                       AND status IN ('pending', 'running')
-                      AND json_extract(payload_json, '$.path_key') = ?
+                      AND json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.path_key') = ?
                 )
                 """,
                 (queue, json.dumps(payload), queue, path_key),

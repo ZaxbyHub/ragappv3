@@ -607,9 +607,11 @@ curl -H "X-API-Key: ${HEALTH_CHECK_API_KEY:?set HEALTH_CHECK_API_KEY}" \
 > database is unreadable/corrupt during repair detection (restore `app.db` from your
 > backup); **7** — neither the `--lancedb-path` nor the `--sqlite-path` exists (wrong
 > paths — typically container-side DATA_DIR paths used from the host);
-> **8** — the SQLite file is unusable for a reset/wipe (dry runs included):
-> missing, no `files` table, a `files` table without the reset contract's
-> core columns (`id`, `status`), an obvious backup copy such as `app.db.bak`
+> **8** — an unsafe reset/wipe path (dry runs included): the resolved
+> LanceDB path contains or equals the SQLite database's parent, or the SQLite
+> file is unusable: missing, no `files` table, a `files` table without
+> the reset contract's core columns (`id`, `status`), an obvious backup copy
+> such as `app.db.bak`
 > (rotated and `.copy` names like `app.db.bak.1`, a file directly inside a
 > `backups/` directory, and a path that resolves to one
 > included), or rows claiming vectors that
@@ -634,10 +636,10 @@ curl -H "X-API-Key: ${HEALTH_CHECK_API_KEY:?set HEALTH_CHECK_API_KEY}" \
 > missing, a directory, an obvious backup copy (`app.db.bak`, a
 > `backups/` parent — the same tokens migrate refuses), a lock-shaped or
 > permission failure while opening it, corruption, no `files` table, or a
-> `files` table without the core `id`/`status` columns. A live writer
-> that already holds the database is NOT caught at the door: it surfaces
-> at the reset step as a locked error (raw traceback, exit 1) with the
-> index untouched — stop the application first. Exit 8 is dual-use: after
+> `files` table without the core `id`/`status` columns. It also refuses with
+> exit 8 before resetting or renaming when LanceDB's resolved path contains
+> or equals the SQLite database's parent, or when a live writer holds the
+> SQLite write lock (with stop-the-application guidance). Exit 8 is dual-use: after
 > the reset commits, a rollback preservation failure (rename/recreate)
 > also exits 8 and names the rollback copy; migrate's equivalent
 > preservation failures exit 5 through `main()`.

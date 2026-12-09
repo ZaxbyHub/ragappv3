@@ -151,3 +151,158 @@ def test_missing_database_refuses_before_wipe(tmp_path, monkeypatch):
     # The index survived: no wipe ran before the refusal.
     assert marker.exists(), "the sentinel index file was destroyed (#1080)"
     assert lancedb_dir.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Issue #1100 AC1 — the live-writer refusal (the sibling script's probe)
+# ---------------------------------------------------------------------------
+
+
+def _seed_files_table(path):
+    """A WAL application database with two rows claiming vectors."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, file_name TEXT,"
+            " status TEXT, chunk_count INTEGER, processed_at TIMESTAMP,"
+            " modified_at TIMESTAMP)"
+        )
+        conn.executemany(
+            "INSERT INTO files VALUES (?, 'doc.txt', ?, ?, NULL, NULL)",
+            [(1, "indexed", 5), (2, "partial", 2)],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _all_file_rows(path):
+    """Every column of every files row, ordered by id."""
+    conn = sqlite3.connect(str(path))
+    try:
+        return conn.execute("SELECT * FROM files ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+def test_live_writer_refused_before_reset(tmp_path, monkeypatch):
+    """AC1 (#1100 AC1): while another connection holds the application SQLite
+    database in a write transaction, ``reset_embeddings`` must refuse with
+    stop-the-app guidance BEFORE the status reset commits — a non-zero clean
+    exit naming both store paths, every ``files`` row unchanged, and the
+    LanceDB directory untouched (no rollback sibling). It must NOT surface a
+    raw ``sqlite3.OperationalError``.
+
+    The control leg (same harness, no writer held) must reset cleanly, so a
+    refusal cannot be confused with a broken harness.
+
+    DISCLOSURE: the script's own ``get_db_connection`` is wrapped to set
+    ``PRAGMA busy_timeout=1500`` after the real constructor (which sets 30 000
+    ms), exactly as the issue #1100 reproduction probe does. At the base
+    revision the reset's ``UPDATE`` therefore waits ~1.5 s instead of ~30 s
+    before the raw ``sqlite3.OperationalError`` escapes; the exception CLASS
+    and the absence of a clean refusal are the same at the real timeout, so
+    the shortened wait changes only the wall clock.
+
+    RED at base, GREEN after the fix.
+    """
+    real_get_db_connection = rst.get_db_connection
+
+    def _short_busy_get_db_connection(sqlite_path):
+        conn = real_get_db_connection(sqlite_path)
+        conn.execute("PRAGMA busy_timeout=1500")
+        return conn
+
+    monkeypatch.setattr(rst, "get_db_connection", _short_busy_get_db_connection)
+
+    # --- the refusal leg: a second connection holds BEGIN IMMEDIATE --------
+    db_path = tmp_path / "app.db"
+    _seed_files_table(db_path)
+    lancedb_dir = tmp_path / "lancedb"
+    lancedb_dir.mkdir()
+    marker = lancedb_dir / "sentinel.marker"
+    marker.write_text("live vectors", encoding="utf-8")
+    rows_before = _all_file_rows(db_path)
+
+    writer = sqlite3.connect(str(db_path))
+    writer.execute("PRAGMA busy_timeout=1500")
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute("UPDATE files SET status='indexed' WHERE id=2")
+    try:
+        out, raised = _run_reset(monkeypatch, db_path, lancedb_dir)
+    finally:
+        writer.rollback()
+        writer.close()
+
+    assert not isinstance(raised, sqlite3.OperationalError), (
+        "AC1: reset_embeddings escaped with a raw sqlite3.OperationalError "
+        "instead of refusing cleanly while another connection held the "
+        f"database in a write transaction: {raised!r}"
+    )
+    assert isinstance(raised, SystemExit) and raised.code != 0, (
+        "AC1: reset_embeddings must refuse with a non-zero exit while the "
+        f"database is locked by a live writer; raised={raised!r}"
+    )
+    refusal_block = out.split("ERROR:", 1)[-1] if "ERROR:" in out else ""
+    assert refusal_block, (
+        "AC1: the refusal printed no ERROR block; output tail=" + repr(out[-400:])
+    )
+    assert str(db_path) in refusal_block, (
+        f"AC1: the refusal block does not name the SQLite path {str(db_path)!r}"
+    )
+    assert str(lancedb_dir) in refusal_block, (
+        f"AC1: the refusal block does not name the LanceDB path "
+        f"{str(lancedb_dir)!r}"
+    )
+    lowered = refusal_block.lower()
+    stop_the_app = (
+        "stop the app",
+        "stop it first",
+        "stop the application",
+        "still running",
+        "docker compose stop",
+        "stop knowledgevault",
+    )
+    assert any(phrase in lowered for phrase in stop_the_app), (
+        "AC1: the refusal carries no stop-the-app guidance; refusal block="
+        + repr(refusal_block[-400:])
+    )
+    assert _all_file_rows(db_path) == rows_before, (
+        "AC1: the status reset committed while the database was held by a "
+        f"live writer (before: {rows_before}, after: {_all_file_rows(db_path)})"
+    )
+    assert marker.exists(), (
+        "AC1: the LanceDB index was destroyed while the refusal was pending"
+    )
+    assert not any(".rollback-" in p.name for p in tmp_path.iterdir()), (
+        "AC1: the LanceDB index was renamed to a rollback sibling despite the "
+        "live-writer refusal"
+    )
+
+    # --- the control leg: no writer held, the same harness resets cleanly --
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    control_db = control_dir / "app.db"
+    _seed_files_table(control_db)
+    control_lance = control_dir / "lancedb"
+    control_lance.mkdir()
+    (control_lance / "sentinel.marker").write_text("live vectors", encoding="utf-8")
+
+    out, raised = _run_reset(monkeypatch, control_db, control_lance)
+
+    assert raised is None, (
+        f"AC1 (control): the reset raised with no live writer held: {raised!r}"
+    )
+    control_rows = _all_file_rows(control_db)
+    assert control_rows and all(row[2] == "pending" for row in control_rows), (
+        "AC1 (control): the no-writer reset did not move the rows to pending: "
+        f"{control_rows}"
+    )
+    assert any(
+        ".rollback-" in p.name for p in control_dir.iterdir()
+    ), "AC1 (control): the no-writer reset preserved no rollback sibling"
+    assert control_lance.exists() and not any(control_lance.iterdir()), (
+        "AC1 (control): the no-writer reset did not recreate the live index "
+        "directory empty"
+    )

@@ -73,6 +73,7 @@ class _BarrierEmbeddingService:
 
     MAX_TEXT_LENGTH = 8192
     embedding_doc_prefix = ""
+    embedding_model = "test-model"
 
     def __init__(self, dim: int, barrier: asyncio.Barrier) -> None:
         self._dim = dim
@@ -144,7 +145,13 @@ async def _flow(
         # 2. open a staged rebuild when the dimension changed.
         live_dim = await store.get_live_embedding_dim()
         if probe_dim != live_dim:
-            handle = await store.begin_dimension_rebuild(probe_dim)
+            handle = await store.begin_dimension_rebuild(
+                probe_dim,
+                staged_metadata={
+                    "model_id": embedding_service.embedding_model,
+                    "prefix_hash": store._compute_embedding_prefix_hash(),
+                },
+            )
         # 3. reprocess through the rebuild target.
         chunk = ProcessedChunk(
             text="reindexed content with the new embedding model",

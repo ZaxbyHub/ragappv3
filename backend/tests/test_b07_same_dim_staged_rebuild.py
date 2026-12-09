@@ -304,6 +304,7 @@ async def test_gate_serves_previous_generation_during_rebuild(tmp_path, monkeypa
     vs = VectorStore(db_path=tmp_path / "lancedb")
     vs.db = _FakeDB()
     await vs.init_table(8)
+    vs.db_path.mkdir(parents=True, exist_ok=True)
 
     # Not-ready (model identity changed) with a staged rebuild open: the
     # previous generation is fully queryable, so the gate must admit.

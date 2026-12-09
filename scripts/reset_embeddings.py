@@ -1,8 +1,9 @@
 """Clear embeddings and reset file statuses for model migration.
 
 Stop the application first (e.g. ``docker compose stop knowledgevault``):
-without the app quiesced, a live writer can race this script's SQLite status
-reset and the LanceDB replacement.
+a zero-timeout probe refuses an active SQLite writer before reset. The script
+also refuses when the resolved LanceDB path contains or equals the SQLite
+database's parent, so replacing the index cannot move the database.
 
 Issue #705: the SQLite status reset runs BEFORE the LanceDB replacement (the
 same ordering scripts/migrate_embeddings.py adopted for issue #694). The
@@ -98,6 +99,72 @@ def _is_link_or_junction(path: Path) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def _writer_is_active(sqlite_path: Path) -> bool:
+    """Check for a current SQLite writer without waiting for its lock."""
+    conn = None
+    try:
+        conn = sqlite3.connect(str(sqlite_path), timeout=0)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+        return False
+    except sqlite3.OperationalError as exc:
+        if "lock" in str(exc).lower() or "busy" in str(exc).lower():
+            return True
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _refuse_writer(
+    sqlite_path: Path, lancedb_path: Path, exc: sqlite3.OperationalError
+) -> None:
+    print(
+        f"ERROR: another process appears to hold a write lock on the "
+        f"SQLite database ({exc})\n"
+        f"  SQLite path : {sqlite_path}\n"
+        f"  LanceDB path: {lancedb_path}\n"
+        "Is the application still running? Stop it first, e.g.:\n"
+        "  docker compose stop knowledgevault\n"
+        "Then re-run this script. Nothing was reset or renamed.\n"
+    )
+    raise SystemExit(8) from exc
+
+
+def _refuse_writer_race(
+    sqlite_path: Path, lancedb_path: Path, exc: sqlite3.OperationalError
+) -> None:
+    print(
+        f"ERROR: another process acquired a write lock on the SQLite "
+        f"database during the reset ({exc})\n"
+        f"  SQLite path : {sqlite_path}\n"
+        f"  LanceDB path: {lancedb_path}\n"
+        "Is the application still running? Stop it first, e.g.:\n"
+        "  docker compose stop knowledgevault\n"
+        "Then re-run this script. Nothing was reset or renamed.\n"
+    )
+    raise SystemExit(8) from exc
+
+
+def _assert_disjoint_store_paths(sqlite_path: Path, lancedb_path: Path) -> None:
+    """Refuse when replacing LanceDB could also move the SQLite database."""
+    resolved_sqlite = sqlite_path.resolve()
+    resolved_lancedb = lancedb_path.resolve()
+    if (
+        resolved_lancedb == resolved_sqlite.parent
+        or resolved_sqlite.parent.is_relative_to(resolved_lancedb)
+    ):
+        print(
+            "ERROR: the LanceDB path contains the SQLite database path, so "
+            "preserving the index would move the application database.\n"
+            f"  SQLite path : {resolved_sqlite}\n"
+            f"  LanceDB path: {resolved_lancedb}\n"
+            "Choose separate SQLite and LanceDB locations. Nothing was reset "
+            "or renamed.\n"
+        )
+        raise SystemExit(8)
 
 
 def _table_columns(conn: sqlite3.Connection) -> set[str]:
@@ -279,13 +346,36 @@ def reset_all_embeddings():
         )
         raise SystemExit(8)
 
+    # Preserve the existing preflight and link-refusal precedence; resolve
+    # containment before probing for a writer or opening the reset connection.
+    _assert_disjoint_store_paths(
+        Path(str(settings.sqlite_path)), lancedb_path
+    )
+    if _writer_is_active(Path(str(settings.sqlite_path))):
+        _refuse_writer(
+            Path(str(settings.sqlite_path)),
+            lancedb_path,
+            sqlite3.OperationalError("database is locked"),
+        )
+
     # 1. Reset file statuses in SQLite FIRST (issue #705): if this step fails
     # (locked/corrupt database), the exception propagates unchanged and the
     # LanceDB replacement below never runs — the old vectors survive as the
     # rollback source instead of being destroyed over rows that still claim
     # them.
     print("[1/3] Resetting file statuses...")
-    conn = get_db_connection(str(settings.sqlite_path))
+    sqlite_path = Path(str(settings.sqlite_path))
+    try:
+        conn = get_db_connection(str(settings.sqlite_path))
+    except sqlite3.OperationalError as exc:
+        if "lock" in str(exc).lower() or "busy" in str(exc).lower():
+            try:
+                writer_active = _writer_is_active(sqlite_path)
+            except sqlite3.Error:
+                writer_active = False
+            if writer_active:
+                _refuse_writer(sqlite_path, lancedb_path, exc)
+        raise
     try:
         # Only ``status`` is unconditional: the preflight guarantees it
         # exists, and a minimal-schema application database (id + status)
@@ -315,14 +405,19 @@ def reset_all_embeddings():
         placeholders = ", ".join("?" for _ in RESET_TABLE_STATUSES)
         # nosec B608 - the SET fragments and WHERE statuses are literal SQL /
         # bound parameters; no user input is interpolated.
-        cursor = conn.execute(
-            "UPDATE files SET "
-            + ", ".join(set_fragments)
-            + f" WHERE status IN ({placeholders})",
-            RESET_TABLE_STATUSES,
-        )
-        updated_count = cursor.rowcount
-        conn.commit()
+        try:
+            cursor = conn.execute(
+                "UPDATE files SET "
+                + ", ".join(set_fragments)
+                + f" WHERE status IN ({placeholders})",
+                RESET_TABLE_STATUSES,
+            )
+            updated_count = cursor.rowcount
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if "lock" in str(exc).lower() or "busy" in str(exc).lower():
+                _refuse_writer_race(sqlite_path, lancedb_path, exc)
+            raise
         print(
             f"      Reset {updated_count} file(s) from "
             "'indexed'/'partial'/'pending' to 'pending' (phase='queued')"

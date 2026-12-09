@@ -252,6 +252,68 @@ describe("DraftSourceUpload", () => {
     expect(params.as_of_date).toBe("2026-01-15");
   });
 
+  it("uploads a newly added rewrite source as a manuscript when that is the supplied default role", async () => {
+    const user = userEvent.setup();
+    mockUploadDraftInput.mockImplementation(() => new Promise(() => {}));
+    renderComponent(
+      { defaultRole: "manuscript" } as unknown as Partial<
+        ComponentProps<typeof DraftSourceUpload>
+      >,
+    );
+
+    const fileInput = screen.getByLabelText(ADD_SOURCE_FILES_CTA) as HTMLInputElement;
+    const file = makeFile("rewrite-source.txt");
+    await user.upload(fileInput, file);
+
+    await waitFor(() => expect(mockUploadDraftInput).toHaveBeenCalledTimes(1));
+    const [draftId, params] = mockUploadDraftInput.mock.calls[0];
+    expect(draftId).toBe(1);
+    expect(params).toMatchObject({ file, role: "manuscript" });
+  });
+
+  it("keeps an explicitly selected reference role after props refresh and uploads it as a reference", async () => {
+    const user = userEvent.setup();
+    mockUploadDraftInput.mockImplementation(() => new Promise(() => {}));
+    const { queryClient, rerender } = renderComponent({ defaultRole: "manuscript" });
+
+    await user.click(screen.getByRole("button", { name: INPUT_ROLE_LABEL("reference") }));
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <DraftSourceUpload draftId={1} maxInputs={10} currentInputCount={1} defaultRole="manuscript" />
+      </QueryClientProvider>,
+    );
+
+    const fileInput = screen.getByLabelText(ADD_SOURCE_FILES_CTA) as HTMLInputElement;
+    const file = makeFile("selected-reference.txt");
+    await user.upload(fileInput, file);
+
+    await waitFor(() => expect(mockUploadDraftInput).toHaveBeenCalledTimes(1));
+    expect(mockUploadDraftInput.mock.calls[0][1]).toMatchObject({
+      file,
+      role: "reference",
+    });
+  });
+
+  it("keeps the reference default when the project has no manuscript role default", async () => {
+    const user = userEvent.setup();
+    mockUploadDraftInput.mockImplementation(() => new Promise(() => {}));
+    renderComponent(
+      { defaultRole: "reference" } as unknown as Partial<
+        ComponentProps<typeof DraftSourceUpload>
+      >,
+    );
+
+    const fileInput = screen.getByLabelText(ADD_SOURCE_FILES_CTA) as HTMLInputElement;
+    const file = makeFile("reference.txt");
+    await user.upload(fileInput, file);
+
+    await waitFor(() => expect(mockUploadDraftInput).toHaveBeenCalledTimes(1));
+    expect(mockUploadDraftInput.mock.calls[0][1]).toMatchObject({
+      file,
+      role: "reference",
+    });
+  });
+
   it("renders upload progress and transitions queued -> uploading -> parsing -> ready", async () => {
     const user = userEvent.setup();
     let capturedProgress: ((pct: number) => void) | undefined;

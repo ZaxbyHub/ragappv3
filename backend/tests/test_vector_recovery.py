@@ -17,9 +17,10 @@ fails EVERY data-bearing create) cannot reach:
   generation published to the migration journal (row present in a temp
   sqlite database).
 
-The fakes implement exactly the recovery contract's API surface:
-db-level table_names/open_table/drop_table/create_table(schema=|data=) and
-table-level schema()/count_rows()/to_pandas()/create_index()/add().
+The fakes implement the recovery contract's db-level table_names/open_table/
+drop_table/create_table(schema=|data=) and table-level schema()/to_arrow()/
+version()/checkout()/update_field_metadata()/count_rows()/to_pandas()/
+create_index()/add() APIs.
 """
 
 import asyncio
@@ -60,10 +61,11 @@ class FakeIndex:
 
 
 class FakeArrowLikeField:
-    def __init__(self, name, type=None, nullable=True):
+    def __init__(self, name, type=None, nullable=True, metadata=None):
         self.name = name
         self.type = type
         self.nullable = nullable
+        self.metadata = metadata
 
 
 class FakeArrowLikeSchema:
@@ -114,11 +116,79 @@ class FakeTable:
         self.name = name
         self._schema = schema
         self.rows = []
+        self._version = 1
+        self._versions = {self._version: (schema, self.rows)}
         self.indices = []
-        self.calls = {"create_index": [], "add": [], "delete": []}
+        self.calls = {
+            "create_index": [], "add": [], "delete": [],
+            "update_field_metadata": [],
+        }
 
     async def schema(self):
         return self._schema
+
+    async def update_field_metadata(self, *updates):
+        import pyarrow as pa
+
+        for update in updates:
+            path = update["path"]
+            field = self._schema.field(path)
+            metadata = dict(field.metadata or {})
+            for key, value in update.get("metadata", {}).items():
+                key = key.encode("utf-8") if isinstance(key, str) else key
+                value = value.encode("utf-8") if isinstance(value, str) else value
+                if value is None:
+                    metadata.pop(key, None)
+                else:
+                    metadata[key] = value
+            if isinstance(self._schema, pa.Schema):
+                index = self._schema.get_field_index(path)
+                self._schema = self._schema.set(
+                    index,
+                    pa.field(
+                        field.name,
+                        field.type,
+                        nullable=field.nullable,
+                        metadata=metadata or None,
+                    ),
+                )
+            else:
+                field.metadata = metadata or None
+            self.calls["update_field_metadata"].append(update)
+        self._version += 1
+        self._versions[self._version] = (self._schema, self.rows)
+        return SimpleNamespace(version=self._version)
+
+    async def to_arrow(self):
+        import pyarrow as pa
+
+        names = _schema_names(self._schema)
+        types = {
+            "chunk_index": pa.int64(),
+            "parent_window_start": pa.int64(),
+            "parent_window_end": pa.int64(),
+            "chunk_position": pa.int64(),
+            "embedding": pa.list_(pa.float32()),
+        }
+        schema = (
+            self._schema
+            if isinstance(self._schema, pa.Schema)
+            else pa.schema(
+                [pa.field(name, types.get(name, pa.string())) for name in names]
+            )
+        )
+        return pa.Table.from_pylist(self.rows, schema=schema)
+
+    async def version(self):
+        return self._version
+
+    async def checkout(self, version):
+        self._version = version
+        self._schema, self.rows = self._versions[version]
+
+    async def checkout_latest(self):
+        self._version = max(self._versions)
+        self._schema, self.rows = self._versions[self._version]
 
     async def count_rows(self, where=None):
         if where:
@@ -190,6 +260,7 @@ class FakeDB:
         self.calls = {"open_table": [], "drop_table": [], "create_table": []}
         self.fail_create_with_data = False
         self.fail_chunks_data_create = False
+        self.failed_create_tables = []
         # When nonzero, create_table(data=...) silently stores that many
         # fewer rows - exercises the staging row-parity guard (PRR-013).
         self.create_data_row_loss = 0
@@ -221,15 +292,25 @@ class FakeDB:
             if self.fail_create_with_data:
                 raise RuntimeError("simulated recreate failure after drop (disk full)")
             if self.fail_chunks_data_create and name == "chunks":
+                self.failed_create_tables.append(name)
                 raise RuntimeError("simulated FINAL create failure after drop")
-            schema = FakeArrowLikeSchema(list(data.columns))
-            rows = data.to_dict("records")
+            import pyarrow as pa
+
+            arrow = pa.Table.from_pandas(data, preserve_index=False)
+            arrow_metadata = dict(arrow.schema.metadata or {})
+            arrow_metadata.pop(b"pandas", None)
+            arrow = arrow.replace_schema_metadata(arrow_metadata or None)
+            if schema is not None:
+                arrow = arrow.cast(schema)
+            schema = arrow.schema
+            rows = arrow.to_pylist()
             if self.create_data_row_loss and rows:
                 rows = rows[: len(rows) - self.create_data_row_loss]
         else:
             rows = []
         table = FakeTable(name, schema)
         table.rows = rows
+        table._versions[table._version] = (table._schema, table.rows)
         self._tables[name] = table
         return table
 
@@ -280,7 +361,9 @@ def _new_format_record(chunk_id="f1_new_0"):
 
 
 def _make_store(fake_db, tmp_path):
-    store = VectorStore(db_path=Path(tmp_path) / "lancedb")
+    store_path = Path(tmp_path) / "lancedb"
+    store_path.mkdir(parents=True, exist_ok=True)
+    store = VectorStore(db_path=store_path)
     store.db = fake_db
     store._embedding_dim = EMBED_DIM
     return store
@@ -322,7 +405,7 @@ class TestVector005EmptyLegacySchemaApplied(unittest.IsolatedAsyncioTestCase):
     async def test_empty_legacy_table_gets_current_schema_and_new_write(self):
         import tempfile
 
-        tmp = tempfile.mkdtemp(prefix="vec005_")
+        tmp = Path(tempfile.mkdtemp(prefix="vec005_"))
         legacy = _legacy_table()  # zero rows, legacy schema
         fake_db = FakeDB({"chunks": legacy})
         store = _make_store(fake_db, tmp)
@@ -360,7 +443,7 @@ class TestVector001aOpenFailurePreservesTable(unittest.IsolatedAsyncioTestCase):
     async def test_transient_open_error_raises_without_drop_or_create(self):
         import tempfile
 
-        tmp = tempfile.mkdtemp(prefix="vec001a_")
+        tmp = Path(tempfile.mkdtemp(prefix="vec001a_"))
 
         class _TransientOpenDB(FakeDB):
             async def open_table(self, name):
@@ -387,20 +470,24 @@ class TestVector001bStagingCreateFailsBeforeDrop(unittest.IsolatedAsyncioTestCas
     async def test_staging_failure_leaves_original_intact_and_raises(self):
         import tempfile
 
-        tmp = tempfile.mkdtemp(prefix="vec001b_")
+        tmp = Path(tempfile.mkdtemp(prefix="vec001b_"))
+        restore = _isolate_settings_data_dir(tmp)
         original_ids = {"keep_a", "keep_b", "keep_c"}
         legacy = _legacy_table([_legacy_row(i) for i in sorted(original_ids)])
         fake_db = FakeDB({"chunks": legacy})
         fake_db.fail_create_with_data = True  # frozen C3 contract
         store = _make_store(fake_db, tmp)
 
-        with self.assertRaises(Exception):
-            await store.migrate_add_parent_window()
+        try:
+            with self.assertRaises(Exception):
+                await store.migrate_add_parent_window()
 
-        names = await _list_table_names(fake_db)
-        self.assertIn("chunks", names)
-        self.assertEqual(await _table_ids(fake_db, "chunks"), original_ids)
-        self.assertNotIn("chunks", fake_db.calls["drop_table"])
+            names = await _list_table_names(fake_db)
+            self.assertIn("chunks", names)
+            self.assertEqual(await _table_ids(fake_db, "chunks"), original_ids)
+            self.assertNotIn("chunks", fake_db.calls["drop_table"])
+        finally:
+            restore()
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +499,8 @@ class TestFinalCreateFailureAndStagingRecovery(unittest.IsolatedAsyncioTestCase)
     async def test_final_create_failure_keeps_staging_and_retry_restores(self):
         import tempfile
 
-        tmp = tempfile.mkdtemp(prefix="vecfinal_")
+        tmp = Path(tempfile.mkdtemp(prefix="vecfinal_"))
+        restore = _isolate_settings_data_dir(tmp)
         original_ids = {"keep_a", "keep_b", "keep_c"}
         legacy = _legacy_table(
             [_legacy_row(i, text=f"row {i}") for i in sorted(original_ids)]
@@ -424,44 +512,48 @@ class TestFinalCreateFailureAndStagingRecovery(unittest.IsolatedAsyncioTestCase)
         # Attempt 1: staging create succeeds, final canonical create fails
         # after the drop. The failure must be reported (raise) AND logged at
         # CRITICAL naming the recoverable staging table.
-        with self.assertRaises(Exception):
-            with self.assertLogs("app.services.vector_store", level="CRITICAL") as logs:
-                await store.migrate_add_parent_window()
-        self.assertTrue(
-            any(CHUNKS_STAGING_TABLE in line for line in logs.output),
-            f"critical log must name the recoverable table: {logs.output}",
-        )
+        try:
+            with self.assertRaises(Exception):
+                with self.assertLogs("app.services.vector_store", level="CRITICAL") as logs:
+                    await store.migrate_add_parent_window()
+            self.assertTrue(
+                any(CHUNKS_STAGING_TABLE in line for line in logs.output),
+                f"critical log must name the recoverable table: {logs.output}",
+            )
+            self.assertEqual(fake_db.failed_create_tables, ["chunks"])
 
-        names = set(await _list_table_names(fake_db))
-        self.assertIn(CHUNKS_STAGING_TABLE, names)
-        self.assertNotIn("chunks", names)
-        self.assertEqual(
-            await _table_ids(fake_db, CHUNKS_STAGING_TABLE), original_ids
-        )
+            names = set(await _list_table_names(fake_db))
+            self.assertIn(CHUNKS_STAGING_TABLE, names)
+            self.assertNotIn("chunks", names)
+            self.assertEqual(
+                await _table_ids(fake_db, CHUNKS_STAGING_TABLE), original_ids
+            )
 
-        # Attempt 2 (retry): the migration reconciles first — canonical is
-        # rebuilt from staging, then the migration completes as a no-op.
-        fake_db.fail_chunks_data_create = False
-        ret = await store.migrate_add_parent_window()
-        self.assertEqual(ret, 0)
+            # Attempt 2 (retry): the migration reconciles first — canonical is
+            # rebuilt from staging, then the migration completes as a no-op.
+            fake_db.fail_chunks_data_create = False
+            ret = await store.migrate_add_parent_window()
+            self.assertEqual(ret, 0)
 
-        names = set(await _list_table_names(fake_db))
-        self.assertIn("chunks", names)
-        self.assertNotIn(CHUNKS_STAGING_TABLE, names)
-        self.assertEqual(await _table_ids(fake_db, "chunks"), original_ids)
-        schema_names = set(
-            _schema_names(await (await fake_db.open_table("chunks")).schema())
-        )
-        self.assertTrue(
-            {"parent_doc_id", "chunk_position"}.issubset(schema_names)
-        )
-        # PRR-001: the recovered canonical table must not be index-degraded —
-        # reconciliation restores FTS before releasing the staging copy.
-        recovered = await fake_db.open_table("chunks")
-        self.assertTrue(
-            [c for c in recovered.calls["create_index"] if c["column"] == "text"],
-            "recovered table must have FTS restored by reconciliation",
-        )
+            names = set(await _list_table_names(fake_db))
+            self.assertIn("chunks", names)
+            self.assertNotIn(CHUNKS_STAGING_TABLE, names)
+            self.assertEqual(await _table_ids(fake_db, "chunks"), original_ids)
+            schema_names = set(
+                _schema_names(await (await fake_db.open_table("chunks")).schema())
+            )
+            self.assertTrue(
+                {"parent_doc_id", "chunk_position"}.issubset(schema_names)
+            )
+            # PRR-001: the recovered canonical table must not be index-degraded —
+            # reconciliation restores FTS before releasing the staging copy.
+            recovered = await fake_db.open_table("chunks")
+            self.assertTrue(
+                [c for c in recovered.calls["create_index"] if c["column"] == "text"],
+                "recovered table must have FTS restored by reconciliation",
+            )
+        finally:
+            restore()
 
 
 # ---------------------------------------------------------------------------
@@ -523,7 +615,7 @@ class TestStaleStagingReconciliation(unittest.IsolatedAsyncioTestCase):
     async def test_canonical_present_with_stale_staging_drops_staging(self):
         import tempfile
 
-        tmp = tempfile.mkdtemp(prefix="vecrecon_")
+        tmp = Path(tempfile.mkdtemp(prefix="vecrecon_"))
         canonical = _legacy_table([_legacy_row("keep_a")])
         # Simulate a leftover staging table holding FEWER rows than the
         # completed canonical table.
@@ -559,7 +651,7 @@ class TestStaleStagingReconciliation(unittest.IsolatedAsyncioTestCase):
         the canonical-absent path, pinned by the retry test above.)"""
         import tempfile
 
-        tmp = tempfile.mkdtemp(prefix="vecincomplete_")
+        tmp = Path(tempfile.mkdtemp(prefix="vecincomplete_"))
         # Canonical is ALREADY new-format (so the migration early-returns
         # after reconciliation and no swap re-creates the indices) but holds
         # fewer rows than staging: the staging copy is authoritative.
@@ -627,8 +719,8 @@ class TestStagingParityAndPublishFailure(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await _table_ids(fake_db, "chunks"), original_ids)
 
     async def test_publish_failure_keeps_completed_swap(self):
-        """A journal failure after the completed swap logs a warning but must
-        not undo the swap (staging dropped, canonical intact with FTS)."""
+        """A journal failure retains the recovery artifact and debt without
+        undoing the canonical replacement (canonical intact with FTS)."""
         import tempfile
         from unittest import mock
 
@@ -639,22 +731,32 @@ class TestStagingParityAndPublishFailure(unittest.IsolatedAsyncioTestCase):
         legacy = _legacy_table([_legacy_row(i) for i in sorted(original_ids)])
         fake_db = FakeDB({"chunks": legacy})
         store = _make_store(fake_db, tmp)
-
         restore = _isolate_settings_data_dir(tmp)
+        from app.models import migration_journal
+
         try:
             with mock.patch.object(
                 vector_store_module,
                 "publish_index_generation",
                 side_effect=RuntimeError("journal down"),
-            ):
+            ) as publish_generation:
                 migrated = await store.migrate_add_parent_window()
+            publish_generation.assert_called_once()
+            swap_state = migration_journal.read_index_swap_state_path(
+                settings.sqlite_path, store="vector_store", table_name="chunks"
+            )
         finally:
             restore()
 
         self.assertEqual(migrated, len(original_ids))
         names = set(await _list_table_names(fake_db))
         self.assertIn("chunks", names)
-        self.assertNotIn(CHUNKS_STAGING_TABLE, names)
+        self.assertIn(CHUNKS_STAGING_TABLE, names)
+        self.assertEqual(
+            [debt["facts"] for debt in swap_state["debts"]],
+            [["generation", "table"]],
+        )
+        self.assertEqual(len(swap_state["debts"]), 1)
         self.assertEqual(await _table_ids(fake_db, "chunks"), original_ids)
         canonical = await fake_db.open_table("chunks")
         self.assertTrue(

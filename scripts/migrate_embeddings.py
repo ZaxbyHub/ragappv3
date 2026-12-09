@@ -64,7 +64,8 @@ Properties
   ``.copy`` names such as ``app.db.bak.1``, a file directly inside a ``backups/``
   directory, and a path that RESOLVES to one included), or a
   database whose vector-claiming rows share
-  no file id with a non-empty index's chunks — each would let the wipe
+  no file id with a non-empty index's chunks, or a LanceDB path that contains
+  (or equals) the SQLite database's parent — each would let the wipe
   reset rows that do not describe this index while the index is replaced
   (the previous index survives only as a rollback copy), a LanceDB path
   that is a symlink or junction, or an index directory that cannot be
@@ -888,6 +889,25 @@ def _reset_file_statuses(sqlite_path: Path, dry_run: bool) -> int:
 # Main
 # ---------------------------------------------------------------------------
 
+def _assert_disjoint_store_paths(sqlite_path: Path, lancedb_path: Path) -> None:
+    """Refuse when replacing LanceDB could also move the SQLite database."""
+    resolved_sqlite = sqlite_path.resolve()
+    resolved_lancedb = lancedb_path.resolve()
+    if (
+        resolved_lancedb == resolved_sqlite.parent
+        or resolved_sqlite.parent.is_relative_to(resolved_lancedb)
+    ):
+        print(
+            "ERROR: the LanceDB path contains the SQLite database path, so "
+            "preserving the index would move the application database.\n"
+            f"  SQLite path : {resolved_sqlite}\n"
+            f"  LanceDB path: {resolved_lancedb}\n"
+            "Choose separate SQLite and LanceDB locations. Nothing was "
+            "migrated.\n"
+        )
+        raise SystemExit(8)
+
+
 def run_migration(
     lancedb_path: Path,
     sqlite_path: Path,
@@ -906,7 +926,9 @@ def run_migration(
         Number of files that were (or would be) reset to 'pending'.
 
     Raises:
-        SystemExit: code 3 when the stored dimension is undetectable on a
+        SystemExit: code 8 when the resolved LanceDB path contains the
+            SQLite database's parent; code 3 when the stored dimension is
+            undetectable on a
             non-empty index without ``--force``; code 4 when the configured
             dimension is unreadable (settings load failure) without
             ``--force``; code 6 when the SQLite database is unreadable or
@@ -957,6 +979,10 @@ def run_migration(
             "where you run the script. Nothing was migrated.\n"
         )
         raise SystemExit(7)
+
+    # Do not let replacement move the SQLite database; this guard follows
+    # the issue-mandated both-missing refusal and precedes dimension probes.
+    _assert_disjoint_store_paths(sqlite_path, lancedb_path)
 
     # ── Step 1: Detect dimension mismatch ──────────────────────────────────
     stored_dim = _detect_stored_dim(lancedb_path)

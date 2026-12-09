@@ -59,6 +59,7 @@ export interface DraftSourceUploadProps {
   disabledReason?: string;
   maxInputs: number;
   currentInputCount: number;
+  defaultRole?: DraftInputRole;
   onUploaded?(response: DraftInputUploadResponse): void;
 }
 
@@ -173,11 +174,13 @@ export function DraftSourceUpload({
   disabledReason,
   maxInputs,
   currentInputCount,
+  defaultRole = "reference",
   onUploaded,
 }: DraftSourceUploadProps) {
   const idPrefix = useId();
   const queryClient = useQueryClient();
-  const [role, setRole] = useState<DraftInputRole>("reference");
+  const [roleOverride, setRoleOverride] = useState<DraftInputRole | null>(null);
+  const role = roleOverride ?? defaultRole;
   const [authority, setAuthority] = useState<DraftInputAuthority>("unknown");
   const [asOfDate, setAsOfDate] = useState("");
   const [items, setItems] = useState<UploadItem[]>([]);
@@ -480,7 +483,7 @@ export function DraftSourceUpload({
           <Label htmlFor={`${idPrefix}-role`}>Role</Label>
           <Select
             value={role}
-            onValueChange={(value) => setRole(value as DraftInputRole)}
+            onValueChange={(value) => setRoleOverride(value as DraftInputRole)}
             disabled={isUploadDisabled}
           >
             <SelectTrigger

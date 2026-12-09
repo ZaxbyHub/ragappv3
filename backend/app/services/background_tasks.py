@@ -17,7 +17,7 @@ import uuid
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from app.config import settings
 from app.services.admission import (
@@ -194,6 +194,17 @@ def _redact_reindex_error(error: "BaseException | str | None") -> Optional[str]:
 
 # Queue name for the shared jobs-lease table's ingestion rows (issue #559).
 INGESTION_QUEUE = "ingestion"
+_MALFORMED_JOB_PAYLOAD = "malformed_job_payload"
+
+
+def _load_job_payload(raw: str) -> dict[str, Any] | None:
+    """Read a stored job object without exposing corrupt payload content."""
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
 
 # Timeout for processing rows during the PERIODIC stranded-row rescan.
 # If a row has been in status='processing' for longer than this, the periodic
@@ -1052,7 +1063,7 @@ class BackgroundProcessor:
                     WHERE j.queue = 'ingestion'
                       AND j.status IN ('pending', 'running')
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.file_id') IS NOT NULL
+                      AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
                   AND f.id NOT IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
@@ -1064,15 +1075,18 @@ class BackgroundProcessor:
                       AND j.status = 'failed'
                       AND j.attempts >= ?
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.file_id') IS NOT NULL
+                      AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                       AND j.id IN (
                         SELECT MAX(j2.id) FROM jobs j2
                         WHERE j2.queue = 'ingestion'
                           AND json_valid(j2.payload_json)
-                          AND json_extract(j2.payload_json, '$.file_id')
+                          AND json_extract(
+                              CASE WHEN json_valid(j2.payload_json) THEN j2.payload_json END, '$.file_id'
+                          )
                               IS NOT NULL
-                        GROUP BY CAST(json_extract(j2.payload_json,
-                                       '$.file_id') AS INTEGER)
+                        GROUP BY CAST(json_extract(
+                            CASE WHEN json_valid(j2.payload_json) THEN j2.payload_json END, '$.file_id'
+                        ) AS INTEGER)
                       )
                   )
                 """,
@@ -1095,7 +1109,7 @@ class BackgroundProcessor:
                     WHERE j.queue = 'ingestion'
                       AND j.status = 'pending'
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.file_id') IS NOT NULL
+                      AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
                 """
             )
@@ -1133,15 +1147,18 @@ class BackgroundProcessor:
                       AND j.status = 'failed'
                       AND j.attempts >= ?
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.file_id') IS NOT NULL
+                      AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                       AND j.id IN (
                         SELECT MAX(j2.id) FROM jobs j2
                         WHERE j2.queue = 'ingestion'
                           AND json_valid(j2.payload_json)
-                          AND json_extract(j2.payload_json, '$.file_id')
+                          AND json_extract(
+                              CASE WHEN json_valid(j2.payload_json) THEN j2.payload_json END, '$.file_id'
+                          )
                               IS NOT NULL
-                        GROUP BY CAST(json_extract(j2.payload_json,
-                                       '$.file_id') AS INTEGER)
+                        GROUP BY CAST(json_extract(
+                            CASE WHEN json_valid(j2.payload_json) THEN j2.payload_json END, '$.file_id'
+                        ) AS INTEGER)
                       )
                   )
                   AND id NOT IN (
@@ -1153,7 +1170,7 @@ class BackgroundProcessor:
                     WHERE j.queue = 'ingestion'
                       AND j.status IN ('pending', 'running')
                       AND json_valid(j.payload_json)
-                      AND json_extract(j.payload_json, '$.file_id') IS NOT NULL
+                      AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
                 """,
                 (settings.jobs_max_attempts,),
@@ -1289,10 +1306,18 @@ class BackgroundProcessor:
                             f"""
                             SELECT j.id FROM jobs j
                             WHERE j.queue = ? AND j.status IN ('pending', 'running')
-                              AND json_extract(j.payload_json, '$.reversed_at') IS NULL
+                              AND CASE WHEN json_valid(j.payload_json)
+                                       THEN json_type(j.payload_json) END = 'object'
+                              AND json_extract(
+                                  CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.reversed_at'
+                              ) IS NULL
                               AND (
-                                json_extract(j.payload_json, '$.legacy_job_id') IS NULL
-                                OR CAST(json_extract(j.payload_json, '$.legacy_job_id') AS INTEGER)
+                                json_extract(
+                                    CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.legacy_job_id'
+                                ) IS NULL
+                                OR CAST(json_extract(
+                                    CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.legacy_job_id'
+                                ) AS INTEGER)
                                     NOT IN (SELECT id FROM {table})
                               )
                             """,  # nosec B608 - table names are module constants
@@ -1307,10 +1332,14 @@ class BackgroundProcessor:
                         INSERT INTO {table} (vault_id, trigger_type, trigger_id,
                             status, error, result_json, created_at, started_at,
                             completed_at)
-                        SELECT json_extract(j.payload_json, '$.vault_id'),
-                            COALESCE(json_extract(j.payload_json, '$.trigger_type'),
+                        SELECT json_extract(
+                            CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.vault_id'
+                        ),
+                            COALESCE(json_extract(
+                                CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.trigger_type'
+                            ),
                                 'manual'),
-                            json_extract(j.payload_json, '$.trigger_id'),
+                            json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.trigger_id'),
                             'pending', j.error, COALESCE(j.result_json, '{{}}'),
                             j.created_at, NULL, NULL
                         FROM jobs j
@@ -1364,10 +1393,14 @@ class BackgroundProcessor:
                         int(row[0])
                         for row in conn.execute(
                             """
-                            SELECT DISTINCT CAST(json_extract(j.payload_json, '$.file_id') AS INTEGER)
+                            SELECT DISTINCT CAST(json_extract(
+                                CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id'
+                            ) AS INTEGER)
                             FROM jobs j
                             WHERE j.queue = ? AND j.status IN ('pending', 'running')
-                              AND json_extract(j.payload_json, '$.file_id') IS NOT NULL
+                              AND json_extract(
+                                  CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id'
+                              ) IS NOT NULL
                             """,
                             (INGESTION_QUEUE,),
                         ).fetchall()
@@ -1524,10 +1557,14 @@ class BackgroundProcessor:
                                 error_message = NULL
                             WHERE status = 'processing'
                               AND id IN (
-                                SELECT CAST(json_extract(payload_json, '$.file_id') AS INTEGER)
+                                SELECT CAST(json_extract(
+                                    CASE WHEN json_valid(payload_json) THEN payload_json END, '$.file_id'
+                                ) AS INTEGER)
                                 FROM jobs
                                 WHERE queue = ? AND status = 'pending'
-                                  AND json_extract(payload_json, '$.file_id') IS NOT NULL
+                                  AND json_extract(
+                                      CASE WHEN json_valid(payload_json) THEN payload_json END, '$.file_id'
+                                  ) IS NOT NULL
                                 )
                             """,
                             (INGESTION_QUEUE,),
@@ -1554,11 +1591,15 @@ class BackgroundProcessor:
                             placeholders = ",".join("?" * len(newly_capped))
                             cap_rows = conn.execute(
                                 f"""
-                                SELECT CAST(json_extract(payload_json, '$.file_id') AS INTEGER)
+                                SELECT CAST(json_extract(
+                                    CASE WHEN json_valid(payload_json) THEN payload_json END, '$.file_id'
+                                ) AS INTEGER)
                                     AS fid
                                 FROM jobs
                                 WHERE id IN ({placeholders})
-                                  AND json_extract(payload_json, '$.file_id') IS NOT NULL
+                                  AND json_extract(
+                                      CASE WHEN json_valid(payload_json) THEN payload_json END, '$.file_id'
+                                  ) IS NOT NULL
                                 """,  # nosec B608 - placeholders are bound params
                                 newly_capped,
                             ).fetchall()
@@ -1795,7 +1836,10 @@ class BackgroundProcessor:
         attempts cap, and release on shutdown.
         """
         job_id = int(job["id"])
-        payload = json.loads(job["payload_json"] or "{}")
+        payload = _load_job_payload(job["payload_json"])
+        if payload is None:
+            await self._settle_ingest_job(job_id, worker_id, "fail", _MALFORMED_JOB_PAYLOAD)
+            return
         attempt = int(job["attempts"] or 1)
         task = TaskItem(
             file_path=payload.get("file_path") or "",
@@ -4059,8 +4103,8 @@ class BackgroundProcessor:
                             row = conn.execute(
                                 "SELECT 1 FROM jobs WHERE queue = ? "
                                 "AND status IN ('pending', 'running') "
-                                "AND CAST(json_extract(payload_json, "
-                                "'$.file_id') AS INTEGER) = ? LIMIT 1",
+                                "AND CAST(json_extract(CASE WHEN json_valid(payload_json) "
+                                "THEN payload_json END, '$.file_id') AS INTEGER) = ? LIMIT 1",
                                 (INGESTION_QUEUE, file_id),
                             ).fetchone()
                             if row is not None:
@@ -4243,7 +4287,9 @@ class BackgroundProcessor:
                     (INGESTION_QUEUE,),
                 ).fetchall()
                 for row in rows:
-                    payload = json.loads(row["payload_json"] or "{}")
+                    payload = _load_job_payload(row["payload_json"])
+                    if payload is None:
+                        continue
                     if not all(
                         payload.get(key) == value for key, value in match.items()
                     ):
@@ -4806,14 +4852,16 @@ class BackgroundProcessor:
                 row = conn.execute(
                     "SELECT attempts, payload_json FROM jobs WHERE id = ?", (job_id,)
                 ).fetchone()
-                attempts = int(row["attempts"]) if row is not None else 0
+                if row is None:
+                    return False
+                attempts = int(row["attempts"])
+                payload_before = _load_job_payload(row["payload_json"])
+                if payload_before is None:
+                    return lease.fail(job_id, worker_id, _MALFORMED_JOB_PAYLOAD)
                 # Stage B: compute the cumulative duplicate ledger FIRST,
                 # independent of whether a retry scope was captured (a
                 # watchdog stall outside the per-file handler leaves
                 # retry_ids empty; the cap settlement must still work).
-                payload_before = (
-                    json.loads(row["payload_json"] or "{}") if row is not None else {}
-                )
                 prior_duplicates = {
                     int(i) for i in payload_before.get("duplicate_file_ids", [])
                 }
@@ -4950,7 +4998,15 @@ class BackgroundProcessor:
         """
         job_id = int(row["id"])
         attempts = int(row["attempts"] or 0)
-        payload = json.loads(row["payload_json"] or "{}")
+        payload = _load_job_payload(row["payload_json"])
+        if payload is None:
+            def fail_corrupt_payload() -> bool:
+                with self.processor.pool.connection() as conn:
+                    return JobLease(conn).fail(job_id, worker_id, _MALFORMED_JOB_PAYLOAD)
+
+            if await asyncio.to_thread(fail_corrupt_payload):
+                logger.warning("Reindex job %d failed: %s", job_id, _MALFORMED_JOB_PAYLOAD)
+            return
         vault_id = payload.get("vault_id")
         retry_file_ids = payload.get("retry_file_ids") or []
         # issue #1112: duplicate-hash failures accumulated by EARLIER attempts

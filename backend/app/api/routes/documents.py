@@ -1423,9 +1423,9 @@ def _latest_compile_job_statuses(
         if lease_on:
             placeholders = ",".join("?" * len(triggers))
             lease_status_sql = (
-                "SELECT json_extract(payload_json, '$.trigger_id') AS trigger_id,"
+                "SELECT json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,"
                 " status FROM jobs WHERE queue = ? AND"
-                " json_extract(payload_json, '$.trigger_id') IN ("
+                " json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') IN ("
                 + placeholders
                 + ") ORDER BY id ASC"
             )  # nosec B608 — placeholders are '?' literals
@@ -1623,7 +1623,9 @@ async def get_document_status(
                 conn.execute,
                 """
                 SELECT id, status FROM jobs
-                WHERE queue = 'wiki' AND json_extract(payload_json, '$.trigger_id') = ?
+                WHERE queue = 'wiki' AND json_extract(
+                    CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id'
+                ) = ?
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -3359,12 +3361,14 @@ async def get_reindex_job_status(
             row = conn.execute(
                 """
                 SELECT id,
-                       json_extract(payload_json, '$.vault_id') AS vault_id,
-                       COALESCE(json_extract(payload_json, '$.trigger_type'), 'api') AS trigger_type,
-                       json_extract(payload_json, '$.trigger_id') AS trigger_id,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.vault_id') AS vault_id,
+                       COALESCE(json_extract(
+                           CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_type'
+                       ), 'api') AS trigger_type,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,
                        CASE WHEN status = 'interrupted' THEN 'failed' ELSE status END AS status,
                        error, result_json,
-                       json_extract(payload_json, '$.input_json') AS input_json,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.input_json') AS input_json,
                        attempts AS retry_count,
                        created_at, started_at, completed_at,
                        CASE WHEN status = 'running'
@@ -3372,6 +3376,8 @@ async def get_reindex_job_status(
                                      < strftime('%Y-%m-%d %H:%M:%f', 'now', ?)
                             THEN 1 ELSE 0 END AS stalled
                 FROM jobs WHERE id = ? AND queue = 'reindex'
+                     AND CASE WHEN json_valid(payload_json)
+                              THEN json_type(payload_json) END = 'object'
                 """,
                 (
                     _reindex_stall_cutoff(),
@@ -3425,12 +3431,14 @@ async def list_reindex_jobs(
             rows = conn.execute(
                 """
                 SELECT id,
-                       json_extract(payload_json, '$.vault_id') AS vault_id,
-                       COALESCE(json_extract(payload_json, '$.trigger_type'), 'api') AS trigger_type,
-                       json_extract(payload_json, '$.trigger_id') AS trigger_id,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.vault_id') AS vault_id,
+                       COALESCE(json_extract(
+                           CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_type'
+                       ), 'api') AS trigger_type,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,
                        CASE WHEN status = 'interrupted' THEN 'failed' ELSE status END AS status,
                        error, result_json,
-                       json_extract(payload_json, '$.input_json') AS input_json,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.input_json') AS input_json,
                        attempts AS retry_count,
                        created_at, started_at, completed_at,
                        CASE WHEN status = 'running'
@@ -3438,6 +3446,8 @@ async def list_reindex_jobs(
                                      < strftime('%Y-%m-%d %H:%M:%f', 'now', ?)
                             THEN 1 ELSE 0 END AS stalled
                 FROM jobs WHERE queue = 'reindex'
+                     AND CASE WHEN json_valid(payload_json)
+                              THEN json_type(payload_json) END = 'object'
                 ORDER BY created_at DESC, id DESC
                 LIMIT 20
                 """,
