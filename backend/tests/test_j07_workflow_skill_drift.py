@@ -197,15 +197,27 @@ def test_ac11_no_stale_session_notes_tracked() -> None:
     assert stale == []
 
 
-def test_swarm_and_unswarm_use_the_marker_path_claude_md_checks() -> None:
-    match = re.search(r"If `([^`]+/swarm-mode\.md)` exists", _read("CLAUDE.md"))
+def test_swarm_and_unswarm_use_the_marker_paths_claude_md_checks() -> None:
+    claude_md = _read("CLAUDE.md")
+    match = re.search(r"If `([^`]+/swarm-mode\.md)` exists", claude_md)
     assert match, "swarm-mode marker path not found in CLAUDE.md"
     marker = match.group(1)
-    paths = {
-        skill: set(re.findall(r"`([\w./-]*swarm-mode\.md)`", _read(skill)))
-        for skill in (".agents/skills/swarm/SKILL.md", ".agents/skills/unswarm/SKILL.md")
-    }
-    assert {skill: found - {marker} for skill, found in paths.items()} == {
-        skill: set() for skill in paths
-    }
-    assert all(marker in found for found in paths.values()), paths
+    off = re.search(r"`([^`]+/swarm-off)` does not", claude_md)
+    assert off, "swarm-off override path not found in CLAUDE.md"
+    off_marker = off.group(1)
+    for pattern, expected in (
+        (r"`([\w./-]*swarm-mode\.md)`", marker),
+        (r"`([\w./-]*swarm-off)`", off_marker),
+    ):
+        paths = {
+            skill: set(re.findall(pattern, _read(skill)))
+            for skill in (".agents/skills/swarm/SKILL.md", ".agents/skills/unswarm/SKILL.md")
+        }
+        assert {skill: found - {expected} for skill, found in paths.items()} == {
+            skill: set() for skill in paths
+        }
+        assert all(expected in found for found in paths.values()), paths
+    # /unswarm's off-switch must never reach a commit; the enabling marker is tracked.
+    ignored = _git("check-ignore", "--no-index", "-q", off_marker)
+    assert ignored.returncode == 0, f"{off_marker} is not gitignored ({ignored.stderr.strip()})"
+    assert _tracked(marker)

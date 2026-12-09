@@ -492,3 +492,378 @@ def test_attached_short_body_flag_with_complete_body_proceeds(tmp_path):
     (tmp_path / "ok.md").write_text(COMPLETE_BODY, encoding="utf-8")
     _assert_allowed(_event("bash", "gh pr create -Fok.md", tmp_path))
     _assert_allowed(_event("bash", f"gh pr edit 5 -b{shlex.quote(COMPLETE_BODY)}", tmp_path))
+
+
+# -- PR #1306 review fixes: one regression per bypass / false deny ---------------
+
+
+def _deny_reason(event: dict) -> str:
+    client = _Client()
+    verdict, output, proc = client.run_tool(event)
+    assert verdict == "deny", proc
+    assert client.published == []
+    assert isinstance(output, dict), proc.stdout
+    return output["permissionDecisionReason"]
+
+
+GOOD_Q = shlex.quote(COMPLETE_BODY)
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [
+        ("bash", "gh pr edit 5 --title x \\\n  --body junk"),
+        ("bash", "gh pr edit 5 --title x \\\r\n  --body junk"),
+        ("powershell", "gh pr edit 5 --title x `\n  --body junk"),
+        # A `\`+newline inside double quotes is removed, so the heading
+        # line break it hides is really gone.
+        ("bash", 'gh pr create --body "## Summary\nx\\\n## Test plan\ny"'),
+    ],
+)
+def test_line_continuation_does_not_end_the_command(tmp_path, tool, command):
+    """F1: `\\` / backtick + newline continues the same gh invocation."""
+    assert "## Test plan" in _deny_reason(_event(tool, command, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [
+        ("bash", f"gh pr create --title x \\\n  --body {GOOD_Q}"),
+        ("bash", "gh pr create \\\n  --title t \\\n  --body-file ok.md"),
+        ("powershell", f"gh pr create --title x `\n  --body {GOOD_Q}"),
+    ],
+)
+def test_line_continued_complete_proposal_proceeds(tmp_path, tool, command):
+    (tmp_path / "ok.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(_event(tool, command, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [
+        ("bash", "gh.exe pr create --body junk"),
+        ("powershell", "gh.exe pr create --body junk"),
+        ("powershell", "GH.EXE pr edit 5 --body junk"),
+        ("powershell", "& 'C:\\Program Files\\GitHub CLI\\gh.exe' pr create --body junk"),
+        ("bash", "/usr/local/bin/gh pr create --body junk"),
+    ],
+)
+def test_gh_is_matched_by_basename_with_optional_exe(tmp_path, tool, command):
+    """F2: `gh.exe` and path-qualified gh are gated like `gh`."""
+    assert "## Summary" in _deny_reason(_event(tool, command, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [
+        ("bash", f"/usr/local/bin/gh pr create --body {GOOD_Q}"),
+        ("powershell", f"gh.exe pr create --body {GOOD_Q}"),
+        ("powershell", "& 'C:\\Program Files\\GitHub CLI\\gh.exe' pr create --body-file ok.md"),
+        ("bash", "ghost pr create --body junk"),
+    ],
+)
+def test_path_qualified_gh_with_complete_body_proceeds(tmp_path, tool, command):
+    (tmp_path / "ok.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(_event(tool, command, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"gh pr create --body {GOOD_Q} --title ';' --body bad",
+        'gh pr edit 5 --title "&" --body junk',
+        "gh pr edit 5 --title '|' --body junk",
+        f"(gh pr create --body junk); echo -b {GOOD_Q}",
+    ],
+)
+def test_quoted_separators_and_parentheses_are_parsed_like_the_shell(tmp_path, command):
+    """F3: only unquoted operators end a command; `(` / `)` are boundaries."""
+    assert "## Summary" in _deny_reason(_event("bash", command, tmp_path))
+
+
+def test_quoted_separator_in_title_with_complete_body_proceeds(tmp_path):
+    _assert_allowed(
+        _event("bash", f"gh pr create --title \"a; b & c\" --body {GOOD_Q}", tmp_path)
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr -R o/r create --body junk",
+        "gh pr --repo=o/r edit 5 --body junk",
+        "gh pr --repo o/r new --body junk",
+    ],
+)
+def test_flags_between_pr_and_the_subcommand_are_skipped(tmp_path, command):
+    """F4: `-R/--repo` is a persistent flag on `gh pr`."""
+    assert "## Summary" in _deny_reason(_event("bash", command, tmp_path))
+
+
+def test_flags_between_pr_and_the_subcommand_with_complete_body_proceed(tmp_path):
+    _assert_allowed(_event("bash", f"gh pr -R o/r create --body {GOOD_Q}", tmp_path))
+    _assert_allowed(_event("bash", "gh pr --repo o/r edit 5 --add-label bug", tmp_path))
+
+
+def _nest(command: str, levels: int) -> str:
+    for _ in range(levels):
+        command = f"bash -c {shlex.quote(command)}"
+    return command
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [
+        ("bash", 'bash -c "gh -R o/r pr create --body junk"'),
+        ("bash", "bash -lc 'gh pr edit 5 --body junk'"),
+        ("bash", "sudo sh -c 'gh pr create --body junk'"),
+        ("bash", 'pwsh -NoProfile -Command "gh pr edit 5 --body junk"'),
+        ("powershell", "powershell.exe -c 'gh -R o/r pr create --body junk'"),
+        ("bash", _nest("gh -R o/r pr create --body junk", 3)),
+    ],
+)
+def test_nested_shell_commands_are_gated_recursively(tmp_path, tool, command):
+    """F5: `bash -c CMD` / `pwsh -Command CMD` bodies are gated, flags included."""
+    assert "## Summary" in _deny_reason(_event(tool, command, tmp_path))
+
+
+def test_nesting_beyond_the_depth_limit_falls_back_to_the_raw_match(tmp_path):
+    assert "cannot parse" in _deny_reason(
+        _event("bash", _nest("gh pr create --body junk", 4), tmp_path)
+    )
+
+
+@pytest.mark.parametrize(
+    "tool,command",
+    [
+        ("bash", 'bash -c "gh pr create --body-file ok.md"'),
+        ("powershell", "pwsh -Command 'gh pr create --body-file ok.md'"),
+        ("bash", _nest("gh pr create --body-file ok.md", 3)),
+        ("bash", "bash -c 'echo hi' && git status"),
+    ],
+)
+def test_nested_shell_with_complete_body_proceeds(tmp_path, tool, command):
+    (tmp_path / "ok.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(_event(tool, command, tmp_path))
+
+
+def test_hash_inside_a_word_is_not_a_comment(tmp_path):
+    """F6: `#` starts a comment only at the start of a word."""
+    command = "gh pr edit 5 --add-label wip#2 --body junk"
+    assert "## Summary" in _deny_reason(_event("bash", command, tmp_path))
+    (tmp_path / "pr#1.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(_event("bash", "gh pr create --body-file pr#1.md", tmp_path))
+
+
+@pytest.mark.parametrize(
+    "command,needle",
+    [
+        ("gh pr create --body-file nope.md", "does not exist"),
+        ("gh pr create -F sub", "not a regular file"),
+        ("gh pr create --body-file - <<'EOF'\n## Summary\nEOF", "stdin"),
+        ('gh pr create --body "$BODY"', "variable or command substitution"),
+        ("gh pr create --body $(cat ok.md)", "variable or command substitution"),
+    ],
+)
+def test_uninspectable_bodies_are_denied_with_a_specific_reason(tmp_path, command, needle):
+    """F7(a): say why the body could not be inspected."""
+    (tmp_path / "ok.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    assert needle in _deny_reason(_event("bash", command, tmp_path))
+
+
+def test_powershell_variable_body_is_denied_with_a_specific_reason(tmp_path):
+    reason = _deny_reason(_event("powershell", "$b = 'x'; gh pr create --body $b", tmp_path))
+    assert "variable or command substitution" in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "printf bad > pr.md && gh pr create -F pr.md",
+        "cat > pr.md <<'EOF'\n## Summary\nEOF\ngh pr create --body-file pr.md",
+        "cp other.md ./pr.md; gh pr edit 5 --body-file=pr.md",
+    ],
+)
+def test_body_file_written_earlier_in_the_same_call_is_denied(tmp_path, command):
+    """F7(b): the gate reads the file before the call runs."""
+    (tmp_path / "pr.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    assert "separate tool call" in _deny_reason(_event("bash", command, tmp_path))
+
+
+def test_body_file_not_touched_earlier_proceeds(tmp_path):
+    (tmp_path / "pr.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(
+        _event("bash", "git fetch origin && gh pr create -F pr.md && echo done > log.txt", tmp_path)
+    )
+
+
+def test_earlier_cd_is_followed_for_a_relative_body_file(tmp_path):
+    """F7(c): a literal `cd DIR` changes where the body file is read from."""
+    (tmp_path / "pr.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "pr.md").write_text(INCOMPLETE_BODY, encoding="utf-8")
+    assert "## Test plan" in _deny_reason(
+        _event("bash", "cd sub && gh pr create -F pr.md", tmp_path)
+    )
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "ok" / "body.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(_event("bash", "cd ok && gh pr create -F body.md", tmp_path))
+    _assert_allowed(
+        _event("powershell", "Set-Location -Path ok; gh pr create --body-file body.md", tmp_path)
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd $REPO && gh pr create -F pr.md",
+        "cd ~/repo && gh pr create -F pr.md",
+        "cd - && gh pr create -F pr.md",
+        "cd && gh pr create -F pr.md",
+        "pushd sub && popd && gh pr create -F pr.md",
+    ],
+)
+def test_unresolvable_cd_before_a_relative_body_file_is_denied(tmp_path, command):
+    (tmp_path / "pr.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    assert "cannot resolve" in _deny_reason(_event("bash", command, tmp_path))
+
+
+def test_unresolvable_cd_with_an_absolute_body_file_proceeds(tmp_path):
+    body = tmp_path / "pr.md"
+    body.write_text(COMPLETE_BODY, encoding="utf-8")
+    command = f"cd $REPO && gh pr create --body-file {shlex.quote(str(body))}"
+    _assert_allowed(_event("bash", command, tmp_path))
+
+
+@pytest.mark.parametrize("tool", ["bash", "powershell"])
+def test_crlf_bodies_satisfy_the_gate(tmp_path, tool):
+    """F8: a CRLF body has the same headings as its LF form."""
+    crlf = COMPLETE_BODY.replace("\n", "\r\n")
+    _assert_allowed(_event(tool, f"gh pr create --body '{crlf}'", tmp_path))
+    (tmp_path / "crlf.md").write_bytes(crlf.encode("utf-8"))
+    _assert_allowed(_event(tool, "gh pr create --body-file crlf.md", tmp_path))
+    assert "## Test plan" in _deny_reason(
+        _event(tool, "gh pr create --body '" + INCOMPLETE_BODY.replace("\n", "\r\n") + "'", tmp_path)
+    )
+
+
+def test_powershell_backtick_n_body_is_denied_with_a_here_string_hint(tmp_path):
+    command = 'gh pr create --body "## Summary`nx`n`n## Test plan`ny"'
+    reason = _deny_reason(_event("powershell", command, tmp_path))
+    assert "here-string" in reason and "`n" in reason
+
+
+def test_powershell_here_string_body_proceeds(tmp_path):
+    _assert_allowed(
+        _event("powershell", f"gh pr create --body @'\n{COMPLETE_BODY}'@", tmp_path)
+    )
+
+
+def test_powershell_backslash_paths_are_not_escapes(tmp_path):
+    """N1: `\\` is a literal character in PowerShell, so `d\\pr.md` keeps it."""
+    if os.name == "nt":
+        (tmp_path / "d").mkdir()
+        (tmp_path / "d" / "pr.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    else:  # POSIX gh reads the literal file name `d\pr.md`.
+        (tmp_path / "d\\pr.md").write_text(COMPLETE_BODY, encoding="utf-8")
+    _assert_allowed(_event("powershell", "gh pr create --body-file d\\pr.md", tmp_path))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_fifo_body_file_is_denied_without_blocking(tmp_path):
+    """F10: a FIFO would block the read past the fail-open hook timeout."""
+    os.mkfifo(tmp_path / "fifo")
+    event = _event("bash", "gh pr create -F fifo", tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT)],
+        input=json.dumps(event),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    verdict, output = _verdict(proc)
+    assert verdict == "deny", proc
+    assert output and "not a regular file" in output["permissionDecisionReason"]
+
+
+def test_oversized_body_file_is_denied(tmp_path):
+    (tmp_path / "big.md").write_text(COMPLETE_BODY + "x" * (300 * 1024), encoding="utf-8")
+    assert "larger than" in _deny_reason(_event("bash", "gh pr create -F big.md", tmp_path))
+
+
+# -- contract drift: gate sections == commit-pr template --------------------------
+
+
+def test_gate_sections_match_the_commit_pr_template():
+    """F35: the gate's required headings are the commit-pr template's H2s."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("copilot_pr_publication_gate", SCRIPT)
+    assert spec and spec.loader
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+
+    skill = (REPO / ".agents" / "skills" / "commit-pr" / "SKILL.md").read_text(encoding="utf-8")
+    section = skill.split("\n## PR Body Template\n", 1)[1]
+    template = section.split("```md\n", 1)[1].split("\n```", 1)[0]
+    headings = [ln.rstrip() for ln in template.splitlines() if ln.startswith("## ")]
+    assert "## Review follow-up" in headings
+    expected = tuple(h for h in headings if h != "## Review follow-up")
+    assert gate.REQUIRED_SECTIONS + (gate.CLOSURE_SECTION,) == expected
+
+
+# -- PowerShell registration: allow path and broken interpreters (F12) ------------
+
+
+def _run_registered_powershell(entry: dict, event: dict, path: str):
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if pwsh is None:
+        pytest.skip("PowerShell not available")
+    env = {**os.environ, "PATH": path}
+    return _run_hook(
+        json.dumps(event),
+        [pwsh, "-NoProfile", "-Command", entry["powershell"]],
+        _registration_cwd(entry),
+        env,
+    )
+
+
+def test_registered_powershell_command_allows_a_complete_body(tmp_path):
+    (entry,) = _entries()
+    path = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
+    command = f"gh pr create --body {shlex.quote(COMPLETE_BODY)}"
+    proc = _run_registered_powershell(entry, _event("powershell", command, tmp_path), path)
+    assert proc.returncode == 0, proc
+    assert proc.stdout.strip() == "", proc.stdout
+    assert _verdict(proc)[0] == "allow"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell-script interpreter stubs")
+def test_registered_powershell_command_lets_calls_through_when_no_python_works(tmp_path):
+    """Mirror of the bash case: stub `python` / `py` must not deny every tool."""
+    (entry,) = _entries()
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    _fake_interpreter(stubs, "python", 'echo "SyntaxError: invalid syntax" >&2; exit 1')
+    _fake_interpreter(stubs, "py", "exit 9")
+    for command in ("git status", f"gh pr create --body {shlex.quote(INCOMPLETE_BODY)}"):
+        proc = _run_registered_powershell(entry, _event("powershell", command, tmp_path), str(stubs))
+        assert proc.returncode == 0, proc
+        assert proc.stdout.strip() == "", proc.stdout
+        assert _verdict(proc)[0] == "allow"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell-script interpreter stubs")
+def test_registered_powershell_command_skips_a_stub_and_uses_a_working_python(tmp_path):
+    (entry,) = _entries()
+    bins = tmp_path / "bins"
+    bins.mkdir()
+    _fake_interpreter(bins, "python", "exit 9")
+    (bins / "py").symlink_to(sys.executable)
+    command = f"gh pr create --body {shlex.quote(INCOMPLETE_BODY)}"
+    proc = _run_registered_powershell(entry, _event("powershell", command, tmp_path), str(bins))
+    verdict, output = _verdict(proc)
+    assert verdict == "deny", proc
+    assert output and output["permissionDecision"] == "deny", proc.stdout

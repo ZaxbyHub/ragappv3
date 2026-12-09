@@ -1,4 +1,4 @@
-Use when: Phase 1, Step 3 — creating execution state and activating the ship loop
+Use when: Phase 1, Step 3 — creating the execution state files that Phase 0 recovery reads
 Priority: P0
 Impact: Without state initialization, Phase 0 recovery cannot resume the workflow after compaction or in a new session
 

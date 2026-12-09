@@ -210,7 +210,8 @@ in order:
 3. `.github/skills/commit-pr/SKILL.md` — Copilot discovery shim (routes to #1)
 
 `commit-pr` is authoritative for commit/PR titles, PR body sections
-(`## Summary`, `## Test plan`, `## Review follow-up`), validation evidence,
+(`## Summary`, `## Test plan`, `## Review follow-up`, and `## Closure evidence`
+when the PR closes an issue), validation evidence,
 issue comment, draft/ready state, and CI closeout. The `pr-publication-gate`
 hook is a best-effort guardrail for the required PR body sections that runs
 only for Copilot CLI / cloud agent. No CI job checks `## Summary` or

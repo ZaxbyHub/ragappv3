@@ -75,12 +75,17 @@ Lower-risk work can use a lighter path if evidence is strong:
 - isolated low-risk cleanup with no behavior change
 
 ## Enablement steps
-1. Create `.claude/session/` if it does not exist. `CLAUDE.md` turns swarm
-   mode on whenever `.claude/session/swarm-mode.md` exists, so that is the
-   marker path for every runner that reads `CLAUDE.md`.
-2. Create or overwrite `.claude/session/swarm-mode.md` with the exact content below.
-3. Confirm that swarm mode is now enabled for this session.
-4. For the user's next complex task, follow the swarm-mode contract automatically unless the user disables it.
+1. `CLAUDE.md` turns swarm mode on when `.claude/session/swarm-mode.md`
+   exists and `.claude/session/swarm-off` does not, so those are the marker
+   paths for every runner that reads `CLAUDE.md`.
+2. If `.claude/session/swarm-off` exists, delete it. It is gitignored and is
+   only the local off-switch `/unswarm` creates.
+3. If `.claude/session/swarm-mode.md` exists, leave it unchanged (it is
+   tracked). If it is missing, restore it with
+   `git restore .claude/session/swarm-mode.md`, or create `.claude/session/`
+   and write the exact content below.
+4. Confirm that swarm mode is now enabled for this session.
+5. For the user's next complex task, follow the swarm-mode contract automatically unless the user disables it.
 
 Write this exact file:
 
@@ -202,11 +207,14 @@ When you need a critic-style subagent, tell it:
 - prefer removal over noisy weak inclusion
 
 ## Notes
-- This skill enables swarm mode for the current session by writing a session file.
+- This skill enables swarm mode by making sure the marker `.claude/session/swarm-mode.md`
+  exists with the contract above. In this repository that marker is a tracked
+  file shared by every contributor, not a per-session file.
 - In this repository swarm mode is already on by default for Claude Code:
   `.claude/session/swarm-mode.md` is tracked in git and declares swarm mode
-  enabled, and `CLAUDE.md` turns swarm mode on whenever that file exists. Do
-  not untrack it or commit its deletion; that would change the repository
-  default for every contributor. `/unswarm` deletes it only from the working
-  tree for the current session.
+  enabled, and `CLAUDE.md` turns swarm mode on whenever that file exists and
+  `.claude/session/swarm-off` does not. Do not untrack, edit or delete the
+  tracked marker; that would change the repository default for every
+  contributor. `/unswarm` turns swarm mode off locally by creating the
+  gitignored `.claude/session/swarm-off` instead.
 - Re-run `/swarm` if needed after clearing or resetting session context.

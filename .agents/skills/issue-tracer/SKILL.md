@@ -41,10 +41,13 @@ Use these sources in this order.
 
 ## Required Artifacts
 
-Create a trace directory before meaningful investigation:
+Create a trace directory before meaningful investigation. The trace root depends on the agent runner; both roots are gitignored:
+
+- Claude Code: `<trace-root>` is `.claude/issue-traces`, the root the `.claude/agents/issue-tracer.md` subagent writes to.
+- Codex and other runners: `<trace-root>` is `.Codex/issue-traces`.
 
 ```text
-.Codex/issue-traces/<issue-id-or-slug>/
+<trace-root>/<issue-id-or-slug>/
 ├── 01-issue-summary.md
 ├── 02-reproduction.md
 ├── 03-localization-log.md
@@ -57,7 +60,7 @@ Create a trace directory before meaningful investigation:
 └── state.md
 ```
 
-If `.Codex/` is not writable or should not be modified in the project, use `tmp/issue-traces/<issue-id-or-slug>/` and say so.
+If the runner's trace root is not writable or should not be modified in the project, use `tmp/issue-traces/<issue-id-or-slug>/` (also gitignored) and say so.
 
 Always update `state.md` at phase boundaries with current phase, completed gates, active hypothesis, selected fix candidate, unresolved risks, and next action.
 

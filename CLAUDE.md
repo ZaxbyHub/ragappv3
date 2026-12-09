@@ -2,7 +2,7 @@
 
 Normal behavior is the default.
 
-If `.claude/session/swarm-mode.md` exists, swarm mode is enabled for the current session and you must read that file before starting complex work.
+If `.claude/session/swarm-mode.md` exists and `.claude/session/swarm-off` does not, swarm mode is enabled for the current session and you must read that file before starting complex work.
 
 When swarm mode is enabled:
 - Quality is the only success metric.
@@ -19,7 +19,7 @@ When swarm mode is enabled:
 - Preserve Claude Code speed by parallelizing broadly and reserving the deepest validation for high-risk or ambiguous work.
 - Across many different repositories, explore local patterns first rather than assuming one project's conventions apply to another.
 
-If `.claude/session/swarm-mode.md` does not exist, behave normally.
+If `.claude/session/swarm-mode.md` does not exist, or `.claude/session/swarm-off` exists, behave normally.
 
 # CLAUDE.md
 

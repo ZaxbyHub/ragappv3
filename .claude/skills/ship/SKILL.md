@@ -44,7 +44,7 @@ All execution state lives in `tmp/ship/` (gitignored). The only committed artifa
 | File | What it holds | Created | Updated | Read by |
 |---|---|---|---|---|
 | `tmp/ship/state.json` | Workflow state — current phase, feature name, spec path, PR #, branch, capabilities, quality gates, amendments | Phase 1 (Ship) | Every phase transition (Ship) | Ship (Phase 0 recovery) |
-| `tmp/ship/loop.md` | Loop control written by `ship-init-state.sh` — max iterations, completion promise. No hook in this repository reads it. | Phase 1 (Ship) | — | Ship (marks an active run) |
+| `tmp/ship/loop.md` | Loop control written by `ship-init-state.sh` — max iterations, completion promise. No hook in this repository reads it. | Phase 1 (Ship) | — | — |
 | `tmp/ship/spec.json` | User stories — acceptance criteria, priority, pass/fail status | Phase 2 (Ship) | As each story completes (sets `passes: true`) | Ship |
 | `tmp/ship/progress.txt` | Iteration log — what was done, learnings, blockers | Phase 2 start (Ship) | Each story / test run (append) | Ship |
 | SPEC.md *(committed)* | Product + tech spec — requirements, design, decisions, non-goals | Phase 1 (Ship with the user) | Phase 1 only | All phases, iterations |
@@ -155,7 +155,7 @@ Now that you have a feature name, establish an isolated working directory so all
 
 #### Step 3: Detect execution context
 
-**Load:** `references/capability-detection.md` — probe table for all capabilities (GitHub CLI, quality gates, browser, macOS, Docker, skills) with degradation paths.
+**Load:** `references/capability-detection.md` — probe table for all capabilities (GitHub CLI, quality gates, browser, macOS, Docker, Explore subagent) with degradation paths.
 
 Record results. If any capability is unavailable, briefly state what's missing as a negotiation checkpoint — the user may be able to fix it before work proceeds.
 
@@ -351,7 +351,7 @@ Together they manage the full review lifecycle — resolving all reviewer feedba
 
 **Load:** `references/completion-checklist.md` — full verification checklist (quality gates, docs, PR description, CI/CD, reviewer threads) and completion report template.
 
-Run through the checklist. After reporting to the user, output the completion promise to end the ship loop:
+Run through the checklist. After reporting to the user, output the completion promise, the run's end marker (no hook reads it):
 
 <complete>SHIP COMPLETE</complete>
 

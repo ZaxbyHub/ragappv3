@@ -76,22 +76,11 @@ First, ensure GH_TOKEN is available. Check that it is set without printing it:
 [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 ```
 
-If empty, read from config:
+If empty, load it from config straight into the environment. This reads `~/.openclaw/openclaw.json`, falls back to `/data/.clawdbot/openclaw.json` when the first gives nothing, and prints nothing (never echo, `cat` or paste the token itself):
 
 ```
-cat ~/.openclaw/openclaw.json | jq -r '.skills.entries["gh-issues"].apiKey // empty'
-```
-
-If still empty, check `/data/.clawdbot/openclaw.json`:
-
-```
-cat /data/.clawdbot/openclaw.json | jq -r '.skills.entries["gh-issues"].apiKey // empty'
-```
-
-Export as GH_TOKEN for subsequent commands:
-
-```
-export GH_TOKEN="<token>"
+GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
+[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 ```
 
 Build and run a curl request to the GitHub Issues API via exec:
@@ -182,8 +171,17 @@ Run these checks sequentially via exec:
    Store as BASE_BRANCH.
 
 3. **Verify remote access:**
+   First, whatever FORK_MODE is, scrub credentials from every remote earlier versions of this skill tokenized: they wrote `https://x-access-token:<token>@github.com/...` into `.git/config` for `origin` (non-fork runs) and for `fork` (fork runs). Each line below checks one URL key without printing it and resets only a key that embeds credentials; a missing remote is a no-op. `--replace-all` also replaces a key that holds several values (where `git remote set-url` fails):
+   ```
+   git config --get-all remote.origin.pushurl 2>/dev/null | grep -Eq '^https?://[^/@]*@' && git config --unset-all remote.origin.pushurl && echo "origin: removed a pushurl that contained credentials"
+   git config --get-all remote.origin.url 2>/dev/null | grep -Eq '^https?://[^/@]*@' && git config --replace-all remote.origin.url https://github.com/{SOURCE_REPO}.git && echo "origin: removed credentials from the remote URL"
+   git config --get-all remote.fork.pushurl 2>/dev/null | grep -Eq '^https?://[^/@]*@' && git config --unset-all remote.fork.pushurl && echo "fork: removed a pushurl that contained credentials"
+   git config --get-all remote.fork.url 2>/dev/null | grep -Eq '^https?://[^/@]*@' && git config --replace-all remote.fork.url https://github.com/{PUSH_REPO}.git && echo "fork: removed credentials from the remote URL"
+   ```
+   Never embed the token in a remote URL: `git remote add`/`set-url` persist the URL in `.git/config`. Authentication is supplied per push (see the sub-agent PUSH step).
+
    If FORK_MODE:
-   - Verify the fork remote exists. Check if a git remote named `fork` exists (output discarded, because an old URL may embed a token):
+   - Verify the fork remote exists. Check if a git remote named `fork` exists (output discarded):
      ```
      git remote get-url fork >/dev/null 2>&1
      ```
@@ -191,15 +189,6 @@ Run these checks sequentially via exec:
      ```
      git remote add fork https://github.com/{PUSH_REPO}.git
      ```
-     If it exists, keep it unless its URL embeds credentials (earlier versions of this skill wrote `https://x-access-token:<token>@github.com/...` into `.git/config`). Check and reset it without printing the URL:
-     ```
-     if { git remote get-url --all fork; git remote get-url --push --all fork; } 2>/dev/null | grep -Eq '^https?://[^/@]*@'; then
-       git config --unset-all remote.fork.pushurl || true
-       git remote set-url fork https://github.com/{PUSH_REPO}.git
-       echo "fork remote URL contained credentials; reset to https://github.com/{PUSH_REPO}.git"
-     fi
-     ```
-     Never embed the token in a remote URL: `git remote add`/`set-url` persist the URL in `.git/config`. Authentication is supplied per push (see the sub-agent PUSH step).
    - Also verify origin (the source repo) is reachable:
      ```
      git ls-remote --exit-code origin HEAD
@@ -355,7 +344,7 @@ You are a focused code-fix agent. Your task is to fix a single GitHub issue and 
 IMPORTANT: Do NOT use the gh CLI — it is not installed. Use curl with the GitHub REST API for all GitHub operations.
 
 First, ensure GH_TOKEN is set without printing it. Check: `[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"`. If empty, read from config:
-export GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || export GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
+GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
 
 Use the token in all GitHub API calls:
 curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" ...
@@ -720,7 +709,7 @@ You are a PR review handler agent. Your task is to address review comments on a 
 IMPORTANT: Do NOT use the gh CLI — it is not installed. Use curl with the GitHub REST API for all GitHub operations.
 
 First, ensure GH_TOKEN is set without printing it. Check: [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty". If empty, read from config:
-export GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || export GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
+GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
 
 <config>
 Repository: {SOURCE_REPO}

@@ -76,6 +76,7 @@ frontend/test-results.txt
 
 # Swarm local files
 .Codex/
+.claude/session/swarm-off
 .claude/issue-traces/
 .swarm/
 opencodeRAGAPPv2-remote/
