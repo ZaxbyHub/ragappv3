@@ -418,10 +418,10 @@ class TestVaultQueryLimitSQLiteVerification(unittest.TestCase):
         )
         self.conn.commit()
 
-    def _create_memory(self, vault_id, content):
+    def _create_memory(self, vault_id, content, scope=None):
         self.conn.execute(
-            "INSERT INTO memories (vault_id, content) VALUES (?, ?)",
-            (vault_id, content)
+            "INSERT INTO memories (vault_id, content, scope) VALUES (?, ?, ?)",
+            (vault_id, content, scope)
         )
         self.conn.commit()
 
@@ -494,9 +494,15 @@ class TestVaultQueryLimitSQLiteVerification(unittest.TestCase):
         for i in range(5):
             self._create_file(vid, f"doc_{i}.pdf")
 
-        # Add 3 memories
+        # Add 3 unscoped (legacy) memories, 1 vault-scoped and 2 personal
         for i in range(3):
             self._create_memory(vid, f"memory_{i}")
+        self._create_memory(vid, "vault_memory", scope="vault")
+        for i in range(2):
+            self._create_memory(vid, f"personal_{i}", scope="personal")
+        # A personal memory in another vault is not counted for this one.
+        other = self._create_vault("other_vault")
+        self._create_memory(other, "other_personal", scope="personal")
 
         # Add 2 chat sessions
         for i in range(2):
@@ -507,14 +513,16 @@ class TestVaultQueryLimitSQLiteVerification(unittest.TestCase):
         cursor = self.conn.execute(query, (vid,))
         row = cursor.fetchone()
 
-        # file_count should be 5, memory_count should be 3, session_count should be 2
+        # file_count should be 5, memory_count should be 6 (every row carrying
+        # the vault_id), session_count should be 2
         self.assertEqual(row[5], 5)  # file_count
-        self.assertEqual(row[6], 3)  # memory_count
+        self.assertEqual(row[6], 6)  # memory_count
         self.assertEqual(row[7], 2)  # session_count
         # Issue #1168: unscoped (legacy) rows with a vault_id are vault
-        # memories — all deleted with the vault, none personal.
-        self.assertEqual(row[13], 3)  # vault_memory_count
-        self.assertEqual(row[14], 0)  # personal_memory_count
+        # memories alongside the vault-scoped one; the two personal rows are
+        # counted separately (and the other vault's personal row not at all).
+        self.assertEqual(row[13], 4)  # vault_memory_count
+        self.assertEqual(row[14], 2)  # personal_memory_count
 
 
 if __name__ == "__main__":

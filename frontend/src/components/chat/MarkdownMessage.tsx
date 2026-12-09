@@ -24,6 +24,7 @@ import MermaidDiagram from "./MermaidDiagram";
 import { CitationConfidence } from "./CitationConfidence";
 import { SourceSpanPopover } from "./SourceSpanPopover";
 import { AlertTriangle } from "lucide-react";
+import { memoryDisplayContent } from "@/lib/chatMessageMapper";
 import type { Source, UsedMemory, WikiReference, KMSReference } from "@/lib/api";
 
 // =============================================================================
@@ -666,8 +667,9 @@ function renderCitationChip(
         }
         return undefined;
       })();
-    const titleText = memory?.content
-      ? `Memory ${label}: ${memory.content.slice(0, 200)}${memory.content.length > 200 ? "…" : ""}`
+    const memoryText = memory ? memoryDisplayContent(memory) : "";
+    const titleText = memoryText
+      ? `Memory ${label}: ${memoryText.slice(0, 200)}${memoryText.length > 200 ? "…" : ""}`
       : `Memory ${label}`;
     return (
       <button

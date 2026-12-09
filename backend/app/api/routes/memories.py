@@ -158,8 +158,10 @@ class MemoryUpdateRequest(BaseModel):
         None,
         description=(
             "Optional new scope (issue #1168), validated exactly like create "
-            "against vault_id (when sent) or the stored vault_id. Changing to "
-            "'personal' makes the caller the memory's author."
+            "against vault_id (when sent) or the stored vault_id. Only the "
+            "memory's recorded author may change it to 'personal' (authorship "
+            "is never transferred), and not while it is published in a vault "
+            "wiki."
         ),
     )
     vault_id: Optional[int] = Field(
@@ -493,7 +495,11 @@ async def _authorize_memory_update(
         and (body.scope != "vault" or target_vault_id != vault_id)
     )
     # Taking a memory away from its vault's readers is a removal from that
-    # vault: like DELETE it needs vault admin, unless the caller authored it.
+    # vault. A caller who is not its author needs vault admin (the bar DELETE
+    # sets for a vault memory); its author may withdraw their own memory with
+    # the write access already checked above. That is a lower bar than
+    # DELETE, which needs vault admin even for the author: once the author
+    # has made it personal, they can delete it as its owner.
     if (
         leaves_vault
         and (created_by is None or created_by != _author_id(user))
@@ -504,15 +510,21 @@ async def _authorize_memory_update(
 
 
 def _memory_published_to_wiki(
-    conn: sqlite3.Connection, memory_id: int, content: str
+    conn: sqlite3.Connection,
+    memory_id: int,
+    content: str,
+    vault_id: Optional[int],
 ) -> bool:
     """True while any vault wiki still holds content sourced from the memory.
 
     Checked in every vault: a wiki claim citing the memory (any status — a
-    stale claim still shows its text), a page recorded as created from it by
-    promotion, or a page whose body is exactly the memory's current text (a
-    page promoted before that record existed). A memory that is still
-    published cannot become personal (issue #1168).
+    stale claim still shows its text) or a page recorded as created from it
+    by promotion. A page whose body is exactly the memory's current text (a
+    page promoted before that record existed) counts only in a vault the
+    memory could have been promoted into: its own vault for a vault memory,
+    any vault for a global one (``vault_id`` None) — an identical page in an
+    unrelated vault is not this memory's and must not block (or reveal) it.
+    A memory that is still published cannot become personal (issue #1168).
     """
     row = conn.execute(
         """
@@ -525,9 +537,12 @@ def _memory_published_to_wiki(
                   AND json_valid(a.details_json)
                   AND json_extract(a.details_json, '$.source_memory_id') = ?
             )
-            OR EXISTS (SELECT 1 FROM wiki_pages WHERE markdown = ?)
+            OR EXISTS (
+                SELECT 1 FROM wiki_pages
+                WHERE markdown = ? AND (? IS NULL OR vault_id = ?)
+            )
         """,
-        (memory_id, memory_id, content),
+        (memory_id, memory_id, content, vault_id, vault_id),
     ).fetchone()
     return bool(row and row[0])
 
@@ -911,22 +926,23 @@ async def update_memory(
 
         # Authorization (issue #404 global tier, issue #1168 scopes) against
         # the request-time row; re-run under the write lock below if the
-        # row's vault/scope/author changed in between. vault_id alone is not
-        # a move operation, so it is only accepted with scope.
+        # row's vault/scope/author changed in between.
         fields_set = body.model_fields_set
-        if "vault_id" in fields_set and not (
-            "scope" in fields_set and body.scope is not None
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="vault_id can only be changed together with scope",
-            )
         auth_state = (row[1], row[4], row[5])
         memory_scope, target_vault_id, scope_change, leaves_vault = (
             await _authorize_memory_update(
                 user, evaluate, memory_id, body, *auth_state
             )
         )
+        # vault_id alone is not a move operation, so it is only accepted with
+        # scope. Checked after authorization so a non-author of a personal
+        # memory gets the same 404 whatever the body shape (no 422-vs-404
+        # existence oracle).
+        if "vault_id" in fields_set and not scope_change:
+            raise HTTPException(
+                status_code=422,
+                detail="vault_id can only be changed together with scope",
+            )
 
         # Whitespace-only content is not a usable memory (issue #515,
         # DEEP-D-02): reject before any write so the row is not blanked.
@@ -1059,7 +1075,11 @@ async def update_memory(
                     and body.scope == "personal"
                     and memory_scope != "personal"
                     and await asyncio.to_thread(
-                        _memory_published_to_wiki, conn, memory_id, fresh[1]
+                        _memory_published_to_wiki,
+                        conn,
+                        memory_id,
+                        fresh[1],
+                        memory_vault_id,
                     )
                 ):
                     raise HTTPException(

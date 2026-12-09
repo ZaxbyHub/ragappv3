@@ -3,6 +3,7 @@ import { Brain, Tag, ChevronDown, ChevronUp } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import type { UsedMemory } from "@/lib/api";
+import { memoryDisplayContent } from "@/lib/chatMessageMapper";
 
 interface MemoryCardProps {
   memory: UsedMemory;
@@ -12,8 +13,9 @@ interface MemoryCardProps {
 
 function MemoryCard({ memory, supportScore }: MemoryCardProps) {
   const [expanded, setExpanded] = useState(false);
-  const isLong = memory.content.length > 160;
-  const display = expanded || !isLong ? memory.content : memory.content.slice(0, 160) + "…";
+  const content = memoryDisplayContent(memory);
+  const isLong = content.length > 160;
+  const display = expanded || !isLong ? content : content.slice(0, 160) + "…";
   const tagsList = parseTagList(memory.tags);
 
   return (
@@ -61,7 +63,14 @@ function MemoryCard({ memory, supportScore }: MemoryCardProps) {
               </>
             )}
           </div>
-          <p className="text-xs leading-relaxed text-foreground/90">{display}</p>
+          <p
+            className={cn(
+              "text-xs leading-relaxed",
+              memory.redacted ? "italic text-muted-foreground" : "text-foreground/90",
+            )}
+          >
+            {display}
+          </p>
           {isLong && (
             <button
               type="button"

@@ -137,13 +137,28 @@ class _MemoryScopeBase(unittest.TestCase):
         self.client = TestClient(app)
         self.client.headers["user-agent"] = ""
         self._temp_dir = tempfile.mkdtemp()
-        self._saved = (
+        self.addCleanup(shutil.rmtree, self._temp_dir, ignore_errors=True)
+        saved = (
             settings.jwt_secret_key,
             settings.users_enabled,
             settings.data_dir,
             settings.ollama_chat_url,
             settings.chat_model,
         )
+
+        def _restore_settings():
+            (
+                settings.jwt_secret_key,
+                settings.users_enabled,
+                settings.data_dir,
+                settings.ollama_chat_url,
+                settings.chat_model,
+            ) = saved
+
+        # Registered before any mutation so a setUp failure (e.g. in
+        # _build_upgraded_legacy_db) still restores the shared settings —
+        # tearDown does not run when setUp raises, cleanups do.
+        self.addCleanup(_restore_settings)
         settings.data_dir = Path(self._temp_dir)
         settings.jwt_secret_key = "test-secret-key-for-testing-at-least-32-chars-long"
         settings.users_enabled = True
@@ -188,14 +203,6 @@ class _MemoryScopeBase(unittest.TestCase):
                 pool.close_all()
             _pool_cache.clear()
         self.pool.close_all()
-        (
-            settings.jwt_secret_key,
-            settings.users_enabled,
-            settings.data_dir,
-            settings.ollama_chat_url,
-            settings.chat_model,
-        ) = self._saved
-        shutil.rmtree(self._temp_dir, ignore_errors=True)
 
     # -- fixtures ---------------------------------------------------------
 
@@ -235,6 +242,8 @@ class _MemoryScopeBase(unittest.TestCase):
                     "VALUES (?, ?, ?, ?)",
                     (vault_id, user_id, permission, SUPERADMIN),
                 )
+            # A pre-#1168 database has no index on the dropped column either.
+            conn.execute("DROP INDEX IF EXISTS idx_memories_created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN scope")
             for mem_id, vault_id, content in (
@@ -682,6 +691,8 @@ class TestScopeMigrationOnUnindexedLegacyRows(unittest.TestCase):
                 "SELECT sql FROM sqlite_master WHERE type='trigger' "
                 "AND name='memories_fts_update'"
             ).fetchone()[0]
+            # A pre-#1168 database has no index on the dropped column either.
+            conn.execute("DROP INDEX IF EXISTS idx_memories_created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN scope")
             # Rows the FTS index never held (written while the triggers were
@@ -738,6 +749,8 @@ class TestScopeMigrationOnUnindexedLegacyRows(unittest.TestCase):
                 "SELECT sql FROM sqlite_master WHERE type='trigger' "
                 "AND name='memories_fts_update'"
             ).fetchone()[0]
+            # A pre-#1168 database has no index on the dropped column either.
+            conn.execute("DROP INDEX IF EXISTS idx_memories_created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN scope")
             conn.execute(
@@ -1042,8 +1055,9 @@ class TestRescopeToPersonalRules(_MemoryScopeBase):
         self.assertEqual(self._row(mem_id)["scope"], "vault")
 
     def test_page_matching_memory_text_alone_blocks_rescope(self):
-        """A legacy page (no claims, no page_created record) whose body is
-        exactly the memory's text blocks the re-scope."""
+        """A legacy page (no claims, no page_created record) in the memory's
+        own vault whose body is exactly the memory's text blocks the
+        re-scope."""
         content = "The heron project budget is frozen until audit."
         resp = self._create(ALICE, content, "vault", ALPHA)
         mem_id = int(resp.json()["id"])
@@ -1052,7 +1066,7 @@ class TestRescopeToPersonalRules(_MemoryScopeBase):
             from app.services.wiki_store import WikiStore
 
             WikiStore(conn).create_page(
-                vault_id=BETA, title="Heron", page_type="entity", markdown=content
+                vault_id=ALPHA, title="Heron", page_type="entity", markdown=content
             )
         finally:
             conn.close()
@@ -1141,6 +1155,72 @@ class TestUserDeletionRemovesPersonalMemories(_MemoryScopeBase):
         self.assertEqual(self._row(ids["alice_p_alpha"])["scope"], "personal")
         self.assertEqual(self._row(ids["alice_p_any"])["scope"], "personal")
         self.assertIn(ids["alice_p_any"], self._fts_ids("nebula"))
+
+    def test_last_superadmin_refusal_after_memory_delete_keeps_personal_memories(self):
+        """The last-superadmin guard refuses AFTER the personal-memory DELETE
+        has run in the same transaction: the rollback must restore them."""
+        ids = self._seed()
+        # Alice becomes an inactive superadmin: the fast-path checks pass, and
+        # inside the transaction the guard counts one active superadmin (the
+        # caller), so the guarded DELETE matches no row and the route refuses.
+        conn = sqlite3.connect(self._db_path)
+        try:
+            conn.execute(
+                "UPDATE users SET role = 'superadmin', is_active = 0 WHERE id = ?",
+                (ALICE,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        resp = self.client.delete(f"/api/users/{ALICE}", headers=_h(SUPERADMIN))
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertIn("last superadmin", resp.json()["detail"])
+        self.assertEqual(self._row(ids["alice_p_alpha"])["scope"], "personal")
+        self.assertEqual(self._row(ids["alice_p_any"])["scope"], "personal")
+        self.assertIn(ids["alice_p_alpha"], self._fts_ids("nebula"))
+        self.assertIn(ids["alice_p_any"], self._fts_ids("nebula"))
+        conn = sqlite3.connect(self._db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM users WHERE id = ?", (ALICE,)).fetchone()[0],
+                1,
+            )
+        finally:
+            conn.close()
+
+
+class TestAdminSeesOwnPersonalMemories(_MemoryScopeBase):
+    """An admin's or superadmin's own personal memories are listed and
+    searchable for them (vault view and all-vault view), while staying
+    hidden from the other admin."""
+
+    def test_admin_and_superadmin_see_their_own_personal_memories(self):
+        admin_alpha = "orchid admin personal alpha"
+        admin_any = "orchid admin personal anywhere"
+        root_any = "orchid root personal anywhere"
+        for user, content, vault in (
+            (ADMIN, admin_alpha, ALPHA),
+            (ADMIN, admin_any, None),
+            (SUPERADMIN, root_any, None),
+        ):
+            resp = self._create(user, content, "personal", vault)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.json()["scope"], "personal")
+        personal = {admin_alpha, admin_any, root_any}
+
+        # Vault view.
+        self.assertEqual(self._list_contents(ADMIN, ALPHA) & personal, {admin_alpha, admin_any})
+        self.assertEqual(self._list_contents(SUPERADMIN, ALPHA) & personal, {root_any})
+        self.assertEqual(self._list_contents(ADMIN, BETA) & personal, {admin_any})
+        # All-vault view.
+        self.assertEqual(self._list_contents(ADMIN) & personal, {admin_alpha, admin_any})
+        self.assertEqual(self._list_contents(SUPERADMIN) & personal, {root_any})
+        # Search.
+        self.assertEqual(
+            self._search_contents(ADMIN, ALPHA, "orchid") & personal, {admin_alpha, admin_any}
+        )
+        self.assertEqual(self._search_contents(SUPERADMIN, ALPHA, "orchid") & personal, {root_any})
 
 
 class TestPromoteRacesRescopeToPersonal(_MemoryScopeBase):

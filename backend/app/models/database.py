@@ -909,6 +909,7 @@ CREATE TABLE IF NOT EXISTS document_actions (
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     hmac_sha256 TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_document_actions_file_id ON document_actions(file_id);
 
 -- Admin feature toggles
 CREATE TABLE IF NOT EXISTS admin_toggles (
@@ -1340,6 +1341,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_pages_vault_slug ON wiki_pages(vault_id, slu
 CREATE INDEX IF NOT EXISTS idx_wiki_entities_vault_name ON wiki_entities(vault_id, canonical_name);
 CREATE INDEX IF NOT EXISTS idx_wiki_claims_vault_page_status ON wiki_claims(vault_id, page_id, status);
 CREATE INDEX IF NOT EXISTS idx_wiki_claim_sources_claim_id ON wiki_claim_sources(claim_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_claim_sources_memory_id ON wiki_claim_sources(memory_id);
 CREATE INDEX IF NOT EXISTS idx_wiki_compile_jobs_vault_status ON wiki_compile_jobs(vault_id, status);
 CREATE INDEX IF NOT EXISTS idx_wiki_lint_findings_vault_status_severity ON wiki_lint_findings(vault_id, status, severity);
 
@@ -2105,6 +2107,11 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_user_onboarding_state(sqlite_path)
     migrate_add_service_account_rotation_grace(sqlite_path)
     migrate_add_vault_count_indexes(sqlite_path)
+    # Lookup indexes for memory provenance / authorship and per-file audit
+    # rows. Registered after migrate_widen_wiki_claim_sources_source_kind
+    # (its table rebuild recreates only the claim_id index) and
+    # migrate_add_memory_scope (which adds memories.created_by).
+    migrate_add_memory_lookup_indexes(sqlite_path)
     # Producer provenance + auto_resolved status for wiki lint findings
     # (issue #791): table rebuild, so it runs after every other migration
     # that may create or rebuild wiki_lint_findings.
@@ -3236,6 +3243,10 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
       strings (issue #510 AC-17: warnings persist across history reloads).
     - ``citation_enforcement`` TEXT — JSON object of the required-citations
       enforcement status (issue #510 UI-004).
+    - ``runner_id`` INTEGER — the user whose request produced the row (PR
+      #1300): the author of the turn's personal memories, which every other
+      viewer gets redacted. NULL on legacy rows (readers fall back to the
+      session owner).
 
     Columns are intentionally NOT in the SCHEMA constant, matching the
     ``wiki_refs``/``kms_refs``/``feedback`` precedent: ``run_migrations`` runs on
@@ -3256,6 +3267,8 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
         ):
             if name not in existing_msg_cols:
                 conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {name} TEXT")  # column names are a fixed literal set, not user input
+        if "runner_id" not in existing_msg_cols:
+            conn.execute("ALTER TABLE chat_messages ADD COLUMN runner_id INTEGER")
 
         # Backfill whenever rows still lack a seq. added_seq alone is not a
         # sufficient guard: ALTER TABLE ADD COLUMN auto-commits outside the
@@ -9004,6 +9017,62 @@ def migrate_add_vault_count_indexes(sqlite_path: str) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_chat_sessions_vault_id "
                 "ON chat_sessions(vault_id)"
             )
+        record_migration_outcome(
+            conn, migration_name=_journal, phase="succeeded", outcome="ok"
+        )
+    except Exception:
+        record_migration_outcome(
+            conn, migration_name=_journal, phase="failed", outcome="error"
+        )
+        raise
+    finally:
+        conn.close()
+
+
+# Index name -> DDL for migrate_add_memory_lookup_indexes.
+_MEMORY_LOOKUP_INDEXES = {
+    "idx_wiki_claim_sources_memory_id": (
+        "CREATE INDEX IF NOT EXISTS idx_wiki_claim_sources_memory_id "
+        "ON wiki_claim_sources(memory_id)"
+    ),
+    "idx_document_actions_file_id": (
+        "CREATE INDEX IF NOT EXISTS idx_document_actions_file_id "
+        "ON document_actions(file_id)"
+    ),
+    "idx_memories_created_by": (
+        "CREATE INDEX IF NOT EXISTS idx_memories_created_by ON memories(created_by)"
+    ),
+}
+
+
+def migrate_add_memory_lookup_indexes(sqlite_path: str) -> None:
+    """Migration: single-column lookup indexes (PR #1300 review).
+
+    ``wiki_claim_sources(memory_id)`` serves the published-to-wiki check on a
+    memory re-scope and the memory delete/edit claim invalidation;
+    ``document_actions(file_id)`` the per-file uploader lookup;
+    ``memories(created_by)`` the per-user personal-memory delete on user
+    deletion. ``idx_memories_created_by`` is not in SCHEMA because a
+    pre-#1168 database has no ``created_by`` column when SCHEMA runs (it is
+    added by migrate_add_memory_scope). Purely additive ``CREATE INDEX IF
+    NOT EXISTS`` — journal-silent no-op when all are present, matching
+    migrate_add_vault_count_indexes.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    conn.isolation_level = None
+    _journal = "migrate_add_memory_lookup_indexes"
+    try:
+        have = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        missing = [name for name in _MEMORY_LOOKUP_INDEXES if name not in have]
+        if not missing:
+            return
+        for name in missing:
+            conn.execute(_MEMORY_LOOKUP_INDEXES[name])
         record_migration_outcome(
             conn, migration_name=_journal, phase="succeeded", outcome="ok"
         )

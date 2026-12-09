@@ -380,6 +380,8 @@ class TestVaultDeletionMemoryPolicy(unittest.TestCase):
             )
             # Pre-migration shape: drop the #1168 columns, write the legacy
             # row, and let run_migrations upgrade it (scope -> 'vault').
+            # A pre-#1168 database has no created_by index (PR #1300 adds one).
+            conn.execute("DROP INDEX IF EXISTS idx_memories_created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN created_by")
             conn.execute("ALTER TABLE memories DROP COLUMN scope")
             conn.execute(

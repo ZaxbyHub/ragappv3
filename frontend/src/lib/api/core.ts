@@ -1068,6 +1068,14 @@ export interface UsedMemory {
   score_type?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+  /** "personal" | "vault" | "global" (issue #1168). */
+  scope?: string | null;
+  created_by?: number | null;
+  /**
+   * PR #1300: another user's personal memory — the server keeps only its id
+   * and label (so [M#] still maps to the right entry) and blanks content.
+   */
+  redacted?: boolean;
 }
 
 export interface CitationValidationDebug {

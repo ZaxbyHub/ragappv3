@@ -65,6 +65,15 @@ from app.services.vision_evidence import VisionEvidenceService, VisionRunContext
 from app.services.wiki_citation_helpers import (
     build_per_claim_sources as _build_per_claim_sources_impl,
 )
+from app.services.wiki_citation_helpers import (
+    cited_memory_labels as _shared_cited_memory_labels,
+)
+from app.services.wiki_citation_helpers import (
+    drop_personal_memory_evidence as _drop_personal_memory_evidence,
+)
+from app.services.wiki_citation_helpers import (
+    drop_sentences_citing_labels as _drop_sentences_citing_labels,
+)
 from app.services.wiki_store import WikiStore
 from app.utils.assistant_sanitizer import sanitize_chat_messages_content
 from app.utils.request_context import request_id_var
@@ -234,6 +243,434 @@ def _require_session_owner_or_admin(session_owner_id, user: dict) -> None:
         raise HTTPException(
             status_code=403, detail="Cannot modify another user's session"
         )
+
+
+def _message_runner_ids(conn: sqlite3.Connection, message_ids: List[int]) -> Dict[int, Any]:
+    """``chat_messages.runner_id`` by message id (only non-NULL values).
+
+    PR #1300: the user whose request produced the row — the author of its
+    personal memories. Empty on a database without the column.
+    """
+    if not message_ids or "runner_id" not in {
+        row[1] for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()
+    }:
+        return {}
+    return {
+        int(mid): runner
+        for mid, runner in conn.execute(
+            "SELECT id, runner_id FROM chat_messages "
+            "WHERE id IN (SELECT value FROM json_each(?)) AND runner_id IS NOT NULL",
+            (json.dumps(sorted(set(message_ids))),),
+        ).fetchall()
+    }
+
+
+def _cited_memory_labels(text: Any) -> Set[str]:
+    """Every ``[M#]`` label ``text`` cites, grouped blocks included — parsed
+    with the same grammar ``_drop_sentences_citing_labels`` drops by, so a
+    label detected here is always dropped there."""
+    return _shared_cited_memory_labels(text)
+
+
+def _visible_memory_labels(memories: Any) -> Set[str]:
+    """``[M#]`` labels resolved by the non-redacted entries of ``memories``
+    (an entry without ``memory_label`` resolves by position, as legacy rows
+    are read)."""
+    labels: Set[str] = set()
+    for pos, m in enumerate(memories if isinstance(memories, list) else []):
+        if not isinstance(m, dict) or m.get("redacted"):
+            continue
+        label = m.get("memory_label")
+        labels.add(label if isinstance(label, str) else f"M{pos + 1}")
+    return labels
+
+
+def _redact_foreign_personal_memories(
+    conn: sqlite3.Connection,
+    messages: List[Dict[str, Any]],
+    viewer_id: Any,
+    session_owner_id: Any,
+    runner_ids: Optional[List[Any]] = None,
+) -> None:
+    """Redact, in place, the personal memories the viewer did not author.
+
+    Issue #1168 / PR #1300 F-002: ``chat_messages.memories`` keeps the
+    author's personal memories so their ``[M#]`` citations still resolve,
+    but no other viewer (admins, #573 share-link readers, a forker, a
+    stream-replay reader) may read them. An entry's scope is read from its
+    live ``memories`` row when that row exists (a memory re-scoped after the
+    turn is shown per its current scope), else from the scope stored with
+    the entry; an entry with neither (saved before the dicts carried scope,
+    row since deleted) is kept only for the message's author (on a legacy
+    row it counts as non-personal: see below).
+
+    The author is the user who ran the turn: ``runner_ids[i]`` when given,
+    else the message's ``chat_messages.runner_id`` (looked up by its ``id``).
+    A message with no recorded runner is a legacy row, written before this
+    change, when no personal memory existed: its author is
+    ``session_owner_id``, a scope-less entry whose memory row is gone counts
+    as non-personal, and the unknown-label rule below does not apply (an
+    entry with an explicit ``scope: personal``, and the live scope of an
+    existing memory row, still redact). A redacted
+    entry keeps only its id and ``memory_label`` (with empty ``content``) so
+    the viewer's ``[M#]`` citations still resolve by label instead of
+    falling back to position and showing a different memory.
+
+    The message's answer sentences citing a redacted label are dropped from
+    ``content`` (and ``unverifiable_claims``) with the wiki compile's
+    sentence rule (non-strict: only sentences citing a hidden label go; an
+    uncited restatement is not detected). For a viewer other than the
+    author, an assistant message's sentences citing an ``[M#]`` that no
+    visible entry resolves are dropped too: a failed or interrupted turn
+    stores no ``memories`` at all, and a label nothing covers may be a
+    personal memory of the author. (Legacy rows are exempt: see above.)
+    """
+    entries = [
+        m for msg in messages for m in (msg.get("memories") or []) if isinstance(m, dict)
+    ]
+    ids = sorted({int(m["id"]) for m in entries if str(m.get("id")).isdigit()})
+    db_rows: Dict[int, tuple] = {}
+    if ids:
+        for mid, scope, created_by in conn.execute(
+            "SELECT id, scope, created_by FROM memories "
+            "WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        ).fetchall():
+            db_rows[int(mid)] = (scope, created_by)
+    if runner_ids is None:
+        by_id = _message_runner_ids(
+            conn, [msg["id"] for msg in messages if isinstance(msg.get("id"), int)]
+        )
+        runner_ids = [by_id.get(msg.get("id")) for msg in messages]
+
+    def _visible(m: Dict[str, Any], author: Any, legacy: bool) -> bool:
+        if m.get("redacted"):
+            return False
+        if str(m.get("id")).isdigit() and int(m["id"]) in db_rows:
+            scope, created_by = db_rows[int(m["id"])]
+        elif m.get("scope"):
+            scope, created_by = m.get("scope"), m.get("created_by")
+        else:
+            return legacy or viewer_id == author
+        return scope != "personal" or created_by == viewer_id
+
+    for msg, runner in zip(messages, runner_ids):
+        legacy = runner is None
+        author = session_owner_id if legacy else runner
+        if isinstance(msg.get("memories"), list):
+            msg["memories"] = [
+                m if not isinstance(m, dict) or _visible(m, author, legacy) else {
+                    "id": m.get("id"),
+                    "memory_label": m.get("memory_label"),
+                    "content": "",
+                    "scope": "personal",
+                    "redacted": True,
+                }
+                for m in msg["memories"]
+            ]
+        hidden = _hidden_memory_labels(msg.get("memories"))
+        if not legacy and viewer_id != author and msg.get("role", "assistant") == "assistant":
+            cited = _cited_memory_labels(msg.get("content"))
+            for claim in msg.get("unverifiable_claims") or []:
+                cited |= _cited_memory_labels(claim)
+            hidden |= cited - _visible_memory_labels(msg.get("memories"))
+        if hidden:
+            if isinstance(msg.get("content"), str):
+                msg["content"] = _drop_sentences_citing_labels(msg["content"], hidden)
+            if isinstance(msg.get("unverifiable_claims"), list):
+                msg["unverifiable_claims"] = _drop_hidden_claims(
+                    msg["unverifiable_claims"], hidden
+                )
+
+
+def _hidden_memory_labels(memories: Any) -> Set[str]:
+    """``[M#]`` labels of the redacted entries in a ``memories`` list."""
+    return {
+        m["memory_label"]
+        for m in (memories if isinstance(memories, list) else [])
+        if isinstance(m, dict) and m.get("redacted") and isinstance(m.get("memory_label"), str)
+    }
+
+
+def _drop_hidden_claims(claims: List[Any], labels: Set[str]) -> List[Any]:
+    """``claims`` (answer sentences) without the ones citing ``labels``."""
+    out: List[Any] = []
+    for claim in claims:
+        if isinstance(claim, str):
+            claim = _drop_sentences_citing_labels(claim, labels)
+            if not claim:
+                continue
+        out.append(claim)
+    return out
+
+
+def _reconcile_would_lose_hidden_memories(
+    conn: sqlite3.Connection,
+    row_id: int,
+    incoming_memories_json: Optional[str],
+    viewer_id: Any,
+) -> bool:
+    """Whether a reconcile by ``viewer_id`` onto stored row ``row_id`` could
+    drop personal memories (or the sentences citing them) hidden from it:
+    the stored row holds one, or the payload carries a redacted entry.
+    """
+    incoming = _safe_json_loads(incoming_memories_json)
+    if isinstance(incoming, list) and any(
+        isinstance(m, dict) and m.get("redacted") for m in incoming
+    ):
+        return True
+    stored_row = conn.execute(
+        "SELECT memories FROM chat_messages WHERE id = ?", (row_id,)
+    ).fetchone()
+    msg = {"memories": _safe_json_loads(stored_row[0]) if stored_row else None}
+    _redact_foreign_personal_memories(conn, [msg], viewer_id, None)
+    return bool(_hidden_memory_labels(msg["memories"]))
+
+
+def _redact_memories_json_for_viewer(
+    conn: sqlite3.Connection,
+    rows: List[Tuple[Optional[str], Optional[str]]],
+    viewer_id: Any,
+    session_owner_id: Any,
+    roles: Optional[List[Any]] = None,
+    runner_ids: Optional[List[Any]] = None,
+    claims: Optional[List[Optional[str]]] = None,
+) -> List[Tuple[Optional[str], Optional[str], Optional[str]]]:
+    """Stored ``(content, memories JSON)`` pairs with foreign personal entries
+    redacted and the answer sentences citing them (or, for a viewer other
+    than the row's author, citing a label no visible entry covers) dropped.
+
+    PR #1300: a fork persists the copied rows, so the copy may hold only
+    what the forking user may see. ``roles``/``runner_ids`` are the rows'
+    roles and recorded runners (positional; None marks a legacy row, whose
+    author is ``session_owner_id``). The memories JSON of a row with
+    nothing redacted is returned as the original string, and its content too
+    when no sentence was dropped (byte-identical copy). ``claims`` are the
+    rows' stored ``unverifiable_claims`` JSON (positional); each result's
+    third element is that JSON with the same sentences dropped (the
+    original string when none was), so the copy persists no hidden sentence.
+    """
+    claims_raw: List[Optional[str]] = (
+        list(claims) if claims is not None else [None] * len(rows)
+    )
+    messages: List[Dict[str, Any]] = [
+        {
+            "content": content,
+            "memories": _safe_json_loads(raw),
+            "unverifiable_claims": _safe_json_loads(craw),
+        }
+        for (content, raw), craw in zip(rows, claims_raw)
+    ]
+    if roles is not None:
+        for msg, role in zip(messages, roles):
+            msg["role"] = role
+    _redact_foreign_personal_memories(
+        conn, messages, viewer_id, session_owner_id,
+        runner_ids if runner_ids is not None else [None] * len(messages),
+    )
+    out: List[Tuple[Optional[str], Optional[str], Optional[str]]] = []
+    for (_content, raw), craw, msg in zip(rows, claims_raw, messages):
+        mems = msg["memories"]
+        redacted = isinstance(mems, list) and any(
+            isinstance(m, dict) and m.get("redacted") for m in mems
+        )
+        new_claims = msg["unverifiable_claims"]
+        claims_changed = new_claims != _safe_json_loads(craw)
+        out.append((
+            msg["content"],
+            json.dumps(mems) if redacted else raw,
+            json.dumps(new_claims) if claims_changed else craw,
+        ))
+    return out
+
+
+def _frame_type(payload: str) -> Optional[str]:
+    """The ``type`` of a logged frame payload (None when unparseable)."""
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        return None
+    return parsed.get("type") if isinstance(parsed, dict) else None
+
+
+def _turn_author_sync(
+    conn: sqlite3.Connection, session_id: int, turn_id: str
+) -> Tuple[Any, bool]:
+    """``(author, legacy)`` of a durable turn.
+
+    The author is the user who ran it: the ``runner_id`` recorded on its
+    rows (the stream pre-write stamps the user row before any frame is
+    logged). ``legacy`` is True only when the turn HAS rows and none
+    records a runner: a turn written before PR #1300, when no personal
+    memory existed; its author is the session owner. A turn with no row at
+    all (its pre-write failed, yet frames were logged) has NO author (None)
+    and is not legacy: whoever ran it is unknown, so no reader is exempt
+    from redaction (fail closed; the session owner may not be the runner).
+    """
+    legacy = False
+    if "runner_id" in {
+        row[1] for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()
+    }:
+        row = conn.execute(
+            "SELECT MAX(runner_id IS NOT NULL), "
+            "(SELECT runner_id FROM chat_messages "
+            " WHERE session_id = ? AND turn_id = ? AND runner_id IS NOT NULL "
+            " ORDER BY role = 'user' DESC LIMIT 1) "
+            "FROM chat_messages WHERE session_id = ? AND turn_id = ?",
+            (session_id, turn_id, session_id, turn_id),
+        ).fetchone()
+        if row is not None and row[0] == 1:
+            return row[1], False
+        if row is None or row[0] is None:
+            return None, False  # no row: no known author (fail closed)
+        legacy = True
+    owner_row = conn.execute(
+        "SELECT user_id FROM chat_sessions WHERE id = ?", (session_id,)
+    ).fetchone()
+    return (owner_row[0] if owner_row is not None else None), legacy
+
+
+def _redact_stream_payloads_sync(
+    conn: sqlite3.Connection,
+    session_id: int,
+    turn_id: str,
+    viewer_id: Any,
+    frames: List[Tuple[int, str]],
+    log_complete: bool = False,
+) -> List[Tuple[int, str]]:
+    """Replayed stream frames with foreign personal memories redacted.
+
+    PR #1300: ``chat_stream_events`` stores the done frame exactly as
+    generated, ``memories_used`` included, for the user who ran the turn
+    (its author: :func:`_turn_author_sync`). Any other reader of the turn
+    (an admin resuming it, a duplicate POST attaching to it, the session
+    owner reading a turn an admin ran) gets the personal entries it did not
+    author redacted, and the answer sentences citing them dropped: from the
+    done frame's ``repaired_content``, ``answer_contract.answer`` and
+    ``unverifiable_claims``, and from the token deltas, which are replaced
+    by ONE content frame (the seq of the batch's last content frame)
+    carrying the turn's whole streamed text with those sentences dropped.
+    ``reasoning_delta`` frames, which may restate the memory uncited, are
+    withheld from such a reader. A reader other than the turn's runner is
+    only handed a live turn once it is finished (the reader holds it), so
+    the done frame is in its batch. ``log_complete`` marks a batch with no
+    live producer behind it (or a finished one).
+
+    For a reader other than the author, a sentence citing an ``[M#]`` that
+    no visible ``memories_used`` entry covers is dropped as well: a failed
+    or interrupted turn ends with ``memories_used: []``, and a log with no
+    done frame at all (process killed mid-turn) covers no label, so every
+    sentence citing any ``[M#]`` goes (fail closed). A legacy turn (rows
+    recorded, none with a runner: written before PR #1300) is exempt from
+    that rule, and its scope-less entries whose memory row is gone count as
+    non-personal (see :func:`_redact_foreign_personal_memories`). A turn
+    with no row at all has no known author, so every reader (its runner
+    included) is treated as a reader other than the author. Frames with
+    nothing to redact are returned byte-identical.
+    """
+    has_memories = any('"memories_used"' in payload for _seq, payload in frames)
+    terminal = any(
+        '"done"' in payload and _payload_is_terminal(payload) for _seq, payload in frames
+    )
+    out: List[Tuple[int, str]] = list(frames)
+    if not (has_memories or terminal or log_complete):
+        return out
+    author, legacy = _turn_author_sync(conn, session_id, turn_id)
+    # A turn with no known author (no row) exempts no reader.
+    foreign = author is None or viewer_id != author
+    # The runner passed to the entry redaction: None marks a legacy turn;
+    # an unknown author is a sentinel no viewer equals (not legacy).
+    runner: Any = None if legacy else (author if author is not None else object())
+    hidden: Set[str] = set()
+    visible: Set[str] = set()
+    done_frames: List[Tuple[int, Dict[str, Any], bool]] = []
+    for idx, (seq, payload) in enumerate(frames):
+        if '"memories_used"' not in payload:
+            continue
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            continue
+        if not (isinstance(parsed, dict) and isinstance(parsed.get("memories_used"), list)):
+            continue
+        msg = {"memories": parsed["memories_used"]}
+        _redact_foreign_personal_memories(
+            conn, [msg], viewer_id, author, [runner]
+        )
+        changed = any(isinstance(m, dict) and m.get("redacted") for m in msg["memories"])
+        parsed["memories_used"] = msg["memories"]
+        hidden |= _hidden_memory_labels(msg["memories"])
+        visible |= _visible_memory_labels(msg["memories"])
+        done_frames.append((idx, parsed, changed))
+
+    full_text: Optional[str] = None
+    if hidden or (foreign and (terminal or log_complete)):
+        # The turn's whole streamed text (frames before this batch were
+        # never handed to a non-author reader as raw deltas).
+        full_text = ""
+        for (payload,) in conn.execute(
+            "SELECT payload FROM chat_stream_events "
+            "WHERE session_id = ? AND turn_id = ? ORDER BY seq",
+            (session_id, turn_id),
+        ).fetchall():
+            if '"content"' in payload:
+                try:
+                    parsed = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and parsed.get("type") == "content":
+                    full_text += str(parsed.get("content") or "")
+    # A personal memory of another user was in the turn: the reader also
+    # loses the reasoning deltas, which may restate it uncited.
+    withhold_reasoning = bool(hidden)
+    if foreign and not legacy and full_text is not None:
+        cited = _cited_memory_labels(full_text)
+        for _idx, parsed, _changed in done_frames:
+            contract = parsed.get("answer_contract")
+            cited |= _cited_memory_labels(parsed.get("repaired_content"))
+            if isinstance(contract, dict):
+                cited |= _cited_memory_labels(contract.get("answer"))
+            for claim in parsed.get("unverifiable_claims") or []:
+                cited |= _cited_memory_labels(claim)
+        hidden |= cited - visible
+
+    for idx, parsed, changed in done_frames:
+        if hidden:
+            if isinstance(parsed.get("repaired_content"), str):
+                text = _drop_sentences_citing_labels(parsed["repaired_content"], hidden)
+                changed = changed or text != parsed["repaired_content"]
+                parsed["repaired_content"] = text
+            contract = parsed.get("answer_contract")
+            if isinstance(contract, dict) and isinstance(contract.get("answer"), str):
+                text = _drop_sentences_citing_labels(contract["answer"], hidden)
+                changed = changed or text != contract["answer"]
+                contract["answer"] = text
+            if isinstance(parsed.get("unverifiable_claims"), list):
+                claims = _drop_hidden_claims(parsed["unverifiable_claims"], hidden)
+                changed = changed or claims != parsed["unverifiable_claims"]
+                parsed["unverifiable_claims"] = claims
+        if changed:
+            out[idx] = (out[idx][0], json.dumps(parsed))
+    if full_text is None or (
+        not withhold_reasoning
+        and _drop_sentences_citing_labels(full_text, hidden) == full_text
+    ):
+        return out
+    types = [_frame_type(payload) for _seq, payload in out]
+    content_idx = [i for i, t in enumerate(types) if t == "content"]
+    redacted: List[Tuple[int, str]] = []
+    for i, (seq, payload) in enumerate(out):
+        if types[i] == "reasoning_delta":
+            continue
+        if types[i] == "content":
+            if i != content_idx[-1]:
+                continue
+            text = _drop_sentences_citing_labels(full_text, hidden)
+            if not text:
+                continue
+            payload = json.dumps({"type": "content", "content": text})
+        redacted.append((seq, payload))
+    return redacted
 
 
 def _reject_over_cap_user_content(content: str) -> None:
@@ -600,6 +1037,8 @@ async def _enqueue_wiki_compile_job(
     wiki_refs: List[Dict[str, Any]],
     doc_sources: List[Dict[str, Any]],
     memories: List[Any],
+    personal_memory_in_context: bool = False,
+    personal_memory_labels: Optional[List[str]] = None,
 ) -> None:
     """Enqueue a post-answer wiki compile job. Runs as a background task.
 
@@ -617,28 +1056,40 @@ async def _enqueue_wiki_compile_job(
         def _mem_to_dict(m: Any) -> dict:
             return m if isinstance(m, dict) else (m.__dict__ if hasattr(m, "__dict__") else {})
 
-        memories_as_dicts = [_mem_to_dict(m) for m in memories]
-        per_claim_sources = _build_per_claim_sources(
-            assistant_answer, doc_sources, memories_as_dicts, wiki_refs
-        )
-
-        input_data = {
-            "user_query": user_query,
-            "assistant_answer": assistant_answer,
-            "vault_id": vault_id,
-            "timestamp": _dt.datetime.utcnow().isoformat(),
-            "cited_wiki_labels": [r.get("wiki_label") for r in wiki_refs if r.get("wiki_label")],
-            "cited_source_labels": [s.get("source_label") for s in doc_sources if s.get("source_label")],
-            "cited_memory_labels": [m.get("memory_label") for m in memories_as_dicts if m.get("memory_label")],
-            "wiki_refs": wiki_refs,
-            "doc_sources": doc_sources,
-            "memories": memories_as_dicts,
-            "per_claim_sources": per_claim_sources,
-        }
-
+        all_memories_as_dicts = [_mem_to_dict(m) for m in memories]
         trigger_id = "query"
 
         def _create_job(conn):
+            # Issue #1168 / PR #1300 F-001: the compiled wiki and the job's
+            # input_json are readable by every vault reader, so personal
+            # memories (author-only) and the answer sentences citing them
+            # never reach the job. The shared sentences still compile; with a
+            # personal memory in context (cited, or retrieved but uncited),
+            # only the sentences citing a non-personal source do. The labels
+            # of every retrieved personal memory are dropped too, so one cited
+            # only in a grouped "[M1, M2]" (missing from memories_used) is
+            # still caught.
+            answer, memories_as_dicts, _ = _drop_personal_memory_evidence(
+                conn, assistant_answer, all_memories_as_dicts,
+                personal_memory_in_context=personal_memory_in_context,
+                personal_memory_labels=personal_memory_labels,
+            )
+            per_claim_sources = _build_per_claim_sources(
+                answer, doc_sources, memories_as_dicts, wiki_refs
+            )
+            input_data = {
+                "user_query": user_query,
+                "assistant_answer": answer,
+                "vault_id": vault_id,
+                "timestamp": _dt.datetime.utcnow().isoformat(),
+                "cited_wiki_labels": [r.get("wiki_label") for r in wiki_refs if r.get("wiki_label")],
+                "cited_source_labels": [s.get("source_label") for s in doc_sources if s.get("source_label")],
+                "cited_memory_labels": [m.get("memory_label") for m in memories_as_dicts if m.get("memory_label")],
+                "wiki_refs": wiki_refs,
+                "doc_sources": doc_sources,
+                "memories": memories_as_dicts,
+                "per_claim_sources": per_claim_sources,
+            }
             store = WikiStore(conn)
             return store.create_job(
                 vault_id=vault_id,
@@ -702,11 +1153,15 @@ class _TurnStream:
     chat_stream_events table alone.
     """
 
-    __slots__ = ("session_id", "turn_id", "task", "readers", "started")
+    __slots__ = ("session_id", "turn_id", "task", "readers", "started", "runner_id")
 
-    def __init__(self, session_id: int, turn_id: str) -> None:
+    def __init__(self, session_id: int, turn_id: str, runner_id: Any = None) -> None:
         self.session_id = session_id
         self.turn_id = turn_id
+        # The user whose request started the generation (PR #1300): any
+        # other reader is held until the turn finishes, so its personal
+        # memory sentences can be redacted from the whole turn.
+        self.runner_id = runner_id
         self.task: Optional[asyncio.Task] = None
         self.readers: Set[asyncio.Event] = set()
         # Set by the producer once its log reset (retention purge) has landed,
@@ -788,10 +1243,18 @@ def _log_stream_event_sync(
 
 
 def _fetch_stream_events_sync(
-    db_pool, session_id: int, turn_id: str, after_seq: int
+    db_pool,
+    session_id: int,
+    turn_id: str,
+    after_seq: int,
+    viewer_id: Any = None,
+    log_complete: bool = False,
 ) -> List[Tuple[int, str]]:
-    """Frames of a turn with ``seq > after_seq``, in order. Never raises —
-    an empty list reads as 'nothing new' and the reader closes honestly."""
+    """Frames of a turn with ``seq > after_seq``, in order, with the personal
+    memories ``viewer_id`` did not author redacted and the answer sentences
+    citing them dropped (PR #1300; ``log_complete``: no live producer is
+    behind this log). Never raises — an empty list reads as 'nothing new'
+    and the reader closes honestly."""
     try:
         with db_pool.connection() as conn:
             rows = conn.execute(
@@ -799,7 +1262,11 @@ def _fetch_stream_events_sync(
                 "WHERE session_id = ? AND turn_id = ? AND seq > ? ORDER BY seq",
                 (session_id, turn_id, after_seq),
             ).fetchall()
-        return [(int(row[0]), str(row[1])) for row in rows]
+            return _redact_stream_payloads_sync(
+                conn, session_id, turn_id, viewer_id,
+                [(int(row[0]), str(row[1])) for row in rows],
+                log_complete,
+            )
     except Exception as exc:  # noqa: BLE001 — readers degrade to an empty replay
         logger.warning(
             "chat_stream_events read failed (session %s turn %s): %s",
@@ -855,7 +1322,7 @@ def _purge_stream_events_sync(db_pool, session_id: int, turn_id: str) -> None:
 
 
 def _prewrite_user_turn(
-    db_pool, session_id: int, turn_id: str, content: str
+    db_pool, session_id: int, turn_id: str, content: str, runner_id: Any = None
 ) -> Dict[str, Any]:
     """Insert the durable user row for a turn BEFORE generation starts.
 
@@ -869,6 +1336,10 @@ def _prewrite_user_turn(
     POST for the same turn — is NOT an error: the durable turn already exists,
     so the stream continues with server-side writes enabled and the finalize
     upserts onto the existing rows.
+
+    ``runner_id`` (PR #1300) is recorded on the user row — the new
+    generation's runner on a duplicate too — before any frame is logged, so
+    a replay of the turn knows whose personal memories it may cite.
     """
     result: Dict[str, Any] = {
         "ok": False,
@@ -897,8 +1368,8 @@ def _prewrite_user_turn(
                 conn.execute(
                     "UPDATE chat_messages SET seq = (SELECT COALESCE(MAX(seq), 0) + 1 "
                     "FROM chat_messages WHERE session_id = ?), "
-                    "turn_id = ?, status = 'pending' WHERE id = ?",
-                    (session_id, turn_id, new_id),
+                    "turn_id = ?, status = 'pending', runner_id = ? WHERE id = ?",
+                    (session_id, turn_id, runner_id, new_id),
                 )
                 conn.commit()
             except sqlite3.IntegrityError as exc:
@@ -910,6 +1381,13 @@ def _prewrite_user_turn(
                 if conn.in_transaction:
                     conn.rollback()
                 result["duplicate"] = True
+                if runner_id is not None:
+                    conn.execute(
+                        "UPDATE chat_messages SET runner_id = ? "
+                        "WHERE session_id = ? AND turn_id = ? AND role = 'user'",
+                        (runner_id, session_id, turn_id),
+                    )
+                    conn.commit()
                 logger.info(
                     "durable turn pre-write: turn %s already exists in session %s; "
                     "continuing on the existing row",
@@ -982,6 +1460,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
         else None
     )
     mode = payload.get("mode")
+    runner_id = payload.get("runner_id")
 
     existing = conn.execute(
         "SELECT id FROM chat_messages "
@@ -994,11 +1473,12 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
             "UPDATE chat_messages SET content = ?, sources = ?, memories = ?, "
             "wiki_refs = ?, kms_refs = ?, mode = ?, status = ?, "
             "citation_confidence = ?, unverifiable_claims = ?, "
-            "currency_warnings = ?, citation_enforcement = ? WHERE id = ?",
+            "currency_warnings = ?, citation_enforcement = ?, "
+            "runner_id = COALESCE(?, runner_id) WHERE id = ?",
             (
                 content, sources_json, memories_json, wiki_refs_json,
                 kms_refs_json, mode, status, citation_json, claims_json,
-                currency_json, enforcement_json, existing[0],
+                currency_json, enforcement_json, runner_id, existing[0],
             ),
         )
         return
@@ -1016,11 +1496,12 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
             "FROM chat_messages WHERE session_id = ?), "
             "turn_id = ?, status = ?, mode = ?, kms_refs = ?, "
             "citation_confidence = ?, unverifiable_claims = ?, "
-            "currency_warnings = ?, citation_enforcement = ? WHERE id = ?",
+            "currency_warnings = ?, citation_enforcement = ?, runner_id = ? "
+            "WHERE id = ?",
             (
                 session_id, turn_id, status, mode, kms_refs_json,
                 citation_json, claims_json, currency_json, enforcement_json,
-                new_id,
+                runner_id, new_id,
             ),
         )
     except sqlite3.IntegrityError as exc:
@@ -1042,11 +1523,12 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
             "UPDATE chat_messages SET content = ?, sources = ?, memories = ?, "
             "wiki_refs = ?, kms_refs = ?, mode = ?, status = ?, "
             "citation_confidence = ?, unverifiable_claims = ?, "
-            "currency_warnings = ?, citation_enforcement = ? WHERE id = ?",
+            "currency_warnings = ?, citation_enforcement = ?, "
+            "runner_id = COALESCE(?, runner_id) WHERE id = ?",
             (
                 content, sources_json, memories_json, wiki_refs_json,
                 kms_refs_json, mode, status, citation_json, claims_json,
-                currency_json, enforcement_json, existing[0],
+                currency_json, enforcement_json, runner_id, existing[0],
             ),
         )
 
@@ -1221,6 +1703,8 @@ def stream_chat_response(
             "unverifiable_claims": None,
             "currency_warnings": None,
             "citation_enforcement": None,
+            # PR #1300: the user whose request runs this turn.
+            "runner_id": user_id,
         },
     }
     durable_active = (
@@ -1235,6 +1719,8 @@ def stream_chat_response(
         collected_content = turn_state["collected_content"]
         sources = []
         memories_used = []
+        personal_memory_in_context = False
+        personal_memory_labels: List[str] = []
         wiki_used: List[Dict[str, Any]] = []
         kms_used: List[Dict[str, Any]] = []
         answer_contract = None
@@ -1364,6 +1850,12 @@ def stream_chat_response(
                     elif chunk_type == "done":
                         sources = chunk.get("sources", [])
                         memories_used = chunk.get("memories_used", [])
+                        personal_memory_in_context = bool(
+                            chunk.get("personal_memory_in_context")
+                        )
+                        personal_memory_labels = list(
+                            chunk.get("personal_memory_labels") or []
+                        )
                         wiki_used = chunk.get("wiki_used", [])
                         kms_used = chunk.get("kms_used", [])
                         score_type = chunk.get("score_type", score_type)
@@ -1557,6 +2049,8 @@ def stream_chat_response(
                     wiki_refs=wiki_used,
                     doc_sources=sources,
                     memories=memories_used,
+                    personal_memory_in_context=personal_memory_in_context,
+                    personal_memory_labels=personal_memory_labels,
                 )
             )
             _background_tasks.add(task)
@@ -1642,6 +2136,7 @@ def stream_chat_response(
                     durable_session_id,
                     durable_turn_id,
                     message,
+                    user_id,
                 )
                 turn_state["prewrite_ok"] = prewrite["ok"]
                 # Retention / log reset (issue #555): a fresh generation
@@ -1807,10 +2302,25 @@ def stream_chat_response(
                 )
                 if last_sent > max_seq:
                     last_sent = max_seq
+            if entry is not None and user_id != entry.runner_id:
+                # PR #1300: a reader other than the turn's runner gets no
+                # token deltas until the turn is finished — its done frame
+                # says which cited memories are personal to the runner, and
+                # the answer sentences citing them are dropped from the
+                # whole replayed turn. Same frames, delivered at the end.
+                while not entry.finished:
+                    try:
+                        await asyncio.wait_for(
+                            reader_wake.wait(), timeout=CHAT_HEARTBEAT_INTERVAL
+                        )
+                    except asyncio.TimeoutError:
+                        yield _sse_heartbeat()
+                    reader_wake.clear()
             while True:
                 frames = await asyncio.to_thread(
                     _fetch_stream_events_sync,
                     db_pool, durable_session_id, durable_turn_id, last_sent,
+                    user_id, entry is None or entry.finished,
                 )
                 for frame_seq, payload in frames:
                     yield _sse_frame(payload, frame_seq)
@@ -1833,6 +2343,7 @@ def stream_chat_response(
                 frames = await asyncio.to_thread(
                     _fetch_stream_events_sync,
                     db_pool, durable_session_id, durable_turn_id, last_sent,
+                    user_id, entry is None or entry.finished,
                 )
                 if frames:
                     continue
@@ -1951,7 +2462,7 @@ def stream_chat_response(
         registry = _turn_registry()
         entry = registry.get(key)
         if entry is None:
-            entry = _TurnStream(durable_session_id, durable_turn_id)
+            entry = _TurnStream(durable_session_id, durable_turn_id, user_id)
             registry[key] = entry
 
             def _wake_on_done(_task, e=entry) -> None:
@@ -2023,6 +2534,8 @@ async def non_stream_chat_response(
     collected_content = []
     sources = []
     memories_used = []
+    personal_memory_in_context = False
+    personal_memory_labels: List[str] = []
     wiki_used: List[Dict[str, Any]] = []
     kms_used: List[Dict[str, Any]] = []
     score_type = "distance"
@@ -2066,6 +2579,8 @@ async def non_stream_chat_response(
             elif chunk_type == "done":
                 sources = chunk.get("sources", [])
                 memories_used = chunk.get("memories_used", [])
+                personal_memory_in_context = bool(chunk.get("personal_memory_in_context"))
+                personal_memory_labels = list(chunk.get("personal_memory_labels") or [])
                 wiki_used = chunk.get("wiki_used", [])
                 kms_used = chunk.get("kms_used", [])
                 score_type = chunk.get("score_type", score_type)
@@ -2136,6 +2651,8 @@ async def non_stream_chat_response(
                 wiki_refs=wiki_used,
                 doc_sources=sources,
                 memories=memories_used,
+                personal_memory_in_context=personal_memory_in_context,
+                personal_memory_labels=personal_memory_labels,
             )
         )
         _background_tasks.add(task)
@@ -2610,7 +3127,7 @@ async def get_session(
     Parses the sources field from JSON string to list.
     """
     # Get session
-    session_query = "SELECT id, vault_id, title, created_at, updated_at FROM chat_sessions WHERE id = ?"
+    session_query = "SELECT id, vault_id, title, created_at, updated_at, user_id FROM chat_sessions WHERE id = ?"
     session_result = await asyncio.to_thread(conn.execute, session_query, (session_id,))
     session_row = await asyncio.to_thread(session_result.fetchone)
 
@@ -2619,6 +3136,9 @@ async def get_session(
 
     if not await evaluate(user, "vault", session_row[1], "read"):
         raise HTTPException(status_code=403, detail="No read access to this vault")
+    # No owner check: #573 share links keep another member's session readable
+    # by vault readers (#1201 decision). Personal memories in it are redacted
+    # for every viewer but their author below (PR #1300).
 
     # Detect optional columns (older databases may lack them).
     table_info_cursor = await asyncio.to_thread(
@@ -2779,6 +3299,11 @@ async def get_session(
                 }
             )
 
+    if has_memories_col:
+        await asyncio.to_thread(
+            _redact_foreign_personal_memories, conn, messages, user["id"], session_row[5]
+        )
+
     return {
         "id": session_row[0],
         "vault_id": session_row[1],
@@ -2853,7 +3378,7 @@ async def fork_session(
     # Fetch original session
     session_result = await asyncio.to_thread(
         conn.execute,
-        "SELECT id, vault_id, title FROM chat_sessions WHERE id = ?",
+        "SELECT id, vault_id, title, user_id FROM chat_sessions WHERE id = ?",
         (session_id,),
     )
     session_row = await asyncio.to_thread(session_result.fetchone)
@@ -2974,6 +3499,47 @@ async def fork_session(
     source_turn_all = await asyncio.to_thread(turn_source_result.fetchall)
     source_turn_rows = source_turn_all[: len(forked_rows)]
 
+    # PR #1300: each copied row's recorded runner, positionally, so the copy
+    # is redacted for the forking user against the right author (the
+    # original session owner for a legacy row with none) and keeps it. A
+    # legacy row's copy keeps runner NULL: its content predates personal
+    # memories, so it stays under the legacy rule in the fork too.
+    has_runner_col = "runner_id" in fork_col_names
+    source_runners: List[Any] = [None] * len(forked_rows)
+    if has_runner_col:
+        source_runner_result = await asyncio.to_thread(
+            conn.execute,
+            f"SELECT runner_id FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
+            anchor_params,
+        )
+        source_runners = [
+            r[0] for r in (await asyncio.to_thread(source_runner_result.fetchall))[: len(forked_rows)]
+        ]
+
+    # PR #1300: the copy is the forking user's own session, so it stores only
+    # the memories they may see — another user's personal memory is
+    # persisted redacted (label kept so [M#] still resolves). A scope-less
+    # entry whose memory row is gone counts as the row's author's (its
+    # runner; non-personal on a legacy row). The answer sentences citing such a
+    # memory — or, for a forker other than the author, citing a label no
+    # visible entry covers — are dropped from the copied content too.
+    fork_redacted: List[Tuple[Optional[str], Optional[str], Optional[str]]] = (
+        await asyncio.to_thread(
+            _redact_memories_json_for_viewer,
+            conn, [(row[1], row[3]) for row in forked_rows], user["id"], session_row[3],
+            [row[0] for row in forked_rows], source_runners,
+            [
+                source_turn_rows[i][3] if i < len(source_turn_rows) else None
+                for i in range(len(forked_rows))
+            ],
+        )
+        if has_memories_col
+        else [
+            (row[1], None, source_turn_rows[i][3] if i < len(source_turn_rows) else None)
+            for i, row in enumerate(forked_rows)
+        ]
+    )
+
     # Create new forked session and copy messages atomically.
     fork_title = f"Branch of {session_row[2] or 'conversation'}"
     try:
@@ -2987,20 +3553,20 @@ async def fork_session(
 
         # Copy messages into the new session — preserve sources, memories, and wiki_refs.
         if has_memories_col and has_wiki_refs_col:
-            for row in forked_rows:
+            for row, (content, mem_json, _claims) in zip(forked_rows, fork_redacted):
                 await asyncio.to_thread(
                     conn.execute,
                     "INSERT INTO chat_messages (session_id, role, content, sources, memories, wiki_refs, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
-                    (new_session_id, row[0], row[1], row[2], row[3], row[4]),
+                    (new_session_id, row[0], content, row[2], mem_json, row[4]),
                 )
         elif has_memories_col:
-            for row in forked_rows:
+            for row, (content, mem_json, _claims) in zip(forked_rows, fork_redacted):
                 await asyncio.to_thread(
                     conn.execute,
                     "INSERT INTO chat_messages (session_id, role, content, sources, memories, created_at) "
                     "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
-                    (new_session_id, row[0], row[1], row[2], row[3]),
+                    (new_session_id, row[0], content, row[2], mem_json),
                 )
         else:
             for row in forked_rows:
@@ -3061,6 +3627,9 @@ async def fork_session(
                 else (None, None, None, None, None, None)
             )
             turn_id_val, status_val, cit_raw, claims_raw, currency_raw, enforcement_raw = turn_vals
+            # PR #1300: persist the forker-visible claims (hidden sentences dropped).
+            if pos - 1 < len(fork_redacted):
+                claims_raw = fork_redacted[pos - 1][2]
             if has_fork_honesty_cols:
                 await asyncio.to_thread(
                     conn.execute,
@@ -3076,6 +3645,12 @@ async def fork_session(
                     "UPDATE chat_messages SET seq = ?, turn_id = ?, status = ?, "
                     "citation_confidence = ?, unverifiable_claims = ? WHERE id = ?",
                     (pos, turn_id_val, status_val, cit_raw, claims_raw, new_id),
+                )
+            if has_runner_col and pos - 1 < len(source_runners):
+                await asyncio.to_thread(
+                    conn.execute,
+                    "UPDATE chat_messages SET runner_id = ? WHERE id = ?",
+                    (source_runners[pos - 1], new_id),
                 )
         await asyncio.to_thread(conn.commit)
     except Exception:
@@ -3228,6 +3803,11 @@ async def fork_session(
                     **fork_turn_by_id.get(row[0], {}),
                 }
             )
+
+    if has_memories_col:
+        await asyncio.to_thread(
+            _redact_foreign_personal_memories, conn, messages, user["id"], session_row[3]
+        )
 
     return {
         "id": new_session_id,
@@ -3544,6 +4124,15 @@ async def add_message(
             (kms_refs_json, message_id),
         )
 
+    # PR #1300: the caller is the row's author (whose personal memories its
+    # citations may resolve to; every other viewer gets them redacted).
+    if "runner_id" in col_names_add:
+        await asyncio.to_thread(
+            conn.execute,
+            "UPDATE chat_messages SET runner_id = ? WHERE id = ?",
+            (user["id"], message_id),
+        )
+
     # Persist durable turn-lifecycle fields (issue #507): per-session seq for
     # stable ordering, turn linkage, terminal status, and DEEP-D-01 assessment
     # fields. Columns are guaranteed by run_migrations on every connect. The
@@ -3759,8 +4348,39 @@ async def add_messages_batch(
         # id returned — instead of inserting a duplicate. Rows without a
         # turn_id (pre-#507 clients) keep the legacy insert path verbatim.
         saved_ids: List[int] = []
+        # PR #1300: a caller other than the turn's author — the runner
+        # recorded on the stored row, else (legacy rows) the session owner;
+        # an admin, or any vault writer on a legacy NULL-owner session, both
+        # admitted by the owner-or-admin gate above — was served the turn
+        # with the personal memories it did not author redacted and the
+        # sentences citing them (or citing a label nothing covers) dropped.
+        # Its reconcile must not overwrite the author's interrupted/failed
+        # row with that lossy copy (the completion fence below only protects
+        # 'complete' rows), so with a known author it never reconciles onto
+        # a stored row; with none (NULL-owner session, no runner recorded)
+        # it does not when the stored row holds a personal memory hidden
+        # from it or its payload carries a redacted entry. The stored row is
+        # kept and echoed (redacted) below; a row with no stored counterpart
+        # is inserted as before. The author's own reconcile (an admin
+        # reconciling a turn it ran in another user's session included)
+        # proceeds.
+        stored_runners = await asyncio.to_thread(
+            _message_runner_ids,
+            conn,
+            [row["existing_id"] for row in prepared if row["existing_id"] is not None],
+        )
         for row in prepared:
             existing_id = row["existing_id"]
+            turn_author = stored_runners.get(existing_id, session_row[3])
+            if existing_id is not None and turn_author != user["id"] and (
+                turn_author is not None
+                or await asyncio.to_thread(
+                    _reconcile_would_lose_hidden_memories,
+                    conn, existing_id, row["memories_json"], user["id"],
+                )
+            ):
+                saved_ids.append(existing_id)
+                continue
             if existing_id is not None:
                 # Issue #1153 AC9 completion fence (F7c): a row the server
                 # already finalized as 'complete' is never downgraded by a
@@ -3774,7 +4394,7 @@ async def add_messages_batch(
                     "UPDATE chat_messages SET content = ?, sources = ?, memories = ?, "
                     "wiki_refs = ?, status = ?, citation_confidence = ?, "
                     "unverifiable_claims = ?, currency_warnings = ?, "
-                    "citation_enforcement = ?, mode = ?, kms_refs = ? "
+                    "citation_enforcement = ?, mode = ?, kms_refs = ?, runner_id = ? "
                     "WHERE id = ? AND (status IS NULL OR status != 'complete')",
                     (
                         row["content"],
@@ -3788,6 +4408,10 @@ async def add_messages_batch(
                         row["enforcement_json"],
                         row["mode"],
                         row["kms_refs_json"],
+                        # PR #1300: the caller wrote this content, so it is
+                        # the row's runner — a legacy row it reconciles is
+                        # no longer legacy.
+                        user["id"],
                         existing_id,
                     ),
                 )
@@ -3817,7 +4441,7 @@ async def add_messages_batch(
                 "UPDATE chat_messages SET seq = (SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?), "
                 "turn_id = ?, status = ?, citation_confidence = ?, unverifiable_claims = ?, "
                 "currency_warnings = ?, citation_enforcement = ?, "
-                "mode = ?, kms_refs = ? WHERE id = ?",
+                "mode = ?, kms_refs = ?, runner_id = ? WHERE id = ?",
                 (
                     session_id,
                     row["turn_id"],
@@ -3828,6 +4452,7 @@ async def add_messages_batch(
                     row["enforcement_json"],
                     row["mode"],
                     row["kms_refs_json"],
+                    user["id"],
                     new_id,
                 ),
             )
@@ -3916,6 +4541,13 @@ async def add_messages_batch(
                 "citation_enforcement": _safe_json_loads(row[15]),
             }
         )
+
+    # PR #1300: a reconciled row echoes what is STORED — the turn author's
+    # memories when the completion fence kept the row — so the caller sees
+    # only the personal memories they authored.
+    await asyncio.to_thread(
+        _redact_foreign_personal_memories, conn, messages_out, user["id"], session_row[3]
+    )
 
     return {"messages": messages_out}
 

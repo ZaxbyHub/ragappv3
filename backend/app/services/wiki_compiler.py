@@ -471,7 +471,7 @@ class WikiCompiler:
             **create_kwargs,
         )
 
-    def _begin_promote_write(self, memory_id: int) -> None:
+    def _begin_promote_write(self, memory_id: int, vault_id: Optional[int]) -> None:
         """Open the write transaction for promote_memory's next write and
         re-check the memory under its lock (issue #1168).
 
@@ -479,8 +479,9 @@ class WikiCompiler:
         commit one by one, so a re-scope to personal can commit in between.
         ``BEGIN IMMEDIATE`` takes the same database write lock the memory
         routes take; the next write joins this transaction and commits with
-        it. A memory that is gone or now personal refuses with the same
-        not-found ``ValueError`` as the initial check, writing nothing.
+        it. A memory that is gone, now personal, or moved out of the vault
+        (or global tier) promote read it in refuses with the same not-found
+        ``ValueError`` as the initial check, writing nothing.
         """
         if self._db.in_transaction:
             # A previous guarded step opened the transaction and wrote
@@ -489,17 +490,23 @@ class WikiCompiler:
             self._db.commit()
         self._db.execute("BEGIN IMMEDIATE")
         try:
-            self._check_memory_promotable(memory_id)
+            self._check_memory_promotable(memory_id, vault_id)
         except ValueError:
             self._db.rollback()
             raise
 
-    def _check_memory_promotable(self, memory_id: int) -> None:
-        """Refuse (not-found ``ValueError``) a memory that is gone or personal."""
+    def _check_memory_promotable(self, memory_id: int, vault_id: Optional[int]) -> None:
+        """Refuse (not-found ``ValueError``) a memory that is gone, personal,
+        or no longer where promote_memory authorized it: ``vault_id`` is the
+        memory's vault as first read (None = global tier). A concurrent move
+        to another vault, or a re-scope between vault and global, voids that
+        authorization. (With the vault unchanged, the only scope change left
+        is to personal, refused above.)
+        """
         row = self._db.execute(
-            "SELECT scope FROM memories WHERE id = ?", (memory_id,)
+            "SELECT scope, vault_id FROM memories WHERE id = ?", (memory_id,)
         ).fetchone()
-        if row is None or row[0] == "personal":
+        if row is None or row[0] == "personal" or row[1] != vault_id:
             raise ValueError(f"Memory {memory_id} not found")
 
     def promote_memory(
@@ -569,7 +576,7 @@ class WikiCompiler:
         extraction = extract_entities_from_text(content)
 
         def guard() -> None:
-            self._begin_promote_write(memory_id)
+            self._begin_promote_write(memory_id, memory_vault_id)
 
         entities_created: list = []
         claims_created: list = []
@@ -579,132 +586,142 @@ class WikiCompiler:
         primary_acronym = extraction.acronyms[0]["acronym"] if extraction.acronyms else None
         inferred_page_type = page_type or ("acronym" if primary_acronym else "entity")
 
-        # Determine or create page
-        if target_page_id:
-            page = self._store.get_page(target_page_id)
-            if not page or page.vault_id != vault_id:
-                raise ValueError(f"Target page {target_page_id} not found in vault {vault_id}")
-        else:
-            if primary_acronym:
-                slug = normalize_slug(f"acronym/{primary_acronym.lower()}")
-                title = primary_acronym
+        # A failure mid-write (e.g. attach_source raising after its claim was
+        # inserted) must not leave the guarded transaction open: the next
+        # promote on this connection would commit it in _begin_promote_write,
+        # publishing the half-written step (a claim without its memory
+        # source). Roll it back before re-raising.
+        try:
+            # Determine or create page
+            if target_page_id:
+                page = self._store.get_page(target_page_id)
+                if not page or page.vault_id != vault_id:
+                    raise ValueError(f"Target page {target_page_id} not found in vault {vault_id}")
             else:
-                slug = normalize_slug(content[:60])
-                title = content[:80].strip()
-            # Check for existing page with same slug
-            existing_row = self._db.execute(
-                "SELECT id FROM wiki_pages WHERE vault_id = ? AND slug = ?", (vault_id, slug)
-            ).fetchone()
-            if existing_row:
-                page = self._store.get_page(existing_row[0], load_relations=False)
-            else:
+                if primary_acronym:
+                    slug = normalize_slug(f"acronym/{primary_acronym.lower()}")
+                    title = primary_acronym
+                else:
+                    slug = normalize_slug(content[:60])
+                    title = content[:80].strip()
+                # Check for existing page with same slug
+                existing_row = self._db.execute(
+                    "SELECT id FROM wiki_pages WHERE vault_id = ? AND slug = ?", (vault_id, slug)
+                ).fetchone()
+                if existing_row:
+                    page = self._store.get_page(existing_row[0], load_relations=False)
+                else:
+                    guard()
+                    page = self._store.create_page(
+                        vault_id=vault_id,
+                        title=title,
+                        page_type=inferred_page_type,
+                        slug=slug,
+                        markdown=content,
+                        status=status,
+                        created_by=created_by,
+                        # Provenance of a page whose body is the memory's text:
+                        # it keeps the memory from becoming personal while the
+                        # page exists (issue #1168).
+                        activity_details={"source_memory_id": memory_id},
+                    )
+
+            page_id = page.id  # type: ignore[union-attr]
+
+            # Create/upsert acronym entities
+            for acronym_info in extraction.acronyms:
                 guard()
-                page = self._store.create_page(
+                entity = self._store.upsert_entity(
                     vault_id=vault_id,
-                    title=title,
-                    page_type=inferred_page_type,
-                    slug=slug,
-                    markdown=content,
-                    status=status,
-                    created_by=created_by,
-                    # Provenance of a page whose body is the memory's text:
-                    # it keeps the memory from becoming personal while the
-                    # page exists (issue #1168).
-                    activity_details={"source_memory_id": memory_id},
+                    canonical_name=acronym_info["acronym"],
+                    entity_type="acronym",
+                    aliases=[acronym_info["full_name"]],
+                    page_id=page_id,
                 )
+                entities_created.append(entity)
 
-        page_id = page.id  # type: ignore[union-attr]
+            # Create person entities
+            seen_persons: set[str] = set()
+            person_entity_map: dict[str, int] = {}
+            for person_name in extraction.persons:
+                if person_name in seen_persons:
+                    continue
+                seen_persons.add(person_name)
+                guard()
+                entity = self._store.upsert_entity(
+                    vault_id=vault_id,
+                    canonical_name=person_name,
+                    entity_type="person",
+                )
+                entities_created.append(entity)
+                person_entity_map[person_name] = entity.id
 
-        # Create/upsert acronym entities
-        for acronym_info in extraction.acronyms:
-            guard()
-            entity = self._store.upsert_entity(
-                vault_id=vault_id,
-                canonical_name=acronym_info["acronym"],
-                entity_type="acronym",
-                aliases=[acronym_info["full_name"]],
-                page_id=page_id,
-            )
-            entities_created.append(entity)
+            # Build entity id map for relations
+            entity_id_map: dict[str, int] = {}
+            for e in entities_created:
+                entity_id_map[e.canonical_name] = e.id
 
-        # Create person entities
-        seen_persons: set[str] = set()
-        person_entity_map: dict[str, int] = {}
-        for person_name in extraction.persons:
-            if person_name in seen_persons:
-                continue
-            seen_persons.add(person_name)
-            guard()
-            entity = self._store.upsert_entity(
-                vault_id=vault_id,
-                canonical_name=person_name,
-                entity_type="person",
-            )
-            entities_created.append(entity)
-            person_entity_map[person_name] = entity.id
+            # Create claims and relations from role_claims (idempotent)
+            for role_claim in extraction.role_claims:
+                subj_name = role_claim["subject"]
+                pred = role_claim["predicate"]
+                obj_name = role_claim["object_person"]
+                sentence = role_claim["sentence"]
 
-        # Build entity id map for relations
-        entity_id_map: dict[str, int] = {}
-        for e in entities_created:
-            entity_id_map[e.canonical_name] = e.id
-
-        # Create claims and relations from role_claims (idempotent)
-        for role_claim in extraction.role_claims:
-            subj_name = role_claim["subject"]
-            pred = role_claim["predicate"]
-            obj_name = role_claim["object_person"]
-            sentence = role_claim["sentence"]
-
-            claim, _created = self._find_or_create_claim(
-                vault_id=vault_id,
-                claim_text=sentence,
-                source_kind="memory",
-                source_identity={"memory_id": memory_id, "source_label": f"memory:{memory_id}"},
-                source_type="memory",
-                page_id=page_id,
-                claim_type="fact",
-                subject=subj_name,
-                predicate=pred,
-                object=obj_name,
-                status="active",
-                confidence=0.8,
-                created_by=created_by,
-                quote=sentence,
-                write_guard=guard,
-                # A new claim and its memory source commit together, inside
-                # the guarded transaction (create_claim would otherwise
-                # commit the claim alone, before its provenance).
-                commit=False,
-            )
-            if _created:
-                self._store.attach_source(
-                    claim_id=claim.id,
+                claim, _created = self._find_or_create_claim(
+                    vault_id=vault_id,
+                    claim_text=sentence,
                     source_kind="memory",
-                    memory_id=memory_id,
-                    source_label=f"memory:{memory_id}",
-                    quote=content,
+                    source_identity={"memory_id": memory_id, "source_label": f"memory:{memory_id}"},
+                    source_type="memory",
+                    page_id=page_id,
+                    claim_type="fact",
+                    subject=subj_name,
+                    predicate=pred,
+                    object=obj_name,
+                    status="active",
+                    confidence=0.8,
+                    created_by=created_by,
+                    quote=sentence,
+                    write_guard=guard,
+                    # A new claim and its memory source commit together, inside
+                    # the guarded transaction (create_claim would otherwise
+                    # commit the claim alone, before its provenance).
+                    commit=False,
+                )
+                if _created:
+                    self._store.attach_source(
+                        claim_id=claim.id,
+                        source_kind="memory",
+                        memory_id=memory_id,
+                        source_label=f"memory:{memory_id}",
+                        quote=content,
+                        confidence=0.8,
+                    )
+                    self._db.commit()
+                claims_created.append(self._store.get_claim(claim.id))
+
+                # Create relation if both entities are known (idempotent)
+                subj_id = entity_id_map.get(subj_name)
+                obj_id = entity_id_map.get(obj_name)
+                relation = self._find_or_create_relation(
+                    vault_id=vault_id,
+                    predicate=pred,
+                    subject_entity_id=subj_id,
+                    object_entity_id=obj_id,
+                    object_text=obj_name if not obj_id else None,
+                    claim_id=claim.id,
                     confidence=0.8,
                 )
+                relations_created.append(relation)
+
+            if self._db.in_transaction:
+                # Close a guarded transaction a no-op step left open.
                 self._db.commit()
-            claims_created.append(self._store.get_claim(claim.id))
-
-            # Create relation if both entities are known (idempotent)
-            subj_id = entity_id_map.get(subj_name)
-            obj_id = entity_id_map.get(obj_name)
-            relation = self._find_or_create_relation(
-                vault_id=vault_id,
-                predicate=pred,
-                subject_entity_id=subj_id,
-                object_entity_id=obj_id,
-                object_text=obj_name if not obj_id else None,
-                claim_id=claim.id,
-                confidence=0.8,
-            )
-            relations_created.append(relation)
-
-        if self._db.in_transaction:
-            # Close a guarded transaction a no-op step left open.
-            self._db.commit()
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.rollback()
+            raise
 
         # Reload page with all relations
         page = self._store.get_page(page_id)
@@ -729,7 +746,9 @@ class WikiCompiler:
                 curator_out,
                 vault_id=vault_id,
                 page_id=page_id,
-                write_check=lambda: self._check_memory_promotable(memory_id),
+                write_check=lambda: self._check_memory_promotable(
+                    memory_id, memory_vault_id
+                ),
                 memory_source={"memory_id": memory_id, "quote": content},
             )
             if curator_out is not None
@@ -775,6 +794,18 @@ class WikiCompiler:
         wiki_refs: list = input_json.get("wiki_refs") or []
         doc_sources: list = input_json.get("doc_sources") or []
         memories: list = input_json.get("memories") or []
+
+        # Issue #1168 / PR #1300 F-001 defence in depth: the enqueue path
+        # strips personal memories, but a job queued before that fix (or by
+        # any other producer) may still carry them. Drop the answer
+        # sentences citing a personal memory and every personal entry, so
+        # neither their claims, sources nor extracted entities reach the
+        # vault-readable wiki.
+        from app.services.wiki_citation_helpers import drop_personal_memory_evidence
+
+        assistant_answer, memories, per_claim_sources = drop_personal_memory_evidence(
+            self._db, assistant_answer, memories, per_claim_sources
+        )
 
         if not assistant_answer:
             return {"page": None, "claims": [], "entities": [], "relations": [], "skipped": True}

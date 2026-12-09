@@ -78,7 +78,27 @@ from app.services.vision_evidence import (
     VisionRunContext,
     apply_vision_to_sources,
 )
+from app.services.wiki_citation_helpers import (
+    cited_memory_labels as _grouped_cited_memory_labels,
+)
 from app.utils.fusion import rrf_fuse
+
+
+def cited_memory_labels(response: str) -> Set[str]:
+    """Every ``[M#]`` label the response cites, grouped blocks included.
+
+    PR #1300: parse_citations (shared with the trace, the abstention
+    decision and citation repair) matches single-bracket ``[M#]`` only, so a
+    memory cited only in a grouped block such as ``[M1, M2]`` / ``[S1, M1]``
+    would be missing from ``memories_used`` — and session reads could then
+    not tell that the sentence citing a personal memory must be hidden.
+    Grouped blocks are parsed with the grammar the session redaction drops
+    by (``wiki_citation_helpers.cited_memory_labels``: ``,``/``;``
+    separators, S/M/W/K/D labels such as ``[K1, M1]``).
+    """
+    _sources, single = parse_citations(response)
+    return set(single) | _grouped_cited_memory_labels(response)
+
 
 # Agentic tools are imported lazily behind the agentic_rag_enabled flag
 # (rag_engine is never imported by agentic_tools at module level, so this
@@ -2574,7 +2594,7 @@ class RAGEngine:
             variants_dropped,
             exact_match_promoted,
             token_pack_stats,
-            cited_labels=set(cited_memories),
+            cited_labels=cited_memory_labels(full_response),
             wiki_candidates=wiki_evidence,
             cited_wiki_labels=set(cited_wikis),
             kms_candidates=kms_evidence,
@@ -4211,6 +4231,11 @@ class RAGEngine:
                     "score_type": getattr(mem, "score_type", None) or "fts",
                     "created_at": getattr(mem, "created_at", None),
                     "updated_at": getattr(mem, "updated_at", None),
+                    # Issue #1168: downstream consumers (the query wiki
+                    # compile job, session reads) must tell a personal
+                    # memory from a shared one without re-reading the row.
+                    "scope": getattr(mem, "scope", None),
+                    "created_by": getattr(mem, "created_by", None),
                 }
             )
 
@@ -4236,6 +4261,24 @@ class RAGEngine:
             "kms_used": kms_used,
             "retrieval_debug": retrieval_debug,
             "score_type": score_type,
+            # Issue #1168 / PR #1300: memories_used lists only CITED memories,
+            # but an uncited sentence may still restate a personal memory
+            # that was in the prompt. The chat route reads this (never sends
+            # it to the client) so the query wiki compile keeps only the
+            # sentences citing a non-personal source.
+            "personal_memory_in_context": any(
+                getattr(mem, "scope", None) == "personal" for mem in memories
+            ),
+            # The [M#] labels of every RETRIEVED personal memory, cited or
+            # not (labels follow the prompt order above). The chat route
+            # reads this (never sends it to the client) to drop the sentences
+            # citing them, grouped citations such as "[M1, M2]" included,
+            # before the wiki compile.
+            "personal_memory_labels": [
+                f"M{idx + 1}"
+                for idx, mem in enumerate(memories)
+                if getattr(mem, "scope", None) == "personal"
+            ],
         }
 
     def _ensure_services(self) -> None:

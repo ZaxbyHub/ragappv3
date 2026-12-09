@@ -12,6 +12,14 @@ authenticated user could read, create, update, delete, and promote global
 memories, and global memories leaked into non-admin chat prompts via the RAG
 retrieval path. Global memories are now admin/superadmin-only on every path:
 
+> **Refined by #1168.** Memories now carry an explicit `scope`. A row with
+> `vault_id IS NULL` **and** `scope = 'personal'` is not global: it is an
+> author-only personal memory (for example one detached from a deleted
+> vault), visible to and usable by its author alone — admins included get
+> no access. Only `vault_id IS NULL` rows whose scope is not `personal` are
+> the admin-only global memories described here. See
+> `docs/releases/pending/1168-memory-scope-vault-deletion.md`.
+
 - **Read**: `GET /memories?vault_id=N` and `/memories/search` return global
   rows only to admins; `MemoryStore.search_memories` gained an
   `include_global` flag (default `False`, fail-closed) threaded from the
