@@ -93,9 +93,13 @@ _MAX_THINKING_BUFFER = 1024 * 1024  # 1MB max thinking buffer
 # past the read timeout (review PRR-001 / F-1).
 _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 
-# Matches a complete <think> open tag case-insensitively, with optional attributes.
-# Examples: <think>, <THINK>, <think type="reasoning">, <Think foo="bar">
-_THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE)
+# The head of a <think> open tag, case-insensitively (<think>, <THINK>,
+# <Think foo="bar">). The complete opener is located by ``_find_think_open``:
+# a regex for it would need an unbounded ``[^>]*`` tail, which costs a scan
+# of the rest of the buffer at every candidate head (issue #1305).
+_THINK_OPEN_HEAD_RE = re.compile(r"<think", re.IGNORECASE)
+# Whitespace as the regex engine defines it (the class the old opener used).
+_WHITESPACE_RE = re.compile(r"\s")
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 # Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
@@ -111,6 +115,23 @@ _THINKING_PROCESS_MARKER = "Thinking Process:"
 # open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
 # the per-chunk rescan cost; a longer held prefix is released as answer text.
 _PREFIX_HOLD_LIMIT = 4096
+
+
+def _find_think_open(text: str, pos: int = 0) -> Optional[tuple[int, int]]:
+    """Bounds of the first complete ``<think ...>`` opener at or after ``pos``, as
+    ``<think(?:\\s[^>]*)?>`` matches it, in time linear in ``len(text)`` (issue #1305)."""
+    search_pos = pos
+    while (head := _THINK_OPEN_HEAD_RE.search(text, search_pos)) is not None:
+        start, end = head.start(), head.end()
+        if end < len(text):
+            if text[end] == ">":
+                return start, end + 1
+            if _WHITESPACE_RE.match(text, end):
+                tag_end = text.find(">", end + 1)
+                # no '>' after this head: no later head can have one either
+                return None if tag_end < 0 else (start, tag_end + 1)
+        search_pos = start + 1
+    return None
 
 
 class _ThinkStreamFilter:
@@ -172,7 +193,7 @@ class _ThinkStreamFilter:
             elif self._mode == "prefix":
                 stripped = self.buffer.lstrip()
                 ws = len(self.buffer) - len(stripped)
-                open_match = _THINK_OPEN_RE.match(stripped)
+                open_match = _find_think_open(stripped)
                 if stripped.startswith("_lhs"):
                     logger.debug(
                         "Filtering thinking content from model response (_lhs/_rhs pattern)"
@@ -185,12 +206,12 @@ class _ThinkStreamFilter:
                     )
                     out.append(self.buffer[:ws])
                     self._open("process", ws + len(_THINKING_PROCESS_MARKER))
-                elif open_match:
+                elif open_match is not None and open_match[0] == 0:
                     logger.debug(
                         "Filtering thinking content from model response (<think> pattern)"
                     )
                     out.append(self.buffer[:ws])
-                    self._open("think", ws + open_match.end())
+                    self._open("think", ws + open_match[1])
                 elif (
                     "<think".startswith(stripped.lower())
                     or _THINKING_PROCESS_MARKER.startswith(stripped)
@@ -203,7 +224,7 @@ class _ThinkStreamFilter:
                 else:
                     self._mode = "content"
             else:
-                open_match = _THINK_OPEN_RE.search(self.buffer)
+                open_match = _find_think_open(self.buffer)
                 if open_match is None:
                     out.append(self.buffer)
                     self.buffer = ""
@@ -211,8 +232,8 @@ class _ThinkStreamFilter:
                 logger.debug(
                     "Filtering thinking content from model response (<think> pattern)"
                 )
-                out.append(self.buffer[: open_match.start()])
-                self._open("think", open_match.end())
+                out.append(self.buffer[: open_match[0]])
+                self._open("think", open_match[1])
         result = "".join(out)
         if result.strip():
             self._shown = True
