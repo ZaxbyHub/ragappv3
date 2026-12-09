@@ -21,6 +21,7 @@ GET redaction (content and ``unverifiable_claims``), a failed turn
 strict wiki compile.
 """
 
+import gc
 import json
 import sqlite3
 import time
@@ -250,45 +251,66 @@ def test_crlf_closing_fence_closes_the_block():
 # ---------------------------------------------------------------------------
 
 SIZE = 200_000
+# Each builder makes an adversarial input of about ``n`` characters.
 SCALE_INPUTS = [
-    ("fence_lines", "```\n" * (SIZE // 4)),
-    ("fences_between_sentences", "```\nx\n```\nA. B. [M1]\n" * (SIZE // 22)),
-    ("fences_with_separators", "```\na. b. c. d. e. f.\n```\n" * (SIZE // 25)),
-    ("spaces", " " * SIZE + "x [M1]."),
-    ("tabs", "\t" * SIZE + "x [M1]."),
-    ("dots", ". " * (SIZE // 2)),
+    ("fence_lines", lambda n: "```\n" * (n // 4)),
+    ("fences_between_sentences", lambda n: "```\nx\n```\nA. B. [M1]\n" * (n // 22)),
+    ("fences_with_separators", lambda n: "```\na. b. c. d. e. f.\n```\n" * (n // 25)),
+    ("spaces", lambda n: " " * n + "x [M1]."),
+    ("tabs", lambda n: "\t" * n + "x [M1]."),
+    ("dots", lambda n: ". " * (n // 2)),
     # RV7 I-1: an indented line with many sentence ends (was ~33 s).
-    ("indented_line_sentences", "[M9] x.\n" + " " * (SIZE // 2) + "a. " * (SIZE // 6)),
-    ("tab_indented_line_sentences", "\t" * (SIZE // 2) + "a! " * (SIZE // 6)),
-    ("normal_10k_citations", "".join(
+    ("indented_line_sentences", lambda n: "[M9] x.\n" + " " * (n // 2) + "a. " * (n // 6)),
+    ("tab_indented_line_sentences", lambda n: "\t" * (n // 2) + "a! " * (n // 6)),
+    ("normal_citations", lambda n: "".join(
         f"Fact {i} is here [S{i % 9 + 1}, M{i % 5 + 1}]. Other [M{i % 7 + 1}].\n"
-        for i in range(5000)
-    )[:SIZE]),
+        for i in range(n // 40 + 1)
+    )[:n]),
 ]
 
 
-@pytest.mark.parametrize("name,answer", SCALE_INPUTS, ids=[s[0] for s in SCALE_INPUTS])
-def test_dropper_is_fast_on_200kb_inputs(name, answer):
+def _best_time(answer, shared):
+    # The cyclic GC is paused while timing: in a combined session its full
+    # collections scale with the whole test heap, not with this input, and
+    # would distort the growth ratio.
+    best = float("inf")
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(3):
+            started = time.perf_counter()
+            drop_sentences_citing_labels(answer, {"M1"}, shared)
+            best = min(best, time.perf_counter() - started)
+    finally:
+        gc.enable()
+    return best
+
+
+@pytest.mark.parametrize("name,build", SCALE_INPUTS, ids=[s[0] for s in SCALE_INPUTS])
+def test_dropper_scales_linearly_on_adversarial_inputs(name, build):
+    """Quadrupling the input must not grow the time ~16x (quadratic): each
+    of these inputs took seconds to a minute at 200KB before the fix and
+    ~0.1 s after. A growth ratio, not a wall-clock bound, so a loaded CI
+    worker (which slows both sizes alike) cannot fail it."""
+    small, big = build(SIZE // 4), build(SIZE)
     for shared in (None, set()):
-        started = time.perf_counter()
-        drop_sentences_citing_labels(answer, {"M1"}, shared)
-        assert time.perf_counter() - started < 2.0, name
+        t_small = _best_time(small, shared)
+        t_big = _best_time(big, shared)
+        assert t_big <= 8 * t_small + 0.05, (name, shared, t_small, t_big)
 
 
-# RV8 I-1: a footnote label cannot hold "[", so "[^[^[^..." spam is not
-# scanned up to 999 characters per "[^" (was ~1.6 s at 200KB; now ~0.02 s).
-CARET_INPUTS = [
-    ("caret_spam_with_definition", "[^1]: [M1]\n\n" + "[^" * (SIZE // 2)),
-    ("caret_spam_after_sentence", "x. " + "[^" * (SIZE // 2)),
-]
+def test_footnote_label_cannot_contain_a_bracket():
+    """RV8 I-1: a footnote label holds no "[" (as in CommonMark), so in
+    "[^[^[^..." spam each "[^" fails at the next "[" instead of scanning up
+    to 999 characters (that took ~1.6 s at 200KB)."""
+    from app.services.wiki_citation_helpers import (
+        _FOOTNOTE_DEF_RE,
+        _FOOTNOTE_REF_RE,
+    )
 
-
-@pytest.mark.parametrize("name,answer", CARET_INPUTS, ids=[c[0] for c in CARET_INPUTS])
-def test_footnote_caret_spam_is_cheap(name, answer):
-    for shared in (None, set()):
-        started = time.perf_counter()
-        drop_sentences_citing_labels(answer, {"M1"}, shared)
-        assert time.perf_counter() - started < 0.5, name
+    assert _FOOTNOTE_REF_RE.findall("[^[^1]") == ["1"]
+    assert _FOOTNOTE_REF_RE.search("[^a[b]") is None
+    assert [m.group(1) for m in _FOOTNOTE_DEF_RE.finditer("[^a[b]: [M1]")] == []
 
 
 # ---------------------------------------------------------------------------

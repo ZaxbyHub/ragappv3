@@ -377,11 +377,15 @@ def drop_sentences_citing_labels(
         return answer
     out: List[str] = []
     gap: Optional[str] = None
+    # The retained gap's newline count is cached: recounting a long gap for
+    # every dropped group after it would be quadratic.
+    gap_newlines = -1
     for idx, (start, end, _cites) in enumerate(groups):
         if idx:
             sep = answer[groups[idx - 1][1]:start]
-            if gap is None or sep.count("\n") >= gap.count("\n"):
-                gap = sep
+            sep_newlines = sep.count("\n")
+            if gap is None or sep_newlines >= gap_newlines:
+                gap, gap_newlines = sep, sep_newlines
         if keep[idx]:
             if out:
                 out.append(gap or " ")
