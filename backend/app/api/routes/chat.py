@@ -1192,6 +1192,26 @@ def _turn_registry() -> Dict[Tuple[int, str], _TurnStream]:
     return registry
 
 
+def _turn_reset_lock() -> asyncio.Lock:
+    """Serialize the live registry snapshot and the corresponding log reset."""
+    loop = asyncio.get_running_loop()
+    lock = getattr(loop, "_chat_turn_reset_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop._chat_turn_reset_lock = lock
+    return lock
+
+
+def _failed_turn_resets() -> Set[Tuple[int, str]]:
+    """Process-local tombstones for generations whose log reset did not commit."""
+    loop = asyncio.get_running_loop()
+    failed = getattr(loop, "_chat_failed_turn_resets", None)
+    if failed is None:
+        failed = set()
+        loop._chat_failed_turn_resets = failed
+    return failed
+
+
 def _sse_frame(data_json: str, seq: int) -> str:
     """SSE wire bytes for a logged frame (fastapi.sse canonical formatter).
 
@@ -1295,30 +1315,80 @@ def _max_stream_event_seq_sync(
         return 0
 
 
-def _purge_stream_events_sync(db_pool, session_id: int, turn_id: str) -> None:
-    """Log reset at fresh-generation start (issue #555).
+def _prune_completed_stream_events_sync(
+    conn, session_id: int, live_keys: Set[Tuple[int, str]],
+) -> None:
+    """Prune with one set-based DELETE while preserving current producers."""
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS _chat_stream_live_turns ("
+        "session_id INTEGER NOT NULL, turn_id TEXT NOT NULL, "
+        "PRIMARY KEY (session_id, turn_id)) WITHOUT ROWID"
+    )
+    conn.execute("DELETE FROM _chat_stream_live_turns")
+    conn.executemany(
+        "INSERT INTO _chat_stream_live_turns (session_id, turn_id) VALUES (?, ?)",
+        live_keys,
+    )
+    conn.execute(
+        "DELETE FROM chat_stream_events "
+        "WHERE (session_id = ? OR created_at < datetime('now', '-1 day')) "
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM _chat_stream_live_turns AS live "
+        "WHERE live.session_id = chat_stream_events.session_id "
+        "AND live.turn_id = chat_stream_events.turn_id)",
+        (session_id,),
+    )
 
-    Deletes the session's ENTIRE event log — the superseded older turns AND
-    any rows of THIS turn left over from a previous generation (client retry
-    semantics: the new generation restarts at seq 1, and stale frames of the
-    old attempt must never survive to be replayed) — plus rows older than a
-    day globally. Never raises — retention is best-effort housekeeping."""
-    try:
-        with db_pool.connection() as conn:
+
+def _purge_stream_events_sync(
+    db_pool, session_id: int, turn_id: str, live_keys: Set[Tuple[int, str]],
+) -> None:
+    """Reset this turn durably; retention housekeeping is best effort."""
+    with db_pool.connection() as conn:
+        with conn:
             conn.execute(
-                "DELETE FROM chat_stream_events WHERE session_id = ?",
-                (session_id,),
+                "DELETE FROM chat_stream_events WHERE session_id = ? AND turn_id = ?",
+                (session_id, turn_id),
             )
-            conn.execute(
-                "DELETE FROM chat_stream_events "
-                "WHERE created_at < datetime('now', '-1 day')"
-            )
-            conn.commit()
-    except Exception as exc:  # noqa: BLE001 — housekeeping only
-        logger.warning(
-            "chat_stream_events retention purge failed (session %s): %s",
-            session_id, exc,
-        )
+        try:
+            with conn:
+                _prune_completed_stream_events_sync(conn, session_id, live_keys)
+        except Exception:  # noqa: BLE001 — retention cannot veto a committed reset
+            logger.exception("Chat stream retention prune failed (session %s)", session_id)
+
+
+async def _reset_turn_stream(db_pool, entry: _TurnStream) -> None:
+    async with _turn_reset_lock():
+        live_keys = {
+            key for key, live in _turn_registry().items()
+            if not live.finished
+        }
+        reset = asyncio.create_task(asyncio.to_thread(
+            _purge_stream_events_sync, db_pool, entry.session_id, entry.turn_id, live_keys,
+        ))
+        try:
+            await asyncio.shield(reset)
+        except asyncio.CancelledError:
+            # A threaded SQLite write cannot be cancelled. Keep the lock until
+            # it settles so no successor starts writing ahead of this reset.
+            while not reset.done():
+                try:
+                    await asyncio.shield(reset)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:  # noqa: BLE001 — cancellation still propagates
+                    break
+            if not reset.cancelled():
+                reset.exception()
+            _failed_turn_resets().add((entry.session_id, entry.turn_id))
+            raise
+        except Exception:
+            _failed_turn_resets().add((entry.session_id, entry.turn_id))
+            raise
+        _failed_turn_resets().discard((entry.session_id, entry.turn_id))
+        entry.started.set()
+        for reader in entry.readers:
+            reader.set()
 
 
 def _prewrite_user_turn(
@@ -1544,10 +1614,10 @@ def _finalize_durable_turn_sync(db_pool, turn_state: Dict[str, Any], status: str
     failed — in every case the stream itself is unaffected.
     """
     try:
-        content = turn_state["payload"].get("content") or "".join(
-            turn_state["collected_content"]
-        )
-        if not content.strip():
+        content = turn_state["payload"].get("content")
+        if content is None:
+            content = "".join(turn_state["collected_content"])
+        if not sanitize_chat_messages_content(content).strip():
             # LIVE-01 parity: never persist an empty assistant row. The user
             # row (written pending at pre-write) is the durable record.
             turn_state["finalized"] = True
@@ -1693,7 +1763,7 @@ def stream_chat_response(
         "payload": {
             "session_id": durable_session_id,
             "turn_id": durable_turn_id,
-            "content": "",
+            "content": None,
             "mode": None,
             "sources": None,
             "memories": None,
@@ -2040,12 +2110,12 @@ def stream_chat_response(
         yield f"data: {json.dumps(done_payload)}\n\n"
 
         # Enqueue post-answer wiki compile job (non-blocking).
-        if vault_id is not None and (wiki_used or sources or memories_used):
+        if canonical_content.strip() and vault_id is not None and (wiki_used or sources or memories_used):
             task = asyncio.create_task(
                 _enqueue_wiki_compile_job(
                     vault_id=vault_id,
                     user_query=message,
-                    assistant_answer=full_content,
+                    assistant_answer=canonical_content,
                     wiki_refs=wiki_used,
                     doc_sources=sources,
                     memories=memories_used,
@@ -2090,6 +2160,7 @@ def stream_chat_response(
                 reader_wake.set()
 
         try:
+            await _reset_turn_stream(db_pool, entry)
             await asyncio.to_thread(get_telemetry().record_chat_turn, durable_turn_id or "")
             _queue_wait_started = time.monotonic()
             async with AsyncExitStack() as admission_stack:
@@ -2139,16 +2210,6 @@ def stream_chat_response(
                     user_id,
                 )
                 turn_state["prewrite_ok"] = prewrite["ok"]
-                # Retention / log reset (issue #555): a fresh generation
-                # starts from a clean event log — the session's older turns'
-                # rows AND any rows of this turn left over from a previous
-                # generation are purged before the first frame is logged, so
-                # a regenerate never collides with (or replays) stale frames.
-                await asyncio.to_thread(
-                    _purge_stream_events_sync,
-                    db_pool, durable_session_id, durable_turn_id,
-                )
-                entry.started.set()
                 # Auto-title ownership (issue #553): the pre-write is now the
                 # writer of a session's first user message, so it owns the
                 # first-turn auto-name trigger that add_messages_batch's
@@ -2247,6 +2308,10 @@ def stream_chat_response(
                             json.dumps({"type": "done", "sources": [], "memories_used": [], "wiki_used": [], "kms_used": [], "score_type": "distance", "turn_id": current_turn_id()}),
                         )
         except asyncio.CancelledError:
+            # Cancellation while waiting for the reset lock never entered
+            # _reset_turn_stream's handler; block reconnects to its old log.
+            if not entry.started.is_set():
+                _failed_turn_resets().add((entry.session_id, entry.turn_id))
             raise
         except Exception as producer_exc:  # noqa: BLE001 — plumbing must not
             # kill the turn silently; frames already logged stay replayable.
@@ -2254,11 +2319,6 @@ def stream_chat_response(
                 "Turn producer failed (session %s turn %s): %s",
                 durable_session_id, durable_turn_id, producer_exc,
             )
-        finally:
-            # Guaranteed reader gate release: even an early exit (admission
-            # rejection, cancellation before the purge) must not leave
-            # readers waiting on `started` — Event.set is sync-safe here.
-            entry.started.set()
 
     async def _resumable_event_stream(
         entry: Optional["stream_chat_response._TurnStream"],
@@ -2279,17 +2339,21 @@ def stream_chat_response(
         if entry is not None:
             entry.readers.add(reader_wake)
         try:
+            if entry is None and (durable_session_id, durable_turn_id) in _failed_turn_resets():
+                return
             if entry is not None:
-                # One-time gate: do not read the log until the producer's
-                # reset (purge) has landed, so a regenerate never serves the
-                # previous generation's frames. Bounded — if the producer
-                # dies before starting, fall through to the honest close.
-                try:
-                    await asyncio.wait_for(
-                        entry.started.wait(), timeout=CHAT_HEARTBEAT_INTERVAL
-                    )
-                except asyncio.TimeoutError:
-                    pass
+                # Never read a previous generation, even if reset has stalled
+                # or the producer exited before committing it.
+                while not entry.started.is_set():
+                    reader_wake.clear()
+                    if entry.finished:
+                        return
+                    try:
+                        await asyncio.wait_for(
+                            reader_wake.wait(), timeout=CHAT_HEARTBEAT_INTERVAL
+                        )
+                    except asyncio.TimeoutError:
+                        yield _sse_heartbeat()
             if last_sent > 0:
                 # Stale/advanced resume position (plan-pinned semantics):
                 # nothing before the log's end can be replayed, so snap to
@@ -2466,6 +2530,10 @@ def stream_chat_response(
             registry[key] = entry
 
             def _wake_on_done(_task, e=entry) -> None:
+                # A pre-start cancellation never enters the producer's except
+                # block. Keep its previous generation from replaying.
+                if not e.started.is_set():
+                    _failed_turn_resets().add((e.session_id, e.turn_id))
                 # Done-callback: wake readers blocked on their events so they
                 # drain the final frames and close promptly instead of
                 # waiting out the heartbeat interval after the producer
@@ -2565,6 +2633,10 @@ async def non_stream_chat_response(
             logger.debug(
                 "[non_stream_chat_response] Received chunk type='%s'", chunk_type
             )
+
+            if chunk_type == "error":
+                logger.warning("Non-stream chat failed with engine error code %s", chunk.get("code"))
+                raise HTTPException(status_code=503, detail="Chat processing failed")
 
             # evidence_candidates is intentionally ignored here — candidates surface only in streaming responses.
             if chunk_type == "content":
