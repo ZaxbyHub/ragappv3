@@ -177,7 +177,10 @@ def test_documented_python_range_is_supported_but_excludes_314():
     )
     assert range_match, "the Python prerequisite must document a parseable lower/upper range"
     supported = SpecifierSet(range_match.group(0).replace(" ", ""))
-    assert Version("3.11") in supported
+    assert Version("3.11.5") in supported
+    assert Version("3.11.4") not in supported, (
+        "the documented floor must be 3.11.5: the hash-pinned lockfile needs it (soupsieve 4.1.4)"
+    )
     assert Version("3.13.99") in supported
     assert Version("3.14") not in supported, "the documented Python range must exclude 3.14+"
 
