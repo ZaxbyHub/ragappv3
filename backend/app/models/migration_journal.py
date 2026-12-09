@@ -374,11 +374,14 @@ def _lock_is_held(fd: int) -> bool:
         return True
     if os.name == "nt":
         return False
+    import errno
     import fcntl
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
+        if exc.errno == errno.EBADF:
+            return False
         return True
     fcntl.flock(fd, fcntl.LOCK_UN)
     return False
