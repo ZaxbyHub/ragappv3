@@ -40,9 +40,12 @@ files table). Collated by explicit user instruction.
   taxonomy: missing file, directory-as-path, backup-named paths (the same
   name/parent tokens migrate refuses), lock-shaped or permission
   `OperationalError` while OPENING the database (stop-the-app /
-  check-permissions guidance — a live writer already holding the database
-  surfaces at the reset step as a locked error, with the index untouched),
-  corruption, `DatabaseError` (restore guidance), no `files` table, and a
+  check-permissions guidance). A zero-timeout writer probe now refuses an
+  already-active writer before reset, naming both stores and preserving the
+  index; writer contention at the reset UPDATE/commit also exits 8 cleanly.
+  Both scripts refuse when the resolved LanceDB directory contains or equals
+  the SQLite database's parent, before any reset or rename. Corruption,
+  `DatabaseError` (restore guidance), no `files` table, and a
   `files` table without the core
   `id`/`status` columns — each refused with `SystemExit(8)` naming both the
   database path and the LanceDB path. Executed Phase-2 probes FALSIFIED the

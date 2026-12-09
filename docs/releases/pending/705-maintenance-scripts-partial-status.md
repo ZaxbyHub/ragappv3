@@ -106,9 +106,10 @@
   reset (the app's own age-gated startup sweeps own them) and also leaves
   terminal `error`/`cancelled` rows untouched — after a wipe, those rows
   keep claiming vectors they no longer have and need a per-file admin retry
-  (or manual cleanup) rather than being re-enqueued automatically. It also
-  does not probe for a live writer — the stop-the-app warning is the
-  contract. Under the shipped lease-mode recovery, a file whose LATEST
+  (or manual cleanup) rather than being re-enqueued automatically. It now
+  refuses an active SQLite writer via a zero-timeout probe before reset, and
+  maps confirmed lock races during reset to a clean exit-8 refusal. Under the
+  shipped lease-mode recovery, a file whose LATEST
   ingestion job settled terminally at the attempt cap settles to `error`
   instead of being re-processed; the printed next-steps call this out
   (root fix shipped via #872: older capped failures superseded by a later

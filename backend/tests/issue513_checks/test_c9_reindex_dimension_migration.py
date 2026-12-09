@@ -417,7 +417,13 @@ async def _scenario() -> tuple[str, str, str, str]:
                 "",
             )
 
-        handle3 = await store3.begin_dimension_rebuild(NEW_DIM)
+        staged_metadata3 = {
+            "model_id": str(settings.embedding_model or "test-model"),
+            "prefix_hash": store3._compute_embedding_prefix_hash(),
+        }
+        handle3 = await store3.begin_dimension_rebuild(
+            NEW_DIM, staged_metadata=staged_metadata3
+        )
 
         # Kwarg-recording spies: behavioral assertions alone discriminate only
         # the add_chunks/delete sites (a dropped target= at init_table merely

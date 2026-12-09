@@ -963,3 +963,213 @@ def test_migrate_dry_run_over_link_refuses(tmp_path):
     assert "symlink or junction" in out and "Nothing was migrated" in out
     assert "Would preserve" not in out, "dry-run predicted a refused replacement"
     assert real_dir.exists() and (real_dir / "chunks.lance").exists()
+
+
+# ---------------------------------------------------------------------------
+# Group 8 — #1100 AC2: path containment (both operator scripts)
+#
+# The LanceDB path an operator passes must never be an ancestor of (or the
+# same directory as) the SQLite database path: the rename that preserves the
+# previous index would move the application database along with it.
+# ---------------------------------------------------------------------------
+
+
+def _containment_layout(base, leg):
+    """Lay out the database and the LanceDB path for one containment leg.
+
+    "equal"     — the LanceDB path IS the database's own directory.
+    "ancestor"  — the LanceDB path is the database directory's parent.
+    "indirect"  — the same ancestor spelled with ".." segments, so a plain
+                   string comparison cannot see the containment.
+    """
+    if leg == "indirect":
+        holder = base / "deep" / "inner"
+        lance = holder / ".." / ".."
+    else:
+        holder = base / "data"
+        lance = holder if leg == "equal" else base
+    holder.mkdir(parents=True)
+    db_path = holder / "app.db"
+    _make_files_db(db_path, [(1, "doc.txt", "indexed", 5, None, None)])
+    (holder / "index.marker").write_text("index payload", encoding="utf-8")
+    return db_path, lance, holder
+
+
+def _names_path(text, path, *, without=()):
+    """Whether `text` names `path` as a COMPLETE path token.
+
+    The database path is always a prefix of the directory that contains it,
+    so a plain substring test would accept a message that names ONLY the
+    database. Removing the other paths first and refusing a match that runs
+    into a further path character keeps the check honest.
+    """
+    stripped = text
+    for other in without:
+        stripped = stripped.replace(str(other), "")
+    pattern = re.escape(str(path)) + r"(?![\\/A-Za-z0-9_.\-])"
+    return re.search(pattern, stripped) is not None
+
+
+def _assert_containment_refused(
+    criterion, leg, out, exc, db_path, lance, holder, scan_root
+):
+    """The refusal named both RESOLVED paths and changed nothing on disk."""
+    text = out + (("\n" + str(exc)) if exc is not None else "")
+    resolved_db = Path(db_path).resolve()
+    resolved_lance = Path(lance).resolve()
+    assert exc is not None, (
+        f"{criterion} ({leg}): the script did not refuse at all — it ran to "
+        "completion with a LanceDB path that contains the SQLite database"
+    )
+    assert _names_path(text, resolved_db), (
+        f"{criterion} ({leg}): the refusal does not name the SQLite path "
+        f"{resolved_db}"
+    )
+    # The GIVEN spelling is only removed when it differs from the resolved
+    # one (the "indirect" leg); removing it unconditionally would also
+    # remove the very path the refusal is required to name.
+    without = [str(db_path)]
+    if str(lance) != str(resolved_lance):
+        without.append(str(lance))
+    assert _names_path(text, resolved_lance, without=without), (
+        f"{criterion} ({leg}): the refusal does not name the RESOLVED "
+        f"LanceDB path {resolved_lance} — the containment must be reported "
+        "on resolved paths"
+    )
+    assert db_path.exists(), (
+        f"{criterion} ({leg}): the application database was renamed away "
+        f"from {db_path}"
+    )
+    assert (holder / "index.marker").exists(), (
+        f"{criterion} ({leg}): the index payload under {holder} was renamed "
+        "away instead of the run being refused"
+    )
+    assert _files_rows(db_path, "id, status") == [(1, "indexed")], (
+        f"{criterion} ({leg}): the status reset committed before the "
+        "containment refusal"
+    )
+    rollbacks = [
+        p
+        for p in scan_root.rglob("*")
+        if p.is_dir() and ".rollback-" in p.name
+    ]
+    assert not rollbacks, (
+        f"{criterion} ({leg}): the run renamed a directory to a rollback "
+        f"sibling despite the containment violation: {rollbacks}"
+    )
+
+
+def test_reset_ancestor_containment_refuses_before_reset(tmp_path, monkeypatch):
+    """AC2 (#1100 AC2, reset side): a LanceDB path that resolves to an
+    ancestor of (or the same directory as) the SQLite database path must be
+    REFUSED before the status reset commits, naming both resolved paths,
+    with nothing renamed or reset.
+
+    CONTROL: a sibling whose name merely shares the prefix (``data-lance``
+    next to ``data``) is NOT a containment violation — the reset proceeds.
+
+    RED at base, GREEN after the fix.
+    """
+    criterion = "AC2 (reset)"
+    for leg in ("equal", "ancestor", "indirect"):
+        base = tmp_path / leg
+        base.mkdir()
+        db_path, lance, holder = _containment_layout(base, leg)
+        out, raised = _run_reset(monkeypatch, db_path, lance)
+        _assert_containment_refused(
+            criterion, leg, out, raised, db_path, lance, holder, tmp_path
+        )
+
+    # --- control: a permitted sibling (shared prefix, no containment) ------
+    base = tmp_path / "control"
+    base.mkdir()
+    data_dir = base / "data"
+    data_dir.mkdir()
+    db_path = data_dir / "app.db"
+    _make_files_db(db_path, [(1, "doc.txt", "indexed", 5, None, None)])
+    sibling = base / "data-lance"
+    _make_chunks_index(sibling, [1])
+
+    out, raised = _run_reset(monkeypatch, db_path, sibling)
+
+    assert raised is None, (
+        f"{criterion} (control): the permitted sibling was refused: {raised!r}"
+    )
+    assert _files_rows(db_path, "id, status") == [(1, "pending")], (
+        f"{criterion} (control): the permitted sibling did not reset the rows: "
+        f"{_files_rows(db_path, 'id, status')}"
+    )
+    rollbacks = [p for p in base.iterdir() if p.is_dir() and ".rollback-" in p.name]
+    assert rollbacks, (
+        f"{criterion} (control): the permitted sibling was not preserved as a "
+        "rollback sibling — the run did not proceed past the containment check"
+    )
+    assert db_path.exists(), (
+        f"{criterion} (control): the application database moved for a "
+        "permitted sibling path"
+    )
+
+
+def test_migrate_ancestor_containment_refuses_before_reset(tmp_path):
+    """AC2 (#1100 AC2, migrate side): the same containment refusal applies to
+    ``migrate_embeddings`` — it must refuse BEFORE the status reset commits,
+    naming both resolved paths, with nothing renamed or reset.
+
+    CONTROL: a sibling whose name merely shares the prefix (``data-lance``
+    next to ``data``) is NOT a containment violation — the migration proceeds
+    (it resets the rows and preserves the index as a rollback sibling).
+
+    RED at base, GREEN after the fix.
+    """
+    criterion = "AC2 (migrate)"
+    for leg in ("equal", "ancestor", "indirect"):
+        base = tmp_path / leg
+        base.mkdir()
+        db_path, lance, holder = _containment_layout(base, leg)
+        ret, out, exc = _capture_migrate(
+            lancedb_path=lance, sqlite_path=db_path, dry_run=False, force=True
+        )
+        assert exc is not None and (
+            isinstance(exc, SystemExit) or isinstance(exc, mig.MigrationRefused)
+        ), (
+            f"{criterion} ({leg}): the script did not refuse (returned "
+            f"{ret!r}) with a LanceDB path that contains the SQLite database"
+        )
+        _assert_containment_refused(
+            criterion, leg, out, exc, db_path, lance, holder, tmp_path
+        )
+
+    # --- control: a permitted sibling (shared prefix, no containment) ------
+    base = tmp_path / "control"
+    base.mkdir()
+    data_dir = base / "data"
+    data_dir.mkdir()
+    db_path = data_dir / "app.db"
+    _make_files_db(db_path, [(1, "doc.txt", "indexed", 5, None, None)])
+    sibling = base / "data-lance"
+    _make_chunks_index(sibling, [1])
+
+    ret, out, exc = _capture_migrate(
+        lancedb_path=sibling, sqlite_path=db_path, dry_run=False, force=True
+    )
+
+    assert exc is None, (
+        f"{criterion} (control): the permitted sibling was refused: {exc!r}"
+    )
+    assert ret == 1, (
+        f"{criterion} (control): the permitted sibling did not reset the one "
+        f"claiming row (returned {ret!r})"
+    )
+    assert _files_rows(db_path, "id, status") == [(1, "pending")], (
+        f"{criterion} (control): the permitted sibling did not reset the rows: "
+        f"{_files_rows(db_path, 'id, status')}"
+    )
+    rollbacks = [p for p in base.iterdir() if p.is_dir() and ".rollback-" in p.name]
+    assert rollbacks, (
+        f"{criterion} (control): the permitted sibling was not preserved as a "
+        "rollback sibling — the run did not proceed past the containment check"
+    )
+    assert db_path.exists(), (
+        f"{criterion} (control): the application database moved for a "
+        "permitted sibling path"
+    )
