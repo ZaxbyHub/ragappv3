@@ -12,5 +12,5 @@ The pattern's tail `[^>]*` is an unbounded run up to a required `>`, and the con
 No migration required.
 
 ## Caveats
-- The cost is now linear in the buffer for every input. A buffer holding many `<thinkx` (not openers) or tab-headed candidates is walked once instead of rescanned per candidate.
+- The opener search is now linear in the buffer for every input. A buffer holding many `<thinkx` (not openers) or tab-headed candidates is walked once instead of rescanned per candidate.
 - The plain-text path is unchanged in cost: one literal search replaces one regex search.
