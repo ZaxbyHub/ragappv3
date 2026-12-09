@@ -37,8 +37,11 @@ Issues: #1168 AC6 (= #800 AC8), #1160 AC4 and AC5.
 
 ## Data contract
 
-The dialog reads `Vault.vault_memory_count` and `Vault.personal_memory_count`
-from the vault list response. These fields come from the backend part of the
+The dialog reads `Vault.vault_memory_count` and `Vault.personal_memory_count`.
+It shows the vault list's counts at once and refetches the vault
+(`GET /api/vaults/{id}`) when it opens, then shows the current counts, so
+memories added or removed since the page loaded are counted. If that
+refetch fails, the list's counts stay. These fields come from the backend part of the
 #1160/#1168 change. `memory_count` is unchanged.
 
 ## Tests
@@ -52,3 +55,7 @@ the HTTP client is stubbed. The tests check that:
 - the typed-name gate works;
 - the memory-fate wording, with exact and zero counts, matches the policy;
 - delayed and rejected deletes behave as described above.
+
+`frontend/src/pages/VaultsPage.delete-refresh.test.tsx` checks that opening
+the dialog refetches the vault and shows its current counts, and keeps the
+list's counts when the refetch fails.

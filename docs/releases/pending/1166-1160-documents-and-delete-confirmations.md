@@ -4,15 +4,17 @@ Issues: #1166 AC1 to AC4, #1160 AC1 to AC3.
 
 ## What changed
 
-- **The upload queue, the documents table, the Activity tray and the
-  global upload indicator show the same stage label (#1166 AC1).**
+- **The upload queue, the documents table (and its mobile card layout),
+  the Activity tray and the global upload indicator show the same stage
+  label (#1166 AC1).**
   `documentProgress.tsx` now holds the single stage vocabulary
   (`stageLabel`, `uploadStageLabel`, and the phase names in
   `phaseLabelFor`, which the upload store re-exports). Every one of those
   surfaces reads it. Before this change the queue showed the store's label
   ("Embedding", "Processing", "Error"), the table showed the server message
-  ("Embedding 12 chunks", "Waiting", "Parsing failed"), and the upload
-  indicator showed "Done" or "Error". The queue and the indicator keep their
+  ("Embedding 12 chunks", "Waiting", "Parsing failed"), the mobile
+  document card showed the raw phase name and "Waiting" for a `partial`
+  document, and the upload indicator showed "Done" or "Error". The queue and the indicator keep their
   own words only for states that have no document row yet: "Pending",
   "Uploading" (the indicator adds the percentage) and a queue-only
   "Cancelled".
@@ -36,7 +38,10 @@ Issues: #1166 AC1 to AC4, #1160 AC1 to AC3.
   document's count, chunks, size and status from the tiles, then refetches
   the server stats. It uses the document's status from the latest list at
   the moment the server confirms, so a document that finished indexing
-  while the dialog was open is taken off Indexed, not Processing. Before
+  while the dialog was open is taken off Indexed, not Processing. If a
+  poll already loaded newer stats while the delete request was in flight
+  (they may already leave the document out), the page does not subtract it
+  again and relies on the refetch. Before
   this change the only update path was the refetch, so if it failed the
   tiles kept counting the deleted document until the page was reloaded.
 - **The Total Documents, Indexed, Processing and Failed tiles filter the
@@ -62,7 +67,11 @@ Issues: #1166 AC1 to AC4, #1160 AC1 to AC3.
   Indexed tile pressed a finishing upload never appeared until a reload.
   The poll now also runs while the server stats count pending or processing
   documents in the vault. Each poll refreshes the stats, so it stops when
-  the server reports none.
+  the server reports none. Only a successful stats read counts: when a
+  stats read fails, the last stats no longer keep the poll running (before
+  this, the poll ran forever and showed the stats-failure toast on every
+  tick). A visible pending or processing row still keeps a backed-off poll
+  (up to every 30 seconds) for as long as it stays in flight.
 - **With no single vault selected, the page says a vault is needed to
   upload or compile (#1166 AC4).** The upload area says "Select a vault to
   upload or compile documents". The table's Compile control says "Select a
@@ -117,7 +126,12 @@ Issues: #1166 AC1 to AC4, #1160 AC1 to AC3.
 - `frontend/src/pages/DocumentsPage.issue1166.test.tsx` (AC2, AC3, AC4; tile
   exactness under other filters, immediate search clear, polling under a
   status filter, Processing and Failed tiles, reconciliation by current
-  status)
+  status, no double subtraction when a poll lands during the delete)
+- `frontend/src/components/shared/DocumentCard.stage-label.test.tsx` (AC1 on
+  the mobile card: phase words and `partial`)
+- `frontend/src/components/documents/useDocumentPolling.statsArm.test.ts`
+  (the stats-armed poll stops at zero in flight and after a failed stats
+  read, with one toast)
 - `frontend/src/pages/DocumentsPage.issue1160.test.tsx` (#1160 AC1, including
   Undo after an unmount or logout flush)
 - `frontend/src/pages/deleteConfirm.issue1160.test.tsx` (#1160 AC3)

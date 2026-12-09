@@ -14,8 +14,6 @@ bare FastAPI app, ``get_db`` / auth / policy dependency overrides (the
 """
 
 import sqlite3
-import tempfile
-from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -41,9 +39,10 @@ READER = {
 
 
 @pytest.fixture()
-def env():
-    tmp = Path(tempfile.mkdtemp(prefix="issue1166_x3_"))
-    db_path = str(tmp / "app.db")
+def env(tmp_path):
+    # pytest's tmp_path is cleaned up by pytest (a bare mkdtemp leaked a dir
+    # per test).
+    db_path = str(tmp_path / "app.db")
     init_db(db_path)
     pool = SQLiteConnectionPool(db_path, max_size=4)
 

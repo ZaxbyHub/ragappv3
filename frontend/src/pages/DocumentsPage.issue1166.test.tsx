@@ -295,6 +295,64 @@ describe('Issue #1166 DocumentsPage acceptance checks', () => {
       expect(tileValue('Total Size')).toBe('2000 bytes');
       expect(tileValue('Indexed')).toBe('1');
     });
+
+    // Review F-012: a poll tick can commit post-delete stats while the delete
+    // request is still in flight; the optimistic patch applied after the
+    // server confirms must not subtract the document a second time.
+    it('a poll that commits post-delete stats during the delete is not double-subtracted', { timeout: 30_000 }, async () => {
+      const P = doc('101', 'processing', 0, 1000);
+      let deleted = false;
+      let responded = false;
+      let confirmDelete: () => void = () => undefined;
+      vi.mocked(deleteDocument).mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            // The server deletes at once, but its response is held back.
+            deleted = true;
+            confirmDelete = () => {
+              responded = true;
+              resolve();
+            };
+          })
+      );
+      vi.mocked(listDocuments).mockImplementation(async () =>
+        deleted ? { documents: [B], total: 1 } : { documents: [P, B], total: 2 }
+      );
+      vi.mocked(getDocumentStats).mockImplementation(async () => {
+        // After the confirmation every stats read fails, so the final tile
+        // value is the optimistic patch's, not a refetch's.
+        if (responded) throw new Error('stats unavailable');
+        return deleted
+          ? AFTER
+          : { ...BEFORE, documents_by_status: { indexed: 1, processing: 1 } };
+      });
+      await act(async () => {
+        render(<DocumentsPage />);
+      });
+      await waitFor(() => expect(tileValue('Total Documents')).toBe('2'));
+      await confirmDeleteOf('101.pdf');
+      await waitFor(() => expect(vi.mocked(deleteDocument)).toHaveBeenCalledWith('101'), { timeout: 6_000 });
+      // Sentinel: the in-flight poll (armed by the processing row) already
+      // committed the server's post-delete stats.
+      await waitFor(() => expect(tileValue('Total Documents')).toBe('1'), { timeout: 8_000 });
+      const statsCallsBefore = vi.mocked(getDocumentStats).mock.calls.length;
+      await act(async () => {
+        confirmDelete();
+      });
+      // The post-confirm refetch ran (and failed) — the patch has settled.
+      await waitFor(
+        () => expect(vi.mocked(getDocumentStats).mock.calls.length).toBeGreaterThan(statsCallsBefore),
+        { timeout: 6_000 }
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      // Discriminating: before the fix the patch subtracted the document
+      // from the already post-delete stats (Total Documents 0).
+      expect(tileValue('Total Documents')).toBe('1');
+      expect(tileValue('Total Size')).toBe('2000 bytes');
+      expect(tileValue('Indexed')).toBe('1');
+    });
   });
 
   describe('AC3 — a stat tile filters the table to exactly what it counts', () => {

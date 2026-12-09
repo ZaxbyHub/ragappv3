@@ -201,6 +201,11 @@ export function useDocumentPolling({
 
   const [documents, setDocumentsState] = useState<Document[]>([]);
   const [stats, setStatsState] = useState<DocumentStatsResponse | null>(null);
+  // PR #1300 review F-011: true once the latest stats read FAILED and no
+  // later read has succeeded. The kept `stats` are then a stale snapshot and
+  // must not arm the poll (their in-flight count would poll — and re-fire
+  // the stats-failure toast — forever).
+  const [statsReadFailed, setStatsReadFailed] = useState(false);
   const [loading, setLoadingState] = useState(true);
   const [listError, setListErrorState] = useState(false);
   const [wikiStatusMap, setWikiStatusMapState] = useState<
@@ -518,8 +523,10 @@ export function useDocumentPolling({
         statsScopeRef.current = token.scope;
         return response;
       });
+      setStatsReadFailed(false);
     } catch (error) {
       if (!isReadCurrent(token)) return;
+      setStatsReadFailed(true);
       logApiFailure("Failed to fetch stats:", error);
       toast.error(error instanceof Error ? error.message : "Failed to load document stats", {
         id: "documents-stats-failure",
@@ -551,9 +558,13 @@ export function useDocumentPolling({
   // poll must also arm from the stats, or a filtered table (e.g. the Indexed
   // tile) never picks up an ingest that finishes. Each poll tick refetches
   // the stats too, so the poll stops once the server reports none in flight.
-  const statsInFlight =
-    (statsVisible?.documents_by_status?.processing ?? 0) +
-    (statsVisible?.documents_by_status?.pending ?? 0);
+  // Only a successful, current stats read arms the poll (review F-011): after
+  // a failed stats read the kept snapshot's count is stale, so the poll then
+  // runs only on visible in-flight rows until a fresh stats read succeeds.
+  const statsInFlight = statsReadFailed
+    ? 0
+    : (statsVisible?.documents_by_status?.processing ?? 0) +
+      (statsVisible?.documents_by_status?.pending ?? 0);
   const statsInFlightRef = useRef(0);
   statsInFlightRef.current = statsInFlight;
 

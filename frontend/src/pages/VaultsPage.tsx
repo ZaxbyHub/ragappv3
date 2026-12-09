@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -24,7 +24,7 @@ import {
 import { Database, Plus, Pencil, Trash2, FileText, Brain, MessageSquare, Loader2, AlertCircle } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
 import { useVaultStore } from "@/stores/useVaultStore";
-import { listOrganizations } from "@/lib/api";
+import { getVault, listOrganizations } from "@/lib/api";
 import type { Vault, Organization, VaultUpdateRequest } from "@/lib/api";
 import { useTestMode } from "@/fixtures/TestModeContext";
 import { mockVaults, mockOrganizations } from "@/fixtures/vaults";
@@ -54,6 +54,8 @@ export default function VaultsPage() {
   const [deleteConfirmName, setDeleteConfirmName] = useState("");
   // Vault whose member/group access panels are open (#1168 AC6 / #800 AC8).
   const [accessVault, setAccessVault] = useState<Vault | null>(null);
+  // Latest delete-dialog count refresh; an older response never overwrites.
+  const deleteRefreshRef = useRef(0);
 
   useEffect(() => {
     if (testMode) {
@@ -99,6 +101,21 @@ export default function VaultsPage() {
     setSelectedVault(vault);
     setDeleteConfirmName("");
     setDeleteDialogOpen(true);
+    if (testMode) return;
+    // Review L4-08: the vault list is a snapshot from page mount, so its
+    // memory-fate counts can be stale by the time the user deletes. Refetch
+    // this vault and show the current counts; on failure the list's counts
+    // stay as the best available prediction.
+    const request = ++deleteRefreshRef.current;
+    Promise.resolve()
+      .then(() => getVault(vault.id))
+      .then((fresh) => {
+        if (deleteRefreshRef.current !== request) return;
+        setSelectedVault((current) => (current?.id === fresh.id ? fresh : current));
+      })
+      .catch((err: unknown) => {
+        console.error("Failed to refresh vault before delete:", err);
+      });
   }
 
   async function handleCreate() {

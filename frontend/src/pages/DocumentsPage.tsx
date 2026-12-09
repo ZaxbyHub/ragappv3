@@ -489,6 +489,8 @@ export default function DocumentsPage() {
   // (review F6): the row may have changed status since the dialog opened.
   const latestDocumentsRef = useRef(documents);
   latestDocumentsRef.current = documents;
+  const latestStatsRef = useRef(stats);
+  latestStatsRef.current = stats;
 
   const { selectedIds, setSelectedIds, clear: clearSelection, selectMany, selectOne } =
     useBulkSelection(canOrganizeDocuments);
@@ -1030,6 +1032,11 @@ export default function DocumentsPage() {
             duration: Infinity,
             action: undefined,
           });
+          // Review F-012: the stats snapshot the optimistic patch may apply
+          // to. A poll tick can commit fresh stats while the delete is in
+          // flight — possibly already without this document — so patching
+          // those would double-subtract it.
+          const statsBeforeDelete = latestStatsRef.current;
           try {
             await deleteDocument(docId);
           } catch (err) {
@@ -1059,7 +1066,11 @@ export default function DocumentsPage() {
             latestDocumentsRef.current.find((doc) => String(doc.id) === docId) ??
             deletedDocAtConfirm;
           if (deletedDoc) {
-            setStats((prev) => (prev ? statsWithoutDocument(prev, deletedDoc) : prev));
+            // Patch only the pre-delete snapshot; if newer stats landed
+            // meanwhile, the authoritative refetch below reconciles instead.
+            setStats((prev) =>
+              prev && prev === statsBeforeDelete ? statsWithoutDocument(prev, deletedDoc) : prev
+            );
           }
           await Promise.all([fetchDocuments(), fetchStats(), fetchFolders()]);
           // Enforce the confirmed delete against the refetched list (a stale
