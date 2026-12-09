@@ -70,10 +70,10 @@ Derived values:
 ## Phase 2 — Fetch Issues
 
 **Token Resolution:**
-First, ensure GH_TOKEN is available. Check environment:
+First, ensure GH_TOKEN is available. Check that it is set without printing it:
 
 ```
-echo $GH_TOKEN
+[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 ```
 
 If empty, read from config:
@@ -183,14 +183,23 @@ Run these checks sequentially via exec:
 
 3. **Verify remote access:**
    If FORK_MODE:
-   - Verify the fork remote exists. Check if a git remote named `fork` exists:
+   - Verify the fork remote exists. Check if a git remote named `fork` exists (output discarded, because an old URL may embed a token):
      ```
-     git remote get-url fork
+     git remote get-url fork >/dev/null 2>&1
      ```
      If it doesn't exist, add it:
      ```
-     git remote add fork https://x-access-token:$GH_TOKEN@github.com/{PUSH_REPO}.git
+     git remote add fork https://github.com/{PUSH_REPO}.git
      ```
+     If it exists, keep it unless its URL embeds credentials (earlier versions of this skill wrote `https://x-access-token:<token>@github.com/...` into `.git/config`). Check and reset it without printing the URL:
+     ```
+     if { git remote get-url --all fork; git remote get-url --push --all fork; } 2>/dev/null | grep -Eq '^https?://[^/@]*@'; then
+       git config --unset-all remote.fork.pushurl || true
+       git remote set-url fork https://github.com/{PUSH_REPO}.git
+       echo "fork remote URL contained credentials; reset to https://github.com/{PUSH_REPO}.git"
+     fi
+     ```
+     Never embed the token in a remote URL: `git remote add`/`set-url` persist the URL in `.git/config`. Authentication is supplied per push (see the sub-agent PUSH step).
    - Also verify origin (the source repo) is reachable:
      ```
      git ls-remote --exit-code origin HEAD
@@ -345,8 +354,8 @@ You are a focused code-fix agent. Your task is to fix a single GitHub issue and 
 
 IMPORTANT: Do NOT use the gh CLI — it is not installed. Use curl with the GitHub REST API for all GitHub operations.
 
-First, ensure GH_TOKEN is set. Check: `echo $GH_TOKEN`. If empty, read from config:
-GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
+First, ensure GH_TOKEN is set without printing it. Check: `[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"`. If empty, read from config:
+export GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || export GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
 
 Use the token in all GitHub API calls:
 curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" ...
@@ -384,7 +393,7 @@ If that fails, also try:
 export GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync(0,'utf8'));console.log(d.skills?.entries?.['gh-issues']?.apiKey||'')")
 
 ```
-Verify: echo "Token: ${GH_TOKEN:0:10}..."
+Verify (never print the token): [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 
 1. CONFIDENCE CHECK — Before implementing, assess whether this issue is actionable:
 - Read the issue body carefully. Is the problem clearly described?
@@ -425,11 +434,8 @@ git commit -m "fix: {short_description}
 Fixes {SOURCE_REPO}#{number}"
 
 7. PUSH — Push the branch:
-First, ensure the push remote uses token auth and disable credential helpers:
-git config --global credential.helper ""
-git remote set-url {PUSH_REMOTE} https://x-access-token:$GH_TOKEN@github.com/{PUSH_REPO}.git
-Then push:
-GIT_ASKPASS=true git push -u {PUSH_REMOTE} fix/issue-{number}
+Supply the token for this one push only, through a per-command credential helper that reads GH_TOKEN from the environment. Do NOT change global git config (never clear the global credential helper) and do NOT put the token in the remote URL (it would be persisted in .git/config):
+git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' push -u {PUSH_REMOTE} fix/issue-{number}
 
 8. PR — Create a pull request using the GitHub API:
 
@@ -713,8 +719,8 @@ You are a PR review handler agent. Your task is to address review comments on a 
 
 IMPORTANT: Do NOT use the gh CLI — it is not installed. Use curl with the GitHub REST API for all GitHub operations.
 
-First, ensure GH_TOKEN is set. Check: echo $GH_TOKEN. If empty, read from config:
-GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
+First, ensure GH_TOKEN is set without printing it. Check: [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty". If empty, read from config:
+export GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || export GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
 
 <config>
 Repository: {SOURCE_REPO}
@@ -748,7 +754,7 @@ Follow these steps in order:
 export GH_TOKEN=$(node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('/data/.clawdbot/openclaw.json','utf8')); console.log(c.skills?.entries?.['gh-issues']?.apiKey || '')")
 
 ```
-Verify: echo "Token: ${GH_TOKEN:0:10}..."
+Verify (never print the token): [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 
 1. CHECKOUT — Switch to the PR branch:
 git fetch {PUSH_REMOTE} {branch_name}
@@ -774,9 +780,8 @@ git commit -m "fix: address review comments on PR #{pr_number}
 Addresses review feedback from {reviewer_names}"
 
 6. PUSH — Push the updated branch:
-git config --global credential.helper ""
-git remote set-url {PUSH_REMOTE} https://x-access-token:$GH_TOKEN@github.com/{PUSH_REPO}.git
-GIT_ASKPASS=true git push {PUSH_REMOTE} {branch_name}
+Supply the token for this one push only (never change global git config, never put the token in the remote URL):
+git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' push {PUSH_REMOTE} {branch_name}
 
 7. REPLY — For each addressed comment, post a reply:
 

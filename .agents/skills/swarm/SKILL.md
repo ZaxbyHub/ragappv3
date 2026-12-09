@@ -75,10 +75,10 @@ Lower-risk work can use a lighter path if evidence is strong:
 - isolated low-risk cleanup with no behavior change
 
 ## Enablement steps
-1. Create `.zcode/session/` if it does not exist. (For this repo's primary
-   runner, ZCode, the session dir is `.zcode/session/`. A secondary runner
-   with a different session-dir convention should adapt this path.)
-2. Create or overwrite `.zcode/session/swarm-mode.md` with the exact content below.
+1. Create `.claude/session/` if it does not exist. `CLAUDE.md` turns swarm
+   mode on whenever `.claude/session/swarm-mode.md` exists, so that is the
+   marker path for every runner that reads `CLAUDE.md`.
+2. Create or overwrite `.claude/session/swarm-mode.md` with the exact content below.
 3. Confirm that swarm mode is now enabled for this session.
 4. For the user's next complex task, follow the swarm-mode contract automatically unless the user disables it.
 
@@ -203,5 +203,10 @@ When you need a critic-style subagent, tell it:
 
 ## Notes
 - This skill enables swarm mode for the current session by writing a session file.
-- It does not permanently change project behavior.
+- In this repository swarm mode is already on by default for Claude Code:
+  `.claude/session/swarm-mode.md` is tracked in git and declares swarm mode
+  enabled, and `CLAUDE.md` turns swarm mode on whenever that file exists. Do
+  not untrack it or commit its deletion; that would change the repository
+  default for every contributor. `/unswarm` deletes it only from the working
+  tree for the current session.
 - Re-run `/swarm` if needed after clearing or resetting session context.
