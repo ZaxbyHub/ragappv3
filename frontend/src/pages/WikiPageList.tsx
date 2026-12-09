@@ -10,6 +10,7 @@ import { CheckCircle2, FileText, Trash2, RefreshCw } from "lucide-react";
 import type { WikiPage } from "@/lib/api";
 import { bulkWikiPageAction } from "@/lib/api";
 import { formatDate } from "@/lib/formatters";
+import { ConfirmDialog } from "@/components/documents/ConfirmDialog";
 
 export const PAGE_TYPES = [
   { value: "", label: "All" },
@@ -49,6 +50,12 @@ interface WikiPageListProps {
 export function WikiPageList({ pages, loading, onSelect, vaultId, onRefresh, hasMore, loadingMore, onLoadMore }: WikiPageListProps) {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkLoading, setBulkLoading] = useState(false);
+  // Issue #1160 AC3: the in-app confirmation dialog, not window.confirm.
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  // Review F4: the ids the user is confirming, captured when the dialog
+  // opens. A background refetch clears `selectedIds` (effect below), so the
+  // confirm must not read the live selection or it silently deletes nothing.
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<number[]>([]);
 
   // Clear selection when pages change
   useEffect(() => {
@@ -63,13 +70,33 @@ export function WikiPageList({ pages, loading, onSelect, vaultId, onRefresh, has
     }
   }
 
-  async function handleBulkDelete() {
+  function handleBulkDelete() {
     if (!vaultId || selectedIds.length === 0) return;
-    if (!window.confirm(`Delete ${selectedIds.length} selected page(s)?`)) return;
+    setPendingDeleteIds(selectedIds);
+    setConfirmDeleteOpen(true);
+  }
+
+  async function executeBulkDelete() {
+    const ids = pendingDeleteIds;
+    if (!vaultId || ids.length === 0) return;
+    // Pages no longer in the (refetched) list at confirm time.
+    const unlisted = ids.filter((id) => !pages.some((page) => page.id === id)).length;
     setBulkLoading(true);
     try {
-      await bulkWikiPageAction(vaultId, selectedIds, "delete");
+      const result = (await bulkWikiPageAction(vaultId, ids, "delete")) as
+        | { deleted?: unknown }
+        | undefined;
+      // The server counts the pages it actually deleted; fall back to the
+      // list's view when it does not say.
+      const missing =
+        typeof result?.deleted === "number" ? ids.length - result.deleted : unlisted;
+      if (missing > 0) {
+        toast.warning(
+          `${missing} of ${ids.length} selected pages ${missing === 1 ? "was" : "were"} already gone and ${missing === 1 ? "was" : "were"} not deleted`
+        );
+      }
       setSelectedIds([]);
+      setPendingDeleteIds([]);
       onRefresh?.();
     } catch (err) {
       // The api interceptor normalizes but does NOT render a toast — surface
@@ -255,6 +282,18 @@ export function WikiPageList({ pages, loading, onSelect, vaultId, onRefresh, has
           {loadingMore ? "Loading…" : "Load more"}
         </Button>
       )}
+
+      <ConfirmDialog
+        state={{
+          open: confirmDeleteOpen,
+          title: "Delete Pages",
+          description: `Delete ${pendingDeleteIds.length} selected page(s)? This action cannot be undone.`,
+          confirmLabel: "Delete",
+          variant: "destructive",
+          onConfirm: () => void executeBulkDelete(),
+        }}
+        onOpenChange={setConfirmDeleteOpen}
+      />
     </div>
   );
 }

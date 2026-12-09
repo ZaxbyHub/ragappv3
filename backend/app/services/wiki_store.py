@@ -594,6 +594,7 @@ class WikiStore:
         confidence: float = 0.0,
         created_by: Optional[int] = None,
         parent_id: Optional[int] = None,
+        activity_details: Optional[dict] = None,
     ) -> WikiPage:
         if not slug:
             slug = normalize_slug(title)
@@ -608,10 +609,20 @@ class WikiStore:
             """,
             (vault_id, slug, title, page_type, markdown, summary, status, confidence, created_by, parent_id, now, now),
         )
+        # The page and its page_created activity row (which may carry
+        # provenance, e.g. the promoted memory — issue #1168) commit together.
+        self.log_activity(
+            vault_id,
+            "page_created",
+            "page",
+            cur.lastrowid,  # type: ignore[arg-type]
+            user_id=created_by,
+            details=activity_details,
+            commit=False,
+        )
         self._db.commit()
         page = self.get_page(cur.lastrowid)  # type: ignore[arg-type]
         if page:
-            self.log_activity(vault_id, "page_created", "page", page.id, user_id=created_by)
             # DD-C030: resolve [[slug]] wiki-links in the new page's body so
             # backlinks exist as soon as the page is created.
             if markdown:

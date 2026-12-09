@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render as rtlRender, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render as rtlRender, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { MemoryRouter } from "react-router-dom";
 
@@ -8,8 +8,13 @@ vi.mock("@/lib/api", () => ({
   bulkWikiPageAction: vi.fn().mockResolvedValue({}),
 }));
 
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
+}));
+
 import { WikiPageList } from "./WikiPageList";
 import { bulkWikiPageAction } from "@/lib/api";
+import { toast } from "sonner";
 import type { WikiPage } from "@/lib/api";
 
 const render: typeof rtlRender = (ui, options) =>
@@ -83,21 +88,26 @@ describe("WikiPageList", () => {
     expect(screen.getByText("2 selected")).toBeInTheDocument();
   });
 
-  it("Delete with confirm=true calls bulkWikiPageAction(vaultId, ids, 'delete')", async () => {
-    (window.confirm as ReturnType<typeof vi.fn>).mockReturnValueOnce(true);
+  // Issue #1160 AC3: the confirmation is the in-app dialog, not window.confirm.
+  it("Delete confirmed in the dialog calls bulkWikiPageAction(vaultId, ids, 'delete')", async () => {
     render(<WikiPageList {...defaultProps()} />);
     fireEvent.click(screen.getByLabelText("Select Page One"));
     fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => {
       expect(bulkWikiPageAction).toHaveBeenCalledWith(7, [1], "delete");
     });
+    expect(window.confirm).not.toHaveBeenCalled();
   });
 
-  it("Delete with confirm=false does NOT call bulkWikiPageAction", () => {
-    (window.confirm as ReturnType<typeof vi.fn>).mockReturnValueOnce(false);
+  it("Delete cancelled in the dialog does NOT call bulkWikiPageAction", async () => {
     render(<WikiPageList {...defaultProps()} />);
     fireEvent.click(screen.getByLabelText("Select Page One"));
     fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(bulkWikiPageAction).not.toHaveBeenCalled();
   });
 
@@ -144,5 +154,51 @@ describe("WikiPageList", () => {
       <WikiPageList {...props} pages={[makePage({ id: 3, title: "Page Three", slug: "page-three" })]} />
     );
     expect(screen.queryByText(/selected/)).not.toBeInTheDocument();
+  });
+});
+
+// Review finding F4: a background refetch (new `pages` array) while the
+// confirmation dialog is open must not turn the confirmed delete into a
+// silent no-op — the dialog deletes exactly the pages selected when it
+// opened, and pages that disappeared meanwhile are reported.
+describe("WikiPageList bulk delete across a background refresh (review F4)", () => {
+  it("a same-rows refetch while the dialog is open still deletes the confirmed pages", async () => {
+    const props = defaultProps();
+    const { rerender } = render(<WikiPageList {...props} />);
+    fireEvent.click(screen.getByLabelText("Select Page One"));
+    fireEvent.click(screen.getByLabelText("Select Page Two"));
+    fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    await screen.findByRole("dialog");
+
+    rerender(<WikiPageList {...props} pages={[...props.pages]} />);
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText(/Delete 2 selected page/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => {
+      expect(bulkWikiPageAction).toHaveBeenCalledWith(7, [1, 2], "delete");
+    });
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("reports selected pages that were already gone instead of hiding it", async () => {
+    vi.mocked(bulkWikiPageAction).mockResolvedValueOnce({ action: "delete", deleted: 1 });
+    const props = defaultProps();
+    const { rerender } = render(<WikiPageList {...props} />);
+    fireEvent.click(screen.getByLabelText("Select Page One"));
+    fireEvent.click(screen.getByLabelText("Select Page Two"));
+    fireEvent.click(screen.getByRole("button", { name: /delete/i }));
+    await screen.findByRole("dialog");
+
+    // Page Two vanished (deleted elsewhere) in the refetch.
+    rerender(<WikiPageList {...props} pages={[props.pages[0]]} />);
+
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => {
+      expect(bulkWikiPageAction).toHaveBeenCalledWith(7, [1, 2], "delete");
+    });
+    await waitFor(() =>
+      expect(toast.warning).toHaveBeenCalledWith(expect.stringMatching(/1 of 2 selected pages/i))
+    );
   });
 });

@@ -37,6 +37,11 @@ interface UseDocumentPollingArgs {
   sortOrder: SortOrder;
   tagFilterId: number | null;
   folderFilterId: number | null;
+  /**
+   * Exact files.status filter from a stat tile (issue #1166 AC3); omitted or
+   * null lists every status.
+   */
+  statusFilter?: string | null;
   uploads: UploadFile[];
 }
 
@@ -157,6 +162,7 @@ export function useDocumentPolling({
   sortOrder,
   tagFilterId,
   folderFilterId,
+  statusFilter = null,
   uploads,
 }: UseDocumentPollingArgs) {
   const authOwner = useAuthOwner();
@@ -195,6 +201,11 @@ export function useDocumentPolling({
 
   const [documents, setDocumentsState] = useState<Document[]>([]);
   const [stats, setStatsState] = useState<DocumentStatsResponse | null>(null);
+  // PR #1300 review F-011: true once the latest stats read FAILED and no
+  // later read has succeeded. The kept `stats` are then a stale snapshot and
+  // must not arm the poll (their in-flight count would poll — and re-fire
+  // the stats-failure toast — forever).
+  const [statsReadFailed, setStatsReadFailed] = useState(false);
   const [loading, setLoadingState] = useState(true);
   const [listError, setListErrorState] = useState(false);
   const [wikiStatusMap, setWikiStatusMapState] = useState<
@@ -241,6 +252,7 @@ export function useDocumentPolling({
     sortOrder,
     tagFilterId,
     folderFilterId,
+    statusFilter,
   ]);
   const queryBaseKeyRef = useRef<string | null>(null);
   queryBaseKeyRef.current = queryBaseKey;
@@ -372,6 +384,7 @@ export function useDocumentPolling({
         sortOrder,
         tagId: tagFilterId ?? undefined,
         folderId: folderFilterId ?? undefined,
+        status: statusFilter ?? undefined,
         perPage: effectivePageSize,
       });
       if (!isReadCurrent(token)) return;
@@ -492,6 +505,7 @@ export function useDocumentPolling({
       search,
       sortBy,
       sortOrder,
+      statusFilter,
       tagFilterId,
     ]
   );
@@ -509,8 +523,10 @@ export function useDocumentPolling({
         statsScopeRef.current = token.scope;
         return response;
       });
+      setStatsReadFailed(false);
     } catch (error) {
       if (!isReadCurrent(token)) return;
+      setStatsReadFailed(true);
       logApiFailure("Failed to fetch stats:", error);
       toast.error(error instanceof Error ? error.message : "Failed to load document stats", {
         id: "documents-stats-failure",
@@ -537,6 +553,20 @@ export function useDocumentPolling({
   const loadingVisible = loadingScopeRef.current === scope ? loading : true;
 
   documentsRef.current = documentsVisible;
+  // Review F5: in-flight documents the SERVER counts for this vault. A
+  // status/search/tag/folder filter can hide every processing row, so the
+  // poll must also arm from the stats, or a filtered table (e.g. the Indexed
+  // tile) never picks up an ingest that finishes. Each poll tick refetches
+  // the stats too, so the poll stops once the server reports none in flight.
+  // Only a successful, current stats read arms the poll (review F-011): after
+  // a failed stats read the kept snapshot's count is stale, so the poll then
+  // runs only on visible in-flight rows until a fresh stats read succeeds.
+  const statsInFlight = statsReadFailed
+    ? 0
+    : (statsVisible?.documents_by_status?.processing ?? 0) +
+      (statsVisible?.documents_by_status?.pending ?? 0);
+  const statsInFlightRef = useRef(0);
+  statsInFlightRef.current = statsInFlight;
 
   // Issue #764 AC9 — the adaptive poll's fire/retry scheduler. The effect
   // below arms the first timer of a cycle; when a poll fetch FAILS while rows
@@ -567,11 +597,13 @@ export function useDocumentPolling({
         if (readContextRef.current !== readContext) return;
         // Mirror the effect's arm condition: never poll without a processing
         // row (documentsRef mirrors documentsVisible at the last render).
-        const stillProcessing = documentsRef.current.some(
-          (document) =>
-            document.metadata?.status === "processing" ||
-            document.metadata?.status === "pending"
-        );
+        const stillProcessing =
+          statsInFlightRef.current > 0 ||
+          documentsRef.current.some(
+            (document) =>
+              document.metadata?.status === "processing" ||
+              document.metadata?.status === "pending"
+          );
         if (!stillProcessing) return;
         pollTimerRef.current = setTimeout(() => {
           pollTimerRef.current = null;
@@ -929,11 +961,13 @@ export function useDocumentPolling({
   useEffect(() => {
     const lease = liveLeaseFor(scope);
     if (lease === null || !isContextLive(scope, lease)) return;
-    const hasProcessingDocs = documentsVisible.some(
-      (document) =>
-        document.metadata?.status === "processing" ||
-        document.metadata?.status === "pending"
-    );
+    const hasProcessingDocs =
+      statsInFlight > 0 ||
+      documentsVisible.some(
+        (document) =>
+          document.metadata?.status === "processing" ||
+          document.metadata?.status === "pending"
+      );
     if (!hasProcessingDocs) {
       pollIntervalMsRef.current = 2_000;
       return;
@@ -952,7 +986,7 @@ export function useDocumentPolling({
         pollTimerRef.current = null;
       }
     };
-  }, [documentsVisible, isContextLive, liveLeaseFor, readContext, scope]);
+  }, [documentsVisible, isContextLive, liveLeaseFor, readContext, scope, statsInFlight]);
 
   // Keyed on id AND status (#765 AC3): a processing→indexed transition with
   // an unchanged id set must re-enter the hydration effect — the id-only join
@@ -1068,7 +1102,8 @@ export function useDocumentPolling({
     // retirement instead.
     const currentlyIndexed = new Set(
       uploads
-        .filter((upload) => upload.status === "indexed")
+        // "partial" (X1) is finished too: the table must refetch for it.
+        .filter((upload) => upload.status === "indexed" || upload.status === "partial")
         .map((upload) => String(upload.id))
     );
     for (const id of knownIndexedUploadIdsRef.current) {
@@ -1076,7 +1111,7 @@ export function useDocumentPolling({
     }
     const newlyIndexed = uploads.filter(
       (upload) =>
-        upload.status === "indexed" &&
+        (upload.status === "indexed" || upload.status === "partial") &&
         !knownIndexedUploadIdsRef.current.has(String(upload.id))
     );
     newlyIndexed.forEach((upload) =>

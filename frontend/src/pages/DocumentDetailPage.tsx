@@ -410,6 +410,18 @@ export default function DocumentDetailPage() {
 
   const status = (doc.metadata?.status as string | undefined) ?? "";
   const chunkCount = Number(doc.metadata?.chunk_count ?? 0);
+  // Issue #1166 X3: the detail response names the vault; the vault store is
+  // the fallback for an older response without it.
+  const vaultName =
+    doc.vault_name ??
+    (doc.vault_id != null ? vaults.find((v) => v.id === doc.vault_id)?.name : undefined) ??
+    null;
+  const uploader = doc.uploaded_by ?? null;
+  const uploaderLabel = uploader
+    ? uploader.full_name
+      ? `${uploader.full_name} (${uploader.username})`
+      : uploader.username
+    : "Not recorded";
   // Chat-eligible once chunks are embedded: "indexed", or "partial" (LIVE-03
   // — completed with embedding failures; the embedded chunks still retrieve).
   // This gate is deliberately broader than the status payload's `searchable`
@@ -534,6 +546,15 @@ export default function DocumentDetailPage() {
             <div>
               <p className="text-muted-foreground">Uploaded</p>
               <p>{formatDate(doc.created_at)}</p>
+            </div>
+            {/* Issue #1166 X3: where the document lives and who added it. */}
+            <div>
+              <p className="text-muted-foreground">Vault</p>
+              <p>{vaultName ?? "Unknown vault"}</p>
+            </div>
+            <div>
+              <p className="text-muted-foreground">Uploaded by</p>
+              <p>{uploaderLabel}</p>
             </div>
           </CardContent>
         </Card>

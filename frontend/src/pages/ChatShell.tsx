@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, useRef } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import { getChatSession } from "@/lib/api";
-import { mapSessionMessage } from "@/lib/chatMessageMapper";
+import { mapSessionMessage, memoryDisplayContent } from "@/lib/chatMessageMapper";
 import { useChatShellStore } from "@/stores/useChatShellStore";
 import { getMaxRightPaneWidth, isWideEvidenceViewport } from "@/stores/evidenceViewport";
 import { useChatMessages, useChatStore, type Message } from "@/stores/useChatStore";
@@ -387,7 +387,7 @@ export default function ChatShell() {
         srcLines.push(`[${s.source_label ?? "S?"}] ${s.filename}${s.section ? ` § ${s.section}` : ""}`);
       });
       (m.memoriesUsed ?? []).forEach((mem) => {
-        memLines.push(`[${mem.memory_label}] ${mem.content.slice(0, 200)}`);
+        memLines.push(`[${mem.memory_label}] ${memoryDisplayContent(mem).slice(0, 200)}`);
       });
 
       if (wikiLines.length + srcLines.length + memLines.length === 0) return;

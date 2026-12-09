@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { X, RotateCcw } from "lucide-react";
 import type { UploadFile } from "@/stores/useUploadStore";
+import { uploadStageLabel } from "./documentProgress";
 
 interface UploadQueueProps {
   uploads: UploadFile[];
@@ -35,11 +36,15 @@ export function UploadQueue({
               ).length
             }{" "}
             processing,{" "}
-            {uploads.filter((u) => u.status === "indexed").length} done
+            {uploads.filter((u) => u.status === "indexed" || u.status === "partial").length} done
           </CardDescription>
         </div>
         {uploads.some(
-          (u) => u.status === "indexed" || u.status === "error" || u.status === "cancelled"
+          (u) =>
+            u.status === "indexed" ||
+            u.status === "partial" ||
+            u.status === "error" ||
+            u.status === "cancelled"
         ) && (
           <Button variant="ghost" size="sm" onClick={onClearCompleted}>
             Clear Completed
@@ -61,23 +66,8 @@ export function UploadQueue({
               : upload.startedAt
                 ? Math.round((Date.now() - upload.startedAt) / 1000)
                 : null;
-          const phaseLabel =
-            upload.phaseLabel ??
-            (isUploading
-              ? "Uploading"
-              : isProcessing
-                ? "Processing"
-                : upload.status === "indexed"
-                  ? wikiActive
-                    ? "Ready for search · Wiki building"
-                    : wikiTerminal && upload.wikiStatus === "completed"
-                      ? "Ready with wiki"
-                      : "Ready"
-                  : upload.status === "error"
-                    ? "Error"
-                    : upload.status === "cancelled"
-                      ? "Cancelled"
-                      : "Pending");
+          // Issue #1166 AC1: the same stage vocabulary as the table row.
+          const phaseLabel = uploadStageLabel(upload);
           const unitsText =
             upload.processedUnits != null && upload.totalUnits != null
               ? `${upload.processedUnits.toLocaleString()} / ${upload.totalUnits.toLocaleString()} ${
@@ -97,7 +87,9 @@ export function UploadQueue({
                         ? "text-destructive text-xs"
                         : upload.status === "indexed"
                           ? "text-success text-xs"
-                          : "text-muted-foreground text-xs"
+                          : upload.status === "partial"
+                            ? "text-warning text-xs"
+                            : "text-muted-foreground text-xs"
                     }
                     title={upload.error ?? upload.phaseMessage ?? undefined}
                   >
@@ -132,6 +124,7 @@ export function UploadQueue({
                     </Button>
                   )}
                   {(upload.status === "indexed" ||
+                    upload.status === "partial" ||
                     upload.status === "cancelled" ||
                     upload.status === "error") && (
                     <Button

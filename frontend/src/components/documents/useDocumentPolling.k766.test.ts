@@ -417,6 +417,41 @@ describe("useDocumentPolling K766 acceptance checks", () => {
     expect(fixture.listDocuments).toHaveBeenCalledTimes(1);
   });
 
+  // Maintainer extra X1 (#1166): a `partial` upload is FINISHED (completed
+  // with chunk failures) — its transition refetches the table exactly like
+  // an indexed one.
+  it("a processing upload that finishes partial triggers one refetch", { timeout: 30_000 }, async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    fixture.listDocuments.mockImplementation(() =>
+      Promise.resolve({ documents: [documentRow("5", "indexed")], total: 1 }),
+    );
+    const view = renderHook(
+      (props: { uploads: UploadFile[] }) =>
+        useDocumentPolling(optionsWith(props.uploads, 1)),
+      { initialProps: { uploads: [uploadRow("a", "processing")] } },
+    );
+    await act(async () => {
+      await flush();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    fixture.listDocuments.mockClear();
+
+    await act(async () => {
+      view.rerender({ uploads: [uploadRow("a", "partial")] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    await act(async () => {
+      await flush();
+    });
+    expect(fixture.listDocuments).toHaveBeenCalledTimes(1);
+  });
+
   it("status poll interval resets when progress changes", { timeout: 30_000 }, async () => {
     vi.useFakeTimers({
       toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],

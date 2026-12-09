@@ -10,7 +10,8 @@
  *        before upload. RED at base (no accept option), GREEN after the fix.
  *
  *   AC10 (DISCRIMINATING) — when the dropzone is disabled (no writable
- *        vault), its "Select a writable vault to upload" instruction must
+ *        vault), its disabled instruction (issue #1166 AC4 copy: "Uploads
+ *        are disabled until a vault is selected" with no vault id) must
  *        not sit inside an ancestor opacity class (the contrast finding's
  *        structural proxy; jsdom computes no contrast). RED at base,
  *        GREEN after the fix.
@@ -122,7 +123,7 @@ describe("UploadDropzone K05 acceptance checks (issue #768)", () => {
       hasActiveVaultId: false,
     });
 
-    const instruction = screen.getByText("Select a writable vault to upload");
+    const instruction = screen.getByText("Uploads are disabled until a vault is selected");
     let dimmedAncestors = 0;
     let element: HTMLElement | null = instruction;
     while (element) {

@@ -99,7 +99,10 @@ function attachmentChipStatus(upload: UploadFile): AttachmentChipStatus {
     case "pending":
     case "uploading":
       return "uploading";
+    // "partial" completed with some chunk failures: retrieval admits it like
+    // "indexed" (rag_engine status IN ('indexed', 'partial')).
     case "indexed":
+    case "partial":
       return "indexed";
     case "error":
     case "cancelled":

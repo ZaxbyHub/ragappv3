@@ -253,5 +253,298 @@ class TestQualificationApprovedPolicies(unittest.TestCase):
         )
 
 
+# ---------------------------------------------------------------------------
+# Issue #1168 AC4 — the approved vault-deletion memory policy.
+#
+# Maintainer decision, November 18, 2026 (binding; supersedes the PR #1013
+# reassign-to-global policy): a confirmed vault deletion DELETES the memories
+# scoped to that vault, including migrated Vault memories, and PRESERVES
+# Personal memories (a personal memory carrying the vault is detached:
+# vault_id set to NULL), already-global memories and other-vault memories.
+# Base behaviour (RED): HTTP 200 with every memory of the vault kept and
+# re-labelled global (vault_id NULL), so the exact post-delete row set below
+# fails.
+# ---------------------------------------------------------------------------
+
+POLICY_TARGET = 10
+POLICY_OTHER = 20
+AUTHOR_A = 3
+AUTHOR_B = 4
+
+# id -> (content, vault_id, scope, created_by) for rows written through the
+# current schema; MIGRATED_VAULT_MEMORY is written in the pre-migration shape.
+TARGET_VAULT_MEMORY = 101
+MIGRATED_VAULT_MEMORY = 102
+PERSONAL_IN_TARGET = 103
+GLOBAL_MEMORY = 104
+OTHER_VAULT_MEMORY = 105
+PERSONAL_IN_OTHER = 106
+PERSONAL_NO_VAULT = 107
+_CURRENT_ROWS = {
+    TARGET_VAULT_MEMORY: ("orbit target vault note", POLICY_TARGET, "vault", AUTHOR_A),
+    PERSONAL_IN_TARGET: ("orbit personal target note", POLICY_TARGET, "personal", AUTHOR_A),
+    GLOBAL_MEMORY: ("orbit global note", None, "global", AUTHOR_A),
+    OTHER_VAULT_MEMORY: ("orbit other vault note", POLICY_OTHER, "vault", AUTHOR_B),
+    PERSONAL_IN_OTHER: ("orbit personal other note", POLICY_OTHER, "personal", AUTHOR_B),
+    PERSONAL_NO_VAULT: ("orbit personal anywhere note", None, "personal", AUTHOR_B),
+}
+
+# The exact rows that must exist after the confirmed deletion of
+# POLICY_TARGET: (id, scope, vault_id).
+_EXPECTED_AFTER_DELETE = {
+    (PERSONAL_IN_TARGET, "personal", None),
+    (GLOBAL_MEMORY, "global", None),
+    (OTHER_VAULT_MEMORY, "vault", POLICY_OTHER),
+    (PERSONAL_IN_OTHER, "personal", POLICY_OTHER),
+    (PERSONAL_NO_VAULT, "personal", None),
+}
+_EXPECTED_BEFORE_DELETE = _EXPECTED_AFTER_DELETE - {
+    (PERSONAL_IN_TARGET, "personal", None)
+} | {
+    (TARGET_VAULT_MEMORY, "vault", POLICY_TARGET),
+    (MIGRATED_VAULT_MEMORY, "vault", POLICY_TARGET),
+    (PERSONAL_IN_TARGET, "personal", POLICY_TARGET),
+}
+
+
+class TestVaultDeletionMemoryPolicy(unittest.TestCase):
+    """Route-level overlay: real DELETE /api/vaults/{id} on a migrated DB."""
+
+    def setUp(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from _db_pool import SimpleConnectionPool
+        from fastapi.testclient import TestClient
+
+        from app.api.deps import get_current_active_user, get_db, get_vector_store
+        from app.main import app
+
+        self._app = app
+        self._deps = (get_db, get_vector_store, get_current_active_user)
+        self._td = tempfile.mkdtemp()
+        self._saved_data_dir = settings.data_dir
+        settings.data_dir = Path(self._td)
+        self.db_path = str(Path(self._td) / "policy.db")
+        self._build_db()
+
+        self.pool = SimpleConnectionPool(self.db_path)
+
+        def override_get_db():
+            conn = self.pool.get_connection()
+            try:
+                yield conn
+            finally:
+                self.pool.release_connection(conn)
+
+        self.vector_store = MagicMock()
+        self.vector_store.delete_by_vault = AsyncMock(return_value=0)
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[get_vector_store] = lambda: self.vector_store
+        app.dependency_overrides[get_current_active_user] = lambda: {
+            "id": 1,
+            "username": "root",
+            "full_name": "Root",
+            "role": "superadmin",
+            "is_active": True,
+            "must_change_password": False,
+        }
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        for dep in self._deps:
+            self._app.dependency_overrides.pop(dep, None)
+        self.pool.close_all()
+        settings.data_dir = self._saved_data_dir
+        shutil.rmtree(self._td, ignore_errors=True)
+
+    def _build_db(self):
+        """Current schema, then the migrated row written in the pre-#1168
+        shape and upgraded by the real boot migration."""
+        run_migrations(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            for uid, name in ((1, "root"), (AUTHOR_A, "alice"), (AUTHOR_B, "bob")):
+                conn.execute(
+                    "INSERT OR IGNORE INTO users (id, username, hashed_password, role, is_active) "
+                    "VALUES (?, ?, 'x', ?, 1)",
+                    (uid, name, "superadmin" if uid == 1 else "member"),
+                )
+            conn.execute(
+                "INSERT INTO vaults (id, name, description) VALUES (?, 'Target', '')",
+                (POLICY_TARGET,),
+            )
+            conn.execute(
+                "INSERT INTO vaults (id, name, description) VALUES (?, 'Other', '')",
+                (POLICY_OTHER,),
+            )
+            # Pre-migration shape: drop the #1168 columns, write the legacy
+            # row, and let run_migrations upgrade it (scope -> 'vault').
+            # A pre-#1168 database has no created_by index (PR #1300 adds one).
+            conn.execute("DROP INDEX IF EXISTS idx_memories_created_by")
+            conn.execute("ALTER TABLE memories DROP COLUMN created_by")
+            conn.execute("ALTER TABLE memories DROP COLUMN scope")
+            conn.execute(
+                "INSERT INTO memories (id, content, vault_id) VALUES (?, ?, ?)",
+                (MIGRATED_VAULT_MEMORY, "orbit migrated vault note", POLICY_TARGET),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        run_migrations(self.db_path)
+        # Rows written after the upgrade, through the current schema.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            for mem_id, (content, vault_id, scope, author) in _CURRENT_ROWS.items():
+                conn.execute(
+                    "INSERT INTO memories (id, content, vault_id, scope, created_by) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (mem_id, content, vault_id, scope, author),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _row_set(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return {
+                (r[0], r[1], r[2])
+                for r in conn.execute("SELECT id, scope, vault_id FROM memories")
+            }
+        finally:
+            conn.close()
+
+    def _vault_exists(self, vault_id):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return (
+                conn.execute("SELECT 1 FROM vaults WHERE id = ?", (vault_id,)).fetchone()
+                is not None
+            )
+        finally:
+            conn.close()
+
+    def test_confirmed_vault_deletion_applies_approved_memory_policy(self):
+        # Premise: the legacy row was migrated as a Vault memory.
+        self.assertEqual(self._row_set(), _EXPECTED_BEFORE_DELETE)
+
+        resp = self.client.delete(f"/api/vaults/{POLICY_TARGET}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+
+        after = self._row_set()
+        print(f"approved-policy probe (#1168 AC4): post-delete rows={sorted(after, key=str)}")
+        self.assertEqual(after, _EXPECTED_AFTER_DELETE)
+        self.assertFalse(self._vault_exists(POLICY_TARGET))
+        # Deleted memories are gone from the lexical index too (no orphaned
+        # FTS rows that retrieval could still join).
+        conn = sqlite3.connect(self.db_path)
+        try:
+            fts_ids = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'orbit*'"
+                )
+            }
+        finally:
+            conn.close()
+        self.assertEqual(fts_ids, {row[0] for row in _EXPECTED_AFTER_DELETE})
+
+        # Retrieval control: the preserved, detached personal memory still
+        # answers for its author (now in every vault) and nobody else; the
+        # global memory still answers for admins; the deleted ones answer
+        # for no one.
+        from app.services.memory_store import MemoryStore
+
+        store = MemoryStore(self.pool)
+        author_hits = {
+            r.id
+            for r in store.search_memories(
+                "orbit", limit=20, vault_id=POLICY_OTHER, user_id=AUTHOR_A
+            )
+        }
+        self.assertEqual(author_hits, {PERSONAL_IN_TARGET, OTHER_VAULT_MEMORY})
+        other_hits = {
+            r.id
+            for r in store.search_memories(
+                "orbit", limit=20, vault_id=POLICY_OTHER, user_id=AUTHOR_B
+            )
+        }
+        self.assertEqual(
+            other_hits, {OTHER_VAULT_MEMORY, PERSONAL_IN_OTHER, PERSONAL_NO_VAULT}
+        )
+        admin_hits = {
+            r.id
+            for r in store.search_memories(
+                "orbit", limit=20, vault_id=None, include_global=True, user_id=1
+            )
+        }
+        self.assertEqual(admin_hits, {GLOBAL_MEMORY, OTHER_VAULT_MEMORY})
+
+        # Retry control: a repeated delete is a 404 and changes nothing.
+        resp = self.client.delete(f"/api/vaults/{POLICY_TARGET}")
+        self.assertEqual(resp.status_code, 404, resp.text)
+        self.assertEqual(self._row_set(), _EXPECTED_AFTER_DELETE)
+
+    def test_failed_deletion_transaction_leaves_every_memory_intact(self):
+        """Rollback control: a failure inside the deletion transaction (after
+        the memory statements ran) rolls the memory policy back with it."""
+        from unittest.mock import patch as _patch
+
+        from app.api.routes import vaults as vaults_module
+
+        before = self._row_set()
+        self.assertEqual(before, _EXPECTED_BEFORE_DELETE)
+        failing = dict(vaults_module._VAULT_SCOPED_CLEANUP_SQL)
+        failing["zz_injected_failure"] = (
+            "DELETE FROM table_that_does_not_exist WHERE vault_id = ?"
+        )
+        with _patch.object(vaults_module, "_VAULT_SCOPED_CLEANUP_SQL", failing):
+            resp = self.client.delete(f"/api/vaults/{POLICY_TARGET}")
+        self.assertEqual(resp.status_code, 500, resp.text)
+        self.assertEqual(self._row_set(), before)
+        self.assertTrue(self._vault_exists(POLICY_TARGET))
+
+        # The same deletion, retried without the fault, applies the policy.
+        resp = self.client.delete(f"/api/vaults/{POLICY_TARGET}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self._row_set(), _EXPECTED_AFTER_DELETE)
+
+    def test_vault_memory_counts_preview_matches_persisted_delete(self):
+        """#1160 AC5 parity: the counts the vault API reports before DELETE
+        equal the memories the DELETE actually removes and preserves."""
+        resp = self.client.get(f"/api/vaults/{POLICY_TARGET}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        preview = resp.json()
+        listed = [
+            v for v in self.client.get("/api/vaults").json()["vaults"]
+            if v["id"] == POLICY_TARGET
+        ]
+        self.assertEqual(len(listed), 1)
+        for field in ("memory_count", "vault_memory_count", "personal_memory_count"):
+            self.assertEqual(listed[0][field], preview[field], field)
+        self.assertEqual(preview["memory_count"], 3)
+        self.assertEqual(
+            preview["vault_memory_count"] + preview["personal_memory_count"],
+            preview["memory_count"],
+        )
+
+        before = {row[0]: row for row in self._row_set()}
+        resp = self.client.delete(f"/api/vaults/{POLICY_TARGET}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        after = {row[0]: row for row in self._row_set()}
+
+        deleted = set(before) - set(after)
+        detached = {
+            mem_id
+            for mem_id, row in after.items()
+            if before[mem_id][2] == POLICY_TARGET and row[2] is None
+        }
+        self.assertEqual(deleted, {TARGET_VAULT_MEMORY, MIGRATED_VAULT_MEMORY})
+        self.assertEqual(detached, {PERSONAL_IN_TARGET})
+        self.assertEqual(preview["vault_memory_count"], len(deleted))
+        self.assertEqual(preview["personal_memory_count"], len(detached))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

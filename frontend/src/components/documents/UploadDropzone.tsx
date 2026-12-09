@@ -131,7 +131,7 @@ export function UploadDropzone({
       <input {...getInputProps()} aria-label="Upload files" />
       {!hasActiveVaultId && (
         <div className="text-muted-foreground text-sm p-4 text-center">
-          Select a vault to upload documents.
+          Select a vault to upload or compile documents.
         </div>
       )}
       <CardContent className="py-8">
@@ -148,7 +148,14 @@ export function UploadDropzone({
             aria-hidden="true"
           />
           <p className="text-lg font-medium">
-            {disabled
+            {/* Issue #1166 AC4: with no single vault selected the reason is
+                the missing selection, not write access (the notice above
+                already says so when no vault id is set at all). */}
+            {!hasSelectedVault
+              ? hasActiveVaultId
+                ? "Select a vault to upload or compile documents"
+                : "Uploads are disabled until a vault is selected"
+              : disabled
               ? "Select a writable vault to upload"
               : isDragActive
                 ? "Drop files here..."

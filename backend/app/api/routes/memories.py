@@ -10,7 +10,7 @@ import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
-from typing import Callable, List, Optional, Union
+from typing import Callable, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -31,6 +31,9 @@ from app.services.admission import (
     get_admission_controller,
 )
 from app.services.memory_store import MemoryRecord, MemoryStore, MemoryStoreError
+
+# Issue #1168: the scopes a caller may name on create/update.
+MemoryScope = Literal["personal", "vault", "global"]
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +99,16 @@ class MemoryCreateRequest(BaseModel):
     vault_id: Optional[int] = Field(
         None, description="Optional vault ID to scope this memory"
     )
+    scope: Optional[MemoryScope] = Field(
+        None,
+        description=(
+            "Memory scope (issue #1168): 'personal' (used only in answers to "
+            "its author; vault_id optional and requires read access), 'vault' "
+            "(used for every reader of vault_id; requires write access) or "
+            "'global' (no vault_id; admin only). Omitted keeps the legacy "
+            "meaning: vault when vault_id is set, global otherwise."
+        ),
+    )
     importance: float = Field(
         0.5, ge=0.0, le=1.0, description="Retention importance from 0 to 1"
     )
@@ -140,6 +153,23 @@ class MemoryUpdateRequest(BaseModel):
     )
     expires_at: Optional[str] = Field(
         None, description="Optional ISO timestamp after which the memory expires"
+    )
+    scope: Optional[MemoryScope] = Field(
+        None,
+        description=(
+            "Optional new scope (issue #1168), validated exactly like create "
+            "against vault_id (when sent) or the stored vault_id. Only the "
+            "memory's recorded author may change it to 'personal' (authorship "
+            "is never transferred), and not while it is published in a vault "
+            "wiki."
+        ),
+    )
+    vault_id: Optional[int] = Field(
+        None,
+        description=(
+            "Target vault for a scope change; accepted only together with "
+            "scope (null clears the vault)."
+        ),
     )
     expected_updated_at: Optional[str] = Field(
         None,
@@ -189,6 +219,9 @@ class MemoryResponse(BaseModel):
     expires_at: Optional[str] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    # Issue #1168: effective scope and the vault the memory is attached to.
+    scope: Optional[str] = None
+    vault_id: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -265,7 +298,253 @@ def _memory_record_to_response(
         expires_at=record.expires_at,
         created_at=record.created_at,
         updated_at=record.updated_at,
+        # getattr: record doubles that predate #1168 carry neither field.
+        scope=_effective_scope(
+            getattr(record, "scope", None), getattr(record, "vault_id", None)
+        ),
+        vault_id=getattr(record, "vault_id", None),
     )
+
+
+def _effective_scope(scope: Optional[str], vault_id: Optional[int]) -> str:
+    """Scope of a stored row; a legacy NULL reads by vault_id (issue #1168)."""
+    if scope:
+        return scope
+    return "global" if vault_id is None else "vault"
+
+
+def _memory_row_to_response(row) -> MemoryResponse:
+    """Map a route row to a MemoryResponse.
+
+    Row shape (list + update reads): id, content, category, tags, source,
+    importance, expires_at, created_at, updated_at, vault_id, scope.
+    """
+    metadata = (
+        MemoryMetadata(
+            category=row[2],
+            tags=_parse_tags_to_list(row[3]),
+            source=row[4],
+        )
+        if any([row[2], row[3], row[4]])
+        else None
+    )
+    return MemoryResponse(
+        id=str(row[0]),
+        content=row[1],
+        metadata=metadata,
+        # None-guard (not truthiness) so importance 0.0 round-trips instead
+        # of being coerced to the 0.5 default (issue #686, T1-02-K-03).
+        importance=float(row[5]) if row[5] is not None else 0.5,
+        expires_at=row[6],
+        created_at=row[7],
+        updated_at=row[8],
+        scope=_effective_scope(row[10], row[9]),
+        vault_id=row[9],
+    )
+
+
+def _author_id(user: dict) -> Optional[int]:
+    """The caller's user id when it can own a personal memory (issue #1168).
+
+    Only an int id qualifies (the single-admin sentinel's id 0 included); a
+    missing id or a non-int principal (e.g. a service account's ``"sa:<id>"``)
+    has no author identity, so it can neither create nor match a personal
+    memory.
+    """
+    uid = user.get("id")
+    if isinstance(uid, int) and not isinstance(uid, bool):
+        return uid
+    return None
+
+
+async def _authorize_scope_target(
+    user: dict,
+    evaluate: Callable,
+    scope: Optional[str],
+    vault_id: Optional[int],
+) -> None:
+    """Validate a create/update target scope against the caller (issue #1168).
+
+    ``scope=None`` keeps the pre-#1168 rules (vault write access, or admin
+    for a global memory). Explicit scopes: ``personal`` needs an author and,
+    when it carries a vault, read access to that vault; ``vault`` needs a
+    vault the caller can write to; ``global`` must carry no vault and needs
+    admin. Shape errors are 422, authorization failures 403.
+    """
+    if scope is None or scope == "global":
+        if scope == "global" and vault_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="Global memories cannot carry a vault_id",
+            )
+        # Global-memory tier (vault_id IS NULL) is admin-only (issue #404).
+        _require_admin_for_global(user, vault_id)
+        if vault_id is not None:
+            if not await evaluate(user, "vault", vault_id, "write"):
+                raise HTTPException(status_code=403, detail="No write access to this vault")
+        return
+    if scope == "vault":
+        if vault_id is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Vault memories require a vault_id",
+            )
+        if not await evaluate(user, "vault", vault_id, "write"):
+            raise HTTPException(status_code=403, detail="No write access to this vault")
+        return
+    # personal
+    if _author_id(user) is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Personal memories require an authenticated author",
+        )
+    if vault_id is not None:
+        if not await evaluate(user, "vault", vault_id, "read"):
+            raise HTTPException(status_code=403, detail="No read access to this vault")
+
+
+async def _authorize_existing_memory(
+    user: dict,
+    evaluate: Callable,
+    memory_id: int,
+    vault_id: Optional[int],
+    scope: Optional[str],
+    created_by: Optional[int],
+    level: str,
+    denied_detail: str,
+) -> None:
+    """Gate a mutation of a stored memory row (issue #1168).
+
+    A personal memory belongs to its author alone: anyone else — admins
+    included — gets the same 404 as a missing row, so the route is not an
+    existence oracle for other users' personal memories. Every other row
+    keeps the #404 rules: global rows are admin-only and vault rows need
+    ``level`` on their vault.
+    """
+    if _effective_scope(scope, vault_id) == "personal":
+        author = _author_id(user)
+        if author is None or created_by != author:
+            raise HTTPException(
+                status_code=404, detail=f"Memory with id {memory_id} not found"
+            )
+        return
+    _require_admin_for_global(user, vault_id)
+    if vault_id is not None:
+        if not await evaluate(user, "vault", vault_id, level):
+            raise HTTPException(status_code=403, detail=denied_detail)
+
+
+async def _authorize_memory_update(
+    user: dict,
+    evaluate: Callable,
+    memory_id: int,
+    body: "MemoryUpdateRequest",
+    vault_id: Optional[int],
+    scope: Optional[str],
+    created_by: Optional[int],
+) -> tuple:
+    """Authorize a PUT against one state of the stored row (issue #1168).
+
+    Run on the request-time read and again, under the write lock, whenever
+    the row's ``vault_id``/``scope``/``created_by`` changed in between, so a
+    concurrent re-scope cannot widen what this caller may change. Returns
+    ``(memory_scope, target_vault_id, scope_change, leaves_vault)``.
+    """
+    memory_scope = _effective_scope(scope, vault_id)
+    # Global memories (vault_id IS NULL) are admin-only (issue #404);
+    # personal memories belong to their author alone (issue #1168).
+    await _authorize_existing_memory(
+        user,
+        evaluate,
+        memory_id,
+        vault_id,
+        scope,
+        created_by,
+        "write",
+        "No write access to this vault",
+    )
+    # Scope change: validated like create against the target vault (the
+    # sent vault_id, else the stored one).
+    fields_set = body.model_fields_set
+    scope_change = "scope" in fields_set and body.scope is not None
+    target_vault_id = vault_id
+    if scope_change:
+        if "vault_id" in fields_set:
+            target_vault_id = body.vault_id
+        await _authorize_scope_target(user, evaluate, body.scope, target_vault_id)
+    if scope_change and body.scope == "personal" and memory_scope != "personal":
+        # Only the author may make a memory personal: a re-scope never
+        # transfers ownership, so vault admins and app admins are refused,
+        # and a row with no recorded author (pre-#1168) cannot become
+        # personal at all. Admins can still delete per the vault policy.
+        if created_by is None:
+            raise HTTPException(
+                status_code=403,
+                detail="This memory has no recorded author, so it cannot be made personal",
+            )
+        if created_by != _author_id(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the memory's author can make it personal",
+            )
+    # A vault memory that stops being readable in its vault (re-scoped or
+    # moved) invalidates the wiki claims it sourced there, like an edit.
+    leaves_vault = (
+        scope_change
+        and memory_scope == "vault"
+        and (body.scope != "vault" or target_vault_id != vault_id)
+    )
+    # Taking a memory away from its vault's readers is a removal from that
+    # vault. A caller who is not its author needs vault admin (the bar DELETE
+    # sets for a vault memory); its author may withdraw their own memory with
+    # the write access already checked above. That is a lower bar than
+    # DELETE, which needs vault admin even for the author: once the author
+    # has made it personal, they can delete it as its owner.
+    if (
+        leaves_vault
+        and (created_by is None or created_by != _author_id(user))
+        and not await evaluate(user, "vault", vault_id, "admin")
+    ):
+        raise HTTPException(status_code=403, detail="No admin access to this vault")
+    return memory_scope, target_vault_id, scope_change, leaves_vault
+
+
+def _memory_published_to_wiki(
+    conn: sqlite3.Connection,
+    memory_id: int,
+    content: str,
+    vault_id: Optional[int],
+) -> bool:
+    """True while any vault wiki still holds content sourced from the memory.
+
+    Checked in every vault: a wiki claim citing the memory (any status — a
+    stale claim still shows its text) or a page recorded as created from it
+    by promotion. A page whose body is exactly the memory's current text (a
+    page promoted before that record existed) counts only in a vault the
+    memory could have been promoted into: its own vault for a vault memory,
+    any vault for a global one (``vault_id`` None) — an identical page in an
+    unrelated vault is not this memory's and must not block (or reveal) it.
+    A memory that is still published cannot become personal (issue #1168).
+    """
+    row = conn.execute(
+        """
+        SELECT
+            EXISTS (SELECT 1 FROM wiki_claim_sources WHERE memory_id = ?)
+            OR EXISTS (
+                SELECT 1 FROM wiki_activity_log a
+                JOIN wiki_pages p ON p.id = a.target_id AND p.vault_id = a.vault_id
+                WHERE a.action = 'page_created' AND a.target_type = 'page'
+                  AND json_valid(a.details_json)
+                  AND json_extract(a.details_json, '$.source_memory_id') = ?
+            )
+            OR EXISTS (
+                SELECT 1 FROM wiki_pages
+                WHERE markdown = ? AND (? IS NULL OR vault_id = ?)
+            )
+        """,
+        (memory_id, memory_id, content, vault_id, vault_id),
+    ).fetchone()
+    return bool(row and row[0])
 
 
 def _require_admin_for_global(user: dict, vault_id: Optional[int]) -> None:
@@ -343,6 +622,7 @@ async def _perform_memory_search(
     limit: int,
     vault_id: Optional[int] = None,
     include_global: bool = False,
+    user_id: Optional[int] = None,
 ) -> List[MemoryResponse]:
     # Precompute the query embedding ON THIS LOOP (issue #712) so the sync
     # search below never spins a fresh event loop against the main-loop-bound
@@ -396,6 +676,11 @@ async def _perform_memory_search(
     search_kwargs: dict = {"vault_id": vault_id, "include_global": include_global}
     if has_embedder:
         search_kwargs["query_embedding"] = query_embedding
+    # Personal memories surface only for their author (issue #1168); the
+    # kwarg is omitted when there is no author identity (store doubles keep
+    # their pre-#1168 signature, and the store reads None as fail-closed).
+    if user_id is not None:
+        search_kwargs["user_id"] = user_id
     try:
         records = await asyncio.to_thread(
             memory_store.search_memories,
@@ -442,6 +727,11 @@ async def list_memories(
     - vault_id=None: admin/superadmin only (returns all memories across all
       vaults). Non-admin callers must specify vault_id explicitly.
     """
+    # Personal memories (issue #1168) are listed only for their author, in
+    # the vault they carry or — with no vault — in every vault view; another
+    # user's personal row never lists, admins included. ``author`` is None
+    # for a principal without a user id, which matches no personal row.
+    author = _author_id(user)
     if vault_id is not None:
         if not await evaluate(user, "vault", vault_id, "read"):
             raise HTTPException(status_code=403, detail="No read access to this vault")
@@ -453,23 +743,33 @@ async def list_memories(
         # MemoryStore.search_memories (issue #404, MEDIUM-11).
         if _is_admin(user):
             sql = """
-            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at
+            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
             FROM memories
-            WHERE (vault_id = ? OR vault_id IS NULL)
+            WHERE (
+                (scope IS NOT 'personal' AND (vault_id = ? OR vault_id IS NULL))
+                OR (scope = 'personal' AND created_by = ?
+                    AND (vault_id = ? OR vault_id IS NULL))
+            )
               AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
             """
         else:
             sql = """
-            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at
+            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
             FROM memories
-            WHERE vault_id = ?
+            WHERE (
+                (scope IS NOT 'personal' AND vault_id = ?)
+                OR (scope = 'personal' AND created_by = ?
+                    AND (vault_id = ? OR vault_id IS NULL))
+            )
               AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
             """
-        cursor = await asyncio.to_thread(conn.execute, sql, (vault_id, limit, offset))
+        cursor = await asyncio.to_thread(
+            conn.execute, sql, (vault_id, author, vault_id, limit, offset)
+        )
     else:
         # Listing across all vaults — restrict to admin/superadmin to prevent
         # cross-vault leakage. Non-admin users must specify a vault_id.
@@ -481,41 +781,18 @@ async def list_memories(
         cursor = await asyncio.to_thread(
             conn.execute,
             """
-            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at
+            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
             FROM memories
-            WHERE expires_at IS NULL OR datetime(expires_at) > datetime('now')
+            WHERE (scope IS NOT 'personal' OR created_by = ?)
+              AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
             """,
-            (limit, offset),
+            (author, limit, offset),
         )
     rows = await asyncio.to_thread(cursor.fetchall)
 
-    memories = []
-    for row in rows:
-        metadata = (
-            MemoryMetadata(
-                category=row[2],
-                tags=_parse_tags_to_list(row[3]),
-                source=row[4],
-            )
-            if any([row[2], row[3], row[4]])
-            else None
-        )
-        memories.append(
-            MemoryResponse(
-                id=str(row[0]),
-                content=row[1],
-                metadata=metadata,
-                # None-guard (not truthiness) so importance 0.0 round-trips
-                # instead of being coerced to the 0.5 default (issue #686,
-                # T1-02-K-03; same guard the store read paths already apply).
-                importance=float(row[5]) if row[5] is not None else 0.5,
-                expires_at=row[6],
-                created_at=row[7],
-                updated_at=row[8],
-            )
-        )
+    memories = [_memory_row_to_response(row) for row in rows]
 
     return MemoryListResponse(memories=memories)
 
@@ -538,15 +815,17 @@ async def create_memory(
     Uses MemoryStore.add_memory to add a new memory to the database.
 
     Authorization: vault-scoped memories require write access to the vault;
-    global memories (vault_id is None) require admin/superadmin (issue #404).
+    global memories (vault_id is None) require admin/superadmin (issue #404);
+    personal memories need an authenticated author and, when they carry a
+    vault, read access to it (issue #1168). The caller is recorded as the
+    memory's author (``created_by``).
     """
     # Global-memory tier (vault_id IS NULL) is admin-only. Checked before the
     # per-vault write check so a non-admin POSTing {"vault_id": null} is
-    # rejected rather than silently persisting an unscoped memory.
-    _require_admin_for_global(user, body.vault_id)
-    if body.vault_id is not None:
-        if not await evaluate(user, "vault", body.vault_id, "write"):
-            raise HTTPException(status_code=403, detail="No write access to this vault")
+    # rejected rather than silently persisting an unscoped memory. The scope
+    # helper keeps that rule for an omitted scope and validates explicit
+    # personal/vault/global targets (issue #1168).
+    await _authorize_scope_target(user, evaluate, body.scope, body.vault_id)
     # Whitespace-only content is not a usable memory (issue #515, DEEP-D-02):
     # reject before any persistence instead of storing a blank row.
     if not body.content.strip():
@@ -561,6 +840,8 @@ async def create_memory(
             vault_id=body.vault_id,
             importance=body.importance,
             expires_at=body.expires_at,
+            scope=body.scope,
+            created_by=_author_id(user),
         )
     except MemoryStoreError as e:
         logger.exception(
@@ -634,7 +915,7 @@ async def update_memory(
         # for the claim invalidation below).
         cursor = await asyncio.to_thread(
             conn.execute,
-            "SELECT id, vault_id, content, updated_at FROM memories WHERE id = ?",
+            "SELECT id, vault_id, content, updated_at, scope, created_by FROM memories WHERE id = ?",
             (memory_id,),
         )
         row = await asyncio.to_thread(cursor.fetchone)
@@ -643,15 +924,25 @@ async def update_memory(
                 status_code=404, detail=f"Memory with id {memory_id} not found"
             )
 
-        # Check vault write permission
-        memory_vault_id = row[1]
-        # Global memories (vault_id IS NULL) are admin-only (issue #404).
-        _require_admin_for_global(user, memory_vault_id)
-        if memory_vault_id is not None:
-            if not await evaluate(user, "vault", memory_vault_id, "write"):
-                raise HTTPException(
-                    status_code=403, detail="No write access to this vault"
-                )
+        # Authorization (issue #404 global tier, issue #1168 scopes) against
+        # the request-time row; re-run under the write lock below if the
+        # row's vault/scope/author changed in between.
+        fields_set = body.model_fields_set
+        auth_state = (row[1], row[4], row[5])
+        memory_scope, target_vault_id, scope_change, leaves_vault = (
+            await _authorize_memory_update(
+                user, evaluate, memory_id, body, *auth_state
+            )
+        )
+        # vault_id alone is not a move operation, so it is only accepted with
+        # scope. Checked after authorization so a non-author of a personal
+        # memory gets the same 404 whatever the body shape (no 422-vs-404
+        # existence oracle).
+        if "vault_id" in fields_set and not scope_change:
+            raise HTTPException(
+                status_code=422,
+                detail="vault_id can only be changed together with scope",
+            )
 
         # Whitespace-only content is not a usable memory (issue #515,
         # DEEP-D-02): reject before any write so the row is not blanked.
@@ -682,6 +973,8 @@ async def update_memory(
         if body.content is not None:
             update_fields.append("content = ?")
             params.append(body.content)
+        # scope/vault_id are added under the write lock below, from the
+        # authorization of the row as it is there.
         # Explicit-null vs omitted (issue #515, AC19, extended to
         # category/source by issue #686, T1-02-K-02): a JSON null CLEARS the
         # column (SET ... = NULL), while an omitted field preserves the
@@ -693,7 +986,6 @@ async def update_memory(
         # category/source have no such validator (an empty string stores
         # ''). The Memory page always sends null for cleared fields, so the
         # asymmetry is intentional and unchanged.
-        fields_set = body.model_fields_set
         if "category" in fields_set:
             update_fields.append("category = ?")
             params.append(body.category)
@@ -714,12 +1006,12 @@ async def update_memory(
             update_fields.append("expires_at = ?")
             params.append(body.expires_at)
 
-        if not update_fields:
+        if not update_fields and not scope_change:
             # No fields to update, just fetch and return current record
             cursor = await asyncio.to_thread(
                 conn.execute,
                 """
-                SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at
+                SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
                 FROM memories WHERE id = ?
                 """,
                 (memory_id,),
@@ -729,27 +1021,7 @@ async def update_memory(
                 raise HTTPException(
                     status_code=404, detail=f"Memory with id {memory_id} not found"
                 )
-            metadata = (
-                MemoryMetadata(
-                    category=row[2],
-                    tags=_parse_tags_to_list(row[3]),
-                    source=row[4],
-                )
-                if any([row[2], row[3], row[4]])
-                else None
-            )
-            return MemoryResponse(
-                id=str(row[0]),
-                content=row[1],
-                metadata=metadata,
-                importance=float(row[5]) if row[5] is not None else 0.5,
-                expires_at=row[6],
-                created_at=row[7],
-                updated_at=row[8],
-            )
-
-        # Add memory_id to params
-        params.append(memory_id)
+            return _memory_row_to_response(row)
 
         # One transaction covers the content UPDATE and the claim
         # invalidation (issue #686, T1-02-S-02): the helper opens BEGIN
@@ -766,7 +1038,8 @@ async def update_memory(
                 # no-op-save baseline is refreshed from this same read.
                 recheck = await asyncio.to_thread(
                     conn.execute,
-                    "SELECT updated_at, content FROM memories WHERE id = ?",
+                    "SELECT updated_at, content, vault_id, scope, created_by "
+                    "FROM memories WHERE id = ?",
                     (memory_id,),
                 )
                 fresh = await asyncio.to_thread(recheck.fetchone)
@@ -783,6 +1056,39 @@ async def update_memory(
                         status_code=409,
                         detail="Memory was modified by another session",
                     )
+                # A concurrent write changed who may touch this row (e.g. its
+                # author re-scoped it to personal): authorize again against
+                # the row as it is now, answering as a fresh request would.
+                fresh_auth_state = (fresh[2], fresh[3], fresh[4])
+                if fresh_auth_state != auth_state:
+                    memory_scope, target_vault_id, scope_change, leaves_vault = (
+                        await _authorize_memory_update(
+                            user, evaluate, memory_id, body, *fresh_auth_state
+                        )
+                    )
+                memory_vault_id = fresh[2]
+                # A memory still published in any vault wiki cannot become
+                # personal: its wiki claims/pages stay readable by the
+                # vault's readers (issue #1168).
+                if (
+                    scope_change
+                    and body.scope == "personal"
+                    and memory_scope != "personal"
+                    and await asyncio.to_thread(
+                        _memory_published_to_wiki,
+                        conn,
+                        memory_id,
+                        fresh[1],
+                        memory_vault_id,
+                    )
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "This memory is published in a vault wiki. Remove its "
+                            "wiki claims and pages first, then make it personal."
+                        ),
+                    )
 
                 # No-op save detection (issue #515, AC27): the wiki-claim
                 # invalidation below must only fire when the submitted
@@ -794,6 +1100,13 @@ async def update_memory(
                 )
 
                 sql_fields = list(update_fields)
+                sql_params = list(params)
+                if scope_change:
+                    sql_fields.append("scope = ?")
+                    sql_params.append(body.scope)
+                    sql_fields.append("vault_id = ?")
+                    sql_params.append(target_vault_id)
+                sql_params.append(memory_id)
                 if content_changed and memory_store._has_embedding_columns(conn):
                     # Clear the stale embedding only when the content
                     # actually changed (issue #686, T1-02-S-03): an
@@ -808,14 +1121,14 @@ async def update_memory(
                     SET {", ".join(sql_fields)}, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                 """
-                await asyncio.to_thread(conn.execute, sql, params)
+                await asyncio.to_thread(conn.execute, sql, sql_params)
 
                 # Mark wiki claims stale since the source memory content
                 # changed. No-op guard (issue #515, AC27): identical-content
                 # saves keep sole-source claims active. The helper no longer
                 # commits (DD-C009 / #108); our transaction commits it with
                 # the content change or rolls both back.
-                if content_changed and memory_vault_id is not None:
+                if (content_changed or leaves_vault) and memory_vault_id is not None:
                     from app.services.wiki_store import WikiStore as _WikiStore
 
                     await asyncio.to_thread(
@@ -864,7 +1177,7 @@ async def update_memory(
         cursor = await asyncio.to_thread(
             conn.execute,
             """
-            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at
+            SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
             FROM memories WHERE id = ?
             """,
             (memory_id,),
@@ -877,24 +1190,7 @@ async def update_memory(
                 status_code=404, detail=f"Memory with id {memory_id} not found"
             )
 
-        metadata = (
-            MemoryMetadata(
-                category=row[2],
-                tags=_parse_tags_to_list(row[3]),
-                source=row[4],
-            )
-            if any([row[2], row[3], row[4]])
-            else None
-        )
-        return MemoryResponse(
-            id=str(row[0]),
-            content=row[1],
-            metadata=metadata,
-            importance=float(row[5]) if row[5] is not None else 0.5,
-            expires_at=row[6],
-            created_at=row[7],
-            updated_at=row[8],
-        )
+        return _memory_row_to_response(row)
     except HTTPException:
         raise
     except (sqlite3.Error, OSError):
@@ -920,7 +1216,9 @@ async def delete_memory(
     """
     # Check if memory exists and get vault_id
     cursor = await asyncio.to_thread(
-        conn.execute, "SELECT id, vault_id FROM memories WHERE id = ?", (memory_id,)
+        conn.execute,
+        "SELECT id, vault_id, scope, created_by FROM memories WHERE id = ?",
+        (memory_id,),
     )
     row = await asyncio.to_thread(cursor.fetchone)
     if row is None:
@@ -930,11 +1228,18 @@ async def delete_memory(
 
     # Check vault admin permission
     memory_vault_id = row[1]
-    # Global memories (vault_id IS NULL) are admin-only (issue #404).
-    _require_admin_for_global(user, memory_vault_id)
-    if memory_vault_id is not None:
-        if not await evaluate(user, "vault", memory_vault_id, "admin"):
-            raise HTTPException(status_code=403, detail="No admin access to this vault")
+    # Global memories (vault_id IS NULL) are admin-only (issue #404);
+    # personal memories belong to their author alone (issue #1168).
+    await _authorize_existing_memory(
+        user,
+        evaluate,
+        memory_id,
+        memory_vault_id,
+        row[2],
+        row[3],
+        "admin",
+        "No admin access to this vault",
+    )
 
     # Mark wiki claims stale and delete the memory in ONE transaction
     # (issue #686, T1-02-S-01 / T1-02-K-09): the helper opens BEGIN
@@ -944,6 +1249,33 @@ async def delete_memory(
     # than fall through to it (DD-C009 / #108 contract, now actually held).
     try:
         async with _atomic_memory_write(conn):
+            # Authoritative re-read under the write lock (issue #1168): a
+            # concurrent re-scope (e.g. the author making it personal) must
+            # be authorized against the row as it is now, answering as a
+            # fresh request would.
+            recheck = await asyncio.to_thread(
+                conn.execute,
+                "SELECT vault_id, scope, created_by FROM memories WHERE id = ?",
+                (memory_id,),
+            )
+            fresh = await asyncio.to_thread(recheck.fetchone)
+            if fresh is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Memory with id {memory_id} not found",
+                )
+            if tuple(fresh) != (row[1], row[2], row[3]):
+                await _authorize_existing_memory(
+                    user,
+                    evaluate,
+                    memory_id,
+                    fresh[0],
+                    fresh[1],
+                    fresh[2],
+                    "admin",
+                    "No admin access to this vault",
+                )
+            memory_vault_id = fresh[0]
             if memory_vault_id is not None:
                 from app.services.wiki_store import WikiStore as _WikiStore
 
@@ -1022,7 +1354,12 @@ async def search_memories(
     """
     await _authorize_memory_search(evaluate, user, vault_id)
     results = await _perform_memory_search(
-        memory_store, query, limit, vault_id, include_global=_is_admin(user)
+        memory_store,
+        query,
+        limit,
+        vault_id,
+        include_global=_is_admin(user),
+        user_id=_author_id(user),
     )
     return MemorySearchResponse(results=results, total=len(results))
 
@@ -1054,6 +1391,7 @@ async def search_memories_post(
         request.limit,
         request.vault_id,
         include_global=_is_admin(user),
+        user_id=_author_id(user),
     )
     return MemorySearchResponse(results=results, total=len(results))
 

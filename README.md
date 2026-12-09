@@ -772,11 +772,19 @@ Feedback is stored as the current user's signal on owned chat sessions. Non-admi
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/memories` | List all memories |
+| GET | `/api/memories` | List the memories visible to you (your own personal memories never appear to anyone else) |
 | GET | `/api/memories/search` | Search memories |
-| POST | `/api/memories` | Create memory |
-| PUT | `/api/memories/{id}` | Update memory |
+| POST | `/api/memories` | Create memory (`scope`: `personal`, `vault`, or `global`) |
+| PUT | `/api/memories/{id}` | Update memory (including its scope) |
 | DELETE | `/api/memories/{id}` | Delete memory |
+
+Every memory has a scope (#1168): **personal** memories are used only in
+answers to their author, and nobody else — admins included — can list,
+search, edit, or delete them; **vault** memories are used in answers to
+everyone who can read their vault (creating one needs vault `write`,
+deleting one needs vault `admin`); **global** memories have no vault and
+are admin-only. See `docs/admin-guide.md` ("Memory scope") for the full
+rules.
 
 ### Settings
 
@@ -918,11 +926,18 @@ The chat interface provides a three-zone workspace layout:
 
 ### Memory Management
 
-1. Go to Memory page to view all memories
-2. Use search to find specific memories
-3. Click edit icon to modify
-4. Click delete icon to remove
-5. Memories are automatically used in chat context
+1. Go to Memory page to view the memories you can see in the selected vault
+2. When adding a memory, choose who can use it — this choice is required:
+   **Only me (personal)**, used only in answers to you, or **This vault**,
+   used in answers to everyone who can read the vault (needs write access;
+   with read-only access you can add personal memories only)
+3. Use search to find specific memories
+4. Click edit icon to modify
+5. Click delete icon to remove
+6. Memories are automatically used in chat context, within their scope
+7. Deleting a vault deletes its vault memories and keeps personal memories
+   for their authors, detached from the deleted vault; the delete dialog
+   shows both counts before you confirm
 
 ## Development
 

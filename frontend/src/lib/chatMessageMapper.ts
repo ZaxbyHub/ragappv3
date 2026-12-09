@@ -1,5 +1,13 @@
-import type { ChatSessionMessage } from "@/lib/api";
+import type { ChatSessionMessage, UsedMemory } from "@/lib/api";
 import type { Message } from "@/stores/useChatStore";
+
+/** Shown in place of a personal memory the viewer did not author (PR #1300). */
+export const REDACTED_MEMORY_TEXT = "Personal memory (hidden)";
+
+/** A memory's display text: the placeholder for a server-redacted entry. */
+export function memoryDisplayContent(memory: UsedMemory): string {
+  return memory.redacted ? REDACTED_MEMORY_TEXT : memory.content;
+}
 
 /**
  * THE canonical API-to-store message mapper (issue #507).

@@ -13,6 +13,12 @@ export interface Vault {
    * must read THIS field (issue #1153 AC4). */
   indexed_file_count: number;
   memory_count: number;
+  /** Vault-scoped memories (incl. migrated ones) carrying this vault — a
+   * confirmed vault deletion DELETES these (issue #1168 AC4). */
+  vault_memory_count: number;
+  /** Personal memories carrying this vault — a confirmed vault deletion
+   * PRESERVES these and detaches them from the vault (issue #1168 AC4). */
+  personal_memory_count: number;
   session_count: number;
   org_id: number | null;
   current_user_permission?: "read" | "write" | "admin" | null;

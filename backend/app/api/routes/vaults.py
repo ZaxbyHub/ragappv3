@@ -173,6 +173,13 @@ class VaultResponse(BaseModel):
     updated_at: Optional[str] = None
     file_count: int = 0
     memory_count: int = 0
+    # Deletion preview (issue #1168 AC4 / #1160 AC5). memory_count stays the
+    # total of rows carrying this vault_id (compatibility). Of those,
+    # vault_memory_count are vault-scoped (incl. migrated) memories that
+    # DELETE /vaults/{id} deletes, and personal_memory_count are personal
+    # memories it preserves and detaches (vault_id set to NULL).
+    vault_memory_count: int = 0
+    personal_memory_count: int = 0
     session_count: int = 0
     # Documents actually retrievable by chat (files.status='indexed' — the
     # same admission unscoped retrieval applies, rag_engine filter seam).
@@ -209,7 +216,8 @@ def _row_to_vault_response(row, current_user_permission: Optional[str] = None) -
     vault_id = row[0]
     # Row structure: id, name, description, created_at, updated_at,
     #               file_count, memory_count, session_count,
-    #               org_id, visibility, enrichment_enabled, multimodal_provider_enabled
+    #               org_id, visibility, enrichment_enabled, multimodal_provider_enabled,
+    #               indexed_file_count, vault_memory_count, personal_memory_count
     enrichment_enabled_raw = row[10] if len(row) > 10 else None
     multimodal_raw = row[11] if len(row) > 11 else None
     enrichment_override: Optional[bool] = None
@@ -239,6 +247,8 @@ def _row_to_vault_response(row, current_user_permission: Optional[str] = None) -
         updated_at=row[4],
         file_count=row[5] or 0,
         memory_count=row[6] or 0,
+        vault_memory_count=(row[13] or 0) if len(row) > 13 else 0,
+        personal_memory_count=(row[14] or 0) if len(row) > 14 else 0,
         session_count=row[7] or 0,
         indexed_file_count=(row[12] or 0) if len(row) > 12 else 0,
         org_id=row[8],
@@ -255,7 +265,8 @@ def _row_to_vault_response(row, current_user_permission: Optional[str] = None) -
 # other cleanup path (issue #723 / T1-21-S-03): delete_vault's transaction
 # removes their rows explicitly. artifact_delete_pending and
 # vector_delete_pending are deliberately-durable cleanup queues and are NOT
-# listed; memories are reassigned to global scope, not deleted;
+# listed; memories follow the #1168 policy in delete_vault (vault-scoped
+# rows deleted, personal rows detached, never reassigned to global);
 # wiki_claim_sources cascade from the wiki_claims rows deleted here;
 # wiki_page_files cascade from the files rows deleted below (wiki_page_versions
 # and wiki_page_links are ALSO deleted explicitly above — belt and braces,
@@ -291,7 +302,11 @@ _VAULT_WITH_COUNTS_SQL = """
            v.enrichment_enabled,
            v.multimodal_provider_enabled,
            (SELECT COUNT(*) FROM files f
-             WHERE f.vault_id = v.id AND f.status = 'indexed') as indexed_file_count
+             WHERE f.vault_id = v.id AND f.status = 'indexed') as indexed_file_count,
+           (SELECT COUNT(*) FROM memories m
+             WHERE m.vault_id = v.id AND m.scope IS NOT 'personal') as vault_memory_count,
+           (SELECT COUNT(*) FROM memories m
+             WHERE m.vault_id = v.id AND m.scope = 'personal') as personal_memory_count
     FROM vaults v
 """
 
@@ -1074,7 +1089,12 @@ async def delete_vault(
     - Vector chunks for this vault (with durable vector_delete_pending
       tombstones written in the same transaction, before COMMIT, so a
       post-commit crash or cancellation can always re-drive the cleanup)
-    - Memories: reassign to global (SET vault_id = NULL)
+    - Memories (issue #1168, maintainer decision 2026-11-18): memories
+      scoped to this vault — including migrated vault memories — are
+      deleted; personal memories carrying this vault_id are preserved and
+      detached (vault_id set to NULL, still personal to their author);
+      global and other-vault memories are untouched. The predicates match
+      VaultResponse.vault_memory_count / personal_memory_count exactly.
 
     Returns 404 if not found.
     """
@@ -1197,10 +1217,23 @@ async def delete_vault(
         # tombstoned for the hourly sweep + startup
         # retry_pending_vector_deletes instead of being swallowed.
 
-        # Reassign memories to global (NULL) instead of deleting
+        # Memory fate (issue #1168 AC4, maintainer decision 2026-11-18;
+        # supersedes the PR #1013 reassign-to-global policy): DELETE the
+        # memories scoped to this vault (a legacy NULL scope with this
+        # vault_id is a migrated vault memory and goes with them); PRESERVE
+        # personal memories, detaching them from the vault. Same transaction
+        # as every other cleanup, so a rollback restores both sets. FTS rows
+        # follow through the memories_fts triggers; the vault's wiki claims
+        # (the only memory-sourced derived rows) are deleted below.
         await asyncio.to_thread(
             conn.execute,
-            "UPDATE memories SET vault_id = NULL WHERE vault_id = ?",
+            "DELETE FROM memories WHERE vault_id = ? AND scope IS NOT 'personal'",
+            (vault_id,),
+        )
+        await asyncio.to_thread(
+            conn.execute,
+            "UPDATE memories SET vault_id = NULL "
+            "WHERE vault_id = ? AND scope = 'personal'",
             (vault_id,),
         )
 

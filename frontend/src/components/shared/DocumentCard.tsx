@@ -8,6 +8,7 @@ import { Progress } from "@/components/ui/progress";
 import { Trash2, MoreVertical, Download } from "lucide-react";
 import { FileIcon } from "@/lib/fileIcon";
 import { StatusBadge } from "./StatusBadge";
+import { stageLabel } from "@/components/documents/documentProgress";
 import { formatFileSize, formatDate } from "@/lib/formatters";
 import {
   DropdownMenu,
@@ -89,10 +90,20 @@ export function DocumentCard({
   const unitLabel =
     document.unit_label ??
     (document.metadata?.unit_label as string | null | undefined);
+  const chunksFailed = document.metadata?.chunks_failed as number | null | undefined;
   const isFailed = status === "error" || status === "failed";
   const isActive = status === "pending" || status === "processing";
-  const progressLabel =
-    phaseMessage ?? phase ?? (isFailed ? "Failed" : status === "indexed" ? "Complete" : "Waiting");
+  const isPartial = status === "partial";
+  // The ONE stage vocabulary (issue #1166 AC1): the mobile card derives its
+  // label exactly as the documents table row does — humanized phase, and
+  // "partial" as completed-with-failures, never "Waiting".
+  const progressLabel = stageLabel({
+    status: status ?? "",
+    phase,
+    phaseMessage,
+    errorMessage,
+    chunksFailed,
+  });
   const progressTitle = isFailed && errorMessage ? errorMessage : progressLabel;
   const unitsText =
     processedUnits != null && totalUnits != null
@@ -213,10 +224,12 @@ export function DocumentCard({
           </div>
         </div>
 
-        {(isActive || isFailed || progressPercent != null || phaseMessage || phase) && (
+        {(isActive || isFailed || isPartial || progressPercent != null || phaseMessage || phase) && (
           <div className="mt-4 space-y-1" title={progressTitle}>
             <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-              <span className={isFailed ? "text-destructive" : undefined}>
+              <span
+                className={isFailed ? "text-destructive" : isPartial ? "text-warning" : undefined}
+              >
                 {progressLabel}
                 {unitsText ? ` - ${unitsText}` : ""}
               </span>
@@ -224,7 +237,7 @@ export function DocumentCard({
                 <span className="tabular-nums">{Math.round(progressPercent)}%</span>
               )}
             </div>
-            {!isFailed && (
+            {!isFailed && !isPartial && (
               <Progress
                 value={progressPercent ?? undefined}
                 className="h-1.5"

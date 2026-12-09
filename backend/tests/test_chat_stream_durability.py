@@ -554,7 +554,9 @@ def test_prewrite_failure_disables_server_writes_and_batch_reconciles(env, monke
     itself (the event log is now the frame delivery channel, so breaking the
     whole pool would starve the stream rather than isolate the pre-write —
     that degradation contract has its own test below)."""
-    def _failing_prewrite(db_pool, session_id, turn_id, content):
+    # PR #1300: the producer also passes the turn's runner (the user id it
+    # records on the user row), so the stand-in accepts it.
+    def _failing_prewrite(db_pool, session_id, turn_id, content, runner_id=None):
         return {
             "ok": False,
             "duplicate": False,

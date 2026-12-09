@@ -869,6 +869,10 @@ export interface Document {
   folder_id?: number | null;
   /** Parse-quality diagnostics persisted on files.extraction_diagnostics (issue #514). Matches the backend wire field name. */
   extraction_diagnostics?: ExtractionDiagnostics | null;
+  /** Detail route only (issue #1166 X3): the document's vault name. */
+  vault_name?: string | null;
+  /** Detail route only (issue #1166 X3): who uploaded it; null when not recorded. */
+  uploaded_by?: { username: string; full_name: string } | null;
 }
 
 export interface Folder {
@@ -1064,6 +1068,14 @@ export interface UsedMemory {
   score_type?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+  /** "personal" | "vault" | "global" (issue #1168). */
+  scope?: string | null;
+  created_by?: number | null;
+  /**
+   * PR #1300: another user's personal memory — the server keeps only its id
+   * and label (so [M#] still maps to the right entry) and blanks content.
+   */
+  redacted?: boolean;
 }
 
 export interface CitationValidationDebug {

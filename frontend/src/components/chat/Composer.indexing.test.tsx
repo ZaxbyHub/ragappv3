@@ -51,12 +51,13 @@ vi.mock("react-dropzone", () => ({
   }),
 }));
 
+const toastMock = vi.hoisted(() => ({
+  success: vi.fn(),
+  error: vi.fn(),
+  warning: vi.fn(),
+}));
 vi.mock("sonner", () => ({
-  toast: {
-    success: vi.fn(),
-    error: vi.fn(),
-    warning: vi.fn(),
-  },
+  toast: toastMock,
 }));
 
 beforeEach(() => {
@@ -131,6 +132,38 @@ describe("Composer attachment indexing UX", () => {
       { timeout: 3000 }
     );
     expect(screen.getByText(/Indexed/)).toBeInTheDocument();
+  });
+
+  // Maintainer extra X1 (#1166): a `partial` document finished (some chunks
+  // failed) and chat retrieval admits it, so the chip reads indexed, the
+  // monitor stops, and the user is told about the failures.
+  it("a partial document lands as an indexed chip with a failures warning", async () => {
+    apiMock.uploadDocument.mockResolvedValue({ id: 43, filename: "big.pdf", status: "pending" });
+    apiMock.getDocumentStatus
+      .mockResolvedValueOnce({ id: 43, filename: "big.pdf", status: "processing", chunk_count: 0 })
+      .mockResolvedValue({
+        id: 43,
+        filename: "big.pdf",
+        status: "partial",
+        chunk_count: 4,
+        error_message: "2 chunks failed to embed",
+      });
+
+    render(<Composer onSend={vi.fn()} onStop={vi.fn()} isStreaming={false} />);
+    const textarea = screen.getByLabelText("Message input");
+    await act(async () => {
+      pasteFile(textarea, new File(["x"], "big.pdf", { type: "application/pdf" }));
+    });
+    await waitFor(
+      () => expect(screen.queryByTestId("attachment-indexed")).toBeInTheDocument(),
+      { timeout: 5000 }
+    );
+    expect(useUploadStore.getState().uploads[0].status).toBe("partial");
+    await waitFor(() =>
+      expect(toastMock.warning).toHaveBeenCalledWith("big.pdf indexed with failures", {
+        description: "2 chunks failed to embed",
+      })
+    );
   });
 
   it("surfaces upload failure with status=error and a removable chip", async () => {

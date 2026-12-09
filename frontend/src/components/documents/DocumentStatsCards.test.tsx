@@ -63,11 +63,25 @@ describe("DocumentStatsCards", () => {
       expect(icons.length).toBeGreaterThanOrEqual(4);
     });
 
-    it("renders all 4 icons in separate icon containers", () => {
+    // Maintainer extra X4 (#1166): Processing and Failed tiles joined the
+    // original four, so six tiles each carry an icon container.
+    it("renders all 6 icons in separate icon containers", () => {
       render(<DocumentStatsCards stats={validStats} />);
       // Each icon is wrapped in a div with rounded-full bg-muted
       const iconContainers = document.querySelectorAll("div.rounded-full.bg-muted");
-      expect(iconContainers.length).toBe(4);
+      expect(iconContainers.length).toBe(6);
+    });
+
+    it("renders Processing and Failed tiles from the exact status counts", () => {
+      render(
+        <DocumentStatsCards
+          stats={{ ...validStats, documents_by_status: { indexed: 1, processing: 7, error: 9, pending: 2 } }}
+        />
+      );
+      const value = (label: string) =>
+        screen.getByText(label, { selector: "p" }).nextElementSibling?.textContent;
+      expect(value("Processing")).toBe("7");
+      expect(value("Failed")).toBe("9");
     });
   });
 

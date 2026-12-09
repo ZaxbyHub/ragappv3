@@ -834,7 +834,13 @@ CREATE TABLE IF NOT EXISTS memories (
     importance REAL NOT NULL DEFAULT 0.5,
     expires_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- Memory scope (issue #1168): 'personal' (used only for its author,
+    -- created_by), 'vault' (used for every reader of vault_id) or 'global'
+    -- (vault_id NULL, admin-only). NULL is a legacy row not yet backfilled by
+    -- migrate_add_memory_scope and is read as vault (vault_id set) or global.
+    scope TEXT CHECK (scope IS NULL OR scope IN ('personal', 'vault', 'global')),
+    created_by INTEGER  -- author user id (NULL on rows written before #1168)
 );
 
 -- Full-text search virtual table for memories content
@@ -903,6 +909,7 @@ CREATE TABLE IF NOT EXISTS document_actions (
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     hmac_sha256 TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_document_actions_file_id ON document_actions(file_id);
 
 -- Admin feature toggles
 CREATE TABLE IF NOT EXISTS admin_toggles (
@@ -1334,6 +1341,7 @@ CREATE INDEX IF NOT EXISTS idx_wiki_pages_vault_slug ON wiki_pages(vault_id, slu
 CREATE INDEX IF NOT EXISTS idx_wiki_entities_vault_name ON wiki_entities(vault_id, canonical_name);
 CREATE INDEX IF NOT EXISTS idx_wiki_claims_vault_page_status ON wiki_claims(vault_id, page_id, status);
 CREATE INDEX IF NOT EXISTS idx_wiki_claim_sources_claim_id ON wiki_claim_sources(claim_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_claim_sources_memory_id ON wiki_claim_sources(memory_id);
 CREATE INDEX IF NOT EXISTS idx_wiki_compile_jobs_vault_status ON wiki_compile_jobs(vault_id, status);
 CREATE INDEX IF NOT EXISTS idx_wiki_lint_findings_vault_status_severity ON wiki_lint_findings(vault_id, status, severity);
 
@@ -2007,6 +2015,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_chat_mode_column(sqlite_path)
     migrate_add_memory_embedding_column(sqlite_path)
     migrate_add_memory_retention_columns(sqlite_path)
+    migrate_add_memory_scope(sqlite_path)
     migrate_sanitize_existing_chat_messages_once(sqlite_path)
     migrate_add_wiki_tables(sqlite_path)
     migrate_add_wiki_refs_and_job_input(sqlite_path)
@@ -2098,6 +2107,11 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_user_onboarding_state(sqlite_path)
     migrate_add_service_account_rotation_grace(sqlite_path)
     migrate_add_vault_count_indexes(sqlite_path)
+    # Lookup indexes for memory provenance / authorship and per-file audit
+    # rows. Registered after migrate_widen_wiki_claim_sources_source_kind
+    # (its table rebuild recreates only the claim_id index) and
+    # migrate_add_memory_scope (which adds memories.created_by).
+    migrate_add_memory_lookup_indexes(sqlite_path)
     # Producer provenance + auto_resolved status for wiki lint findings
     # (issue #791): table rebuild, so it runs after every other migration
     # that may create or rebuild wiki_lint_findings.
@@ -2887,6 +2901,91 @@ def migrate_add_memory_retention_columns(sqlite_path: str) -> None:
         conn.close()
 
 
+def migrate_add_memory_scope(sqlite_path: str) -> None:
+    """Migration: add memory ``scope`` + ``created_by`` and backfill scope (issue #1168).
+
+    Pre-existing rows carry no author, so none of them can become personal:
+    a row with a vault (``vault_id IS NOT NULL``) becomes a ``'vault'`` memory
+    (a "migrated Vault memory" — used for every reader of that vault and
+    deleted with it), and a row without one stays ``'global'`` (admin-only,
+    unchanged #404 semantics). Idempotent: the ALTERs are column-guarded and
+    the backfill only touches ``scope IS NULL`` rows, so a converged database
+    is a no-op and writes no journal row.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if not existing_cols:
+            return
+        if "scope" not in existing_cols:
+            # No CHECK here (fresh databases get it from SCHEMA): an ADD COLUMN
+            # carrying a CHECK makes SQLite re-verify every existing row, and
+            # that verification fails with "NOT NULL constraint failed" on rows
+            # predating an earlier ``ADD COLUMN ... NOT NULL DEFAULT`` (e.g.
+            # importance), which would abort boot on upgraded databases. Every
+            # write path validates scope via resolve_memory_scope.
+            conn.execute("ALTER TABLE memories ADD COLUMN scope TEXT")
+        if "created_by" not in existing_cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN created_by INTEGER")
+        conn.commit()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM memories WHERE scope IS NULL"
+        ).fetchone()[0]
+        if not pending:
+            return
+        # The backfill changes only ``scope``, which memories_fts does not
+        # index, but the AFTER UPDATE FTS trigger would still issue an FTS5
+        # 'delete' per row — which errors on a legacy database whose FTS index
+        # never held those rows and would abort boot. Suspend that trigger for
+        # the backfill and restore its exact stored SQL in the same explicit
+        # transaction (Python 3.11 sqlite3 autocommits bare DDL), so a failure
+        # rolls back to the original trigger. A failure (the lock error at
+        # BEGIN IMMEDIATE included) is journalled as ``failed`` and re-raised.
+        trigger_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='memories_fts_update'"
+        ).fetchone()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if trigger_row is not None:
+                conn.execute("DROP TRIGGER memories_fts_update")
+            cursor = conn.execute(
+                "UPDATE memories SET scope = CASE WHEN vault_id IS NULL "
+                "THEN 'global' ELSE 'vault' END WHERE scope IS NULL"
+            )
+            if trigger_row is not None:
+                conn.execute(trigger_row[0])
+            backfilled = int(cursor.rowcount or 0)
+            if backfilled:
+                logger.info(
+                    "migrate_add_memory_scope: backfilled scope on %d legacy memory row(s)",
+                    backfilled,
+                )
+                record_migration_outcome(
+                    conn,
+                    migration_name="migrate_add_memory_scope",
+                    phase="succeeded",
+                    outcome="ok",
+                    detail=f"legacy memory rows scoped: {backfilled}",
+                )
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            record_migration_outcome(
+                conn,
+                migration_name="migrate_add_memory_scope",
+                phase="failed",
+                outcome="error",
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+            conn.commit()
+            raise
+    finally:
+        conn.close()
+
+
 def migrate_add_wiki_tables(sqlite_path: str) -> None:
     """
     Migration: Add wiki / Knowledge Compiler tables for existing databases.
@@ -3144,6 +3243,10 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
       strings (issue #510 AC-17: warnings persist across history reloads).
     - ``citation_enforcement`` TEXT — JSON object of the required-citations
       enforcement status (issue #510 UI-004).
+    - ``runner_id`` INTEGER — the user whose request produced the row (PR
+      #1300): the author of the turn's personal memories, which every other
+      viewer gets redacted. NULL on legacy rows (readers fall back to the
+      session owner).
 
     Columns are intentionally NOT in the SCHEMA constant, matching the
     ``wiki_refs``/``kms_refs``/``feedback`` precedent: ``run_migrations`` runs on
@@ -3164,6 +3267,8 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
         ):
             if name not in existing_msg_cols:
                 conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {name} TEXT")  # column names are a fixed literal set, not user input
+        if "runner_id" not in existing_msg_cols:
+            conn.execute("ALTER TABLE chat_messages ADD COLUMN runner_id INTEGER")
 
         # Backfill whenever rows still lack a seq. added_seq alone is not a
         # sufficient guard: ALTER TABLE ADD COLUMN auto-commits outside the
@@ -8912,6 +9017,62 @@ def migrate_add_vault_count_indexes(sqlite_path: str) -> None:
                 "CREATE INDEX IF NOT EXISTS idx_chat_sessions_vault_id "
                 "ON chat_sessions(vault_id)"
             )
+        record_migration_outcome(
+            conn, migration_name=_journal, phase="succeeded", outcome="ok"
+        )
+    except Exception:
+        record_migration_outcome(
+            conn, migration_name=_journal, phase="failed", outcome="error"
+        )
+        raise
+    finally:
+        conn.close()
+
+
+# Index name -> DDL for migrate_add_memory_lookup_indexes.
+_MEMORY_LOOKUP_INDEXES = {
+    "idx_wiki_claim_sources_memory_id": (
+        "CREATE INDEX IF NOT EXISTS idx_wiki_claim_sources_memory_id "
+        "ON wiki_claim_sources(memory_id)"
+    ),
+    "idx_document_actions_file_id": (
+        "CREATE INDEX IF NOT EXISTS idx_document_actions_file_id "
+        "ON document_actions(file_id)"
+    ),
+    "idx_memories_created_by": (
+        "CREATE INDEX IF NOT EXISTS idx_memories_created_by ON memories(created_by)"
+    ),
+}
+
+
+def migrate_add_memory_lookup_indexes(sqlite_path: str) -> None:
+    """Migration: single-column lookup indexes (PR #1300 review).
+
+    ``wiki_claim_sources(memory_id)`` serves the published-to-wiki check on a
+    memory re-scope and the memory delete/edit claim invalidation;
+    ``document_actions(file_id)`` the per-file uploader lookup;
+    ``memories(created_by)`` the per-user personal-memory delete on user
+    deletion. ``idx_memories_created_by`` is not in SCHEMA because a
+    pre-#1168 database has no ``created_by`` column when SCHEMA runs (it is
+    added by migrate_add_memory_scope). Purely additive ``CREATE INDEX IF
+    NOT EXISTS`` — journal-silent no-op when all are present, matching
+    migrate_add_vault_count_indexes.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    conn.isolation_level = None
+    _journal = "migrate_add_memory_lookup_indexes"
+    try:
+        have = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        missing = [name for name in _MEMORY_LOOKUP_INDEXES if name not in have]
+        if not missing:
+            return
+        for name in missing:
+            conn.execute(_MEMORY_LOOKUP_INDEXES[name])
         record_migration_outcome(
             conn, migration_name=_journal, phase="succeeded", outcome="ok"
         )
