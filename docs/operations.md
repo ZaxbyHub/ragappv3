@@ -353,7 +353,8 @@ cleared automatically).
   and durations only — no user content, no secrets. **It is unauthenticated
   and served on the SAME port as the rest of the API** — "no extra port
   published" is a deployment fact, not an access control; restrict scraping
-  at your ingress. Metric families: `ragapp_chat_turns_total`,
+  at your ingress. Metric families: `ragapp_http_requests_total`,
+  `ragapp_http_request_duration_seconds`, `ragapp_chat_turns_total`,
   `ragapp_queue_depth`, `ragapp_queue_wait_seconds`,
   `ragapp_provider_calls_total`, `ragapp_embedding_cache_hits_total`,
   `ragapp_retrieval_evaluator_fail_open_total` (labelled by `reason=`;
@@ -365,23 +366,47 @@ cleared automatically).
   failing now; a count RISING between scrapes means flushes are currently
   failing. Check the directory's writability and the rate-limited WARNING
   logs).
-  Multiprocess aggregation: set `TELEMETRY_REGISTRY_DIR` to one shared
-  writable directory (all workers/replicas) and the counter/gauge families
-  above are summed across shards; empty = single-process counters.
-  Retention: shard files whose owning process is confirmed dead (same
-  host, new-format names) are pruned automatically (on the next /metrics
-  scrape — pruning is scrape-driven, not a background sweep); foreign-host
-  and
-  legacy-format shards are retained (size-bounded, count-unbounded under
-  per-incarnation hostnames — see issue #1121) and may be deleted by hand
-  once every worker runs the new format. Note:
-  the chat route records queue depth snapshots only where the engine's
-  admission API exposes them; the queue-wait gauge is the primary
-  saturation signal. **Stage durations and first-useful-content latencies
-  are per-process** (kept in the instance snapshot via
-  `Telemetry.snapshot()`); a multi-replica deployment reads stage latency
-  from each replica's own telemetry instance, not the shared `/metrics`
-  sum.
+   Multiprocess aggregation: set `TELEMETRY_REGISTRY_DIR` to one shared
+   writable directory for all workers and scrapers. Stop scrapes and all
+   workers, upgrade every writer and reader together, then resume them. A
+   mixed-version cutover can look like a counter reset because older readers
+   cannot see retired files or compact
+   queue summaries. Upgraded readers can still read legacy queue arrays.
+   Retired worker state is tracked by incarnation identity, not PID age.
+   Each retired incarnation has one retirement file. Scrapes inspect these
+   files, so scrape work grows with the number of retained incarnations.
+   Monitor registry file count and scrape latency. Both retired incarnations
+   and legacy shards are retained.
+   For planned cleanup or a clean counter epoch, stop every worker and
+   scraper first, archive or remove the registry contents only after
+   confirming no live worker can still contribute there, then start all
+   workers and scrapers against the empty registry together. This resets
+   retained totals; never remove a shard while its worker may be live or
+   delete individual state without accounting for its contribution.
+   The chat route records queue-depth snapshots only where the
+   engine's admission API exposes them; queue-wait remains the primary
+   saturation signal.
+   A failed shard write leaves that worker's local counter target stable;
+   peer scrapers continue to see its last fully published state. An
+   increment not published before a worker crashes can be lost. During a
+   network partition, peers cannot observe unpublished updates, so do not
+   assume a fleet-wide monotonic view.
+   **Stage durations and first-useful-content latencies are retained locally
+   with bounded history and are not exported by `/metrics`**; inspect each
+   replica's own telemetry snapshot when those measurements are needed.
+- Automatic peer retirement requires Linux boot and PID namespace evidence.
+  Other hosts retain shards when they cannot establish an equivalent process
+  identity.
+- Request metrics count the final ASGI status observed by the application.
+  An unhandled application failure before response start counts as 500.
+  An observed client disconnect has no status sample if the app never
+  successfully sends a status. A stream that fails after response start
+  keeps the status it already sent. When a registry is
+  configured, HTTP recording runs off the event loop. One writer per
+  worker publishes an atomic snapshot without keeping the recorder lock
+  during I/O. Observations collected during that write are published by
+  the active writer in a later snapshot. Request cleanup waits up to one
+  second for registry recording; an in-progress write may finish later.
 - Correlation: every chat turn carries a `turn_id` (the inbound
   `X-Request-ID` when present, or the client-generated `turn_id` from the
   `POST /chat/stream` body when the client opts into server-side durable
@@ -390,7 +415,8 @@ cleared automatically).
   calls carry W3C `traceparent` + the same `X-Request-ID`. Log lines carry
   the request id via the RequestIdFilter registered in the logging setup
   (app/lifespan.py).
-- Optional OTel export: the OpenTelemetry packages are NOT base
+- Optional OTel export: each worker has a distinct opaque
+  `service.instance.id` and exports its own observations. The OpenTelemetry packages are NOT base
   dependencies — air-gapped installs are unaffected. To enable OTLP export
   of the ragapp_* counters, install the PINNED optional extra
   (`pip install -r requirements.txt -r requirements-otel.txt` inside

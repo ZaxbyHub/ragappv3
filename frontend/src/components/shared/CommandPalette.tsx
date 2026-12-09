@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { SearchSnippet } from "@/components/shared/SearchSnippet";
 import {
   Dialog,
   DialogContent,
@@ -559,7 +560,10 @@ export function CommandPalette({ draftRoomVisible: draftRoomOverride }: CommandP
           placeholder="Type a command or search..."
           value={displayedQuery}
           onChange={(event) => handleQueryChange(event.target.value)}
-          className="w-full rounded-sm border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
+          // Issue #1254 (U-16): mr-10 keeps the input's right edge clear of
+          // the dialog's close button (right-4 + p-2 + 16px icon = 16-48px
+          // from the content edge); the width leaves room for that margin.
+          className="w-[calc(100%-2.5rem)] mr-10 rounded-sm border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-ring"
         />
         <ul aria-label="Commands" className="max-h-72 overflow-auto">
           {filteredCommands.length === 0 ? (
@@ -609,7 +613,13 @@ export function CommandPalette({ draftRoomVisible: draftRoomOverride }: CommandP
                       className="flex w-full flex-col items-start rounded-sm px-3 py-2 text-left text-sm hover:bg-muted/50 focus-visible:bg-muted/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <span className="w-full truncate">{result.title}</span>
-                      {result.snippet ? <span className="w-full truncate text-xs text-muted-foreground">{result.snippet}</span> : null}
+                      {result.snippet ? (
+                        <span className="w-full truncate text-xs text-muted-foreground">
+                          {result.type === "document" ? (
+                            <SearchSnippet text={result.snippet} segments={result.snippet_segments} />
+                          ) : result.snippet}
+                        </span>
+                      ) : null}
                     </button>
                   </li>
                 ))}

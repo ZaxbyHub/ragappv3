@@ -33,7 +33,7 @@ that returns to the next test.
 `app/limiter.py` exports `limiter` — a module-level rate-limit singleton
 with in-memory storage. Bursts in one test can deplete the next test's quota.
 
-`app/api/deps.py` exports `dependency_overrides` (FastAPI's global override dict).
+The FastAPI application holds overrides in `app.dependency_overrides`.
 Tests that override dependencies without clearing them leak state.
 
 ## Mitigation pattern: reset hook
@@ -62,13 +62,30 @@ def reset_module_state():
 ## Mitigation pattern: per-test pool
 
 ```python
+import sqlite3
+
+
 def test_xyz(self):
     pool = SimpleConnectionPool(self.db_path)
-    app.dependency_overrides[get_pool] = lambda: pool
+
+    def get_test_db():
+        connection = pool.get_connection()
+        try:
+            yield connection
+        finally:
+            try:
+                connection.rollback()
+            except sqlite3.Error:
+                connection.close()
+                raise
+            pool.release_connection(connection)
+
+    app.dependency_overrides[get_db] = get_test_db
     try:
-        # ... test body that uses the pool ...
+        # Exercise the route with the test database.
+        ...
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_db, None)
         pool.close_all()
 ```
 

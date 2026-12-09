@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -28,6 +29,7 @@ LEDGERS = [
     "inventory-summary.md",
     "candidate-summary.md",
     "validation-summary.md",
+    "review-depth-plan.md",
     "test-drift-review.md",
     "strengths-ledger.md",
     "final-critic-check.md",
@@ -45,29 +47,29 @@ WINDOWS_RESERVED = (
 
 def run(cmd: list[str], cwd: Path) -> str | None:
     try:
-        return subprocess.check_output(
+        output = subprocess.check_output(
             cmd,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            text=True,
             timeout=5,
-        ).strip()
-    except Exception:
+        )
+        return os.fsdecode(output).strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
 
 
-def git_root(cwd: Path) -> Path:
+def git_root(cwd: Path) -> Path | None:
     out = run(["git", "rev-parse", "--show-toplevel"], cwd)
-    return Path(out) if out else cwd
+    return Path(out) if out else None
 
 
 def validate_run_id(raw: str) -> str:
-    if not RUN_ID_RE.fullmatch(raw) or raw in {".", ".."}:
+    if not RUN_ID_RE.fullmatch(raw) or raw.endswith("."):
         raise ValueError(
-            "Invalid --run-id. Use 1-128 letters, numbers, dot, underscore, or dash; path segments are not allowed."
+            "Invalid --run-id. Use 1-128 letters, numbers, dot, underscore, or dash; trailing dots and path segments are not allowed."
         )
-    if raw.upper() in WINDOWS_RESERVED:
+    if raw.split(".", 1)[0].upper() in WINDOWS_RESERVED:
         raise ValueError(
             f"Invalid --run-id {raw!r}: matches a Windows reserved device name."
         )
@@ -103,12 +105,20 @@ def main() -> int:
 
     cwd = Path(args.root).resolve()
     repo = git_root(cwd)
+    if repo is None:
+        print("Unable to determine the Git repository root.", file=sys.stderr)
+        return 2
     try:
         run_id = validate_run_id(args.run_id or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
         run_dir = resolve_run_dir(repo, run_id)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    status = run(["git", "status", "--porcelain"], repo)
+    if status is None:
+        print("Unable to determine worktree status using git status --porcelain.", file=sys.stderr)
+        return 2
+
     artifacts_dir = run_dir / "artifacts"
     ledgers_dir = run_dir / "ledgers"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -128,7 +138,7 @@ def main() -> int:
         "repo_root": str(repo),
         "git_branch": run(["git", "branch", "--show-current"], repo),
         "git_head": run(["git", "rev-parse", "HEAD"], repo),
-        "dirty_worktree": bool(run(["git", "status", "--porcelain"], repo)),
+        "dirty_worktree": bool(status),
         "swarm_ignored": is_swarm_ignored(repo),
         "source_files_modified_by_skill": False,
     }
@@ -143,4 +153,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Print Unicode paths as UTF-8 and round-trip non-UTF-8 filename bytes on POSIX.
+    sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
     raise SystemExit(main())

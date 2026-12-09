@@ -600,9 +600,10 @@ class LiveEvalResponse(BaseModel):
     run_id: str = Field(description="Unique run identifier")
     timestamp: str = Field(description="ISO 8601 UTC run timestamp")
     release_id: str = Field(description="Git short commit hash or fallback")
-    top_k: int = Field(description="k used for recall@k and nDCG@k")
+    top_k: int = Field(description="Requested cutoff for recall and nDCG")
+    metric_version: str = Field(description="Version of the file-ranking metrics")
     query_metrics: List[Dict[str, Any]] = Field(
-        description="Per-query metric breakdown"
+        description="Per-query metrics including effective_top_k (scored rank slots)"
     )
     mrr_mean: Optional[float] = Field(None, description="Mean Reciprocal Rank")
     ndcg_mean: Optional[float] = Field(None, description="Mean nDCG@k")
@@ -694,6 +695,7 @@ async def live_eval(
             timestamp=result.timestamp,
             release_id=result.release_id,
             top_k=result.top_k,
+            metric_version=result.metric_version,
             query_metrics=[qm.__dict__ for qm in result.query_metrics],
             mrr_mean=result.mrr_mean,
             ndcg_mean=result.ndcg_mean,

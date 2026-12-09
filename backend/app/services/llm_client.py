@@ -8,9 +8,11 @@ import json
 import logging
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
 import httpx
 
@@ -29,6 +31,43 @@ from app.services.telemetry import start_span
 from app.utils.assistant_sanitizer import sanitize_assistant_content
 
 logger = logging.getLogger(__name__)
+
+# Dedicated pool for the assistant sanitizer (issue #1215). Route handlers run
+# their blocking SQLite work through ``asyncio.to_thread``, i.e. the loop's
+# default executor; sanitizer passes dispatched there could occupy every
+# worker under concurrent completions and queue that SQL behind them. The
+# passes are CPU-bound and serialize on the GIL, so more workers add no
+# throughput; two keep one long pass from holding up every other completion.
+# Created lazily (importing this module spawns no threads) and recreated after
+# the lifespan shutdown releases it (:func:`shutdown_sanitizer_executor`).
+_SANITIZER_MAX_WORKERS = 2
+_sanitizer_executor: Optional[ThreadPoolExecutor] = None
+_sanitizer_executor_lock = threading.Lock()
+
+
+def _get_sanitizer_executor() -> ThreadPoolExecutor:
+    global _sanitizer_executor
+    with _sanitizer_executor_lock:
+        if _sanitizer_executor is None:
+            _sanitizer_executor = ThreadPoolExecutor(
+                max_workers=_SANITIZER_MAX_WORKERS,
+                thread_name_prefix="llm-sanitize",
+            )
+        return _sanitizer_executor
+
+
+def shutdown_sanitizer_executor() -> None:
+    """Release the sanitizer pool (lifespan shutdown hygiene).
+
+    Queued passes are cancelled; a running pass finishes on its own (the
+    sanitizer is linear in its input, issue #1215). ``wait=False`` so the
+    shutdown never blocks on it.
+    """
+    global _sanitizer_executor
+    with _sanitizer_executor_lock:
+        if _sanitizer_executor is not None:
+            _sanitizer_executor.shutdown(wait=False, cancel_futures=True)
+            _sanitizer_executor = None
 
 
 def _summarize_provider_body(status: int, text: str) -> str:
@@ -59,13 +98,130 @@ _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 _THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE)
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
-# Matches any partial opening sequence — used to decide whether to hold the buffer.
-# Covers: <, <t, <th, <thi, <thin, <think (any case)
-_THINK_PARTIAL_OPEN_RE = re.compile(r"^<[tT]?[hH]?[iI]?[nN]?[kK]?$")
+# Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
+# (e.g. ``<think type="r`` split mid-attribute) — the prefix-region filter
+# holds such a buffer instead of yielding it (issue #1247).
+_THINK_PARTIAL_ATTR_RE = re.compile(r"<think\s[^>]*\Z", re.IGNORECASE)
 # Full "Thinking Process:" literal used for the anchored startswith check
 # that distinguishes a real qwen3.5-122b prefix marker from a benign
 # mid-content occurrence (e.g. quoted from a RAG document).
 _THINKING_PROCESS_MARKER = "Thinking Process:"
+
+# Longest response prefix the stream filter holds while it might still be an
+# open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
+# the per-chunk rescan cost; a longer held prefix is released as answer text.
+_PREFIX_HOLD_LIMIT = 4096
+
+
+class _ThinkStreamFilter:
+    """Incremental content-channel reasoning filter for streamed answers.
+
+    Before any answer text is yielded, and for complete markers, its output
+    does not depend on how the provider split the content into chunks
+    (issue #1247). Once answer text has streamed, a ``<think>`` tag is
+    recognised only if it arrives whole within one feed (issue #227 rule). ``feed`` returns
+    the text safe to yield now (possibly ``""``); ``finish`` returns the
+    held non-reasoning text at stream end (``""`` inside a reasoning block,
+    so an unterminated block never leaks).
+
+    Modes: ``prefix`` (nothing yielded yet), ``content`` and ``thinking``.
+    Open markers: ``<think ...>`` anywhere (``think``); ``Thinking Process:``
+    and ``_lhs`` only at the start of the response, after optional
+    whitespace (``process`` / ``lhs``) — once answer text has streamed those
+    bare substrings are ordinary content (issue #227). Close markers:
+    ``</think>`` (any case) closes ``think`` and ``process``; ``_rhs``
+    closes only ``lhs``.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self._mode = "prefix"
+        self._opener: Optional[str] = None
+        # Set once non-whitespace answer text has been returned.
+        self._shown = False
+
+    def _open(self, opener: str, end: int) -> None:
+        self._mode = "thinking"
+        self._opener = opener
+        self.buffer = self.buffer[end:]
+
+    def feed(self, text: str) -> str:
+        self.buffer += text
+        out: List[str] = []
+        while self.buffer:
+            if self._mode == "thinking":
+                if self._opener == "lhs":
+                    idx = self.buffer.find("_rhs")
+                    close_end = idx + len("_rhs") if idx >= 0 else -1
+                else:
+                    close_match = _THINK_CLOSE_RE.search(self.buffer)
+                    close_end = close_match.end() if close_match else -1
+                if close_end < 0:
+                    # Still inside the block: drop accumulated reasoning
+                    # periodically so the buffer cap protects against
+                    # runaway thinking blocks.
+                    if len(self.buffer) > _MAX_THINKING_BUFFER // 2:
+                        self.buffer = self.buffer[-256:]
+                    break
+                # No answer text yet: stay in the prefix region so a second
+                # block whose ``<think`` is split across chunks is still held.
+                shown = self._shown or any(s.strip() for s in out)
+                self._mode = "content" if shown else "prefix"
+                self._opener = None
+                self.buffer = self.buffer[close_end:]
+            elif self._mode == "prefix":
+                stripped = self.buffer.lstrip()
+                ws = len(self.buffer) - len(stripped)
+                open_match = _THINK_OPEN_RE.match(stripped)
+                if stripped.startswith("_lhs"):
+                    logger.debug(
+                        "Filtering thinking content from model response (_lhs/_rhs pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("lhs", ws + len("_lhs"))
+                elif stripped.startswith(_THINKING_PROCESS_MARKER):
+                    logger.debug(
+                        "Filtering thinking content from model response (Thinking Process pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("process", ws + len(_THINKING_PROCESS_MARKER))
+                elif open_match:
+                    logger.debug(
+                        "Filtering thinking content from model response (<think> pattern)"
+                    )
+                    out.append(self.buffer[:ws])
+                    self._open("think", ws + open_match.end())
+                elif (
+                    "<think".startswith(stripped.lower())
+                    or _THINKING_PROCESS_MARKER.startswith(stripped)
+                    or "_lhs".startswith(stripped)
+                    or _THINK_PARTIAL_ATTR_RE.match(stripped)
+                ) and len(self.buffer) <= _PREFIX_HOLD_LIMIT:
+                    # A marker may still be streaming in: hold (leading
+                    # whitespace included) until it completes or diverges.
+                    break
+                else:
+                    self._mode = "content"
+            else:
+                open_match = _THINK_OPEN_RE.search(self.buffer)
+                if open_match is None:
+                    out.append(self.buffer)
+                    self.buffer = ""
+                    break
+                logger.debug(
+                    "Filtering thinking content from model response (<think> pattern)"
+                )
+                out.append(self.buffer[: open_match.start()])
+                self._open("think", open_match.end())
+        result = "".join(out)
+        if result.strip():
+            self._shown = True
+        return result
+
+    def finish(self) -> str:
+        held = "" if self._mode == "thinking" else self.buffer
+        self.buffer = ""
+        return held
 
 # Legacy hardcoded generation budget; still the signature default of
 # chat_completion/chat_completion_stream (a pinned contract test asserts
@@ -325,6 +481,18 @@ class LLMClient:
         assert_url_safe(base_url or settings.ollama_chat_url)
         self._circuit_breaker = create_llm_circuit_breaker(name=cb_name)
         self._client: Optional[httpx.AsyncClient] = None
+        # Event loop that owns the transport (captured in start() /
+        # _ensure_started()) and pools retired when no loop was known yet;
+        # see _retire_client (issue #1246).
+        self._owner_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._retired_clients: List[httpx.AsyncClient] = []
+        # Requests in flight per pool (_acquire_client/_release_client): a
+        # retired pool is closed only once its last request ends, so a key
+        # change never aborts a running stream. Owner-loop-only state.
+        self._inflight: Dict[httpx.AsyncClient, int] = {}
+        self._pending_close: Set[httpx.AsyncClient] = set()
+        # Strong references so a close task is not garbage-collected mid-run.
+        self._close_tasks: Set[asyncio.Task] = set()
         # Configured pool limits; start() replaces these with the live
         # settings values. Kept in sync at construction so _log_pool_stats
         # can report configured caps even for directly injected clients
@@ -384,7 +552,8 @@ class LLMClient:
 
         Resets the circuit breaker on any change so a previously opened
         breaker from a now-unreachable endpoint does not block requests to
-        the newly configured target.
+        the newly configured target. An active half-open trial keeps its
+        reservation until that caller finishes.
         """
         changed = False
         if base_url is not None:
@@ -407,7 +576,10 @@ class LLMClient:
             changed = True
         if chat_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
             normalized = chat_template_kwargs or None
-            if normalized != self.chat_template_kwargs:
+            # The constructor stores ``{}`` for "no control" and reconfigure
+            # stores ``None``; both mean the same payload, so an unchanged
+            # rebind must not count as a change (issue #1246).
+            if normalized != (self.chat_template_kwargs or None):
                 self.chat_template_kwargs = normalized
                 changed = True
         if no_think_template_kwargs is not _KEEP_TEMPLATE_KWARGS:
@@ -427,25 +599,101 @@ class LLMClient:
             if value is not _KEEP_REASONING and value != getattr(self, attr):
                 setattr(self, attr, value)
                 changed = True
-        if api_key is not None and api_key != self.api_key:
+        # ``None`` (factory) and ``""`` (settings rebind) both mean "no key";
+        # only a real key change retires the pool (issue #1246).
+        if api_key is not None and (api_key or None) != (self.api_key or None):
             self.api_key = api_key
             changed = True
             # The running AsyncClient baked the old (or absent) Authorization
             # header at construction; drop it so _ensure_started rebuilds
             # with the new header instead of mutating httpx header state.
-            # Best-effort close of the retired pool (PR #644 review PRR-005):
-            # sync settings handlers run in a threadpool with no running
-            # loop, where the dropped client falls back to GC; async callers
-            # close it promptly on the next loop tick.
             old_client = self._client
             self._client = None
             if old_client is not None:
-                try:
-                    asyncio.get_running_loop().create_task(old_client.aclose())
-                except RuntimeError:
-                    pass
+                self._retire_client(old_client)
         if changed:
             self._circuit_breaker.reset()
+
+    def _retire_client(self, old_client: httpx.AsyncClient) -> None:
+        """Close a pool dropped by :meth:`reconfigure` exactly once.
+
+        The close decision runs on the loop that owns the pool, where every
+        request takes its lease (:meth:`_acquire_client`), so it cannot race
+        one: a pool with requests in flight is closed when the last one ends
+        (:meth:`_release_client`). Async callers decide on their own loop
+        (PR #644 review PRR-005). The sync settings handlers run in a
+        threadpool with no running loop (issue #1246): the decision is handed
+        to the owner loop. With no live owner loop the pool is stashed and
+        closed by the next :meth:`_ensure_started` or :meth:`close`.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._finalize_retired(old_client)
+            return
+        owner = self._owner_loop
+        if owner is not None and owner.is_running():
+            try:
+                # A callable, not a coroutine: if the loop stops before
+                # running it, no un-awaited coroutine is left behind.
+                owner.call_soon_threadsafe(self._finalize_retired, old_client)
+                return
+            except RuntimeError:
+                # The owner loop closed between the check and the handoff.
+                pass
+        self._retired_clients.append(old_client)
+
+    def _finalize_retired(self, old_client: httpx.AsyncClient) -> None:
+        """Close a retired pool now, or when its last request ends (owner loop only)."""
+        if self._inflight.get(old_client):
+            self._pending_close.add(old_client)
+        else:
+            self._spawn_close(old_client)
+
+    def _spawn_close(self, old_client: httpx.AsyncClient) -> None:
+        task = asyncio.get_running_loop().create_task(old_client.aclose())
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+
+    async def _acquire_client(self) -> httpx.AsyncClient:
+        """Return the live pool with one request lease taken on it.
+
+        Pair every call with :meth:`_release_client` in a ``finally``. There
+        is no await between reading the pool and counting the lease, so a
+        retire decision (made on this loop) always sees it.
+        """
+        client = await self._ensure_started()
+        self._inflight[client] = self._inflight.get(client, 0) + 1
+        return client
+
+    def _release_client(self, client: httpx.AsyncClient) -> None:
+        """Drop a request lease; close the pool if it was retired meanwhile."""
+        remaining = self._inflight.get(client, 0) - 1
+        if remaining > 0:
+            self._inflight[client] = remaining
+            return
+        self._inflight.pop(client, None)
+        if client in self._pending_close:
+            self._pending_close.discard(client)
+            self._spawn_close(client)
+
+    async def _drain_retired_clients(self) -> None:
+        """Close pools stashed by :meth:`_retire_client` (each popped once).
+
+        A stashed pool that still has requests in flight is closed when the
+        last one ends instead.
+        """
+        while self._retired_clients:
+            old_client = self._retired_clients.pop()
+            if self._inflight.get(old_client):
+                self._pending_close.add(old_client)
+                continue
+            try:
+                await old_client.aclose()
+            except Exception as exc:  # noqa: BLE001 — best-effort pool close
+                logger.debug("Retired LLM transport close failed: %s", exc)
 
     async def _drain_stream_tail(self, events: AsyncGenerator[str, None]) -> None:
         """Consume the SSE tail after ``[DONE]`` so httpx can pool the connection.
@@ -502,7 +750,7 @@ class LLMClient:
         """
         if self.keep_alive is None and self.num_ctx is None and self.context_length is None:
             return False
-        client = await self._ensure_started()
+        client = await self._acquire_client()
         try:
             if self.context_length is not None:
                 # LM Studio native load via the v1 REST API. The pre-0.4.0
@@ -558,6 +806,8 @@ class LLMClient:
                 type(e).__name__ if isinstance(e, LLMError) else str(e),
             )
             return False
+        finally:
+            self._release_client(client)
 
     async def start(self):
         """Start the HTTP client. Must be called before using the client."""
@@ -587,6 +837,7 @@ class LLMClient:
         # defaults.
         from app.services.ssrf_transport import SSRFSafeTransport
 
+        self._owner_loop = asyncio.get_running_loop()
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
             headers=headers,
@@ -613,6 +864,9 @@ class LLMClient:
         instead of raising, matching EmbeddingService's constructor-built
         client).
         """
+        self._owner_loop = asyncio.get_running_loop()
+        if self._retired_clients:
+            await self._drain_retired_clients()
         if self._client is None:
             await self.start()
         return self._client
@@ -659,6 +913,21 @@ class LLMClient:
         ``Thinking Process:...</think>``, and unterminated thinking tails.
         """
         return sanitize_assistant_content(content)
+
+    async def _sanitize_off_loop(self, content: str) -> str:
+        """Run :meth:`_strip_thinking_content` on the dedicated sanitizer
+        pool, off the event loop (#1209) and off the loop's default executor
+        that handler SQL dispatch uses (#1215).
+
+        The worker is not reclaimable: a cancelled request abandons it and
+        the pass runs to completion (linear in the content, issue #1215).
+        ``run_in_executor`` does not copy the caller's contextvars; the
+        sanitizer is a pure function and reads none.
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _get_sanitizer_executor(), self._strip_thinking_content, content
+        )
 
     async def chat_completion(
         self,
@@ -714,7 +983,6 @@ class LLMClient:
             max_tokens = (
                 self.max_tokens if self.max_tokens is not None else _DEFAULT_MAX_TOKENS
             )
-        client = await self._ensure_started()
         url = f"{self.base_url}/v1/chat/completions"
 
         payload = {
@@ -762,6 +1030,8 @@ class LLMClient:
             "model": self.model,
             "status": "started",
         }
+        # Leased for the whole call; released in the finally (issue #1246).
+        client = await self._acquire_client()
         try:
             # OPS-002 (issue #494): run the POST and the HTTP status check
             # as ONE breaker-wrapped operation so HTTPStatusError trips the
@@ -858,15 +1128,12 @@ class LLMClient:
             # Log connection pool metrics
             self._log_pool_stats()
 
-            # Run the sanitizer on a worker thread, not the event-loop
-            # thread (#1209's thread-placement contract). Note: each regex
-            # pass still holds the GIL for its duration, so a single
-            # expensive pass can still stall the loop — tracked in #1215.
-            # The worker is not reclaimable: a cancelled request abandons
-            # it and the pass runs to completion.
-            content = await asyncio.to_thread(
-                self._strip_thinking_content, content
-            )
+            # Run the sanitizer on its dedicated worker pool, not the
+            # event-loop thread (#1209's thread-placement contract) and not
+            # the default executor (#1215). Each regex pass still holds the
+            # GIL for its duration; #1215 made every pass linear, so no
+            # single step stalls the loop for long.
+            content = await self._sanitize_off_loop(content)
             # Issue #571: prefer provider-exact token counts when the
             # provider reports them (OpenAI-compatible `usage`; Ollama maps
             # prompt_eval_count/eval_count onto these fields). The char-based
@@ -929,6 +1196,8 @@ class LLMClient:
         except json.JSONDecodeError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
+        finally:
+            self._release_client(client)
 
     async def chat_completion_stream(
         self,
@@ -966,7 +1235,10 @@ class LLMClient:
             max_tokens = (
                 self.max_tokens if self.max_tokens is not None else _DEFAULT_MAX_TOKENS
             )
-        client = await self._ensure_started()
+        # Leased as the first step of the protected try below and released
+        # in its finally, which covers the whole generator including the
+        # post-[DONE] tail drain (issue #1246).
+        client: Optional[httpx.AsyncClient] = None
         url = f"{self.base_url}/v1/chat/completions"
 
         payload = {
@@ -1006,25 +1278,6 @@ class LLMClient:
             "status": "started",
         }
 
-        # Circuit-breaker admission (issue #717): the public seam admits at
-        # most ONE concurrent HALF_OPEN trial. The previous inline check
-        # rejected only OPEN, so every concurrent stream was admitted at
-        # exactly the moment the breaker should have been probing gently.
-        _holds_breaker_trial = False
-        try:
-            _holds_breaker_trial = (
-                await self._circuit_breaker.acquire_trial_or_raise()
-            )
-        except CircuitBreakerError as e:
-            self.last_metrics = {
-                "provider_url": self.base_url,
-                "model": self.model,
-                "status": "circuit_open",
-            }
-            raise LLMError(
-                "LLM service is currently unavailable (circuit breaker open)"
-            ) from e
-
         # State for filtering thinking content. Handles three open markers:
         #   <think>             — standard (gpt-oss-120b and most others)
         #   _lhs                — legacy Qwen tag style
@@ -1033,21 +1286,18 @@ class LLMClient:
         # ``reasoning_content`` deltas are *never* streamed to users; they are
         # treated like any other thinking content and suppressed at the source.
         #
-        # The ``_in_prefix_region`` flag is True until we yield any
-        # user-visible content. It gates the two bare-substring legacy markers
-        # (``_lhs`` and ``"Thinking Process:"``): these
-        # markers are only valid as a *prefix* of the model response
-        # (Qwen-style models always emit their reasoning up front, before
-        # the actual answer). Once any answer text has been streamed, a
-        # bare ``_lhs`` or ``"Thinking Process:"`` substring appearing in a
+        # The bare-substring legacy markers (``_lhs`` and
+        # ``"Thinking Process:"``) are only valid as a *prefix* of the model
+        # response (Qwen-style models always emit their reasoning up front,
+        # before the actual answer). Once any answer text has been streamed,
+        # a bare ``_lhs`` or ``"Thinking Process:"`` substring appearing in a
         # later delta is no longer a thinking-block open marker — it is
         # almost certainly legitimate content (e.g. an identifier like
         # ``expr_lhs`` or a section title quoted from a RAG document), and
         # treating it as an open would silently truncate the answer. See
-        # issue #227.
-        _thinking_active = False
-        _in_prefix_region = True
-        _buffer = ""
+        # issue #227. The rules live in :class:`_ThinkStreamFilter`, whose
+        # output does not depend on chunk boundaries (issue #1247).
+        _think_filter = _ThinkStreamFilter()
         # The bare legacy reasoning markers ("_lhs", "Thinking Process:") are only
         # ever emitted as a prefix to the whole response. Once any real content has
         # been streamed to the user, a later occurrence of those substrings is
@@ -1095,7 +1345,24 @@ class LLMClient:
         # here (before the finally that releases the HALF_OPEN trial) would
         # wedge that trial permanently.
         _genai_stream_cm: Optional[Any] = None
+        # Circuit-breaker admission (issue #717): the public seam admits at
+        # most ONE concurrent HALF_OPEN trial. The previous inline check
+        # rejected only OPEN, so every concurrent stream was admitted at
+        # exactly the moment the breaker should have been probing gently.
         try:
+            breaker_admission = self._circuit_breaker.acquire()
+        except CircuitBreakerError as e:
+            self.last_metrics = {
+                "provider_url": self.base_url,
+                "model": self.model,
+                "status": "circuit_open",
+            }
+            raise LLMError(
+                "LLM service is currently unavailable (circuit breaker open)"
+            ) from e
+
+        try:
+            client = await self._acquire_client()
             _genai_stream_cm = start_span(
                 "gen_ai chat stream",
                 attributes={
@@ -1137,10 +1404,9 @@ class LLMClient:
                         raise LLMError("Invalid response: no choices in response")
                     body_choice = choices[0]
                     # Sanitize off the event loop (#1209) — same dispatch as
-                    # the non-stream path above (including its GIL and
-                    # non-reclaimable-worker caveats).
-                    content = await asyncio.to_thread(
-                        self._strip_thinking_content,
+                    # the non-stream path above (including its
+                    # non-reclaimable-worker caveat).
+                    content = await self._sanitize_off_loop(
                         body_choice.get("message", {}).get("content", ""),
                     )
                     # The answer text is visible output: count it and record
@@ -1214,12 +1480,47 @@ class LLMClient:
 
                 try:
                     _events = _sse_events()
-                    async for data_str in _events:
+                    # Total wall-clock deadline (issue #1247). It bounds only
+                    # the awaits on the provider: an asyncio.timeout spanning
+                    # this generator's yields would cancel the CONSUMER's task
+                    # wherever it is awaiting between chunks. The explicit
+                    # check covers events that arrive without suspending.
+                    _loop = asyncio.get_running_loop()
+                    _budget = settings.stream_total_deadline_seconds
+                    _deadline = _loop.time() + _budget
+                    while True:
+                        _deadline_cm = asyncio.timeout_at(_deadline)
+                        try:
+                            if _loop.time() >= _deadline:
+                                raise TimeoutError
+                            async with _deadline_cm:
+                                data_str = await _events.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError:
+                            if _deadline_cm.expired() or _loop.time() >= _deadline:
+                                self.last_metrics = {
+                                    "provider_url": self.base_url,
+                                    "model": self.model,
+                                    "status": "deadline_exceeded",
+                                }
+                                raise LLMError(
+                                    "Streaming response exceeded the total deadline "
+                                    f"of {_budget}s"
+                                ) from None
+                            raise
                         # Check for stream end marker
                         if data_str == "[DONE]":
                             done_seen = True
+                            # Deliver held text now, not after the tail drain.
+                            visible = _think_filter.finish()
+                            if visible:
+                                completion_chars += len(visible)
+                                yield visible
+                                _content_emitted = True
                             # The generation is complete; the remaining tail
                             # exists only so httpx can pool the connection.
+                            # Outside the total deadline: it has its own bound.
                             await self._drain_stream_tail(_events)
                             break
 
@@ -1257,8 +1558,7 @@ class LLMClient:
                             # the same rule the HTTP status path follows
                             # (review PRR-002).
                             if is_outage_status(error_code):
-                                async with self._circuit_breaker._lock:
-                                    self._circuit_breaker.record_failure()
+                                self._circuit_breaker.record_failure(breaker_admission)
                             self.last_metrics = {
                                 "provider_url": self.base_url,
                                 "model": self.model,
@@ -1346,9 +1646,10 @@ class LLMClient:
                             # yielded on its own channel above).
                             continue
 
-                        _buffer += content
-
-                        if len(_buffer) > _MAX_THINKING_BUFFER:
+                        if (
+                            len(_think_filter.buffer) + len(content)
+                            > _MAX_THINKING_BUFFER
+                        ):
                             logger.error(
                                 "Thinking content buffer exceeded %d bytes, possible malformed response",
                                 _MAX_THINKING_BUFFER,
@@ -1357,145 +1658,32 @@ class LLMClient:
                                 "Thinking content buffer overflow - model response may be malformed"
                             )
 
-                        if not _thinking_active:
-                            # Not currently in a thinking block.  Look for
-                            # complete open markers first; if none found,
-                            # check whether the buffer is a partial prefix
-                            # of a known marker (hold it) or safe to yield.
-                            think_open_match = _THINK_OPEN_RE.search(_buffer)
-                            _stripped = _buffer.lstrip()
-                            if think_open_match:
-                                logger.debug(
-                                    "Filtering thinking content from model response (<think> pattern)"
-                                )
-                                pre_think = _buffer[: think_open_match.start()]
-                                if pre_think:
-                                    completion_chars += len(pre_think)
-                                    yield pre_think
-                                    _content_emitted = True
-                                _thinking_active = True
-                                _in_prefix_region = False
-                                _buffer = _buffer[think_open_match.end() :]
-                                # Handle inline close in the same buffer
-                                close_match = _THINK_CLOSE_RE.search(_buffer)
-                                if close_match:
-                                    _thinking_active = False
-                                    _buffer = _buffer[close_match.end() :]
-                            elif _in_prefix_region and _buffer.lstrip().startswith("_lhs"):
-                                # Legacy Qwen-style marker. Only valid as a
-                                # prefix of the model response: once we
-                                # have streamed any non-thinking answer
-                                # text, a bare ``_lhs`` substring (e.g.
-                                # ``expr_lhs``, ``node_lhs``) is just
-                                # legitimate content and must not be
-                                # treated as a thinking-block open.
-                                logger.debug(
-                                    "Filtering thinking content from model response (_lhs/_rhs pattern)"
-                                )
-                                pre_think, _, remainder = _buffer.partition("_lhs")
-                                if pre_think:
-                                    # Counted like the <think> sibling above
-                                    # (issue #717): text yielded before the
-                                    # marker is visible output and must be
-                                    # billed into the token estimate.
-                                    completion_chars += len(pre_think)
-                                    yield pre_think
-                                    _content_emitted = True
-                                _thinking_active = True
-                                _in_prefix_region = False
-                                _buffer = remainder
-                                if "_rhs" in _buffer:
-                                    _, _, after_think = _buffer.partition("_rhs")
-                                    _thinking_active = False
-                                    _buffer = after_think
-                            elif _in_prefix_region and (
-                                _THINKING_PROCESS_MARKER.startswith(_buffer)
-                                or _buffer.startswith(_THINKING_PROCESS_MARKER)
-                                or _THINK_PARTIAL_OPEN_RE.match(_buffer)
-                            ):
-                                # Two related hold-buffer cases, both
-                                # anchored to the start of the buffer:
-                                #
-                                # 1. qwen3.5-122b "Thinking Process:"
-                                #    prefix — the marker must appear at
-                                #    the start of the buffer (either as
-                                #    a full marker or as a partial
-                                #    prefix still streaming in). A bare
-                                #    substring match later in the
-                                #    buffer is treated as legitimate
-                                #    content. See issue #227.
-                                #
-                                # 2. ``<think`` partial prefix — we
-                                #    hold the buffer while the angle-
-                                #    bracketed open tag streams in.
-                                if _THINKING_PROCESS_MARKER in _buffer:
-                                    logger.debug(
-                                        "Filtering thinking content from model response (Thinking Process pattern)"
-                                    )
-                                    pre_marker, _, _ = _buffer.partition(
-                                        _THINKING_PROCESS_MARKER
-                                    )
-                                    if pre_marker:
-                                        completion_chars += len(pre_marker)
-                                        yield pre_marker
-                                        _content_emitted = True
-                                    _thinking_active = True
-                                    _in_prefix_region = False
-                                    _buffer = ""
-                                # else: still accumulating a partial
-                                # open marker — hold buffer until full
-                                # marker arrives or it diverges from
-                                # any prefix.
-                            elif _buffer:
-                                # No opening pattern and no partial-open
-                                # prefix — safe to yield.
-                                completion_chars += len(_buffer)
-                                yield _buffer
-                                _in_prefix_region = False
-                                _buffer = ""
-                        else:
-                            # Currently inside a thinking block — look for any
-                            # of the known closing markers (case-insensitive).
-                            close_match = _THINK_CLOSE_RE.search(_buffer)
-                            if close_match:
-                                _thinking_active = False
-                                _buffer = _buffer[close_match.end() :]
-                            elif "_rhs" in _buffer:
-                                _, _, after_think = _buffer.partition("_rhs")
-                                _thinking_active = False
-                                _buffer = after_think
-                            # Else: still inside thinking; drop accumulated
-                            # thinking content periodically so the buffer
-                            # cap protects against runaway thinking blocks.
-                            if (
-                                _thinking_active
-                                and len(_buffer) > _MAX_THINKING_BUFFER // 2
-                            ):
-                                _buffer = _buffer[-256:]
-                        # Yield any buffered content when not in thinking
-                        # mode and not holding a partial open marker.
-                        # The partial-prefix-holding checks (e.g. for
-                        # ``<think`` or ``Thinking Process:``) only
-                        # apply while we are still in the prefix region
-                        # of the model response; once any non-thinking
-                        # answer text has been streamed, partial
-                        # substrings of those markers are just ordinary
-                        # content and must be yielded. See issue #227.
-                        if (
-                            not _thinking_active
-                            and _buffer
-                            and not (
-                                _in_prefix_region
-                                and (
-                                    "Thinking Process:".startswith(_buffer)
-                                    or _THINK_PARTIAL_OPEN_RE.match(_buffer)
-                                )
-                            )
-                        ):
-                            completion_chars += len(_buffer)
-                            yield _buffer
-                            _in_prefix_region = False
-                            _buffer = ""
+                        visible = _think_filter.feed(content)
+                        if visible:
+                            completion_chars += len(visible)
+                            yield visible
+                            _content_emitted = True
+                    # Stream end: flush text held as a possible marker prefix
+                    # (an unterminated reasoning block stays suppressed).
+                    visible = _think_filter.finish()
+                    if visible:
+                        completion_chars += len(visible)
+                        yield visible
+                        _content_emitted = True
+                    # Completion contract (issue #1247): an EOF with neither
+                    # [DONE] nor a finish_reason is a truncated generation,
+                    # not a success. Not charged to the breaker — an EOF after
+                    # well-formed events is not outage evidence.
+                    if not done_seen and _finish_reason is None:
+                        self.last_metrics = {
+                            "provider_url": self.base_url,
+                            "model": self.model,
+                            "status": "incomplete",
+                        }
+                        raise LLMError(
+                            "Streaming response ended before completion "
+                            "(no [DONE] and no finish_reason)"
+                        )
                     stream_succeeded = True
                 except GeneratorExit:
                     # Generator was closed by consumer - clean exit
@@ -1530,8 +1718,7 @@ class LLMClient:
                 )
                 stream_succeeded = True
                 return
-            async with self._circuit_breaker._lock:
-                self._circuit_breaker.record_failure()
+            self._circuit_breaker.record_failure(breaker_admission)
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "timeout"}
             raise LLMError(f"Streaming request timed out after {self.timeout}s") from e
         except httpx.HTTPStatusError as e:
@@ -1545,8 +1732,7 @@ class LLMClient:
                 "status_code": e.response.status_code,
             }
             if is_outage_status(e.response.status_code):
-                async with self._circuit_breaker._lock:
-                    self._circuit_breaker.record_failure()
+                self._circuit_breaker.record_failure(breaker_admission)
             # Read response content first to avoid ResponseNotRead error in streaming context
             try:
                 response_text = (await e.response.aread()).decode(
@@ -1572,31 +1758,26 @@ class LLMClient:
                 )
                 stream_succeeded = True
                 return
-            async with self._circuit_breaker._lock:
-                self._circuit_breaker.record_failure()
+            self._circuit_breaker.record_failure(breaker_admission)
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "request_error"}
             raise LLMError(f"Streaming request failed: {str(e)}") from e
         except URLBlocked as e:
             # SSRF request-time re-resolution failure during the streamed
             # POST: an outage-class transport failure — charge the breaker
             # and surface LLMError (issue #717).
-            async with self._circuit_breaker._lock:
-                self._circuit_breaker.record_failure()
+            self._circuit_breaker.record_failure(breaker_admission)
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "url_blocked"}
             raise LLMError(f"LLM provider URL blocked: {e}") from e
         except json.JSONDecodeError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "invalid_json"}
             raise LLMError(f"Failed to parse response JSON: {str(e)}") from e
         finally:
+            self._circuit_breaker.finish(
+                breaker_admission, succeeded=True if stream_succeeded else None
+            )
             if _genai_stream_cm is not None:
                 _genai_stream_cm.__exit__(*sys.exc_info())
-            if _holds_breaker_trial:
-                # Release the HALF_OPEN trial slot on BOTH outcomes — a
-                # wedged slot would reject every later admission (issue #717).
-                self._circuit_breaker.release_trial()
             if stream_succeeded:
-                async with self._circuit_breaker._lock:
-                    self._circuit_breaker.record_success()
                 self.last_metrics = {
                     "provider_url": self.base_url,
                     "model": self.model,
@@ -1648,12 +1829,26 @@ class LLMClient:
                         "status": "error",
                         "stream": True,
                     }
+            # Last, so a failure here cannot skip the breaker bookkeeping.
+            if client is not None:
+                self._release_client(client)
 
         # Log connection pool metrics after streaming completes
         self._log_pool_stats()
 
     async def close(self):
-        """Close the HTTP client (idempotent — safe to call multiple times)."""
+        """Close the HTTP client (idempotent — safe to call multiple times).
+
+        Shutdown closes every retired pool, including ones still waiting for
+        in-flight requests to end.
+        """
+        await self._drain_retired_clients()
+        while self._pending_close:
+            pending = self._pending_close.pop()
+            try:
+                await pending.aclose()
+            except Exception as exc:  # noqa: BLE001 — best-effort pool close
+                logger.debug("Retired LLM transport close failed: %s", exc)
         if self._client is not None:
             await self._client.aclose()
             self._client = None

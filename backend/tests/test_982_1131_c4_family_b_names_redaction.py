@@ -501,8 +501,8 @@ async def test_image_search_embed_failure_path_bounded(tmp_path, monkeypatch):
 
 async def test_email_service_vault_name_exception_bounded(tmp_path):
     """email_service.py: the per-email ERROR (:300) formats the caught
-    ValueError whose message carries the user-chosen vault name — the name
-    must not reach default level."""
+    vault routing rejection for a user-chosen vault name. Verify the name
+    stays out of the default-level records."""
     from app.services.email_service import EmailIngestionService
 
     marker_vault = "MARKER982C4MAIL_report"
@@ -528,14 +528,17 @@ async def test_email_service_vault_name_exception_bounded(tmp_path):
         # The literal-hint line must END with the {N} size hint
         # (_FETCH_LITERAL_HINT_RE anchors on `$`).
         lines=[
-            b"* 1 FETCH (UID 7 RFC822 {%d}" % len(raw_email),
+            b"* 1 FETCH (UID 7 BODY[] {%d}" % len(raw_email),
             raw_email,
             b")",
         ],
     )
     imap = AsyncMock()
-    imap.search = AsyncMock(return_value=search_response)
-    imap.fetch = AsyncMock(side_effect=[size_response, body_response])
+    imap.select.return_value = SimpleNamespace(result="OK")
+    imap.protocol = None
+    imap._client_task = None
+    imap.uid_search = AsyncMock(return_value=search_response)
+    imap.uid = AsyncMock(side_effect=[size_response, body_response, SimpleNamespace(result="OK")])
 
     service = EmailIngestionService(Settings(), pool, None)
     # The :300 ERROR lives in _poll_once's per-email except arm — drive the

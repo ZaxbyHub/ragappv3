@@ -14,9 +14,14 @@
 //      "?" still opens the dialog.
 //   4. Clause-1 generality pin: with focusSearch persisted to "F7", capturing
 //      "F7" for showShortcuts is an ALLOWED steal — showShortcuts ends up
-//      with "F7" (and fires), focusSearch reverts to its Ctrl+K default.
-//      Pins the general post-clear shadow predicate against collapsing to a
-//      hard-coded "Ctrl+K" check.
+//      with "F7" (and fires), focusSearch reverts to its default (Ctrl+/
+//      since issue #1254). Pins the general post-clear shadow predicate
+//      against collapsing to a hard-coded "Ctrl+K" check.
+//
+// AMEND (issue #1254, Design 7): Ctrl/Cmd+K is reserved for the command
+// palette for EVERY rebindable id, so focusSearch capturing Ctrl+K is now
+// refused like showShortcuts, and the composer carve-out (PRR-308c) is
+// exercised with focusSearch's new default Ctrl+/.
 //
 // Harness: the rebind-flow pattern from KeyboardShortcuts.rebind.test.tsx
 // (localStorage Map layer, dialog rebind button, window keydown) with static
@@ -139,6 +144,9 @@ describe("issue #775 — rebind capture safety nets", () => {
   });
 
   it("a persisted focusSearch combo remains stealable for showShortcuts (clause-1 generality)", () => {
+    // AMEND (issue #1254, Design 7): unchanged outcome; the holder that loses
+    // F7 now reverts to the Ctrl+/ default, and Ctrl+K stays reserved for
+    // every id (see the focusSearch Ctrl+K refusal below).
     seedStorage({ focusSearch: "F7" });
 
     render(<KeyboardShortcutsDialog open={true} onOpenChange={noop} />);
@@ -207,10 +215,12 @@ describe("issue #775 — rebind capture safety nets", () => {
     ).toBeInTheDocument();
   });
 
-  it("focusSearch re-capturing its own default Ctrl+K is an allowed identity rebind (delta review r1)", () => {
-    // The reserved-combo clause is showShortcuts-scoped: focusSearch IS the
-    // /chat claimant of Ctrl+K, so persisting its own default fires fine and
-    // must not be silently refused (delta-review round 1 regression catch).
+  // AMEND (issue #1254, Design 7): was "focusSearch re-capturing its own
+  // default Ctrl+K is an allowed identity rebind (delta review r1)". Ctrl+K
+  // is no longer focusSearch's default — the palette owns it on every route —
+  // so the reserved-combo clause covers focusSearch too: the capture is
+  // refused, side-effect free, and stays armed.
+  it("focusSearch capturing the palette-reserved Ctrl+K is refused (issue #1254)", () => {
     render(<KeyboardShortcutsDialog open={true} onOpenChange={noop} />);
     fireEvent.click(
       screen.getByRole("button", { name: /rebind shortcut: focus session search/i })
@@ -219,11 +229,11 @@ describe("issue #775 — rebind capture safety nets", () => {
       fireEvent.keyDown(window, { key: "k", ctrlKey: true });
     });
 
-    expect(loadShortcutBindings()).toEqual({ focusSearch: "Ctrl+K" });
+    expect(loadShortcutBindings()).toEqual({});
     expect(
-      screen.queryByText(/press/i),
-      "the capture completed (not refused)"
-    ).toBeNull();
+      screen.getByText(/press/i),
+      "the capture is refused and stays armed"
+    ).toBeInTheDocument();
   });
 
   it("an IME-composing keydown never opens the dialog (PRR-308a)", () => {
@@ -262,7 +272,10 @@ describe("issue #775 — rebind capture safety nets", () => {
     hooked.unmount();
   });
 
-  it("Ctrl+K still focuses search from INSIDE the composer (preserved carve-out, PRR-308c)", () => {
+  // AMEND (issue #1254, Design 7): was "Ctrl+K still focuses search from
+  // INSIDE the composer (preserved carve-out, PRR-308c)"; the carve-out is
+  // unchanged but the focusSearch default is now Ctrl+/.
+  it("Ctrl+/ still focuses search from INSIDE the composer (preserved carve-out, PRR-308c)", () => {
     render(
       <div>
         <ChatSearchInput value="" onChange={() => {}} />
@@ -275,7 +288,7 @@ describe("issue #775 — rebind capture safety nets", () => {
     textarea.focus();
     expect(document.activeElement).toBe(textarea);
 
-    fireEvent.keyDown(textarea, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(textarea, { key: "/", ctrlKey: true });
 
     expect(
       searchFocus(),

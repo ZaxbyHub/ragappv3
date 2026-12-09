@@ -292,8 +292,8 @@ A minimal, append-friendly shape — extend as needed but keep these fields:
 
 | Behavior | `auto` (default) | `checkpoint` |
 | --- | --- | --- |
-| Pause at phase gates | Yes — wait for user approval | No |
-| Confirm before next cycle | Yes | No |
+| Pause at phase gates | No | Yes — wait for user approval |
+| Confirm before next cycle | No | Yes |
 | Mandatory review + critic gates | Enforced | Enforced |
 | Hard stop conditions (budget, plateau, oscillation, errors) | Enforced | Enforced |
 | Weaken/mock/skip a failing test | Never | Never |

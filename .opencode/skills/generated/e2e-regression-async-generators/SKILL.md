@@ -51,7 +51,7 @@ not unit tests of private methods that hand-simulate the copy.
 
 ## Example
 
-Canonical pattern: `backend/tests/test_prompt_ab_variants.py::TestDoneMsgABKeysE2E`
+In `backend/tests/test_518_failed_turn_metrics.py::test_failed_llm_turn_done_identifies_failure_not_previous_success`, the test consumes the public generator for two turns and verifies that the failed turn has its own completion metadata.
 
 ## Forbidden Shortcuts
 

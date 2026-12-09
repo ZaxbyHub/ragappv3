@@ -245,21 +245,39 @@ When maintenance mode is enabled:
 Note: this write-blocking maintenance flag is stored in `system_flags` and is
 separate from the RAG engine's memory-only fallback setting.
 
+### Preparing the Maintenance Request
+
+Run these examples in one shell. Set `API_BASE_URL` to the application URL,
+including any deployment prefix. Set `ADMIN_TOKEN` from your configured
+admin token with the `admin:config` scope. Keep the cookie jar and response
+token together, and fetch them again if the token expires.
+
+```bash
+API_BASE_URL="${API_BASE_URL:-http://localhost:9090}"
+ADMIN_TOKEN="${ADMIN_TOKEN:?set ADMIN_TOKEN to an admin:config token}"
+cookie_jar=$(mktemp)
+csrf_token=$(curl -fsS --max-time 15 -c "$cookie_jar" \
+  "$API_BASE_URL/api/csrf-token" | \
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["csrf_token"])')
+```
+
 ### Enabling Maintenance Mode
 
 ```bash
 # Via API (requires admin scope)
-curl -X POST http://localhost:9090/api/admin/maintenance \
+curl -fsS --max-time 15 -X POST "$API_BASE_URL/api/admin/maintenance" \
+  -b "$cookie_jar" \
   -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: <csrf-token>" \
-  -H "Authorization: Bearer <admin-token>" \
+  -H "X-CSRF-Token: $csrf_token" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{"enabled": true, "reason": "Database migration in progress"}'
 ```
 
 ### Checking Maintenance Status
 
 ```bash
-curl http://localhost:9090/api/admin/maintenance
+curl -fsS --max-time 15 -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$API_BASE_URL/api/admin/maintenance"
 ```
 
 Response:
@@ -275,11 +293,13 @@ Response:
 ### Disabling Maintenance Mode
 
 ```bash
-curl -X POST http://localhost:9090/api/admin/maintenance \
+curl -fsS --max-time 15 -X POST "$API_BASE_URL/api/admin/maintenance" \
+  -b "$cookie_jar" \
   -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: <csrf-token>" \
-  -H "Authorization: Bearer <admin-token>" \
+  -H "X-CSRF-Token: $csrf_token" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{"enabled": false}'
+rm -f -- "$cookie_jar"
 ```
 
 ### Maintenance Mode Best Practices
@@ -329,31 +349,33 @@ done
 #### 2. Embedding Service Test
 
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
 # test-embedding.sh
+set -euo pipefail
 
 EMBEDDING_URL="${OLLAMA_EMBEDDING_URL:-http://localhost:8080/v1/embeddings}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-microsoft/harrier-oss-v1-0.6b}"
 
 echo "Testing embedding service at $EMBEDDING_URL..."
+payload=$(python3 -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "input": "test"}))' "$EMBEDDING_MODEL")
+body=$(curl -fsS --max-time 15 -X POST "$EMBEDDING_URL" \
+  -H "Content-Type: application/json" -d "$payload")
 
-response=$(curl -s -X POST "$EMBEDDING_URL" \
-  -H "Content-Type: application/json" \
-  -d "{\"model\": \"$EMBEDDING_MODEL\", \"input\": \"test\"}" \
-  -w "\n%{http_code}")
+dim=$(printf '%s\n' "$body" | python3 -c '
+import json
+import sys
 
-http_code=$(echo "$response" | tail -n1)
-body=$(echo "$response" | sed '$d')
-
-if [ "$http_code" = "200" ]; then
-    echo "✓ Embedding service OK"
-    # Verify embedding dimension
-    dim=$(echo "$body" | python3 -c "import sys,json; print(len(json.load(sys.stdin)['embedding']))")
-    echo "  Embedding dimension: $dim"
-else
-    echo "✗ Embedding service FAILED (HTTP $http_code)"
-    echo "  Response: $body"
-fi
+try:
+    response = json.load(sys.stdin)
+    vector = response["data"][0]["embedding"] if "data" in response else response["embedding"]
+except (KeyError, IndexError, TypeError, ValueError):
+    raise SystemExit("Embedding response has no usable vector")
+if not isinstance(vector, list) or not vector or any(type(value) not in (int, float) for value in vector):
+    raise SystemExit("Embedding response has no usable vector")
+print(len(vector))
+')
+echo "Embedding service OK"
+echo "Embedding dimension: $dim"
 ```
 
 #### 3. LLM Chat Service Test
@@ -636,7 +658,7 @@ The application emits structured JSON logs to stdout (captured by Docker — the
 docker compose logs --no-log-prefix knowledgevault | grep "request_id.*req-123-abc"
 
 # Or using structured logging (JSON)
-docker compose logs --no-log-prefix knowledgevault | jq 'select(.request_id == "req-123-abc")'
+docker compose logs --no-log-prefix knowledgevault | jq -R 'fromjson? | objects | select(.request_id == "req-123-abc")'
 ```
 
 ### Log Redaction Fields
@@ -701,29 +723,23 @@ parses it.
 
 | Metric | Description | Alert Threshold |
 |--------|-------------|-----------------|
-| `http_request_duration_ms` | Request latency | P99 > 5000ms |
-| `http_requests_total` | Request rate | Baseline ± 50% |
-| `http_errors_total` | Error rate | > 1% of total |
-| `rag_query_duration_ms` | RAG query latency | P99 > 10000ms |
-| `embedding_request_duration_ms` | Embedding latency | P99 > 3000ms |
-| `llm_request_duration_ms` | LLM latency | P99 > 30000ms |
+| `ragapp_http_requests_total` | HTTP request count by `status` | 5xx fraction > 1% |
+| `ragapp_http_request_duration_seconds` histogram | HTTP request latency in seconds | P99 > 5s |
+| `ragapp_chat_turns_total` | Chat turns recorded | Compare rate with baseline |
+| `ragapp_queue_depth` | Queue depth snapshots where available | Establish per-class baseline |
+| `ragapp_queue_wait_seconds` | Admission queue wait | Establish per-class baseline |
+| `ragapp_provider_calls_total` | Provider calls by outcome | Review outage-class outcome growth |
+| `ragapp_embedding_cache_hits_total` | Embedding cache hits | Compare rate with baseline |
+| `ragapp_retrieval_evaluator_fail_open_total` | Retrieval evaluator fail-open count | Review any increase between scrapes |
+| `ragapp_telemetry_shard_flush_failures_total` | Telemetry shard write failures | Review any increase between scrapes |
 
-#### Database Metrics
+`ragapp_http_requests_total` counts requests at the outer ASGI telemetry layer. It includes maintenance-mode 503 responses and CORS preflight requests. The 5xx fraction therefore includes maintenance 503s. Annotate planned maintenance windows when evaluating the 1% alert threshold.
 
-| Metric | Description | Alert Threshold |
-|--------|-------------|-----------------|
-| `sqlite_connection_pool_size` | Active connections | > 80% of max |
-| `lancedb_query_duration_ms` | Vector search latency | P99 > 1000ms |
-| `files_total` | Total indexed documents | Track growth |
-| `chunks_total` | Total indexed chunks | Track growth |
-
-#### External Service Metrics
-
-| Metric | Description | Alert Threshold |
-|--------|-------------|-----------------|
-| `ollama_embedding_availability` | Embedding service up | < 99% |
-| `ollama_chat_availability` | LLM service up | < 99% |
-| `redis_availability` | Redis connection | < 99% |
+Database pool and vector-store measurements, plus external-service
+availability, are not exported as dedicated `/metrics` series. Use the
+health endpoints, application logs, and database or service monitoring for
+those operational checks. The `GET /api/health` endpoint reports detailed
+application and dependency health.
 
 ### Log Analysis Queries
 
@@ -731,14 +747,14 @@ parses it.
 
 ```bash
 # Using jq with structured logs (stdout captured by Docker)
-docker compose logs --no-log-prefix knowledgevault | jq 'select(.duration_ms > 5000) | {path, method, duration_ms, request_id}'
+docker compose logs --no-log-prefix knowledgevault | jq -R 'fromjson? | objects | select(.duration_ms > 5000) | {path, method, duration_ms, request_id}'
 ```
 
 #### Error Rate by Endpoint
 
 ```bash
 # Count errors by endpoint
-docker compose logs --no-log-prefix knowledgevault | jq -r 'select(.status_code >= 400) | "\(.status_code) \(.method) \(.path)"' | \
+docker compose logs --no-log-prefix knowledgevault | jq -Rr 'fromjson? | objects | select(.status_code >= 400) | "\(.status_code) \(.method) \(.path)"' | \
   sort | uniq -c | sort -rn | head -20
 ```
 
@@ -746,8 +762,10 @@ docker compose logs --no-log-prefix knowledgevault | jq -r 'select(.status_code 
 
 ```bash
 # Extract RAG query timings from logs
-docker compose logs --no-log-prefix knowledgevault | grep "rag_query" | \
-  jq -s 'map(.duration_ms) | {count: length, avg: (add/length), max: max}'
+docker compose logs --no-log-prefix knowledgevault | \
+  jq -Rn '[inputs | select(contains("rag_query")) | fromjson? | objects |
+           .duration_ms | numbers] |
+          {count: length, avg: (if length > 0 then add / length else null end), max: max}'
 ```
 
 ### Health Check Endpoints
@@ -760,6 +778,11 @@ docker compose logs --no-log-prefix knowledgevault | grep "rag_query" | \
 
 ### Alerting Rules
 
+The request histogram measures the full HTTP response lifetime, including
+streamed chat and SSE responses. Its highest finite bucket is 10 seconds,
+so quantiles cannot distinguish durations above that boundary. Use provider
+logs or traces for provider-only latency.
+
 Example Prometheus alerting rules:
 
 ```yaml
@@ -767,21 +790,21 @@ groups:
   - name: knowledgevault
     rules:
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.01
+        expr: sum(rate(ragapp_http_requests_total{status=~"5.."}[5m])) / sum(rate(ragapp_http_requests_total[5m])) > 0.01
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "High error rate detected"
+          summary: "5xx responses exceed one percent of requests"
           
-      - alert: SlowRAGQueries
-        expr: histogram_quantile(0.99, rate(rag_query_duration_ms_bucket[5m])) > 10000
+      - alert: SlowRequests
+        expr: histogram_quantile(0.99, sum by (le) (rate(ragapp_http_request_duration_seconds_bucket[5m]))) > 5
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "RAG queries are slow"
-          
+          summary: "HTTP request latency exceeds five seconds at p99"
+
       - alert: EmbeddingServiceDown
         expr: up{job="ollama-embedding"} == 0
         for: 2m
@@ -831,7 +854,7 @@ groups:
 **Resolution:**
 - Check LLM service timeout settings
 - Verify network stability between app and LLM
-- Review `llm_request_duration_ms` metrics
+- Review `ragapp_http_requests_total` and `ragapp_http_request_duration_seconds` in `/metrics` for request status and total HTTP duration. This duration includes streamed response time, so use provider logs or traces when diagnosing provider-only latency.
 
 ### Getting Help
 
@@ -854,8 +877,8 @@ groups:
 #### Settings and Connection API
 
 - `POST /api/settings` and `PUT /api/settings` are documented as admin-only settings write operations.
-- `GET /api/settings/connection` is documented as an authenticated connection probe that checks embedding, thinking-chat, and reranker availability (no instant-chat probe), and — since issue #660 — returns role-redacted responses: callers below the admin role receive target names instead of configured endpoint URLs, and error details are reduced to the exception type.
-- Release connection-test guidance now covers the instant chat endpoint and reports instant model health alongside embedding and thinking-chat model health.
+- `GET /api/settings/connection` is an authenticated connection probe for embedding, thinking-chat, and reranker availability. It does not probe instant chat. Since issue #660, callers below the admin role receive target names instead of configured endpoint URLs, with error details reduced to the exception type. For admins, a `URLBlocked` raised during the transport's request-time recheck is reported as a `transport failure`, matching the existing connection-test diagnostic contract.
+- The `test-instant-llm.sh` example script checks the instant-chat endpoint. The separate `test-integration.sh` example script reports embedding, thinking-chat, and instant-chat model health from `/api/health`.
 
 #### Configuration and Supply Chain
 

@@ -5,6 +5,7 @@ This module provides the database schema and initialization helper for the appli
 """
 
 import asyncio
+import contextvars
 import logging
 import shutil
 import sqlite3
@@ -2006,7 +2007,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_chat_mode_column(sqlite_path)
     migrate_add_memory_embedding_column(sqlite_path)
     migrate_add_memory_retention_columns(sqlite_path)
-    migrate_sanitize_existing_chat_messages(sqlite_path)
+    migrate_sanitize_existing_chat_messages_once(sqlite_path)
     migrate_add_wiki_tables(sqlite_path)
     migrate_add_wiki_refs_and_job_input(sqlite_path)
     migrate_add_wiki_jobs_retry_count(sqlite_path)
@@ -2740,48 +2741,105 @@ def migrate_add_chat_mode_column(sqlite_path: str) -> None:
         conn.close()
 
 
-def migrate_sanitize_existing_chat_messages(sqlite_path: str) -> None:
-    """Migration: scrub model thinking/reasoning blocks from previously
-    persisted assistant chat_messages rows.
+_CHAT_HISTORY_SCRUB_JOURNAL_NAME = "migrate_sanitize_existing_chat_messages"
 
-    Idempotent: rows whose content is unchanged after sanitization are
-    skipped, so re-running the migration is a no-op once clean. Uses the
-    same canonical sanitizer as the runtime persistence path so the
-    cleanup produces exactly the same content the live ingest would
-    produce today.
+
+def _scrub_assistant_chat_rows(conn: sqlite3.Connection) -> int:
+    """Rewrite assistant ``chat_messages`` rows the sanitizer changes.
+
+    Returns the number of rows rewritten (0 when the table is absent: some
+    very old test fixtures call run_migrations on a partially-bootstrapped
+    schema). Does not commit; the caller owns the transaction.
     """
     # Import inside the function to avoid cycles during initial schema setup.
     from app.utils.assistant_sanitizer import (
         cleanup_existing_chat_messages_rows,
     )
 
-    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
-    try:
-        # Check the table exists and has the expected columns first; some
-        # very old test fixtures call run_migrations on a partially-bootstrapped
-        # schema and we should not crash there.
-        cursor = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_messages'"
+    cursor = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='chat_messages'"
+    )
+    if cursor.fetchone() is None:
+        return 0
+    cursor = conn.execute(
+        "SELECT id, content FROM chat_messages WHERE role = 'assistant'"
+    )
+    cleaned = cleanup_existing_chat_messages_rows(cursor.fetchall())
+    for row_id, new_content in cleaned:
+        conn.execute(
+            "UPDATE chat_messages SET content = ? WHERE id = ?",
+            (new_content, row_id),
         )
-        if cursor.fetchone() is None:
-            return
-        cursor = conn.execute(
-            "SELECT id, content FROM chat_messages WHERE role = 'assistant'"
-        )
-        rows = cursor.fetchall()
-        cleaned = cleanup_existing_chat_messages_rows(rows)
-        if not cleaned:
-            return
-        for row_id, new_content in cleaned:
-            conn.execute(
-                "UPDATE chat_messages SET content = ? WHERE id = ?",
-                (new_content, row_id),
-            )
-        conn.commit()
+    if cleaned:
         logger.info(
             "Sanitized %d existing assistant chat_messages rows during migration",
             len(cleaned),
         )
+    return len(cleaned)
+
+
+def migrate_sanitize_existing_chat_messages(sqlite_path: str) -> None:
+    """Migration: scrub model thinking/reasoning blocks from previously
+    persisted assistant chat_messages rows.
+
+    Ungated: every call re-applies the current sanitizer. Rows whose content
+    is unchanged after sanitization are skipped, so a repeat call is a no-op
+    for ordinary text (see :func:`sanitize_assistant_content` for the
+    contrived inputs a second pass can still change). Uses the same
+    canonical sanitizer as the runtime persistence path. Boot runs the
+    journal-gated :func:`migrate_sanitize_existing_chat_messages_once`
+    instead (issue #1248); this entry point remains for direct callers.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        if _scrub_assistant_chat_rows(conn):
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate_sanitize_existing_chat_messages_once(sqlite_path: str) -> None:
+    """Run the chat-history scrub once per database (issue #1248).
+
+    Re-running the scrub on every boot let any later sanitizer change
+    silently rewrite all stored history and cost a full-table read per boot.
+    Follows the ``migrate_purge_orphaned_group_members`` precedent: the gate,
+    the rewrite and the ``'ok'`` journal row commit in one ``BEGIN
+    IMMEDIATE`` transaction, so concurrent startups serialize and the second
+    sees the first's row. A failure rolls back, journals ``'error'`` and
+    retries on the next boot (the gate matches only ``'ok'``). Rows damaged
+    by an earlier sanitizer are not recoverable; the gate only stops further
+    rewrites.
+    """
+    journal_name = _CHAT_HISTORY_SCRUB_JOURNAL_NAME
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        already = conn.execute(
+            "SELECT COUNT(*) FROM migration_journal WHERE migration_name = ? AND outcome = 'ok'",
+            (journal_name,),
+        ).fetchone()[0]
+        if already:
+            conn.rollback()
+            return
+        rewritten = _scrub_assistant_chat_rows(conn)
+        conn.execute(
+            "INSERT INTO migration_journal (migration_name, phase, outcome, detail)"
+            " VALUES (?, ?, ?, ?)",
+            (journal_name, "succeeded", "ok", f"assistant rows rewritten: {rewritten}"),
+        )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        record_migration_outcome(
+            conn,
+            migration_name=journal_name,
+            phase="failed",
+            outcome="error",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+        conn.commit()
+        raise
     finally:
         conn.close()
 
@@ -6812,8 +6870,12 @@ class SQLiteConnectionPool:
             # awaiting task cancels run_in_executor's asyncio wrapper even
             # while the worker keeps running, which would hide the acquired
             # connection from any cancellation handling (#592 review PRR-003).
+            # Run in a copy of the caller's context: submit() does not
+            # propagate contextvars, so the worker's pool_exhausted event
+            # would otherwise lose the request_id (PR #1293 R-002).
             work = executor.submit(
-                partial(self.get_connection, max_wait_attempts, deadline=deadline)
+                contextvars.copy_context().run,
+                partial(self.get_connection, max_wait_attempts, deadline=deadline),
             )
         except RuntimeError as exc:
             # A cross-thread close_all() can shut the executor down between
@@ -7572,6 +7634,9 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
     _journal = "migrate_wiki_lint_findings_origin_auto_resolved"
     try:
         conn.execute("PRAGMA foreign_keys = ON;")
+        # The recovery and schema probes must observe the same writer snapshot
+        # as the swap. A second startup sees the committed, upgraded schema.
+        conn.execute("BEGIN IMMEDIATE")
         recovered = False
 
         # Recovery prologue: disposition a leftover backup table the same way
@@ -7647,9 +7712,9 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
             "WHERE type='table' AND name='wiki_lint_findings'"
         ).fetchone()
         # Journal-silent no-op probes (issue #699 AC2).
-        if not row:
-            return
-        if "CHECK (origin IN" in row[0]:
+        if not row or "CHECK (origin IN" in row[0]:
+            # The backup recovery above may have made changes.
+            conn.commit()
             return
 
         record_migration_outcome(
@@ -7659,98 +7724,79 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
             "SELECT COUNT(*) FROM wiki_lint_findings"
         ).fetchone()[0]
 
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "ALTER TABLE wiki_lint_findings RENAME TO _wiki_lint_findings_old"
-            )
-            # Canonical shape (must match the fresh-schema CREATE exactly,
-            # including both json CHECKs — the json_check migration's own
-            # idempotence marker greps for json_type(related_page_ids_json)):
-            # 5-value status CHECK + origin CHECK.
-            conn.execute("""
-                CREATE TABLE wiki_lint_findings (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    vault_id INTEGER NOT NULL,
-                    finding_type TEXT NOT NULL CHECK (finding_type IN (
-                        'contradiction','stale','orphan','missing_page',
-                        'unsupported_claim','duplicate_entity','weak_provenance')),
-                    severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN (
-                        'low','medium','high','critical')),
-                    title TEXT NOT NULL,
-                    details TEXT DEFAULT '',
-                    related_page_ids_json TEXT NOT NULL DEFAULT '[]'
-                        CHECK (json_type(related_page_ids_json) = 'array'),
-                    related_claim_ids_json TEXT NOT NULL DEFAULT '[]'
-                        CHECK (json_type(related_claim_ids_json) = 'array'),
-                    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
-                        'open','acknowledged','resolved','dismissed','auto_resolved')),
-                    origin TEXT NOT NULL DEFAULT 'linter' CHECK (origin IN (
-                        'linter','invalidation','compiler','curator')),
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            conn.execute("""
-                INSERT INTO wiki_lint_findings
-                    (id, vault_id, finding_type, severity, title, details,
-                     related_page_ids_json, related_claim_ids_json,
-                     status, origin, created_at, updated_at)
-                SELECT
-                    id, vault_id, finding_type, severity, title, details,
-                    related_page_ids_json, related_claim_ids_json,
-                    status,
-                    CASE
-                        WHEN title LIKE 'Unverified claim: extracted from query answer%'
-                            THEN 'compiler'
-                        WHEN finding_type IN ('stale','weak_provenance')
-                            THEN 'invalidation'
-                        ELSE 'linter'
-                    END,
-                    created_at, updated_at
-                FROM _wiki_lint_findings_old
-            """)
-            after_count = conn.execute(
-                "SELECT COUNT(*) FROM wiki_lint_findings"
-            ).fetchone()[0]
-            if after_count != before_count:
-                raise RuntimeError(
-                    f"migrate_wiki_lint_findings_origin_auto_resolved: "
-                    f"row-count parity failed ({before_count} -> {after_count}). "
-                    f"_wiki_lint_findings_old has been preserved."
-                )
-            _preserve_autoincrement_high_water(
-                conn, "_wiki_lint_findings_old", "wiki_lint_findings"
-            )
-            conn.execute("DROP TABLE _wiki_lint_findings_old")
-            conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_wiki_lint_findings_vault_status_severity
-                ON wiki_lint_findings(vault_id, status, severity)
-            """)
-            conn.commit()
-        except Exception as exc:
-            conn.rollback()
-            record_migration_outcome(
-                conn, migration_name=_journal, phase="failed", outcome="error",
-                detail=f"{type(exc).__name__}: {exc}",
-            )
-            raise
-        logger.info(
-            "Added origin provenance and auto_resolved status to wiki_lint_findings"
+        conn.execute(
+            "ALTER TABLE wiki_lint_findings RENAME TO _wiki_lint_findings_old"
         )
-
+        # Canonical shape (must match the fresh-schema CREATE exactly,
+        # including both json CHECKs — the json_check migration's own
+        # idempotence marker greps for json_type(related_page_ids_json)):
+        # 5-value status CHECK + origin CHECK.
+        conn.execute("""
+            CREATE TABLE wiki_lint_findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                vault_id INTEGER NOT NULL,
+                finding_type TEXT NOT NULL CHECK (finding_type IN (
+                    'contradiction','stale','orphan','missing_page',
+                    'unsupported_claim','duplicate_entity','weak_provenance')),
+                severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN (
+                    'low','medium','high','critical')),
+                title TEXT NOT NULL,
+                details TEXT DEFAULT '',
+                related_page_ids_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_type(related_page_ids_json) = 'array'),
+                related_claim_ids_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_type(related_claim_ids_json) = 'array'),
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN (
+                    'open','acknowledged','resolved','dismissed','auto_resolved')),
+                origin TEXT NOT NULL DEFAULT 'linter' CHECK (origin IN (
+                    'linter','invalidation','compiler','curator')),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            INSERT INTO wiki_lint_findings
+                (id, vault_id, finding_type, severity, title, details,
+                 related_page_ids_json, related_claim_ids_json,
+                 status, origin, created_at, updated_at)
+            SELECT
+                id, vault_id, finding_type, severity, title, details,
+                related_page_ids_json, related_claim_ids_json,
+                status,
+                CASE
+                    WHEN title LIKE 'Unverified claim: extracted from query answer%'
+                        THEN 'compiler'
+                    WHEN finding_type IN ('stale','weak_provenance')
+                        THEN 'invalidation'
+                    ELSE 'linter'
+                END,
+                created_at, updated_at
+            FROM _wiki_lint_findings_old
+        """)
+        after_count = conn.execute(
+            "SELECT COUNT(*) FROM wiki_lint_findings"
+        ).fetchone()[0]
+        if after_count != before_count:
+            raise RuntimeError(
+                f"migrate_wiki_lint_findings_origin_auto_resolved: "
+                f"row-count parity failed ({before_count} -> {after_count})."
+            )
+        _preserve_autoincrement_high_water(
+            conn, "_wiki_lint_findings_old", "wiki_lint_findings"
+        )
+        conn.execute("DROP TABLE _wiki_lint_findings_old")
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_wiki_lint_findings_vault_status_severity
+            ON wiki_lint_findings(vault_id, status, severity)
+        """)
         violations = conn.execute(
             "PRAGMA foreign_key_check(wiki_lint_findings)"
         ).fetchall()
         if violations:
-            record_migration_outcome(
-                conn, migration_name=_journal, phase="failed", outcome="error",
-                detail=f"foreign_key_check(wiki_lint_findings) violations: {len(violations)}",
-            )
             raise RuntimeError(
                 f"migrate_wiki_lint_findings_origin_auto_resolved: "
                 f"foreign_key_check(wiki_lint_findings) reported "
-                f"{len(violations)} violation(s) post-swap: {violations[:5]}"
+                f"{len(violations)} violation(s): {violations[:5]}"
             )
 
         invalidate_derived_data(
@@ -7768,6 +7814,15 @@ def migrate_wiki_lint_findings_origin_auto_resolved(sqlite_path: str) -> None:
             conn, migration_name=_journal, phase="succeeded", outcome="ok",
             detail=f"rows={before_count}",
         )
+        conn.commit()
+        logger.info("Added origin provenance and auto_resolved status to wiki_lint_findings")
+    except Exception as exc:
+        conn.rollback()
+        record_migration_outcome(
+            conn, migration_name=_journal, phase="failed", outcome="error",
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+        raise
     finally:
         conn.close()
 

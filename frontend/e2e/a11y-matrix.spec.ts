@@ -494,13 +494,13 @@ async function ensureA11ySeed(page: Page) {
 // Per-test auth prep. For /change-password the flag flip must precede
 // login() (the login response user carries it — and every subsequent full
 // page load re-fetches /api/auth/me, so the flag holds across reloads).
-// Every booted context also pins the active vault to the stub's seed vault:
-// a fresh context starts in "All Vaults" mode (useVaultStore treats a null
-// activeVaultId as a VALID all-vaults selection and never auto-selects
-// vaults[0]), and the VaultGate pages rolled out by #782 (/memory, /wiki,
-// /kms) render their "Select a vault" state instead of the populated
-// surface the sentinels gate on (amendment 4, CHECK_WRONG — the original
-// roster assumed vault auto-selection that does not exist).
+// Every booted context also pins the active vault to the stub's seed vault,
+// so the VaultGate pages rolled out by #782 (/memory, /wiki, /kms) render
+// the populated surface the sentinels gate on (amendment 4, CHECK_WRONG).
+// AMEND (issue #1254, Design 11): a first-run context (no persisted choice)
+// now auto-selects the first vault with documents after the vault fetch;
+// the explicit pin stays so every route boots on the seed vault from the
+// first paint rather than after that fetch resolves.
 async function prepareRoute(page: Page, route: RouteRow) {
   await page.addInitScript(() => {
     localStorage.setItem("kv_active_vault_id", "1");

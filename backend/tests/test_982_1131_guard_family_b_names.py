@@ -2057,7 +2057,8 @@ async def test_curator_sites_bounded_marker_probe(caplog):
                 _settings_mod, "assert_url_safe", lambda *a, **k: None
             ), \
             _mock.patch.object(httpx.AsyncClient, "post", post_mock):
-        result = await test_curator_connection(
+        result = await test_curator_connection.__wrapped__(
+            request=None,
             body=_CuratorTestBody(
                 url="http://curator.invalid", model="test-model"
             ),

@@ -4444,7 +4444,11 @@ class DocumentProcessor:
                     "UPDATE files SET wiki_pending = 1 WHERE id = ?", (file_id,)
                 )
                 conn.commit()
-                if settings.wiki_enabled and settings.wiki_compile_on_ingest:
+                if (
+                    settings.wiki_enabled
+                    and settings.wiki_compile_on_ingest
+                    and settings.wiki_compile_after_indexing
+                ):
                     _WikiStore(conn).create_job(
                         vault_id=vault_id,
                         trigger_type="ingest",

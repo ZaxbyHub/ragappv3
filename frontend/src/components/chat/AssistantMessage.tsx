@@ -1,5 +1,5 @@
 // frontend/src/components/chat/AssistantMessage.tsx
-import { useState, useMemo, useCallback, useEffect, useImperativeHandle, useRef } from "react";
+import { useState, useMemo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef } from "react";
 import type { RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, useReducedMotion } from "framer-motion";
@@ -230,6 +230,20 @@ export function AssistantMessage({
   messageFeedback,
 }: AssistantMessageProps) {
   const [isDebugActive, setIsDebugActive] = useState(false);
+  const markdownRef = useRef<HTMLDivElement>(null);
+  const [citationCount, setCitationCount] = useState(0);
+  const completedAnswer = !isStreaming && !message.stopped && !message.error &&
+    (message.status === undefined || message.status === "complete");
+  useLayoutEffect(() => {
+    if (!completedAnswer) return;
+    const root = markdownRef.current;
+    if (!root) return;
+    const updateCount = () => setCitationCount(root.querySelectorAll("[data-citation-chip-message]").length);
+    updateCount();
+    const observer = new MutationObserver(updateCount);
+    observer.observe(root, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [completedAnswer]);
   // Scoped selectors (issue #689 / TQ-sibling-batch-05-05): this component
   // renders once per assistant message, so a whole-store destructure here
   // re-rendered every message on any unrelated shell-store change; individual
@@ -280,7 +294,7 @@ export function AssistantMessage({
       // a later answer cites the same chunk, and focus can return to its chip.
       setSelectedEvidenceMessageId(message.id);
       setEvidenceReturnFocusId(message.id);
-      setActiveRightTab("evidence");
+      setActiveRightTab("preview");
       openRightPane();
       // Issue #782: first-run milestone — the user opened a citation.
       void reportCitationOpened();
@@ -392,6 +406,7 @@ export function AssistantMessage({
         })()}
 
         {/* Markdown body */}
+        <div ref={markdownRef}>
         <MarkdownMessage
           content={message.content}
           sources={message.sources}
@@ -417,6 +432,17 @@ export function AssistantMessage({
               : undefined
           }
         />
+        </div>
+        {completedAnswer && citationCount > 0 && (
+          <div data-testid="answer-grounding-strip" data-citation-count={citationCount} className="mt-2 text-xs text-muted-foreground">
+            {citationCount} document {citationCount === 1 ? "citation" : "citations"}
+          </div>
+        )}
+        {completedAnswer && citationCount === 0 && message.citationEnforcement?.status !== "missing_citations" && (
+          <div data-testid="answer-not-grounded" className="mt-2 text-xs text-muted-foreground">
+            Not grounded in your documents
+          </div>
+        )}
 
         {/* Currency warnings (issue #510 AC-17) — freshness advisories from
             the done payload; mirrors MarkdownMessage's amber alert pattern. */}

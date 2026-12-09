@@ -355,59 +355,66 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
               </div>
             </>
           )}
-
-          {/* Account Section */}
-          <SectionHeader label={sectionLabels.account} isExpanded={isExpanded} />
-          <div className="flex flex-col gap-2 pt-2">
-            {accountItems.map((item) => (
-              <NavRow key={item.id} item={item} isActive={activeItem === item.id} isExpanded={isExpanded} />
-            ))}
-          </div>
         </div>
       </ScrollArea>
 
       {/* Footer */}
       <div className={cn("py-3 px-2 border-t border-border transition-all duration-300 ease-in-out overflow-hidden", isExpanded ? "w-full" : "w-14")}>
-        {/* Theme selector */}
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <button
-              type="button"
-              className="flex items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground text-sm transition-all focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring w-full gap-2 px-3 py-1.5 mb-3 h-8"
-              aria-label="Select theme"
-              data-resolved-appearance={resolvedDark ? "dark" : "light"}
-            >
-              {resolvedDark ? (
-                <HugeiconsIcon strokeWidth={1.2} icon={MoonIcon} size={16} className="shrink-0" aria-hidden="true" />
-              ) : (
-                <HugeiconsIcon strokeWidth={1.2} icon={Sun02Icon} size={16} className="shrink-0" aria-hidden="true" />
-              )}
-              <span className={cn("text-[11px] opacity-0 blur-xs transition-all duration-200 ease-in-out whitespace-nowrap", !isExpanded && "sr-only", isExpanded && "opacity-100 blur-none")}>Theme</span>
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent side="right" align="end" className="w-44">
-            <DropdownMenuLabel>Theme</DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuRadioGroup value={theme} onValueChange={(value) => setTheme(value as Theme)}>
-              {themeOptions.map((option) => (
-                <DropdownMenuRadioItem key={option.value} value={option.value}>
-                  {option.label}
-                </DropdownMenuRadioItem>
-              ))}
-            </DropdownMenuRadioGroup>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        {/* Issue #1256 (U-09): the account links are pinned here, outside the
+            scrolling list, so Settings and Profile are always visible.
+            Expanded: a 2x2 grid (Settings | Profile, Theme | Log out);
+            collapsed: one column. */}
+        <div className={cn("mb-3", isExpanded ? "grid grid-cols-2 gap-1" : "flex flex-col gap-1")}>
+          <div
+            role="group"
+            aria-label={sectionLabels.account}
+            className={isExpanded ? "col-span-2 grid grid-cols-2 gap-1" : "flex flex-col gap-1"}
+          >
+            {accountItems.map((item) => (
+              <NavRow key={item.id} item={item} isActive={activeItem === item.id} isExpanded={isExpanded} />
+            ))}
+          </div>
+          {/* Theme selector */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className="flex items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground text-sm transition-all focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring w-full gap-2 px-3 py-1.5 h-8"
+                aria-label="Select theme"
+                data-resolved-appearance={resolvedDark ? "dark" : "light"}
+              >
+                {resolvedDark ? (
+                  <HugeiconsIcon strokeWidth={1.2} icon={MoonIcon} size={16} className="shrink-0" aria-hidden="true" />
+                ) : (
+                  <HugeiconsIcon strokeWidth={1.2} icon={Sun02Icon} size={16} className="shrink-0" aria-hidden="true" />
+                )}
+                <span className={cn("text-[11px] opacity-0 blur-xs transition-all duration-200 ease-in-out whitespace-nowrap", !isExpanded && "sr-only", isExpanded && "opacity-100 blur-none")}>Theme</span>
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent side="right" align="end" className="w-44">
+              <DropdownMenuLabel>Theme</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuRadioGroup value={theme} onValueChange={(value) => setTheme(value as Theme)}>
+                {themeOptions.map((option) => (
+                  <DropdownMenuRadioItem key={option.value} value={option.value}>
+                    {option.label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
 
-        {/* Logout */}
-        <button
-          type="button"
-          onClick={() => logout()}
-          className="flex items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground text-sm transition-all focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring w-full gap-2 px-3 py-1.5 mb-3 h-8"
-          aria-label="Log out"
-        >
-          <HugeiconsIcon strokeWidth={1.2} icon={Logout01Icon} size={16} className="shrink-0" aria-hidden="true" />
-          <span className={cn("text-[11px] opacity-0 blur-xs transition-all duration-200 ease-in-out whitespace-nowrap", !isExpanded && "sr-only", isExpanded && "opacity-100 blur-none")}>Log out</span>
-        </button>
+          {/* Logout */}
+          <button
+            type="button"
+            onClick={() => logout()}
+            className="flex items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground text-sm transition-all focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring w-full gap-2 px-3 py-1.5 h-8"
+            aria-label="Log out"
+          >
+            <HugeiconsIcon strokeWidth={1.2} icon={Logout01Icon} size={16} className="shrink-0" aria-hidden="true" />
+            <span className={cn("text-[11px] opacity-0 blur-xs transition-all duration-200 ease-in-out whitespace-nowrap", !isExpanded && "sr-only", isExpanded && "opacity-100 blur-none")}>Log out</span>
+          </button>
+        </div>
 
         {/* Health Status */}
         <div className="flex flex-col gap-2 rounded-sm bg-muted/50 py-2 px-3.5 border border-border h-[82px]">

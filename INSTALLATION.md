@@ -31,7 +31,7 @@ RAGAPPv3 is a Retrieval-Augmented Generation (RAG) knowledge base application wi
 
 | Component | Minimum Version | Purpose |
 |-----------|----------------|---------|
-| Python | 3.11+ | Backend runtime |
+| Python | >=3.11, <3.14 | Backend runtime |
 | Node.js | >= 22.22.2 (LTS) | Frontend build |
 | npm | Bundled with Node.js 22 | Package management |
 | Git | 2.40+ | Source control |
@@ -266,8 +266,9 @@ source venv/bin/activate
 # Verify activation (should show venv in prompt)
 which python
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies from the hash-pinned lockfile (Python 3.11.5+;
+# see docs/engineering/lockfiles.md for the covered platforms)
+pip install --require-hashes -r requirements-lock.txt
 
 # Verify installation
 pip list | grep -E "fastapi|uvicorn|sqlite"
@@ -653,6 +654,20 @@ LOCKOUT_DURATION_MINUTES=15
 # SMTP_PASSWORD=your-app-password
 ```
 
+For the trusted local model endpoints in this example, set
+`ALLOW_LOCAL_SERVICES=1` in the process environment before starting the native
+backend. The process environment value takes precedence. When it is unset,
+the guard uses the backend setting, which can be loaded from `.env`.
+
+```bash
+export ALLOW_LOCAL_SERVICES=1
+```
+
+```powershell
+$env:ALLOW_LOCAL_SERVICES = '1'
+```
+
+
 ### Frontend Environment Variables
 
 Create `frontend/.env`:
@@ -729,10 +744,10 @@ curl http://localhost:11434/api/tags
 ```bash
 # Backend
 cd backend
-pip install -r requirements.txt
+pip install --require-hashes -r requirements-lock.txt
 
 # Frontend
-cd frontend
+cd ../frontend
 npm install
 ```
 
@@ -849,7 +864,7 @@ cd ragappv3
 # 2. Backend
 python3.11 -m venv backend/venv
 source backend/venv/bin/activate
-pip install -r backend/requirements.txt
+pip install --require-hashes -r backend/requirements-lock.txt
 
 # 3. Frontend
 cd frontend && npm install && cd ..

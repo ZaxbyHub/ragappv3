@@ -14,7 +14,7 @@ import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useVaultStore } from "@/stores/useVaultStore";
 import { useLlmHealthStore } from "@/stores/useLlmHealthStore";
 import { useChatModeStore } from "@/stores/useChatModeStore";
-import type { Vault } from "@/lib/api";
+import type { Source, Vault } from "@/lib/api";
 
 // Mock ResizeObserver for Radix UI ScrollArea / react-virtual
 class MockResizeObserver {
@@ -73,6 +73,11 @@ const TEST_VAULT: Vault = { id: 1, name: "Test Vault", file_count: 5 } as Vault;
 describe("ChatShell first-send session binding (issue #685)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches: query.includes("min-width"), media: query, onchange: null,
+      addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(),
+      removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+    }));
 
     // REAL shell store — reset the identity fields the check asserts on.
     useChatShellStore.setState({
@@ -80,7 +85,7 @@ describe("ChatShell first-send session binding (issue #685)", () => {
       activeSessionTitle: null,
       sessionListRefreshToken: 0,
       sessionRailOpen: true,
-      rightPaneOpen: false,
+      rightPaneOpen: true,
       sessionSearchQuery: "",
       pinnedSessionIds: [],
       selectedEvidenceSource: null,
@@ -124,10 +129,12 @@ describe("ChatShell first-send session binding (issue #685)", () => {
         _messages: unknown,
         handlers: {
           onMessage: (chunk: string) => void;
+          onSources: (sources: Source[]) => void;
           onComplete: () => Promise<void>;
         }
       ) => {
         handlers.onMessage("hello");
+        handlers.onSources([{ id: "src-1", filename: "first.pdf", snippet: "Excerpt" }]);
         void handlers.onComplete();
         return vi.fn();
       }
@@ -135,6 +142,7 @@ describe("ChatShell first-send session binding (issue #685)", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     window.history.pushState({}, "", "/");
   });
 
@@ -143,8 +151,7 @@ describe("ChatShell first-send session binding (issue #685)", () => {
     render(
       <BrowserRouter>
         <Routes>
-          <Route path="/chat" element={<ChatShell />} />
-          <Route path="/chat/:sessionId" element={<ChatShell />} />
+          <Route path="/chat/:sessionId?" element={<ChatShell />} />
         </Routes>
       </BrowserRouter>
     );
@@ -168,5 +175,7 @@ describe("ChatShell first-send session binding (issue #685)", () => {
     });
 
     expect(useChatShellStore.getState().activeSessionId).toBe("42");
+    expect(useChatShellStore.getState().selectedEvidenceSource?.id).toBe("src-1");
+    expect(useChatShellStore.getState().activeRightTab).toBe("preview");
   });
 });

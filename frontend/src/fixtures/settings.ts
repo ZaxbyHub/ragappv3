@@ -106,4 +106,5 @@ export const mockLlmModeHealth: LlmModeHealth = import.meta.env.DEV ? ({
 export const mockConnectionResult: ConnectionTestResult = import.meta.env.DEV ? ({
   embeddings: { url: "http://localhost:11434", status: 200, ok: true },
   chat: { url: "http://localhost:11434", status: 200, ok: true },
+  reranker: { url: "", status: "local", ok: true },
 }) : ({} as ConnectionTestResult);

@@ -83,15 +83,19 @@ describe("issue #775 — shared shortcut-combo helpers", () => {
     expect(isEditableTarget(null)).toBe(false);
   });
 
-  it("the read-time guard drops a stranded showShortcuts reserved combo and nothing else", () => {
+  // AMEND (issue #1254, Design 7): the palette owns Ctrl/Cmd+K on every
+  // route, so the read-time guard now drops a reserved combo for EVERY id
+  // (was: "the read-time guard drops a stranded showShortcuts reserved combo
+  // and nothing else", which kept focusSearch: "Ctrl+K").
+  it("the read-time guard drops a stranded reserved combo for every id and nothing else", () => {
     storage.set(
       SHORTCUT_BINDINGS_STORAGE_KEY,
       JSON.stringify({
         showShortcuts: "Ctrl+K", // stranded pre-#775 shape — must be ignored
-        focusSearch: "Ctrl+K", // focusSearch CAN fire this on /chat — kept
+        focusSearch: "Ctrl+K", // pre-#1254 default — the palette owns it now; ignored
       })
     );
-    expect(loadShortcutBindings()).toEqual({ focusSearch: "Ctrl+K" });
+    expect(loadShortcutBindings()).toEqual({});
 
     storage.set(
       SHORTCUT_BINDINGS_STORAGE_KEY,

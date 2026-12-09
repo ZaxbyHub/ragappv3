@@ -21,7 +21,7 @@ services:
     # today's build — dependabot (docker-compose ecosystem) will open PRs
     # when a new digest is published. Update both harrier-embed and reranker
     # together (same upstream image).
-    image: ghcr.io/huggingface/text-embeddings-inference:cuda-latest@sha256:e120e6bfa8ed71c79dd45c88a4ec04a01eb9e71e386d134d371e753068d12673
+    image: ghcr.io/huggingface/text-embeddings-inference:cuda-latest@sha256:e61b9db3c92578a7a87b2938fd2bef731bc342c7cdff2f21b31e74fc10155c44
     container_name: harrier-embed
     restart: unless-stopped
     logging: *default-logging
@@ -49,7 +49,7 @@ services:
   # Reranker Server (bge-reranker-v2-m3 via TEI)
   reranker:
     # Pinned by digest — see harrier-embed note above (same upstream image).
-    image: ghcr.io/huggingface/text-embeddings-inference:cuda-latest@sha256:e120e6bfa8ed71c79dd45c88a4ec04a01eb9e71e386d134d371e753068d12673
+    image: ghcr.io/huggingface/text-embeddings-inference:cuda-latest@sha256:e61b9db3c92578a7a87b2938fd2bef731bc342c7cdff2f21b31e74fc10155c44
     container_name: reranker
     restart: unless-stopped
     logging: *default-logging
@@ -259,6 +259,7 @@ services:
       - THINKING_REQUEST_TIMEOUT_SECONDS=${THINKING_REQUEST_TIMEOUT_SECONDS:-300.0}
       - EDITORIAL_REQUEST_TIMEOUT_SECONDS=${EDITORIAL_REQUEST_TIMEOUT_SECONDS:-300.0}
       - INSTANT_REQUEST_TIMEOUT_SECONDS=${INSTANT_REQUEST_TIMEOUT_SECONDS:-120.0}
+      - STREAM_TOTAL_DEADLINE_SECONDS=${STREAM_TOTAL_DEADLINE_SECONDS:-3600.0}
       # Provider residency/context contracts (issue #571); short form so an
       # unset key is omitted and the Settings defaults govern.
       - OLLAMA_KEEP_ALIVE

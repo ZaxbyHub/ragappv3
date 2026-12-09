@@ -13,6 +13,7 @@ import logging
 import mimetypes
 import os
 import sqlite3
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Sequence
@@ -176,24 +177,30 @@ async def _record_upload_audit(
     file_id: int,
     user: dict | None,
     secret_manager: Optional[SecretManager],
-    db_pool: "SQLiteConnectionPool",
+    conn: sqlite3.Connection,
 ) -> None:
-    """Best-effort upload audit. Uploads use the pool (no request conn), so this
-    borrows a pooled connection for the single INSERT (DD-C010).
+    """Best-effort upload audit on the request connection (DD-C010).
+
+    The upload handlers hold the request-scoped ``Depends(get_db)``
+    connection through their ``require_vault_permission`` auth chain, so the
+    single INSERT runs on that same connection instead of borrowing a second
+    pooled one (issue #1217). A failed write rolls back what it opened so the
+    shared connection is never left mid-transaction.
 
     No-op when ``secret_manager`` is unavailable (e.g. before lifespan startup)."""
     if secret_manager is None:
         return
 
     def _write() -> None:
-        conn = db_pool.get_connection()
         try:
             _record_document_action(
                 file_id, "upload", "success", _user_id_str(user), secret_manager, conn
             )
             conn.commit()
-        finally:
-            db_pool.release_connection(conn)
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     try:
         await asyncio.to_thread(_write)
@@ -1416,9 +1423,9 @@ def _latest_compile_job_statuses(
         if lease_on:
             placeholders = ",".join("?" * len(triggers))
             lease_status_sql = (
-                "SELECT json_extract(payload_json, '$.trigger_id') AS trigger_id,"
+                "SELECT json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,"
                 " status FROM jobs WHERE queue = ? AND"
-                " json_extract(payload_json, '$.trigger_id') IN ("
+                " json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') IN ("
                 + placeholders
                 + ") ORDER BY id ASC"
             )  # nosec B608 — placeholders are '?' literals
@@ -1616,7 +1623,9 @@ async def get_document_status(
                 conn.execute,
                 """
                 SELECT id, status FROM jobs
-                WHERE queue = 'wiki' AND json_extract(payload_json, '$.trigger_id') = ?
+                WHERE queue = 'wiki' AND json_extract(
+                    CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id'
+                ) = ?
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -1922,6 +1931,79 @@ def _safe_get(row, key: str, default=None):
         return default
 
 
+class SnippetSegment(BaseModel):
+    """A text fragment whose highlight state is separate from document data."""
+
+    text: str
+    highlighted: bool = False
+
+
+def _snippet_segments(
+    marked_text: Optional[str],
+    marker_start: str,
+    marker_end: str,
+    fallback_text: str,
+) -> List[SnippetSegment]:
+    """Parse the query-unique FTS markers into typed text segments."""
+    if not marked_text:
+        return [SnippetSegment(text=fallback_text)] if fallback_text else []
+    if not marker_start or not marker_end:
+        return [SnippetSegment(text=fallback_text)] if fallback_text else []
+
+    segments: List[SnippetSegment] = []
+    cursor = 0
+    while cursor < len(marked_text):
+        start = marked_text.find(marker_start, cursor)
+        end = marked_text.find(marker_end, cursor)
+        if start < 0 and end < 0:
+            segments.append(SnippetSegment(text=marked_text[cursor:]))
+            break
+        next_start = marked_text.find(marker_start, start + len(marker_start)) if start >= 0 else -1
+        if start < 0 or end < 0 or end < start or (0 <= next_start < end):
+            return [SnippetSegment(text=fallback_text)] if fallback_text else []
+        if start > cursor:
+            segments.append(SnippetSegment(text=marked_text[cursor:start]))
+        content_start = start + len(marker_start)
+        segments.append(
+            SnippetSegment(
+                text=marked_text[content_start:end],
+                highlighted=True,
+            )
+        )
+        cursor = end + len(marker_end)
+    return segments
+
+
+def _truncate_snippet_segments(
+    segments: List[SnippetSegment], max_legacy_chars: int
+) -> List[SnippetSegment]:
+    """Keep typed and legacy excerpts within the existing serialized cap."""
+    remaining = max_legacy_chars
+    truncated: List[SnippetSegment] = []
+    for segment in segments:
+        overhead = 13 if segment.highlighted else 0  # <mark> + </mark>
+        text_limit = remaining - overhead
+        if text_limit <= 0:
+            break
+        text = segment.text[:text_limit]
+        if text:
+            truncated.append(
+                SnippetSegment(text=text, highlighted=segment.highlighted)
+            )
+            remaining -= len(text) + overhead
+        if len(text) < len(segment.text):
+            break
+    return truncated
+
+
+def _legacy_excerpt(segments: List[SnippetSegment]) -> str:
+    """Serialize the legacy text field with its original highlight delimiters."""
+    return "".join(
+        "".join(("<mark>", segment.text, "</mark>")) if segment.highlighted else segment.text
+        for segment in segments
+    )
+
+
 class DocumentSearchResult(BaseModel):
     """A single ranked document-search hit (Issue #396)."""
 
@@ -1930,7 +2012,8 @@ class DocumentSearchResult(BaseModel):
     vault_id: int
     status: str
     score: float  # Normalized bm25 relevance (lower bm25 = better; negated for display)
-    excerpt: str  # Matched snippet with <mark> highlights (or fallback window)
+    excerpt: str  # Legacy marked snippet; new clients should render excerpt_segments.
+    excerpt_segments: List[SnippetSegment] = Field(default_factory=list)
     match_type: str  # "body" | "metadata" | "filename"
 
 
@@ -2029,17 +2112,12 @@ async def search_documents(
         5: "length(CAST(f.email_sender AS BLOB))",
     }
 
+    marker_nonce = uuid.uuid4().hex
+    marker_start = f"[[ZCODE_HL_{marker_nonce}_START]]"
+    marker_end = f"[[ZCODE_HL_{marker_nonce}_END]]"
+
     def _meta_snippet(col: int) -> str:
-        call = (
-            f"snippet(files_search_fts, {col}, '<mark>', '</mark>', '…', "
-            f"{_SNIPPET_TOKENS})"
-        )
-        # Issue #1005: email_subject/email_sender are stored uncapped from
-        # mail headers, so their metadata snippets sit behind the same
-        # NUL-proof length guard as the content arm (issue #1002) — an
-        # oversized column skips snippet() entirely instead of costing
-        # seconds per matched row. The guard strings are literals so the
-        # k7 census can bind them to these columns.
+        call = f"snippet(files_search_fts, {col}, ?1, ?2, '…', {_SNIPPET_TOKENS})"
         guard = _META_SNIPPET_LENGTH_GUARDS.get(col)
         if guard is None:
             return call
@@ -2047,22 +2125,18 @@ async def search_documents(
             f"CASE WHEN {guard} <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)} THEN {call} END"
         )
 
-    # files_search_fts columns in excerpt-priority order:
-    # 4=email_subject, 5=email_sender, 1=file_type, 3=source,
-    # 6=document_date, 0=file_name. A per-column snippet contains '<mark>'
-    # only when THAT column matched, so
-    # NULLIF(snippet, replace(snippet, '<mark>', '')) passes through exactly
-    # the snippets with a hit — the first matching column wins regardless of
-    # its priority position (a sender-only hit no longer loses to a
-    # non-matching, higher-priority subject). The trailing COALESCE layer
-    # keeps the old first-non-empty-column fallback for rows where no
-    # snippet-able column carries a mark.
-    _meta_snippets = [_meta_snippet(col) for col in (4, 5, 1, 3, 6, 0)]
-    _meta_excerpt_expr = (
+    _meta_protocol_snippets = [
+        _meta_snippet(col)
+        for col in (4, 5, 1, 3, 6, 0)
+    ]
+    _meta_protocol_expr = (
         "COALESCE(\n"
         + ",\n".join(
-            [f"NULLIF({s}, replace({s}, '<mark>', ''))" for s in _meta_snippets]
-            + [f"NULLIF({s}, '')" for s in _meta_snippets]
+            [
+                f"NULLIF({snippet}, replace({snippet}, ?1, ''))"
+                for snippet in _meta_protocol_snippets
+            ]
+            + [f"NULLIF({snippet}, '')" for snippet in _meta_protocol_snippets]
         )
         + ")"
     )
@@ -2073,9 +2147,9 @@ async def search_documents(
                substr(f.parsed_text, 1, 600) AS parsed_text,
                bm25(files_content_fts) AS rank,
                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}
-                    THEN snippet(files_content_fts, 0, '<mark>', '</mark>', '…',
+                    THEN snippet(files_content_fts, 0, ?1, ?2, '…',
                                  {_SNIPPET_TOKENS})
-               END AS excerpt_raw,
+               END AS excerpt_structured_raw,
                1 AS type_priority
         FROM files_content_fts
         JOIN files f ON f.id = files_content_fts.rowid
@@ -2085,7 +2159,7 @@ async def search_documents(
         SELECT f.id, f.file_name, f.vault_id, f.status,
                substr(f.parsed_text, 1, 600) AS parsed_text,
                bm25(files_search_fts) AS rank,
-               {_meta_excerpt_expr} AS excerpt_raw,
+               {_meta_protocol_expr} AS excerpt_structured_raw,
                2 AS type_priority
         FROM files_search_fts
         JOIN files f ON f.id = files_search_fts.rowid
@@ -2094,32 +2168,36 @@ async def search_documents(
         UNION ALL
         SELECT f.id, f.file_name, f.vault_id, f.status,
                substr(f.parsed_text, 1, 600) AS parsed_text,
-               0.0 AS rank, NULL AS excerpt_raw,
+               0.0 AS rank,
+               NULL AS excerpt_structured_raw,
                3 AS type_priority
         FROM files f
         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\'
           AND {vault_clause_name}
     ),
     ranked AS (
-        SELECT id, file_name, vault_id, status, rank, excerpt_raw, parsed_text, type_priority,
+        SELECT id, file_name, vault_id, status, rank,
+               excerpt_structured_raw, parsed_text, type_priority,
                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn
         FROM raw_matches
     ),
     deduped AS (
-        SELECT id, file_name, vault_id, status, rank, excerpt_raw, parsed_text, type_priority
+        SELECT id, file_name, vault_id, status, rank,
+               excerpt_structured_raw, parsed_text, type_priority
         FROM ranked WHERE rn = 1
     ),
     full_count AS (
         SELECT COUNT(*) AS n FROM deduped
     )
-    SELECT d.id, d.file_name, d.vault_id, d.status, d.rank, d.excerpt_raw,
+    SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,
+           d.excerpt_structured_raw,
            d.parsed_text, d.type_priority, fc.n AS total_count
     FROM deduped d, full_count fc
     ORDER BY d.type_priority ASC, d.rank ASC
     LIMIT ? OFFSET ?
     """
 
-    base_params = [
+    count_params = [
         fts_query,
         *vault_params,
         fts_query,
@@ -2127,6 +2205,7 @@ async def search_documents(
         like_query,
         *vault_params,
     ]
+    base_params = [marker_start, marker_end, *count_params]
     cursor = await asyncio.to_thread(
         conn.execute,
         ranked_sql,
@@ -2158,7 +2237,7 @@ async def search_documents(
         SELECT COUNT(*) FROM raw_matches
         """
         count_cursor = await asyncio.to_thread(
-            conn.execute, count_only_sql, base_params
+            conn.execute, count_only_sql, count_params
         )
         total = int((await asyncio.to_thread(count_cursor.fetchone))[0])
 
@@ -2167,17 +2246,19 @@ async def search_documents(
         match_type = {1: "body", 2: "metadata", 3: "filename"}.get(
             int(row["type_priority"]), "body"
         )
-        excerpt_raw = row["excerpt_raw"]
-        # Excerpt finalization: FTS snippet (match-centered, <mark>-highlighted)
-        # → parsed_text window → filename. The parsed_text/filename fallbacks
-        # only fire when no snippet survived the COALESCE (C22: fallback must
-        # not mask a matched snippet).
-        if isinstance(excerpt_raw, str) and excerpt_raw.strip():
-            excerpt = excerpt_raw[:300]
-        elif row["parsed_text"]:
-            excerpt = str(row["parsed_text"])[:200]
+        if row["parsed_text"]:
+            excerpt_fallback = str(row["parsed_text"])[:200]
         else:
-            excerpt = row["file_name"]
+            excerpt_fallback = row["file_name"]
+        structured_raw = row["excerpt_structured_raw"]
+        excerpt_segments = _snippet_segments(
+            structured_raw if isinstance(structured_raw, str) else None,
+            marker_start,
+            marker_end,
+            excerpt_fallback,
+        )
+        excerpt_segments = _truncate_snippet_segments(excerpt_segments, 300)
+        excerpt = _legacy_excerpt(excerpt_segments)
         # Normalize score: negate bm25 so higher = better for display.
         score = -float(row["rank"]) if row["rank"] is not None else 0.0
         results.append(
@@ -2188,6 +2269,7 @@ async def search_documents(
                 status=row["status"],
                 score=score,
                 excerpt=excerpt,
+                excerpt_segments=excerpt_segments,
                 match_type=match_type,
             )
         )
@@ -2424,6 +2506,7 @@ async def upload_document_root(
     user: dict = Depends(require_vault_permission("write")),
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
+    db: sqlite3.Connection = Depends(get_db),
 ):
     """
     Upload endpoint at root /documents for frontend compatibility.
@@ -2444,12 +2527,13 @@ async def upload_document_root(
         background_processor,
         vault_id,
         user,
+        db=db,
     )
     await _record_upload_audit(
         response.file_id,
         user,
         getattr(request.app.state, "secret_manager", None),
-        db_pool,
+        db,
     )
     return response
 
@@ -2467,6 +2551,7 @@ async def upload_document(
     user: dict = Depends(require_vault_permission("write")),
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
+    db: sqlite3.Connection = Depends(get_db),
 ):
     """
     Upload a file with strict security controls and queue it for indexing.
@@ -2487,12 +2572,13 @@ async def upload_document(
         background_processor,
         vault_id,
         user,
+        db=db,
     )
     await _record_upload_audit(
         response.file_id,
         user,
         getattr(request.app.state, "secret_manager", None),
-        db_pool,
+        db,
     )
     return response
 
@@ -2511,7 +2597,7 @@ def _best_effort_unlink(path: Path) -> None:
 
 
 async def _compensate_failed_registration(
-    db_pool: SQLiteConnectionPool,
+    conn: sqlite3.Connection,
     file_path: Path,
     file_id: Optional[int],
     row_created_by_request: bool,
@@ -2533,51 +2619,41 @@ async def _compensate_failed_registration(
       missing file.)
     - Failure before any row was touched (file_id is None): remove only this
       request's bytes, as the route has always done.
+
+    ``conn`` is the request-scoped ``Depends(get_db)`` connection the upload
+    handler already holds (issue #1217) — no second pooled checkout.
     """
     if row_created_by_request and file_id is not None:
+
+        def _delete_row(connection: sqlite3.Connection) -> None:
+            # Clear any implicit transaction left by the failed attempt
+            # (e.g. a commit that raised) before opening our own.
+            if connection.in_transaction:
+                connection.rollback()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                connection.commit()
+            except sqlite3.Error:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
         try:
-            conn = await db_pool.get_connection_async()
-        except Exception as exc:  # noqa: BLE001 — pool failure must not mask the cause
+            await asyncio.to_thread(_delete_row, conn)
+        except sqlite3.Error as exc:
+            # Row delete failed: keep the bytes so the pair stays coherent
+            # (the recovery sweep will settle the pending row).
             logger.warning(
-                "Upload compensation could not acquire a connection for "
-                "file_id=%s; retaining row+file as a coherent pair: %s",
+                "Upload compensation failed to delete files row %s; "
+                "retaining row+file as a coherent pair: %s",
                 file_id,
                 exc,
             )
             return
-        try:
-
-            def _delete_row(connection: sqlite3.Connection) -> None:
-                # Clear any implicit transaction left by the failed attempt
-                # (e.g. a commit that raised) before opening our own.
-                if connection.in_transaction:
-                    connection.rollback()
-                try:
-                    connection.execute("BEGIN IMMEDIATE")
-                    connection.execute("DELETE FROM files WHERE id = ?", (file_id,))
-                    connection.commit()
-                except sqlite3.Error:
-                    try:
-                        connection.rollback()
-                    except sqlite3.Error:
-                        pass
-                    raise
-
-            try:
-                await asyncio.to_thread(_delete_row, conn)
-            except sqlite3.Error as exc:
-                # Row delete failed: keep the bytes so the pair stays coherent
-                # (the recovery sweep will settle the pending row).
-                logger.warning(
-                    "Upload compensation failed to delete files row %s; "
-                    "retaining row+file as a coherent pair: %s",
-                    file_id,
-                    exc,
-                )
-                return
-            _best_effort_unlink(file_path)
-        finally:
-            db_pool.release_connection(conn)
+        _best_effort_unlink(file_path)
         return
 
     if file_id is not None:
@@ -2670,7 +2746,16 @@ async def _do_upload(
     background_processor: BackgroundProcessor,
     vault_id: int,
     user: dict | None = None,
+    db: Optional[sqlite3.Connection] = None,
 ) -> UploadResponse:
+    # ``db`` is the request-scoped ``Depends(get_db)`` connection the upload
+    # handlers already hold through their auth chain (issue #1217): every
+    # registration-phase write (duplicate check + row insert, queued phase,
+    # maintenance check, durable job row, compensation) runs on it instead of
+    # checking out a second pooled connection. It is Optional only so the
+    # pre-registration validation paths (400/413 rejections, which never touch
+    # the DB) can be exercised without one; REGISTRATION REQUIRES IT and
+    # raises RuntimeError when it is missing.
     # Validate file is provided
     if file is None:
         _log_upload_rejection("No file provided", None, vault_id, user)
@@ -2884,7 +2969,16 @@ async def _do_upload(
             # collapse to a single ingestion instead of both racing through
             # to the partial unique index ``idx_files_hash_vault_indexed``,
             # which would surface as a generic IntegrityError on the loser.
-            conn = await db_pool.get_connection_async()
+            if db is None:
+                raise RuntimeError(
+                    "_do_upload registration requires the request-scoped "
+                    "connection (db=)"
+                )
+            conn = db
+            # Start from a clean transaction state on the shared request
+            # connection, matching the fresh pooled checkout this used to be.
+            if conn.in_transaction:
+                conn.rollback()
             try:
                 duplicate = processor._check_duplicate_in_flight(
                     file_hash, conn, vault_id
@@ -2945,8 +3039,13 @@ async def _do_upload(
                     )
                 row_created_by_request = preexisting_row is None
                 conn.commit()
-            finally:
-                db_pool.release_connection(conn)
+            except BaseException:
+                # The old dedicated checkout's release rolled back whatever a
+                # failure left open; the request connection lives on, so roll
+                # back here instead.
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
 
             # Mark queued phase; status stays 'pending' until the worker
             # transitions it to 'processing'. mark_processing_started=False
@@ -2956,6 +3055,7 @@ async def _do_upload(
                 file_id,
                 phase=PHASE_QUEUED,
                 message="Queued for processing",
+                conn=db,
             )
 
             # W8 (AC30 / RC-21d): the route already computed file_hash above;
@@ -2967,6 +3067,7 @@ async def _do_upload(
                 vault_id=vault_id,
                 file_id=file_id,
                 file_hash=file_hash,
+                conn=db,
             )
 
             return UploadResponse(
@@ -2994,7 +3095,7 @@ async def _do_upload(
 
             async with critical_shutdown_work("document-upload-compensation"):
                 await _compensate_failed_registration(
-                    db_pool, file_path, file_id, row_created_by_request
+                    db, file_path, file_id, row_created_by_request
                 )
             logger.exception(
                 "Document processing error for file (name_len=%d)", len(file_name)
@@ -3010,7 +3111,7 @@ async def _do_upload(
 
             async with critical_shutdown_work("document-upload-compensation"):
                 await _compensate_failed_registration(
-                    db_pool, file_path, file_id, row_created_by_request
+                    db, file_path, file_id, row_created_by_request
                 )
             logger.exception(
                 "Unexpected error registering file (name_len=%d)", len(file_name)
@@ -3205,12 +3306,14 @@ async def get_reindex_job_status(
             row = conn.execute(
                 """
                 SELECT id,
-                       json_extract(payload_json, '$.vault_id') AS vault_id,
-                       COALESCE(json_extract(payload_json, '$.trigger_type'), 'api') AS trigger_type,
-                       json_extract(payload_json, '$.trigger_id') AS trigger_id,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.vault_id') AS vault_id,
+                       COALESCE(json_extract(
+                           CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_type'
+                       ), 'api') AS trigger_type,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,
                        CASE WHEN status = 'interrupted' THEN 'failed' ELSE status END AS status,
                        error, result_json,
-                       json_extract(payload_json, '$.input_json') AS input_json,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.input_json') AS input_json,
                        attempts AS retry_count,
                        created_at, started_at, completed_at,
                        CASE WHEN status = 'running'
@@ -3218,6 +3321,8 @@ async def get_reindex_job_status(
                                      < strftime('%Y-%m-%d %H:%M:%f', 'now', ?)
                             THEN 1 ELSE 0 END AS stalled
                 FROM jobs WHERE id = ? AND queue = 'reindex'
+                     AND CASE WHEN json_valid(payload_json)
+                              THEN json_type(payload_json) END = 'object'
                 """,
                 (
                     _reindex_stall_cutoff(),
@@ -3271,12 +3376,14 @@ async def list_reindex_jobs(
             rows = conn.execute(
                 """
                 SELECT id,
-                       json_extract(payload_json, '$.vault_id') AS vault_id,
-                       COALESCE(json_extract(payload_json, '$.trigger_type'), 'api') AS trigger_type,
-                       json_extract(payload_json, '$.trigger_id') AS trigger_id,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.vault_id') AS vault_id,
+                       COALESCE(json_extract(
+                           CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_type'
+                       ), 'api') AS trigger_type,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,
                        CASE WHEN status = 'interrupted' THEN 'failed' ELSE status END AS status,
                        error, result_json,
-                       json_extract(payload_json, '$.input_json') AS input_json,
+                       json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.input_json') AS input_json,
                        attempts AS retry_count,
                        created_at, started_at, completed_at,
                        CASE WHEN status = 'running'
@@ -3284,6 +3391,8 @@ async def list_reindex_jobs(
                                      < strftime('%Y-%m-%d %H:%M:%f', 'now', ?)
                             THEN 1 ELSE 0 END AS stalled
                 FROM jobs WHERE queue = 'reindex'
+                     AND CASE WHEN json_valid(payload_json)
+                              THEN json_type(payload_json) END = 'object'
                 ORDER BY created_at DESC, id DESC
                 LIMIT 20
                 """,
@@ -3372,32 +3481,8 @@ def _record_pending_vector_delete(
         )
 
 
-async def _purge_file_derived_data(
-    conn: sqlite3.Connection,
-    vector_store: VectorStore,
-    file_id: int,
-    vault_id: int,
-) -> tuple[Optional[str], bool]:
-    """Best-effort cleanup of a file's derived data, without deleting its row.
-
-    Removes vector chunks and marks dependent wiki claims stale (both external
-    to the files-table transaction and best-effort), then returns the resolved
-    on-disk path so the caller can GC it after the row is gone, plus whether
-    the vector-store chunk deletion failed (so the caller can durably record
-    the failure for retry). Does NOT delete the files row and does NOT commit.
-    """
-    stored_path: Optional[str] = None
-    vector_delete_failed = False
-    try:
-        path_cursor = await asyncio.to_thread(
-            conn.execute, "SELECT file_path FROM files WHERE id = ?", (file_id,)
-        )
-        path_row = await asyncio.to_thread(path_cursor.fetchone)
-        if path_row is not None:
-            stored_path = path_row["file_path"]
-    except sqlite3.Error:
-        stored_path = None
-
+async def _purge_file_vectors(vector_store: VectorStore, file_id: int) -> bool:
+    """Return whether vector cleanup failed and should be retried."""
     try:
         db = vector_store.db
         if db is not None and "chunks" in await _list_table_names(db):
@@ -3413,9 +3498,44 @@ async def _purge_file_derived_data(
                 "Chunks table not found, skipping vector store deletion for file_id %s",
                 file_id,
             )
-    except Exception as e:
-        logger.warning("Error deleting chunks from vector store: %s", e)
-        vector_delete_failed = True
+    except Exception as exc:
+        # LanceDB exceptions can include storage paths and raw upstream details.
+        logger.warning(
+            "Error deleting chunks from vector store for file_id=%d (error=%s)",
+            file_id,
+            type(exc).__name__,
+        )
+        logger.debug("Vector cleanup traceback for file_id=%d", file_id, exc_info=True)
+        return True
+    return False
+
+
+async def _purge_file_derived_data(
+    conn: sqlite3.Connection,
+    vector_store: VectorStore,
+    file_id: int,
+    vault_id: int,
+) -> tuple[Optional[str], bool]:
+    """Best-effort cleanup of a file's derived data, without deleting its row.
+
+    Removes vector chunks and marks dependent wiki claims stale (both external
+    to the files-table transaction and best-effort), then returns the resolved
+    on-disk path so the caller can GC it after the row is gone, plus whether
+    the vector-store chunk deletion failed (so the caller can durably record
+    the failure for retry). Does NOT delete the files row and does NOT commit.
+    """
+    stored_path: Optional[str] = None
+    try:
+        path_cursor = await asyncio.to_thread(
+            conn.execute, "SELECT file_path FROM files WHERE id = ?", (file_id,)
+        )
+        path_row = await asyncio.to_thread(path_cursor.fetchone)
+        if path_row is not None:
+            stored_path = path_row["file_path"]
+    except sqlite3.Error:
+        stored_path = None
+
+    vector_delete_failed = await _purge_file_vectors(vector_store, file_id)
 
     try:
         from app.services.wiki_store import WikiStore as _WikiStore
@@ -3437,73 +3557,77 @@ async def _delete_file_record(
     vault_id: int,
 ) -> None:
     """Delete one file and its derived data with consistent cleanup."""
-    try:
-        # Resolve the on-disk path and purge derived data before deleting the
-        # row so the file can be garbage-collected from disk afterwards (DD-C003).
-        stored_path, vector_delete_failed = await _purge_file_derived_data(
-            conn, vector_store, file_id, vault_id
-        )
+    from app.services import artifact_store
+    from app.services.draft_evidence_freshness import on_document_changed
+    from app.services.task_drain import drain_await, drained_unit
+    from app.services.wiki_store import WikiStore
 
-        # Record the failed chunk delete in the same transaction as the row
-        # delete so the background sweep can retry it (Issue #219). The user-
-        # facing delete is never blocked on this.
-        if vector_delete_failed:
-            await asyncio.to_thread(
-                _record_pending_vector_delete, conn, file_id, vault_id
+    def _delete_with_cleanup_intent() -> tuple[str | None, int]:
+        if conn.in_transaction:
+            # A failed best-effort audit on an earlier batch item may leave
+            # an uncommitted statement on this request connection.
+            conn.rollback()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            WikiStore(conn).mark_claims_stale_by_file(file_id, vault_id)
+
+            asset_paths = artifact_store.collect_asset_rel_paths_for_file(conn, file_id)
+            if asset_paths:
+                artifact_store.enqueue_asset_cleanup(
+                    conn,
+                    file_id=file_id,
+                    vault_id=vault_id,
+                    rel_paths=asset_paths,
+                    generation_hash=None,
+                )
+
+            deleted = conn.execute(
+                "DELETE FROM files WHERE id = ? RETURNING file_path", (file_id,)
+            ).fetchone()
+            _clear_near_duplicate_centroid(conn, file_id)
+            on_document_changed(conn, file_id=file_id, new_content_sha256=None)
+
+            # Commit the retry intent before touching LanceDB. Besides
+            # surviving cancellation, this avoids taking its write lock
+            # while holding the SQLite writer lock.
+            pending_id = conn.execute(
+                "INSERT INTO vector_delete_pending (file_id, vault_id) "
+                "VALUES (?, ?) RETURNING id",
+                (file_id, vault_id),
+            ).fetchone()[0]
+            conn.commit()
+            return (deleted[0] if deleted is not None else None), pending_id
+        except Exception:
+            conn.rollback()
+            raise
+
+    delete_task = asyncio.create_task(asyncio.to_thread(_delete_with_cleanup_intent))
+    cancelled, error = await drain_await(delete_task)
+    if cancelled:
+        raise asyncio.CancelledError
+    if error is not None:
+        raise error
+    stored_path, pending_id = delete_task.result()
+    logger.info("Deleted document (id: %d, name_len=%d)", file_id, len(file_name))
+    logger.debug("Deleted document name (id: %d): %r", file_id, file_name)
+
+    if stored_path:
+        await asyncio.to_thread(_unlink_document_file, stored_path, vault_id)
+    if vector_store.db is None or await _purge_file_vectors(vector_store, file_id):
+        return
+
+    def _clear_completed_vector_delete() -> None:
+        try:
+            conn.execute("DELETE FROM vector_delete_pending WHERE id = ?", (pending_id,))
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            logger.warning(
+                "Failed to clear completed vector delete for file_id=%s", file_id,
+                exc_info=True,
             )
 
-        # Collect and tombstone the file's confined asset paths in the SAME
-        # transaction as the row delete, so the background artifact sweep can
-        # retry confined filesystem cleanup after commit (issue #460). Rows
-        # cascade from files on commit; the tombstone survives a crash.
-        from app.services import artifact_store as _artifact_store
-
-        asset_paths = await asyncio.to_thread(
-            _artifact_store.collect_asset_rel_paths_for_file, conn, file_id
-        )
-        if asset_paths:
-            await asyncio.to_thread(
-                _artifact_store.enqueue_asset_cleanup,
-                conn,
-                file_id=file_id,
-                vault_id=vault_id,
-                rel_paths=asset_paths,
-                generation_hash=None,
-            )
-
-        await asyncio.to_thread(
-            conn.execute, "DELETE FROM files WHERE id = ?", (file_id,)
-        )
-
-        # W26: the advisory near-duplicate centroid row is keyed to the file;
-        # drop it in the same transaction so no stale group survives the
-        # delete (SQLite can reuse rowids, which would otherwise let a future
-        # file inherit a bogus group). Best-effort — never blocks the delete.
-        await asyncio.to_thread(_clear_near_duplicate_centroid, conn, file_id)
-
-        # Draft Room evidence freshness (SPEC section 12.6): a deleted document
-        # invalidates every draft_evidence row citing it. Called after the row
-        # delete and before the commit so the invalidation lands in the *same*
-        # transaction — if the delete rolls back, so does the invalidation.
-        # Best effort by construction: the hook cannot raise into this path.
-        from app.services.draft_evidence_freshness import on_document_changed
-
-        await asyncio.to_thread(
-            on_document_changed, conn, file_id=file_id, new_content_sha256=None
-        )
-
-        await asyncio.to_thread(conn.commit)
-        logger.info(
-            "Deleted document (id: %d, name_len=%d)", file_id, len(file_name)
-        )
-        logger.debug("Deleted document name (id: %d): %r", file_id, file_name)
-
-        # GC the original file from disk after the row is committed.
-        if stored_path:
-            await asyncio.to_thread(_unlink_document_file, stored_path, vault_id)
-    except Exception:
-        await asyncio.to_thread(conn.rollback)
-        raise
+    await drained_unit(asyncio.to_thread(_clear_completed_vector_delete))
 
 
 @router.delete("/{file_id}", response_model=DeleteResponse)
@@ -3833,23 +3957,39 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     from fastapi.responses import JSONResponse
 
     error_dicts = []
+    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key"}
     for error in errors:
         entry = {
             "loc": error.get("loc"),
             "msg": error.get("msg"),
             "type": error.get("type"),
         }
-        try:
-            # Issue #494 (API-001): the raw error 'input' can be non-JSON
-            # (e.g. bytes when a text/plain body hits a JSON endpoint);
-            # encode it safely instead of letting JSONResponse serialization
-            # fail inside the handler and surface a 500 to the client.
-            entry["input"] = jsonable_encoder(error.get("input"))
-        except Exception as exc:
-            # Still unencodable: omit the echo rather than break the
-            # documented {"detail": [{loc, msg, type}]} envelope.
-            logger.debug(
-                "omitting unencodable validation 'input' from 422 detail: %s", exc
+        location = error.get("loc") or ()
+        input_value = error.get("input")
+        contains_write_only_secret = (
+            isinstance(location, (tuple, list))
+            and bool(location)
+            and location[0] == "body"
+            and (
+                location[-1] in write_only_secret_fields
+                or (
+                    isinstance(input_value, dict)
+                    and any(name in input_value for name in write_only_secret_fields)
+                )
             )
+        )
+        if not contains_write_only_secret:
+            try:
+                # Issue #494 (API-001): the raw error 'input' can be non-JSON
+                # (e.g. bytes when a text/plain body hits a JSON endpoint);
+                # encode it safely instead of letting JSONResponse serialization
+                # fail inside the handler and surface a 500 to the client.
+                entry["input"] = jsonable_encoder(input_value)
+            except Exception as exc:
+                # Still unencodable: omit the echo rather than break the
+                # documented {"detail": [{loc, msg, type}]} envelope.
+                logger.debug(
+                    "omitting unencodable validation 'input' from 422 detail: %s", exc
+                )
         error_dicts.append(entry)
     return JSONResponse(status_code=422, content={"detail": error_dicts})

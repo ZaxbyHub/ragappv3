@@ -224,8 +224,8 @@ export default function VaultsPage() {
           <Card key={vault.id}>
             <CardHeader>
               <div className="flex items-start justify-between">
-                <div className="flex items-center gap-2">
-                  <Database className="h-5 w-5 text-muted-foreground" />
+                <div className="flex min-w-0 items-start gap-2">
+                  <Database className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
                   <CardTitle className="text-lg">{vault.name}</CardTitle>
                 </div>
                 {vault.id === activeVaultId && (

@@ -155,7 +155,7 @@ jobs:
       - name: Run e2e smoke suite
         # Issue #778: the spec list is explicit so this job never absorbs new
         # spec files implicitly — the a11y matrix runs in its own job below.
-        run: npx playwright test --reporter=line chat-smoke.spec.ts first-run-baseline.m01.spec.ts activity-tray.m04.spec.ts activity-tray.audit1115.geometry.spec.ts chat-width-budget.a07.spec.ts settings-badge-geometry.fb.spec.ts k06-documents-layout.spec.ts k07-content-width.spec.ts k08-admin-tables-responsive.spec.ts k08-evidence-sheet-snap.spec.ts
+        run: npx playwright test --reporter=line chat-smoke.spec.ts first-run-baseline.m01.spec.ts activity-tray.m04.spec.ts activity-tray.audit1115.geometry.spec.ts chat-width-budget.a07.spec.ts settings-badge-geometry.fb.spec.ts k06-documents-layout.spec.ts k07-content-width.spec.ts k08-admin-tables-responsive.spec.ts k08-evidence-sheet-snap.spec.ts ui-layout.geometry.spec.ts command-palette-close.geometry.spec.ts
 
       - name: Upload e2e failure artifacts
         if: failure()
@@ -190,8 +190,14 @@ jobs:
       - name: Setup docs truth check
         run: python scripts/check_g06_setup_docs.py --check all
 
+      - name: Email ingestion docs truth check
+        run: python scripts/check_p01_email_docs.py
+
       - name: Settings consumers check
         run: python scripts/check_settings_consumers.py
+
+      - name: Settings connection result type check
+        run: python scripts/check_g02_connection_result_type.py
 
       - name: Batch-save mock seq contract check
         run: python scripts/check_batch_mock_seq.py
@@ -247,6 +253,24 @@ jobs:
       # must quote that same derivation verbatim.
       - name: Shutdown envelope derivation check
         run: python scripts/check_p03_shutdown_envelope.py
+
+      # Issue #801 AC1: each lock's lancedb hashes are exactly the publisher's
+      # wheel identities (committed PyPI snapshot; offline). A substituted
+      # digest fails even when the hash count is unchanged. The Backend job's
+      # Verify lockfiles step re-checks every entry against live PyPI.
+      - name: Lock wheel digest identity check
+        run: python scripts/check_p05_lock_wheel_digests.py
+
+      # Issue #801 AC3: every pip install in this workflow (following each
+      # -r file from the step's working-directory) installs ==-pinned
+      # requirements only.
+      - name: CI tool pins check
+        run: python scripts/check_p05_ci_tool_pins.py
+
+      # Issue #801 AC4: documented install recipes never mix a hash-pinned
+      # lock and unhashed requirements in one pip install.
+      - name: Install recipes check
+        run: python scripts/check_p05_install_recipes.py
 
   # Issue #778 (Workstream L PR 7): the route x viewport accessibility gate.
   # Separate from the e2e smoke job — the matrix is 141 serial tests and
@@ -352,6 +376,8 @@ jobs:
   # BUILD-002: detect whether this run touches the docker build surface, so the
   # docker-smoke job below only spends CI minutes when the image definition
   # actually changed (Dockerfile, frontend/Dockerfile, docker-compose.yml).
+  # The same filter step also arms the runbook smoke and (issue #801) the
+  # Windows/macOS native lock install.
   changes:
     name: Detect docker scope
     runs-on: ubuntu-latest
@@ -360,12 +386,37 @@ jobs:
       pull-requests: read
     outputs:
       docker: ${{ steps.filter.outputs.docker }}
+      runbook: ${{ steps.filter.outputs.runbook }}
+      native_lock: ${{ steps.filter.outputs.native_lock }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
+            runbook:
+              - Dockerfile
+              - docker-compose.yml
+              - docker-compose.cpu.yml
+              - backend/**
+              - frontend/**
+              - backend/app/services/email_service.py
+              - backend/app/api/routes/admin.py
+              - backend/app/api/routes/settings.py
+              - backend/app/security/__init__.py
+              - scripts/check_installation_doc.py
+              - scripts/runbook_smoke.sh
+              - scripts/runbook_smoke/**
+              - scripts/backup_set.py
+              - scripts/backup_sqlite.py
+              - scripts/_backup_cipher.py
+              - scripts/restore.py
+              - INSTALLATION.md
+              - docs/admin-guide.md
+              - docs/email-ingestion.md
+              - docs/non-technical-setup.md
+              - docs/release.md
+              - .github/workflows/ci.yml
             docker:
               - Dockerfile
               - frontend/Dockerfile
@@ -382,6 +433,27 @@ jobs:
               # docker-smoke (issue #751 AC1).
               - backend/requirements.txt
               - backend/requirements-lock.txt
+            # Issue #801: the lock surface the native-lock-install job proves
+            # on Windows and macOS. backend/requirements*.txt covers both
+            # locks (requirements-lock.txt, requirements-lock-ci.txt) and
+            # their source specs.
+            native_lock:
+              - backend/requirements*.txt
+              - scripts/update-lock.sh
+              - scripts/update-lock.ps1
+              - scripts/p05_wheel_sources.py
+              - .github/workflows/ci.yml
+
+  runbook-smoke:
+    name: CPU operator runbook smoke
+    needs: changes
+    if: needs.changes.outputs.runbook == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Exercise Compose and operator runbooks
+        run: bash scripts/runbook_smoke.sh
 
   # BUILD-002: smoke-build the root image (no push) whenever the docker surface
   # changes, so a green CI run proves the shipped image still builds under the
@@ -414,6 +486,65 @@ jobs:
           -v ${{ github.workspace }}/scripts/docker_smoke/offline_parse_probe.py:/smoke/parse_probe.py:ro
           -v ${{ github.workspace }}/backend/tests/fixtures/real_docs/sample_table.pdf:/smoke/fixture.pdf:ro
           --entrypoint python ragappv3:ci-smoke /smoke/parse_probe.py /smoke/fixture.pdf
+
+  # Issue #801: the locks promise clean hash-checked installs on Windows x64
+  # and macOS (docs/engineering/lockfiles.md, backend/README.md), but every
+  # other job installs them on Linux only. Whenever the lock surface changes,
+  # this job installs BOTH documented locks on those OSes, each in its own
+  # fresh venv with --require-hashes (backend/README.md: the shipped lock for
+  # production, the CI lock for development), then runs pip check and a
+  # native lancedb/pyarrow smoke. macOS means Apple silicon: lancedb 0.42.1
+  # and argon2-cffi-bindings 26.2.0 publish no macOS x86_64 wheel.
+  native-lock-install:
+    name: Native lock install
+    needs: changes
+    if: needs.changes.outputs.native_lock == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            venv-bin: Scripts
+          - os: macos-latest
+            venv-bin: bin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install the CI lock (requirements-lock-ci.txt) in a fresh venv
+        run: |
+          python -m venv venv-lock-ci
+          PY="venv-lock-ci/${{ matrix.venv-bin }}/python"
+          "$PY" -m pip install --require-hashes --report pip-report-lock-ci.json -r backend/requirements-lock-ci.txt
+          "$PY" -m pip check
+
+      - name: Install the shipped lock (requirements-lock.txt) in a fresh venv
+        run: |
+          python -m venv venv-lock
+          PY="venv-lock/${{ matrix.venv-bin }}/python"
+          "$PY" -m pip install --require-hashes --report pip-report-lock.json -r backend/requirements-lock.txt
+          "$PY" -m pip check
+
+      - name: Native import smoke (lancedb + pyarrow, both venvs)
+        run: |
+          for venv in venv-lock-ci venv-lock; do
+            "$venv/${{ matrix.venv-bin }}/python" -c "import tempfile, lancedb, pyarrow; t = lancedb.connect(tempfile.mkdtemp()).create_table('smoke', data=[{'x': 1}]); assert t.count_rows() == 1; print('$venv', 'lancedb', lancedb.__version__, 'pyarrow', pyarrow.__version__)"
+          done
+
+      # The install commands mirror the documented recipes (no --only-binary),
+      # so pip could silently compile a native package whose wheel is missing.
+      # This step fails on any sdist install except the pure-Python packages
+      # that publish no wheel at all (scripts/p05_wheel_sources.py).
+      - name: Every install came from a publisher wheel (sdist-only allowlist)
+        run: python scripts/p05_wheel_sources.py pip-report-lock-ci.json pip-report-lock.json
 
   sast:
     name: SAST (bandit)
@@ -461,18 +592,23 @@ jobs:
       # documented script itself (scripts/update-lock.sh) on ubuntu, which
       # regenerates both locks in place — proving the script executes past its
       # POSIX prologue on every PR (the CRLF defect class) — followed by an
-      # in-place fixed-point diff.
+      # in-place fixed-point diff. Issue #801 AC2: the pinned uv reads the
+      # existing lock as preferences, so a fixed point can preserve a MISSING
+      # wheel digest; the step therefore also compares every lock entry's
+      # hash set against the files PyPI publishes for that version (covered
+      # platforms: Linux x86_64/aarch64, win_amd64, macOS).
       - name: Verify lockfiles (universal regeneration via scripts/update-lock.sh)
         working-directory: .
         run: |
           bash scripts/update-lock.sh
           git diff --exit-code -- backend/requirements-lock.txt backend/requirements-lock-ci.txt
+          python scripts/check_p05_lock_wheel_digests.py --online
 
       - name: Install dependencies
         run: |
           pip install --require-hashes -r requirements-lock-ci.txt
           pip install -r requirements-dev.txt
-          pip install pytest-xdist
+          pip install pytest-xdist==3.8.0
 
       # test_issue566_config_loader_native.py parses the frontend config via
       # the TypeScript compiler. Issue #742: the parser dependency installs

@@ -222,6 +222,15 @@ class Settings(BaseSettings):
     """Same contract as ``thinking_request_timeout_seconds`` for the editorial
     desk stages (copy/standards/fact), defaulting to the pre-#652 hardcoded
     ``create_editorial_client`` constant."""
+    stream_total_deadline_seconds: float = 3600.0
+    """Total wall-clock budget for one streamed chat generation (seconds,
+    issue #1247). The request timeouts above apply per read, so a provider
+    trickling one chunk per read window could otherwise hold the request (and
+    a circuit-breaker trial slot) indefinitely; this caps the whole stream.
+    The default allows a 32768-token generation at roughly 10 tok/s; raise it
+    for slower deployments. Expiry is reported as ``deadline_exceeded`` and
+    never charges the breaker. Environment-only (not exposed through
+    ``PUT /api/settings``): read at startup, so a change needs a restart."""
 
     # No-think control for the editorial lane (issue #712): editorial desk
     # stages need short, machine-shaped answers; a reasoning-on template
@@ -836,7 +845,7 @@ class Settings(BaseSettings):
     wiki_compile_on_query: bool = True
     """Run wiki compile when a chat query touches the vault."""
     wiki_compile_after_indexing: bool = True
-    """Backwards-compatible alias for wiki_compile_on_ingest."""
+    """Legacy opt-out; indexing compile requires this and wiki_compile_on_ingest."""
     wiki_lint_enabled: bool = True
     """Run wiki lint sweeps when triggered from the UI."""
 
@@ -1465,21 +1474,23 @@ class Settings(BaseSettings):
         "thinking_request_timeout_seconds",
         "editorial_request_timeout_seconds",
         "instant_request_timeout_seconds",
+        "stream_total_deadline_seconds",
     )
     @classmethod
     def validate_request_timeout_bounds(cls, v):
-        """Reject non-positive or absurd request timeouts at construction.
+        """Reject non-positive or absurd LLM timeouts and deadlines at construction.
 
-        Mirrors the ``PUT /api/settings`` validation for the same fields
-        (issue #654 review): ``0``/negative would fail every provider call,
-        and the httpx error surfaces only per-request, long after startup.
-        Upper bound 86400 (24 h) is generous for a per-read timeout on a
-        streamed response — a larger value is a configuration error, not a
-        tuning choice.
+        For the three ``*_request_timeout_seconds`` fields this mirrors the
+        ``PUT /api/settings`` validation (issue #654 review); the
+        environment-only ``stream_total_deadline_seconds`` (#1247) shares the
+        same bounds. ``0``/negative would fail every provider call, and the
+        error would surface only per-request, long after startup. Upper bound
+        86400 (24 h): a larger value is a configuration error, not a tuning
+        choice.
         """
         if not 0 < float(v) <= 86400:
             raise ValueError(
-                "request timeout must be a positive number of seconds (<= 86400)"
+                "timeout must be a positive number of seconds (<= 86400)"
             )
         return v
 

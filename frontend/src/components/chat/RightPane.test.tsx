@@ -1596,6 +1596,20 @@ print("hello")
       return container;
     };
 
+    it("shows multiline context once while marking the exact supporting passage", async () => {
+      const context = "First line\nThe supporting passage\nFinal line";
+      const container = await openPreviewWith("supporting passage", context);
+      const mark = await waitFor(() => {
+        const found = container.querySelector("mark[data-support-span]");
+        expect(found).not.toBeNull();
+        return found!;
+      });
+      expect(mark.textContent).toBe("supporting passage");
+      expect(mark.parentElement?.textContent).toBe(context);
+      const preview = container.querySelector('[data-testid="tab-content-preview"]');
+      expect(preview?.textContent?.match(/supporting passage/g)).toHaveLength(1);
+    });
+
     it("marks the first literal occurrence of the snippet in the loaded context as a support span", async () => {
       const container = await openPreviewWith(
         "the exact support passage",

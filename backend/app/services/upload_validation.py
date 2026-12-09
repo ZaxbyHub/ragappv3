@@ -278,6 +278,22 @@ def secure_filename(filename: str) -> str:
 #: a client-supplied path in an upload filename is hostile, not content.
 _TITLE_SEPARATOR_RE = re.compile("[/\\\\]")
 
+#: A leading single character followed by one or more colons. ``ntpath``
+#: parses ``X:`` at position 0/1 as a drive prefix and ``os.path.basename``
+#: strips it, so ``"Q: the essence"`` silently lost its ``Q`` on Windows
+#: hosts (issue #915). On CI's pinned Python 3.11 only an ASCII letter
+#: counts as a drive; CPython >= 3.12 treats ANY character followed by a
+#: colon as one, so this matches any non-colon first character (a superset,
+#: and safe: ``secure_filename``'s whitelist drops colons anyway, so removing
+#: them changes nothing on POSIX). The whole colon RUN is dropped, not just
+#: one, because ``"Q:: notes"`` folded one colon at a time would leave
+#: ``"Q: notes"``, which ntpath would strip again. After the sub, index 1 of
+#: the result is never a colon, so no drive can remain (``"A:Q: notes"``
+#: becomes ``"AQ: notes"``, whose ``Q:`` is not at position 0). Other
+#: colons (``"Note: plan"``) are not at index 1 and survive ``basename`` on
+#: both implementations; the sanitizer then drops them identically.
+_DRIVE_PREFIX_RE = re.compile(r"^([^:]):+")
+
 
 def fold_title_separators(text: str) -> str:
     r"""Rewrite title/path separators to underscores before sanitizing.
@@ -288,5 +304,15 @@ def fold_title_separators(text: str) -> str:
     title the separator is content, not a path, so it is rewritten to an
     underscore before sanitizing; the ASCII-safe name itself is unchanged for
     pure-ASCII separator-free titles.
+
+    A title starting with a drive-like ``X:`` prefix (including repeated
+    colons, ``X::``) is folded to the bare leading character as well (issue #915): on Windows, ``ntpath.basename`` eats the
+    prefix itself, so ``Q: the essence`` exported as ``_the_essence-...``
+    instead of the POSIX ``Q_the_essence-...``. After the fold neither
+    ``os.path`` implementation sees a drive, and the sanitized name — and the
+    ``fold_title_separators`` output reused for the ``filename*`` header
+    parameter — is identical on both. Titles without a leading ``X:`` are
+    byte-identical to the pre-fold behavior.
     """
-    return _TITLE_SEPARATOR_RE.sub("_", text)
+    folded = _TITLE_SEPARATOR_RE.sub("_", text)
+    return _DRIVE_PREFIX_RE.sub(r"\1", folded)

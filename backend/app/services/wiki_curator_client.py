@@ -33,6 +33,7 @@ balanced-brace scan, and trailing-prose strip in order.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -53,6 +54,7 @@ from app.services.circuit_breaker import (
 from app.services.curator_ssrf import (
     CuratorURLBlocked,
     assert_curator_url_safe,
+    local_curator_opt_in_enabled,
 )
 from app.services.telemetry import correlation_headers as _correlation_headers
 from app.utils.assistant_sanitizer import sanitize_assistant_content
@@ -158,7 +160,9 @@ class CuratorClient:
         """
         if not self.base_url or not self.model:
             raise ValueError("CuratorClient requires base_url and model")
-        assert_curator_url_safe(self.base_url)
+        # The guard resolves DNS (blocking getaddrinfo): run it off the event
+        # loop (issue #1251), as SSRFSafeTransport does for its re-resolution.
+        await asyncio.to_thread(assert_curator_url_safe, self.base_url)
 
         payload = {
             "model": self.model,
@@ -182,12 +186,16 @@ class CuratorClient:
         async def _do_post() -> Any:
             # SSRFSafeTransport re-validates the resolved IP at request time to
             # close the DNS-rebinding TOCTOU gap the per-call guard leaves open.
+            # It honours the same ALLOW_LOCAL_CURATOR opt-in as the guard above
+            # (issue #1251), without opening the general ALLOW_LOCAL_SERVICES lane.
             from app.services.ssrf_transport import SSRFSafeTransport
 
             async with httpx.AsyncClient(
                 timeout=self.timeout,
                 follow_redirects=False,
-                transport=SSRFSafeTransport(),
+                transport=SSRFSafeTransport(
+                    opt_in_enabled=local_curator_opt_in_enabled
+                ),
             ) as client:
                 _corr = _correlation_headers()
                 if _corr:
@@ -270,7 +278,7 @@ class CuratorClient:
                 error="Curator URL and model are required.",
             )
         try:
-            assert_curator_url_safe(self.base_url)
+            await asyncio.to_thread(assert_curator_url_safe, self.base_url)
         except CuratorURLBlocked as e:
             return CuratorPingResult(
                 ok=False, model=self.model, latency_ms=None, error=str(e)

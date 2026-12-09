@@ -20,7 +20,7 @@ export interface HealthResponse {
 
 export interface ConnectionCheck {
   url: string;
-  status: number | null;
+  status: number | "local" | null;
   ok: boolean;
   error?: string;
 }
@@ -28,6 +28,7 @@ export interface ConnectionCheck {
 export interface ConnectionTestResult {
   embeddings: ConnectionCheck;
   chat: ConnectionCheck;
+  reranker?: ConnectionCheck;
 }
 
 export interface LlmModeHealth {

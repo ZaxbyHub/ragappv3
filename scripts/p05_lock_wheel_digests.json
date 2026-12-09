@@ -1,0 +1,15 @@
+{
+  "_comment": "Publisher (PyPI) filename -> sha256 snapshot for the native wheels checked offline by scripts/check_p05_lock_wheel_digests.py (issue #801). Regenerate with `python scripts/check_p05_lock_wheel_digests.py --refresh` whenever the locked version moves; CI's Verify lockfiles step re-verifies it against live PyPI with --online.",
+  "packages": {
+    "lancedb": {
+      "version": "0.42.1",
+      "files": {
+        "lancedb-0.42.1-cp311-abi3-macosx_11_0_arm64.whl": "b91331fc9ee97e9528a1f0b165c9a5486e7e5163aaf159c18413afb4e6cb7b2a",
+        "lancedb-0.42.1-cp311-abi3-manylinux_2_28_aarch64.whl": "bc259c083e3a81b37cfee0aca542acfaac2db0ae64f6d5b8ecbda3e6c4931305",
+        "lancedb-0.42.1-cp311-abi3-manylinux_2_28_x86_64.whl": "1657a7c0e65983a5c81a94a9354c2d10387264dd2815b1fd2c7872a2bcc38d1f",
+        "lancedb-0.42.1-cp311-abi3-win_amd64.whl": "f6ca49dc640e1b7077daf6efecdfa5e2292eabee01ae4e721bb385414b6a418d",
+        "lancedb-0.42.1.tar.gz": "7526ca03f54a612a7f46207c82e9e23dcf7c9b6030cd77157c4f81208140dc7b"
+      }
+    }
+  }
+}

@@ -58,6 +58,8 @@ backend-verify-locks:
       git diff --no-index --exit-code "$lock" "$tmp"
       rm -f "$tmp"
     done
+    # Issue #801 AC2 (same step in CI): every lock hash set vs live PyPI.
+    python scripts/check_p05_lock_wheel_digests.py --online
 
 # Backend lint (CI: ruff check .)
 backend-lint:
@@ -111,13 +113,15 @@ frontend-build-subpath:
 frontend-build-subpath-derived:
     cd frontend && MSYS_NO_PATHCONV=1 VITE_APP_BASENAME=/meridian npm run build
 
-# Quality contracts job (all twenty-one scripts, CI order)
+# Quality contracts job (all twenty-six scripts, CI order)
 quality-contracts:
     python scripts/check_runtime_contract.py
     python scripts/check_config_contract.py
     python scripts/check_double_hold_routes.py
     python scripts/check_g06_setup_docs.py --check all
+    python scripts/check_p01_email_docs.py
     python scripts/check_settings_consumers.py
+    python scripts/check_g02_connection_result_type.py
     python scripts/check_batch_mock_seq.py
     python scripts/check_pr_scope_drift.py
     python scripts/check_sast_baseline.py
@@ -134,6 +138,9 @@ quality-contracts:
     python scripts/check_n05_draftclaim_nullable.py
     python scripts/check_p03_graceful_shutdown.py
     python scripts/check_p03_shutdown_envelope.py
+    python scripts/check_p05_lock_wheel_digests.py
+    python scripts/check_p05_ci_tool_pins.py
+    python scripts/check_p05_install_recipes.py
 
 # SAST job (CI installs backend/requirements-dev.txt first)
 sast:

@@ -63,6 +63,7 @@ vi.mock("@/lib/api", () => ({
 import { addChatMessagesBatchKeepalive } from "@/lib/api/sessions";
 import { useSendMessage } from "./useSendMessage";
 import { useChatStore, type Message } from "@/stores/useChatStore";
+import { useChatShellStore } from "@/stores/useChatShellStore";
 
 const wrapperMessages = [
   { role: "user", content: "question", turn_id: "turn-815" },
@@ -282,6 +283,7 @@ describe("useSendMessage migrates keepalive save results into store rows (issue 
     expect(settled.messageIds).toEqual(["100", "101"]);
     expect(settled.messagesById["100"]).toMatchObject({ saveState: "saved", seq: 1 });
     expect(settled.messagesById["101"]).toMatchObject({ saveState: "saved", seq: 2 });
+    expect(settled.messagesById["101"].status).toBe("interrupted");
   });
 
   it("heals the deferred id once the stream ends (review PRR-001)", async () => {
@@ -296,9 +298,17 @@ describe("useSendMessage migrates keepalive save results into store rows (issue 
     apiMocks.addChatMessagesBatchKeepalive.mockImplementationOnce(
       () => new Promise((res) => { resolveKeepalive = res as typeof resolveKeepalive; })
     );
+    const sharedSource = { id: "shared-source", filename: "source.txt", snippet: "Shared" };
+    useChatStore.getState().setMessages([{
+      id: "99", role: "assistant", content: "Previous answer", sources: [sharedSource],
+    }]);
     await startSend(refreshHistory);
     const liveIds = [...useChatStore.getState().messageIds];
+    const liveAssistantId = liveIds[2];
     await emitPartialAnswer();
+    act(() => {
+      useChatStore.getState().updateMessage(liveAssistantId, { sources: [sharedSource] });
+    });
     await act(async () => {
       window.dispatchEvent(new Event("pagehide"));
     });
@@ -311,10 +321,14 @@ describe("useSendMessage migrates keepalive save results into store rows (issue 
     // it mid-stream), the LIVE STREAMING row keeps its id — the stream still
     // appends to it — but carries the durable seq.
     const live = useChatStore.getState();
-    expect(live.messageIds[0]).toBe("100");
-    expect(live.messageIds[1]).toBe(liveIds[1]);
-    expect(typeof live.messagesById[liveIds[1]].seq).toBe("number");
-    expect(live.streamingMessageId).toBe(liveIds[1]);
+    expect(live.messageIds[1]).toBe("100");
+    expect(live.messageIds[2]).toBe(liveAssistantId);
+    expect(typeof live.messagesById[liveAssistantId].seq).toBe("number");
+    expect(live.streamingMessageId).toBe(liveAssistantId);
+    useChatShellStore.setState({
+      selectedEvidenceMessageId: liveAssistantId,
+      evidenceReturnFocusId: liveAssistantId,
+    });
 
     // Stream ends: the deferred rename applies (the full migration).
     await act(async () => {
@@ -325,9 +339,14 @@ describe("useSendMessage migrates keepalive save results into store rows (issue 
 
     const healed = useChatStore.getState();
     expect(healed.streamingMessageId).toBeNull();
-    expect(healed.messageIds).toEqual(["100", "101"]);
+    expect(healed.messageIds).toEqual(["99", "100", "101"]);
     expect(healed.messagesById["100"]).toMatchObject({ saveState: "saved", seq: 1 });
     expect(healed.messagesById["101"]).toMatchObject({ saveState: "saved", seq: 2 });
+    expect(healed.messagesById["99"].sources).toEqual([sharedSource]);
+    expect(healed.messagesById["101"].sources).toEqual([sharedSource]);
+    expect(useChatShellStore.getState().selectedEvidenceMessageId).toBe("101");
+    expect(useChatShellStore.getState().evidenceReturnFocusId).toBe("101");
+    useChatShellStore.getState().resetEvidenceSelection();
   });
 
   it("gives the keepalive-saved rows a numeric seq so durableKeepSeq counts them (RED at base)", async () => {

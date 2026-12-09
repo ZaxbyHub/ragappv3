@@ -22,14 +22,19 @@
 // is live, sendQuestion (the stub streams "Here is the streamed answer"
 // plus source S1), then click the "Source S1: handbook.pdf" citation chip
 // to open the below-lg evidence sheet
-// ([aria-describedby="evidence-sources-desc"], ChatShell.tsx).
+// ([aria-describedby~="evidence-sources-desc"], ChatShell.tsx).
 
 import { test, expect, type Page } from "@playwright/test";
 
 const STUB_PORT = process.env.E2E_STUB_PORT || "9090";
 const STUB_ORIGIN = `http://localhost:${STUB_PORT}`;
 
-const SHEET_SELECTOR = '[aria-describedby="evidence-sources-desc"]';
+// Word-boundary match (~=), not exact equality: @radix-ui/react-dialog
+// 1.2+ composes multiple aria-describedby ids into a space-separated list
+// (multiple-aria-describedby support), so the Content's attribute is no
+// longer exactly "evidence-sources-desc" even though the id is still in
+// the list. Issue #1060 AC1: the sheet locator must survive that change.
+const SHEET_SELECTOR = '[aria-describedby~="evidence-sources-desc"]';
 
 async function loginAndSelectVault(page: Page) {
   await page.goto("/login");
@@ -45,13 +50,26 @@ async function loginAndSelectVault(page: Page) {
   });
   await page.goto("/chat");
   await expect(page.getByLabel("Message input")).toBeVisible({ timeout: 20_000 });
-  // The composer refuses to send without an active vault; a fresh context
-  // defaults to "All vaults" — select the stub's concrete vault.
-  await page.getByRole("button", { name: /all vaults.*all vaults selected/is }).click();
-  await page.getByRole("menuitem", { name: /e2e vault/i }).click();
-  await expect(
-    page.getByRole("button", { name: /e2e vault.*active vault/is })
-  ).toBeVisible({ timeout: 10_000 });
+  // The composer refuses to send without an active vault — make the stub's
+  // concrete vault active.
+  // AMEND (issue #1254, Design 12): idempotent — a first-run context now
+  // auto-selects the first vault with documents (the stub's E2E Vault), so the
+  // menu is only used when the header does not already name it.
+  // Review F-007 (PR #1263): wait for EITHER settled trigger state (a timeout
+  // or any other error fails setup loudly), and click whichever trigger is
+  // present at click time, so an auto-select landing mid-helper cannot strand
+  // the click on a vanished "All vaults" button. Re-selecting E2E Vault is
+  // harmless, so the helper stays idempotent.
+  const active = page.getByRole("button", { name: /e2e vault.*active vault/is }).first();
+  const allVaults = page
+    .getByRole("button", { name: /all vaults.*all vaults selected/is })
+    .first();
+  await active.or(allVaults).first().waitFor({ state: "visible", timeout: 20_000 });
+  if (!(await active.isVisible())) {
+    await active.or(allVaults).first().click();
+    await page.getByRole("menuitem", { name: /e2e vault/i }).click();
+  }
+  await expect(active).toBeVisible({ timeout: 10_000 });
 }
 
 async function sendQuestion(page: Page, question: string) {
@@ -97,7 +115,7 @@ async function measureAnswerFirstLineUncovered(page: Page): Promise<boolean | nu
     }
     if (!(current.textContent || "").includes(marker)) return null;
     const line = current as HTMLElement;
-    const sheet = document.querySelector('[aria-describedby="evidence-sources-desc"]') as HTMLElement | null;
+    const sheet = document.querySelector('[aria-describedby~="evidence-sources-desc"]') as HTMLElement | null;
     if (!sheet) return null;
     const pRect = line.getBoundingClientRect();
     const sRect = sheet.getBoundingClientRect();
@@ -123,6 +141,49 @@ async function measureComposerUncovered(page: Page): Promise<boolean | null> {
 }
 
 test.describe("k08 evidence sheet snap (issue #771)", () => {
+  // #1060 AC1 — WHEN the frontend lock resolves @radix-ui/react-dialog to
+  // 1.3.1 or later THE SYSTEM SHALL render the chat evidence sheet after
+  // the citation chip is clicked. Radix 1.2+ composes the aria-describedby
+  // ids into a space-separated list, so the sheet is located by WORD match
+  // (SHEET_SELECTOR above). This check pins the rendered contract the
+  // upgrade must keep on the real primitive (the jsdom tier mocks the
+  // Sheet, so this browser path is the only real-Radix coverage):
+  //   - dialog semantics (role=dialog, accessible name "Evidence" and the
+  //     accessible description resolve),
+  //   - the content the citation chip promises (Evidence heading, the
+  //     "Sources (1)" tab),
+  //   - PRODUCT-ENH-10 (issue #508) focus return: after Escape closes the
+  //     sheet, focus lands on the citation chip that opened it
+  //     (evidenceReturnFocusId in the shell store).
+  test("evidence sheet renders dialog semantics, content, and focus return on the radix 1.3.x primitive", async ({ page }) => {
+    await page.request.post(`${STUB_ORIGIN}/_e2e/a11y-seed`, { data: {} });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginAndSelectVault(page);
+    await openEvidenceSheet(page);
+
+    const sheet = page.locator(SHEET_SELECTOR);
+    // Dialog semantics: role=dialog with a RESOLVED accessible name and
+    // description. SHEET_SELECTOR already requires the describedby word, so
+    // asserting the attribute again could never fail; the accessible-name /
+    // accessible-description computations fail when the IDREF dangles.
+    await expect(sheet).toHaveRole("dialog");
+    await expect(sheet).toHaveAccessibleName("Evidence");
+    await expect(sheet).toHaveAccessibleDescription("View retrieved evidence and source documents");
+    // Content: the sheet's Evidence heading and the Sources tab with the
+    // single stub source.
+    await expect(sheet.getByRole("heading", { name: "Evidence" }).first()).toBeVisible();
+    await expect(sheet.getByRole("tab", { name: /sources \(1\)/i })).toBeVisible();
+
+    // Focus return (PRODUCT-ENH-10): Escape closes the sheet and restores
+    // focus to the citation chip anchor that opened it — the
+    // data-citation-chip-message span (tabIndex=-1) the shell's rAF
+    // lookup targets via evidenceReturnFocusId.
+    const chip = page.locator("[data-citation-chip-message]").first();
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden({ timeout: 10_000 });
+    await expect(chip).toBeFocused();
+  });
+
   // AC6 — #771: WHEN the evidence sheet opens from a citation chip at
   // 390x844 THE SYSTEM SHALL leave the first line of the latest assistant
   // message uncovered.
@@ -416,5 +477,20 @@ test.describe("k08 evidence sheet snap (issue #771)", () => {
       (el) => el.getBoundingClientRect().height / window.innerHeight
     );
     expect(ratio, `sheet height after keyboard activation post-touch-drag: ${Math.round(ratio * 100)}%`).toBeGreaterThanOrEqual(0.7);
+  });
+
+  // Same dangling-IDREF class on the mobile sessions sheet: its SheetTitle
+  // overrides the id, so Radix's own aria-labelledby points nowhere unless
+  // ChatShell names the real title id.
+  test("mobile sessions sheet exposes a resolved accessible name and description", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loginAndSelectVault(page);
+    await page.getByRole("button", { name: "Show sessions" }).click();
+
+    const sheet = page.locator('[aria-describedby~="chat-sessions-desc"]');
+    await expect(sheet).toBeVisible({ timeout: 10_000 });
+    await expect(sheet).toHaveRole("dialog");
+    await expect(sheet).toHaveAccessibleName("Chat Sessions");
+    await expect(sheet).toHaveAccessibleDescription("Navigate between chat sessions");
   });
 });

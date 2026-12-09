@@ -57,6 +57,20 @@ describe("KeyboardShortcutsDialog", () => {
       expect(screen.getByText("Close dialogs / Stop streaming")).toBeInTheDocument();
     });
 
+    it("lists the non-rebindable command palette row and the Ctrl/Cmd+/ session search row (issue #1254)", () => {
+      render(<KeyboardShortcutsDialog open={true} onOpenChange={noop} />);
+      const rowOf = (description: string) =>
+        screen.getByText(description).closest("div.flex.justify-between") as HTMLElement;
+      const palette = rowOf("Open command palette");
+      expect(palette.querySelector("dt")?.textContent).toBe("Ctrl/Cmd + K");
+      expect(palette.querySelector("button")).toBeNull();
+      const search = rowOf("Focus session search");
+      expect(search.querySelector("dt")?.textContent).toBe("Ctrl/Cmd + /");
+      expect(
+        screen.getByRole("button", { name: "Rebind shortcut: Focus session search" })
+      ).toBeInTheDocument();
+    });
+
     it("renders shortcut keys with mono font styling", () => {
       render(<KeyboardShortcutsDialog open={true} onOpenChange={noop} />);
       const enterKey = screen.getByText("Enter");

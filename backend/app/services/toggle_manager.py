@@ -39,7 +39,7 @@ class ToggleManager:
 
     @with_retry(max_attempts=3, retry_exceptions=(sqlite3.Error,), raise_last_exception=True)
     def get_toggle(self, feature: str, default: bool = False) -> bool:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             entry = self._cache.get(feature)
             if entry and now - entry.timestamp < self.CACHE_TTL:
@@ -99,7 +99,7 @@ class ToggleManager:
                     conn.rollback()
                 raise
             self._cache[feature] = ToggleCacheEntry(
-                timestamp=time.time(), enabled=enabled
+                timestamp=time.monotonic(), enabled=enabled
             )
             self._generation += 1
 
@@ -116,7 +116,7 @@ class ToggleManager:
         """
         with self._lock:
             self._cache[feature] = ToggleCacheEntry(
-                timestamp=time.time(), enabled=enabled
+                timestamp=time.monotonic(), enabled=enabled
             )
             self._generation += 1
 

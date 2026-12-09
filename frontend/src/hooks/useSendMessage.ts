@@ -25,7 +25,7 @@ import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useLlmHealthStore } from "@/stores/useLlmHealthStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { readFeedbackVote, writeFeedbackVote } from "@/lib/chatFeedbackStorage";
-import { computeEffectiveChatMode } from "@/lib/chatMode";
+import { computeEffectiveChatMode, isLlmHealthKnown, resolveChatModeInputs } from "@/lib/chatMode";
 import type { UsedMemory } from "@/lib/api";
 // Issue #1078: direct core-module import (not the barrel) so the status
 // read below is not hostage to barrel mocks in the test suites.
@@ -552,13 +552,21 @@ export function useSendMessage(
       // toggle so the highlighted mode and the sent payload never diverge.
       // Read .getState() (not hook subscriptions) to capture values at send
       // time and avoid stale closures.
+      // Issue #1254: the default is the SERVER's saved value (the `settings`
+      // slice PageShell fills), never the Settings form, and a health state
+      // that has never been probed (`lastCheckedAt === null`) is unknown, not
+      // down, so it applies no fallback.
+      // Review F-009: the same resolveChatModeInputs the Composer uses.
       const health = useLlmHealthStore.getState();
-      const effectiveMode = computeEffectiveChatMode({
-        stored: useChatModeStore.getState().chatMode,
-        defaultMode: useSettingsStore.getState().formData.default_chat_mode,
-        thinkingHealthy: health.thinking,
-        instantHealthy: health.instant,
-      });
+      const effectiveMode = computeEffectiveChatMode(
+        resolveChatModeInputs({
+          stored: useChatModeStore.getState().chatMode,
+          serverDefault: useSettingsStore.getState().settings?.default_chat_mode,
+          healthKnown: isLlmHealthKnown(health),
+          thinkingProbe: health.thinking,
+          instantProbe: health.instant,
+        })
+      );
 
       // Optimistically attribute the in-flight assistant message to the
       // requested mode so the badge shows immediately. The "mode" SSE event
@@ -607,6 +615,13 @@ export function useSendMessage(
           saveState: "saved",
           seq: saveResult.seq,
         });
+        const shell = useChatShellStore.getState();
+        if (shell.selectedEvidenceMessageId === oldId) {
+          shell.setSelectedEvidenceMessageId(dbId);
+        }
+        if (shell.evidenceReturnFocusId === oldId) {
+          shell.setEvidenceReturnFocusId(dbId);
+        }
       };
 
       type PersistOptions = {
@@ -1120,7 +1135,12 @@ export function useSendMessage(
             }
             // The done event delivered the final sources — the streaming-only
             // candidate preview is obsolete.
-            updateMessage(assistantMessageId, { candidateSources: undefined });
+            const completedContent =
+              streamedContent || useChatStore.getState().messagesById[assistantMessageId]?.content || "";
+            updateMessage(assistantMessageId, {
+              candidateSources: undefined,
+              status: ownsPersistence ? (completedContent.trim() ? "complete" : "failed") : "interrupted",
+            });
             // Issue #554: if the model reasoned, attach the typed reasoning
             // part so the collapsible "Thinking for Ns" block renders.
             // Duration/tokens prefer the provider-measured values from the

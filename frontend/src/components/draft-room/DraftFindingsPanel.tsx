@@ -6,6 +6,7 @@ import { AlertTriangle, Info, Loader2, RotateCcw, XCircle } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Pagination } from "@/components/ui/pagination";
 import { Separator } from "@/components/ui/separator";
@@ -162,6 +163,9 @@ interface FindingRowProps {
   onCancelWaive(): void;
   onApply(): void;
   onDismiss(): void;
+  selectedForDismissal: boolean;
+  onSelectForDismissal?: () => void;
+  selectionDisabled: boolean;
   onConfirmWaive(): void;
 }
 
@@ -193,6 +197,9 @@ function FindingRow({
   onCancelWaive,
   onApply,
   onDismiss,
+  selectedForDismissal,
+  onSelectForDismissal,
+  selectionDisabled,
   onConfirmWaive,
 }: FindingRowProps) {
   const severityMeta = SEVERITY_META[finding.severity];
@@ -222,6 +229,14 @@ function FindingRow({
       data-finding-row={finding.id}
     >
       <div className="flex flex-wrap items-center gap-2">
+        {onSelectForDismissal && (
+          <Checkbox
+            aria-label={`Select warning: ${finding.message}`}
+            checked={selectedForDismissal}
+            disabled={selectionDisabled}
+            onCheckedChange={onSelectForDismissal}
+          />
+        )}
         <Badge variant="outline" className={severityMeta.className}>
           <SeverityIcon className="mr-1 h-3 w-3" aria-hidden="true" />
           {severityMeta.label}
@@ -380,10 +395,12 @@ export function DraftFindingsPanel({
   const [conflict, setConflict] = useState(false);
   const [waivingFindingId, setWaivingFindingId] = useState<number | null>(null);
   const [waiveReason, setWaiveReason] = useState("");
+  const [selectedWarningIds, setSelectedWarningIds] = useState<number[]>([]);
 
   useEffect(() => {
     setPage(1);
-  }, [severityFilter, statusFilter, revisionId]);
+    setSelectedWarningIds([]);
+  }, [draftId, severityFilter, statusFilter, revisionId]);
 
   const findingsParams = {
     status: statusFilter ?? undefined,
@@ -397,6 +414,15 @@ export function DraftFindingsPanel({
     queryKey: draftRoomKeys.findings(draftId, findingsParams),
     queryFn: () => listDraftFindings(draftId, findingsParams),
   });
+
+  function invalidateDispositionQueries() {
+    return Promise.all([
+      queryClient.invalidateQueries({ queryKey: draftRoomKeys.detail(draftId) }),
+      queryClient.invalidateQueries({ queryKey: draftRoomKeys.revisions(draftId) }),
+      queryClient.invalidateQueries({ queryKey: draftRoomKeys.findings(draftId) }),
+      queryClient.invalidateQueries({ queryKey: draftRoomKeys.claims(draftId) }),
+    ]);
+  }
 
   const dispositionMutation = useMutation({
     mutationFn: ({
@@ -415,10 +441,7 @@ export function DraftFindingsPanel({
         ...(note ? { note } : {}),
       }),
     onSuccess: (response, variables) => {
-      queryClient.invalidateQueries({ queryKey: draftRoomKeys.detail(draftId) });
-      queryClient.invalidateQueries({ queryKey: draftRoomKeys.revisions(draftId) });
-      queryClient.invalidateQueries({ queryKey: draftRoomKeys.findings(draftId) });
-      queryClient.invalidateQueries({ queryKey: draftRoomKeys.claims(draftId) });
+      void invalidateDispositionQueries();
       setWaivingFindingId(null);
       setWaiveReason("");
       toast.success(dispositionSuccessMessage(variables.action));
@@ -434,6 +457,40 @@ export function DraftFindingsPanel({
     },
   });
 
+  const bulkDismissMutation = useMutation({
+    mutationFn: async (ids: number[]) => {
+      const dismissed: number[] = [];
+      for (const id of ids) {
+        try {
+          await setDraftFindingDisposition(draftId, id, {
+            action: "dismiss",
+            base_revision_id: baseRevisionId,
+            // The server increments the draft lock once for each acknowledged
+            // dismissal. A concurrent write must still surface as a conflict.
+            lock_version: lockVersion + dismissed.length,
+          });
+          dismissed.push(id);
+        } catch (error) {
+          return { dismissed, error: parseDraftRoomError(error) };
+        }
+      }
+      return { dismissed, error: null };
+    },
+    onSuccess: async ({ dismissed, error }, requested) => {
+      setSelectedWarningIds((ids) => ids.filter((id) => !dismissed.includes(id)));
+      if (error) {
+        if (error.status === 409) setConflict(true);
+        const progress = dismissed.length > 0
+          ? `Dismissed ${dismissed.length} of ${requested.length} selected warnings. `
+          : "";
+        toast.error(progress + error.detail);
+      } else {
+        toast.success(`Dismissed ${dismissed.length} selected ${dismissed.length === 1 ? "warning" : "warnings"}.`);
+      }
+      await invalidateDispositionQueries();
+    },
+  });
+
   const handleReload = () => {
     setConflict(false);
     queryClient.invalidateQueries({ queryKey: draftRoomKeys.detail(draftId) });
@@ -442,6 +499,20 @@ export function DraftFindingsPanel({
 
   const items = findingsQuery.data?.items ?? [];
   const total = findingsQuery.data?.total ?? 0;
+  const dismissibleWarnings = items.filter(
+    (finding) => finding.severity === "warning" && finding.status === "open" && finding.can_dismiss,
+  );
+  const selectedWarnings = dismissibleWarnings
+    .map((finding) => finding.id)
+    .filter((id) => selectedWarningIds.includes(id));
+  const selectionDisabled = conflict || dispositionMutation.isPending ||
+    bulkDismissMutation.isPending || findingsQuery.isFetching;
+
+  function toggleSelectedWarning(id: number) {
+    setSelectedWarningIds((ids) =>
+      ids.includes(id) ? ids.filter((selected) => selected !== id) : [...ids, id],
+    );
+  }
   const canRowActivate = onSelectSpan != null || onOpenEvidence != null;
 
   function activateFinding(finding: DraftFinding) {
@@ -524,6 +595,17 @@ export function DraftFindingsPanel({
         <p className="text-sm text-muted-foreground">No findings match the current filters.</p>
       )}
 
+      {canDispose && dismissibleWarnings.length > 0 && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={selectionDisabled || selectedWarnings.length === 0}
+          onClick={() => bulkDismissMutation.mutate(selectedWarnings)}
+        >
+          Dismiss selected warnings
+        </Button>
+      )}
       {items.length > 0 && (
         <ul className="space-y-3">
           {items.map((finding) => (
@@ -534,8 +616,16 @@ export function DraftFindingsPanel({
               canDispose={canDispose}
               conflict={conflict}
               isMutating={
-                dispositionMutation.isPending &&
-                dispositionMutation.variables?.finding.id === finding.id
+                bulkDismissMutation.isPending ||
+                (dispositionMutation.isPending &&
+                  dispositionMutation.variables?.finding.id === finding.id)
+              }
+              selectedForDismissal={selectedWarnings.includes(finding.id)}
+              selectionDisabled={selectionDisabled}
+              onSelectForDismissal={
+                canDispose && dismissibleWarnings.includes(finding)
+                  ? () => toggleSelectedWarning(finding.id)
+                  : undefined
               }
               waiveOpen={waivingFindingId === finding.id}
               waiveReason={waiveReason}
@@ -569,8 +659,14 @@ export function DraftFindingsPanel({
           page={page}
           limit={perPage}
           total={total}
-          onPageChange={setPage}
-          onLimitChange={setPerPage}
+          onPageChange={(value) => {
+            setSelectedWarningIds([]);
+            setPage(value);
+          }}
+          onLimitChange={(value) => {
+            setSelectedWarningIds([]);
+            setPerPage(value);
+          }}
           isLoading={findingsQuery.isFetching}
           itemName="findings"
         />

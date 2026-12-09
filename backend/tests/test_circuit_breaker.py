@@ -666,3 +666,58 @@ class TestAsyncCircuitBreakerDirect:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("half_open", [False, True])
+async def test_reset_discards_outcome_from_an_older_admission(half_open):
+    breaker = AsyncCircuitBreaker(fail_max=1)
+    if half_open:
+        breaker._transition_to_half_open()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fail_after_reset():
+        entered.set()
+        await release.wait()
+        raise RuntimeError("old provider")
+
+    old = asyncio.create_task(breaker.call(fail_after_reset))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await asyncio.to_thread(breaker.reset)
+        if half_open:
+            with pytest.raises(CircuitBreakerError, match="trial in flight"):
+                breaker.acquire()
+    finally:
+        release.set()
+        with pytest.raises(RuntimeError, match="old provider"):
+            await asyncio.wait_for(old, timeout=2)
+
+    assert breaker.current_state is CircuitBreakerState.CLOSED
+    assert breaker.fail_counter == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelling_trial_applies_pending_reset():
+    breaker = AsyncCircuitBreaker()
+    breaker._transition_to_half_open()
+    entered = asyncio.Event()
+
+    async def blocked_provider():
+        entered.set()
+        await asyncio.Event().wait()
+
+    trial = asyncio.create_task(breaker.call(blocked_provider))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        breaker.reset()
+        assert breaker.current_state is CircuitBreakerState.HALF_OPEN
+    finally:
+        trial.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await trial
+
+    assert breaker.current_state is CircuitBreakerState.CLOSED
+    admission = breaker.acquire()
+    breaker.finish(admission)

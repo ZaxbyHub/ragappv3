@@ -14,6 +14,7 @@ issue #559) that had the same per-key order dependence at base.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 
@@ -149,3 +150,84 @@ def test_single_valid_pair_batch_path_has_no_fallback_warning(replay_db, caplog)
     assert not any(
         "falling back to per-key replay" in r.message for r in caplog.records
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_jobs_group_survives_unrelated_invalid_row(replay_db, monkeypatch, reverse):
+    """An invalid sibling must not split a jointly valid three-field update."""
+    from app.config import settings
+    from app.lifespan import _load_persisted_settings
+
+    monkeypatch.setattr(settings, "jobs_heartbeat_interval_seconds", 30.0)
+    monkeypatch.setattr(settings, "jobs_lease_reclaim_timeout_seconds", 300.0)
+    monkeypatch.setattr(settings, "jobs_stall_timeout_seconds", 400.0)
+    monkeypatch.setattr(settings, "document_parse_timeout", 200.0)
+    monkeypatch.setattr(settings, "vector_metric", "cosine")
+    rows = [
+        ("jobs_heartbeat_interval_seconds", 100.0),
+        ("jobs_lease_reclaim_timeout_seconds", 500.0),
+        ("jobs_stall_timeout_seconds", 700.0),
+        ("vector_metric", json.dumps("invalid-metric")),
+    ]
+    _seed(replay_db, dict(reversed(rows) if reverse else rows))
+
+    _load_persisted_settings(str(replay_db))
+
+    assert (
+        settings.jobs_heartbeat_interval_seconds,
+        settings.jobs_lease_reclaim_timeout_seconds,
+        settings.jobs_stall_timeout_seconds,
+    ) == (100.0, 500.0, 700.0)
+    assert settings.vector_metric == "cosine"
+
+
+def test_chunk_pair_survives_unrelated_invalid_row(replay_db, monkeypatch):
+    """The chunk-size constraint receives the same grouped replay treatment."""
+    from app.config import settings
+    from app.lifespan import _load_persisted_settings
+
+    monkeypatch.setattr(settings, "vector_metric", "cosine")
+    _seed(
+        replay_db,
+        {
+            "chunk_size_chars": 150,
+            "chunk_overlap_chars": 100,
+            "vector_metric": json.dumps("invalid-metric"),
+        },
+    )
+
+    _load_persisted_settings(str(replay_db))
+
+    assert (settings.chunk_size_chars, settings.chunk_overlap_chars) == (150, 100)
+    assert settings.vector_metric == "cosine"
+
+
+def test_invalid_jobs_group_preserves_prior_state_and_replays_independent_row(
+    replay_db, monkeypatch
+):
+    """An incoherent persisted family is skipped atomically, not half applied."""
+    from app.config import settings
+    from app.lifespan import _load_persisted_settings
+
+    monkeypatch.setattr(settings, "jobs_heartbeat_interval_seconds", 30.0)
+    monkeypatch.setattr(settings, "jobs_lease_reclaim_timeout_seconds", 300.0)
+    monkeypatch.setattr(settings, "jobs_stall_timeout_seconds", 700.0)
+    monkeypatch.setattr(settings, "document_parse_timeout", 200.0)
+    monkeypatch.setattr(settings, "retrieval_top_k", 5)
+    _seed(
+        replay_db,
+        {
+            "jobs_heartbeat_interval_seconds": 100.0,
+            "jobs_lease_reclaim_timeout_seconds": 350.0,
+            "retrieval_top_k": 7,
+        },
+    )
+
+    _load_persisted_settings(str(replay_db))
+
+    assert (
+        settings.jobs_heartbeat_interval_seconds,
+        settings.jobs_lease_reclaim_timeout_seconds,
+        settings.jobs_stall_timeout_seconds,
+    ) == (30.0, 300.0, 700.0)
+    assert settings.retrieval_top_k == 7

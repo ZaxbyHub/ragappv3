@@ -17,6 +17,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { DraftWorkspace } from "./DraftWorkspace";
+import { READY_BLOCKER_LABELS } from "./labels";
 import { useDraftRoomUiStore } from "@/stores/useDraftRoomUiStore";
 import { draftRoomKeys } from "@/lib/api/draftRoom";
 import type {
@@ -167,11 +168,13 @@ vi.mock("./DraftReadyDialog", () => ({
   DraftReadyDialog: (props: {
     open: boolean;
     eligibility: { ok: boolean; blockers: string[] };
+    requiresSourceOnlyAck: boolean;
   }) =>
     props.open ? (
       <div data-testid="ready-dialog">
         ok:{String(props.eligibility.ok)}|blockers:
-        {props.eligibility.blockers.join(",")}
+        {props.eligibility.blockers.join(",")}|requiresSourceOnlyAck:
+        {String(props.requiresSourceOnlyAck)}
       </div>
     ) : null,
 }));
@@ -594,6 +597,103 @@ beforeEach(() => {
 });
 
 describe("DraftWorkspace (issue #516)", () => {
+  it("keeps a historical stage failure without replaying its toast and clears it for an equal-time newer retry", async () => {
+    const failed = makeJob({
+      id: 12,
+      status: "failed",
+      created_at: "2026-02-01T00:00:00Z",
+      started_at: "2026-02-01T00:00:00Z",
+      completed_at: "2026-02-01T00:01:00Z",
+      attempt_no: 1,
+      error_code: "research_unavailable",
+      error_message: "The research provider timed out.",
+    });
+    const retry = makeJob({
+      id: 13,
+      status: "running",
+      created_at: "2026-02-01T00:00:00Z",
+      started_at: "2026-02-01T00:01:00Z",
+      completed_at: null,
+      attempt_no: 2,
+      parent_job_id: 12,
+      active_stage: "research",
+      error_code: null,
+      error_message: null,
+    });
+    mockListDraftJobs.mockResolvedValue({
+      items: [failed],
+      total: 1,
+      page: 1,
+      per_page: 10,
+    });
+    mockGetDraftStages.mockImplementation(async (_draftId: number, jobId: number) => ({
+      items:
+        jobId === 12
+          ? [
+              makeStage({
+                id: 12,
+                job_id: 12,
+                stage: "research",
+                status: "failed",
+                error_code: "research_unavailable",
+                error_message: "The research provider timed out.",
+              }),
+            ]
+          : [
+              makeStage({
+                id: 13,
+                job_id: 13,
+                stage: "research",
+                status: "running",
+                error_code: null,
+                error_message: null,
+                completed_at: null,
+              }),
+            ],
+      total: 1,
+      page: 1,
+      per_page: 100,
+    }));
+    const observedStatuses: Array<{ stageFailure?: string | null }> = [];
+    const onDerivedStatus: NonNullable<
+      React.ComponentProps<typeof DraftWorkspace>["onDerivedStatus"]
+    > = (status) => {
+      observedStatuses.push(
+        status as typeof status & { stageFailure?: string | null },
+      );
+    };
+    const detail = makeDetail({ summary: makeDraft({ status: "failed" }) });
+    const { queryClient } = renderWorkspace({ detail, onDerivedStatus });
+    const historicalFailure =
+      "Research failed. Review the stage in the newsroom before retrying.";
+
+    await waitFor(() =>
+      expect(observedStatuses.at(-1)?.stageFailure).toBe(historicalFailure),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+
+    // The retry follows in the same second as the failed job. It must supersede
+    // the old terminal state even though its timestamp is equal and its id is
+    // the only ordering signal left.
+    queryClient.setQueryData(draftRoomKeys.jobs(42, { per_page: 10 }), {
+      items: [failed, retry],
+      total: 2,
+      page: 1,
+      per_page: 10,
+    });
+    await waitFor(() =>
+      expect(mockGetDraftStages).toHaveBeenCalledWith(
+        42,
+        13,
+        expect.objectContaining({ per_page: 100 }),
+      ),
+    );
+    await waitFor(() =>
+      expect(observedStatuses.at(-1)?.stageFailure).toBeFalsy(),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
   // --------------------------------------------------------------------------
   // AC12 (UI-019): text typed into the editor WHILE a save is in flight must
   // survive the save's success. The saved revision must contain exactly what
@@ -673,6 +773,159 @@ describe("DraftWorkspace (issue #516)", () => {
   });
 
   // --------------------------------------------------------------------------
+  it("keeps Ready eligibility tied to the approved revision when a newer run fails after partial research", async () => {
+    const user = userEvent.setup();
+    mockListDraftJobs.mockResolvedValue({
+      items: [
+        makeJob({
+          id: 9,
+          status: "completed",
+          created_at: "2026-01-01T00:00:00Z",
+        }),
+        makeJob({
+          id: 12,
+          status: "failed",
+          created_at: "2026-02-01T00:00:00Z",
+          error_code: "model_timeout",
+          error_message: "The later stage timed out.",
+        }),
+      ],
+      total: 2,
+      page: 1,
+      per_page: 10,
+    });
+    const currentRevisionResearch = makeStage({
+      id: 1,
+      job_id: 9,
+      stage: "research",
+      status: "completed",
+      artifact: { source_only: false, retrieval_status: "complete" },
+    });
+    const newerPartialResearch = makeStage({
+      id: 2,
+      job_id: 12,
+      stage: "research",
+      status: "completed",
+      artifact: { source_only: true, retrieval_status: "partial" },
+    });
+    const newerFailedStage = makeStage({
+      id: 3,
+      job_id: 12,
+      stage: "fact",
+      status: "failed",
+      error_code: "model_timeout",
+    });
+    const stagesByJob = new Map([
+      [9, [currentRevisionResearch]],
+      [12, [newerPartialResearch, newerFailedStage]],
+    ]);
+    mockGetDraftStages.mockImplementation(async (_draftId: number, jobId: number) => ({
+      items: stagesByJob.get(jobId) ?? [],
+      total: stagesByJob.get(jobId)?.length ?? 0,
+      page: 1,
+      per_page: 100,
+    }));
+
+    renderWorkspace();
+
+    await waitFor(() =>
+      expect(mockGetDraftStages).toHaveBeenCalledWith(
+        42,
+        9,
+        expect.objectContaining({ per_page: 100 }),
+      ),
+    );
+    const readyButton = await screen.findByRole("button", { name: "Mark Ready" });
+    expect(readyButton).toBeEnabled();
+
+    await user.click(readyButton);
+    const readyDialog = await screen.findByTestId("ready-dialog");
+    expect(readyDialog).toHaveTextContent("ok:true");
+    expect(readyDialog).toHaveTextContent("requiresSourceOnlyAck:false");
+  });
+
+  it("blocks Ready through a failed research read and keeps it blocked when retry finds partial research", async () => {
+    const user = userEvent.setup();
+    mockListDraftJobs.mockResolvedValue({
+      items: [
+        makeJob({
+          id: 9,
+          status: "completed",
+          created_at: "2026-01-01T00:00:00Z",
+        }),
+        makeJob({
+          id: 12,
+          status: "failed",
+          created_at: "2026-02-01T00:00:00Z",
+          error_code: "model_timeout",
+          error_message: "The later stage timed out.",
+        }),
+      ],
+      total: 2,
+      page: 1,
+      per_page: 10,
+    });
+    const currentRevisionPartialResearch = makeStage({
+      id: 1,
+      job_id: 9,
+      stage: "research",
+      status: "completed",
+      artifact: { source_only: false, retrieval_status: "partial" },
+    });
+    const newerCompleteResearch = makeStage({
+      id: 2,
+      job_id: 12,
+      stage: "research",
+      status: "completed",
+      artifact: { source_only: false, retrieval_status: "complete" },
+    });
+    const newerFailedStage = makeStage({
+      id: 3,
+      job_id: 12,
+      stage: "fact",
+      status: "failed",
+      error_code: "model_timeout",
+    });
+    const stagesByJob = new Map([
+      [9, [currentRevisionPartialResearch]],
+      [12, [newerCompleteResearch, newerFailedStage]],
+    ]);
+    let failResearchRead!: (error: Error) => void;
+    const firstResearchRead = new Promise<never>((_, reject) => {
+      failResearchRead = reject;
+    });
+    let currentRevisionReads = 0;
+    mockGetDraftStages.mockImplementation(async (_draftId: number, jobId: number) => {
+      if (jobId === 9 && currentRevisionReads++ === 0) await firstResearchRead;
+      const items = stagesByJob.get(jobId) ?? [];
+      return { items, total: items.length, page: 1, per_page: 100 };
+    });
+
+    renderWorkspace();
+
+    await waitFor(() =>
+      expect(mockGetDraftStages).toHaveBeenCalledWith(
+        42,
+        12,
+        expect.objectContaining({ per_page: 100 }),
+      ),
+    );
+    const readyButton = await screen.findByRole("button", { name: "Mark Ready" });
+    expect(readyButton).toBeDisabled();
+    expect(readyButton).toHaveAccessibleDescription("Checking research for this revision.");
+
+    failResearchRead(new Error("Stage read unavailable"));
+    const retry = await screen.findByRole("button", { name: "Retry Ready checks" });
+    expect(readyButton).toBeDisabled();
+    expect(readyButton).toHaveAccessibleDescription(READY_BLOCKER_LABELS.ready_research_unavailable);
+    await user.click(retry);
+
+    await waitFor(() => {
+      expect(readyButton).toBeDisabled();
+      expect(readyButton).toHaveAccessibleDescription(READY_BLOCKER_LABELS.fact_not_current);
+    });
+  });
+
   // AC18 (UI-021): with an older SUCCESSFUL compile job that produced the
   // current revision and a NEWER FAILED compile job, and no active job,
   // stage/artifact inspection must fetch and display the FAILED job's

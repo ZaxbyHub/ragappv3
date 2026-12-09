@@ -5,6 +5,7 @@ Provides health check functionality for embedding and chat services
 with short timeouts suitable for health check endpoints.
 """
 import asyncio
+import functools
 from typing import Any, Dict, Optional
 
 import httpx
@@ -126,8 +127,14 @@ class LLMHealthChecker:
                 # Carry the operator key (issue #622): a keyed provider
                 # answers a key-less probe with 401, which would report a
                 # healthy endpoint as down.
-                client = LLMClient(
-                    timeout=self.timeout, api_key=settings.chat_api_key or None
+                # The constructor's SSRF guard resolves DNS (blocking
+                # getaddrinfo): construct off the event loop (issue #1251).
+                client = await asyncio.to_thread(
+                    functools.partial(
+                        LLMClient,
+                        timeout=self.timeout,
+                        api_key=settings.chat_api_key or None,
+                    )
                 )
                 created_locally = True
                 await client.start()

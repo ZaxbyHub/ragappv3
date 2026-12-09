@@ -25,7 +25,8 @@ import { roleOptionsFor } from "./roleOptions";
 
 interface CreateUserDialogProps {
   open: boolean;
-  onCreate: (username: string, fullName: string, password: string, role: UserRole) => Promise<void>;
+  /** Resolves true only when the creation mutation succeeded (#1224). */
+  onCreate: (username: string, fullName: string, password: string, role: UserRole) => Promise<boolean>;
   onOpenChange: (open: boolean) => void;
   isSuperAdmin: boolean;
 }
@@ -71,12 +72,20 @@ export function CreateUserDialog({
     }
     setIsCreating(true);
     try {
-      await onCreate(username.trim(), fullName.trim(), password, role);
-      setUsername("");
-      setFullName("");
-      setPassword("");
-      setConfirmPassword("");
-      setRole("member");
+      const created = await onCreate(username.trim(), fullName.trim(), password, role);
+      if (created) {
+        setUsername("");
+        setFullName("");
+        setPassword("");
+        setConfirmPassword("");
+        setRole("member");
+      } else {
+        // #1224 AC1: a failed create keeps the typed username, full name and
+        // role so the admin can retry after the error toast; the password
+        // fields are cleared so plaintext does not linger in the form.
+        setPassword("");
+        setConfirmPassword("");
+      }
     } finally {
       setIsCreating(false);
     }

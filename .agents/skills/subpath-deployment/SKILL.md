@@ -83,7 +83,7 @@ sent on requests to `/meridian/api/auth/refresh`. All `set_cookie` and
 | `VITE_APP_BASENAME` | Docker build arg → ENV | `npm run build` | Vite `base`, BrowserRouter `basename`, `appPath()` default |
 | `VITE_API_URL` | Docker build arg → ENV (optional) | `npm run build` | API base URL; defaults to `appPath("/api")` when empty |
 
-`VITE_API_URL` is intentionally optional. When omitted, `api.ts` derives it
+`VITE_API_URL` is intentionally optional. When omitted, `frontend/src/lib/api/core.ts` derives it
 from `appPath("/api")`, which uses `VITE_APP_BASENAME`. Setting `VITE_API_URL`
 explicitly overrides this (e.g., for an external gateway).
 
@@ -103,7 +103,7 @@ deployments silently break — the exact bug this system was built to fix.
 | `backend/app/main.py` | FastAPI `root_path=`, startup log, SPA catch-all with proxy guard |
 | `frontend/src/lib/normalize-base-path.ts` | Shared `normalizeBasePath()` used by `paths.ts` |
 | `frontend/src/lib/paths.ts` | `APP_BASENAME`, `appPath()`, `logSubpathConfig()` |
-| `frontend/src/lib/api.ts` | `API_BASE_URL = VITE_API_URL \|\| appPath("/api")` |
+| `frontend/src/lib/api/core.ts` | `API_BASE_URL = VITE_API_URL \|\| appPath("/api")` |
 | `frontend/vite.paths.ts` | `normalizeViteBase()`, `createApiProxy()`, `rewriteApiProxyPath()` |
 | `frontend/vite.config.ts` | Sets Vite `base`, dev proxy |
 | `Dockerfile` (root) + `frontend/Dockerfile` | Inlined build-time validation of `VITE_APP_BASENAME`; no standalone validator script (removed in #754) |
@@ -168,7 +168,7 @@ To change from `/knowledgevault` to `/meridian`:
    > baking a wrong basename into the image (issue #567).
 2. Update backend env: `APP_ROOT_PATH=/meridian`
 3. Update the reverse proxy to strip `/meridian/` instead of `/knowledgevault/`
-4. Update `CORS_ORIGINS` if the origin changes
+4. Update `BACKEND_CORS_ORIGINS` if the origin changes
 
 No code changes are required. See `docs/admin-guide.md` for full walkthrough.
 
@@ -191,7 +191,7 @@ the streaming UX. See deployment docs for the corresponding NGINX directives.
 must be consumed via `fetch`, not the browser `EventSource` API.
 
 **Why:** This app's auth is Bearer-token-in-memory. The access JWT lives in a JS
-module variable (`_jwtAccessToken` in `frontend/src/lib/api.ts`) and is attached
+module variable (`_jwtAccessToken` in `frontend/src/lib/api/core.ts`) and is attached
 to requests by an axios interceptor. No `access_token` cookie is ever set
 (only `refresh_token` scoped to `/api/auth/refresh` and the CSRF cookie are
 issued). The browser `EventSource` API cannot set custom headers, so it arrives
@@ -202,7 +202,7 @@ The browser's native EventSource auto-reconnect then floods the console with 401
 - `fetch(url, { method: "GET", headers: { Authorization: "Bearer <token>" }, signal })`
 - Read `response.body.getReader()` and parse SSE lines with a dedicated dispatcher
   (split on `\n`, strip `data:`, dispatch on `data.type`; do NOT reuse `parseSSEStream`
-  from `api.ts` — it is chat-specific and uses `parsed.type` to gate content forwarding,
+  from `frontend/src/lib/api/sessions.ts` — it is chat-specific and uses `parsed.type` to gate content forwarding,
   not `data.type` as the terminal-event key)
 - On `401 token_expired`: call `refreshAccessToken()` and retry
 - On `401 token_invalid` / `user_inactive`: stop; do not reconnect

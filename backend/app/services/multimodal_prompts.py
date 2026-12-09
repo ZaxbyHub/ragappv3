@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 from html import escape as _xml_escape
 from typing import Any, Optional
 
@@ -41,6 +42,25 @@ MAX_AID_CHARS = 2000
 # Bound for a query-time vision observation (issue #462) — validated after the
 # model returns; never trusted beyond this cap.
 MAX_OBSERVATION_CHARS = 2000
+
+# Leading reasoning block of an enrichment response (issue #1249). The tag
+# shapes match app/utils/assistant_sanitizer.py (opener with any attributes,
+# any casing). Only a block at the very START is removed: the full sanitizer
+# would also strip a ``<think>`` quoted inside a JSON string value. The closer
+# is found with a plain search from the opener's end (linear, no
+# backtracking); a missing closer means the whole response is reasoning.
+_LEADING_THINK_OPEN_RE = re.compile(r"\s*<think\b[^>]*>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def _strip_leading_think_block(text: str) -> str:
+    opener = _LEADING_THINK_OPEN_RE.match(text)
+    if opener is None:
+        return text
+    closer = _THINK_CLOSE_RE.search(text, opener.end())
+    if closer is None:
+        return ""
+    return text[closer.end():]
 
 
 def build_query_system_prompt() -> str:
@@ -260,7 +280,9 @@ def parse_derived_response(raw: str, schema_version: str) -> dict[str, Any]:
     as a real description. ``schema_version`` is recorded (not yet branched) so a future
     schema bump can route to a newer parser.
     """
-    cleaned = (raw or "").strip()
+    # A leading <think> block (issue #1249) is reasoning, not the answer;
+    # reasoning-only output strips to "" and still fails as malformed JSON.
+    cleaned = _strip_leading_think_block(raw or "").strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     try:

@@ -36,6 +36,7 @@ class RunReport:
     metrics: Dict[str, Optional[float]]
     resources: List[str] = field(default_factory=list)
     intervals: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    metric_version: Optional[str] = None
 
 
 @dataclass
@@ -98,6 +99,9 @@ def load_run_report(path: str | Path) -> RunReport:
     if not isinstance(resources, list):
         raise ValueError(f"run report {p}: resources must be a list")
     raw_intervals = obj.get("intervals", {})
+    metric_version = obj.get("metric_version")
+    if metric_version is not None and (not isinstance(metric_version, str) or not metric_version.strip()):
+        raise ValueError(f"run report {p}: metric_version must be a non-empty string")
     if not isinstance(raw_intervals, dict):
         raise ValueError(f"run report {p}: intervals must be an object")
     intervals: Dict[str, Dict[str, float]] = {}
@@ -123,6 +127,7 @@ def load_run_report(path: str | Path) -> RunReport:
         },
         resources=[str(r) for r in resources],
         intervals=intervals,
+        metric_version=metric_version,
     )
 
 
@@ -168,7 +173,11 @@ def compare_runs(baseline: RunReport, candidate: RunReport) -> RunComparison:
     is None on either side has a None delta (reported, never dropped).
     ``matched_resources`` is the sorted intersection of the two resource
     lists, so deltas are interpretable against what actually matched.
+
+    Raises ValueError when the reports use different metric versions.
     """
+    if baseline.metric_version != candidate.metric_version:
+        raise ValueError("Cannot compare different metric versions. Rerun the baseline with the candidate scorer.")
     metric_names = sorted(set(baseline.metrics) | set(candidate.metrics))
     deltas: Dict[str, MetricDelta] = {}
     for name in metric_names:

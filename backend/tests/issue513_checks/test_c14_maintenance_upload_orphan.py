@@ -89,16 +89,23 @@ def main() -> int:
 
         async def do_upload():
             request = SimpleNamespace(headers={})
-            return await _do_upload(
-                request,
-                _FakeUploadFile("c14_probe.txt", content),
-                settings,
-                _FakeVectorStore(),
-                _FakeEmbedding(),
-                pool,
-                bp,
-                vault_id,
-            )
+            # The route hands _do_upload its request-scoped Depends(get_db)
+            # connection (issue #1217); mirror that with one pooled checkout.
+            request_conn = pool.get_connection()
+            try:
+                return await _do_upload(
+                    request,
+                    _FakeUploadFile("c14_probe.txt", content),
+                    settings,
+                    _FakeVectorStore(),
+                    _FakeEmbedding(),
+                    pool,
+                    bp,
+                    vault_id,
+                    db=request_conn,
+                )
+            finally:
+                pool.release_connection(request_conn)
 
         # -- Phase 1: upload while maintenance mode is enabled. --------------
         maintenance.set_flag(True, "c14 probe")

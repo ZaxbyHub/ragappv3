@@ -25,32 +25,21 @@ The application has **4 independent SQLite connection pools**:
 
 The most common scalability trap is a dependency that opens its **own** pool connection instead of using the DI-injected one. This doubles per-request connection consumption.
 
-### Pattern: `evaluate_policy` vs `_evaluate_policy`
+### Reuse the request connection
 
-There are two variants of the permission check function:
-
-- **DI variant** (`_evaluate_policy` at `backend/app/api/deps.py:393`): `_evaluate_policy(db, principal, resource_type, resource_id, action)` — accepts an injected DB connection. Use this in FastAPI dependency chains.
-- **Standalone variant** (`evaluate_policy` at `backend/app/api/deps.py:448`): `evaluate_policy(principal, resource_type, resource_id, action)` — calls `get_pool()` and `pool.get_connection()` directly, opening a second connection.
-
-**`require_vault_permission` at `backend/app/api/deps.py:476` uses the standalone variant**, which means every vault-scoped request using this dependency consumes 2 pool connections instead of 1.
+- `get_evaluate_policy` at `backend/app/api/deps.py:845` returns a policy evaluator bound to the injected SQLite connection.
+- `require_vault_permission` at `backend/app/api/deps.py:895` injects `get_db` and passes the connection to that factory. FastAPI can share the connection with other dependencies that inject the same `get_db`.
+- The standalone `evaluate_policy` at `backend/app/api/deps.py:867` obtains its own connection. Confirm that callers inside request dependency chains reuse a connection they already hold.
 
 ### Detection heuristics
 
-When reviewing scalability in this codebase:
-1. Search for `.get_connection()` calls inside dependency functions — these bypass DI
-2. Check if `require_vault_permission` is used alongside `Depends(get_db)` — this signals double-connection
-3. Prefer `get_evaluate_policy` (the DI generator at `backend/app/api/deps.py:426`) over the standalone `evaluate_policy`
+1. Trace pool checkouts inside dependencies and services they call.
+2. Count separately held connections over the full lifetime of the request or stream.
+3. Prefer an evaluator that uses the caller’s existing connection where the lifetime allows it.
 
-## Auth Caching Gap
+## Active-user cache
 
-`get_current_active_user` at `backend/app/api/deps.py:240` executes a fresh DB query on **every** authenticated request:
-```python
-await asyncio.to_thread(lambda: db.execute(
-    "SELECT id, username, full_name, role, is_active, must_change_password FROM users WHERE id = ?",
-    (user_id,)
-).fetchone())
-```
-This is the highest-frequency DB query in the system. There is no in-memory cache, no TTL, no memoization. At 10 concurrent users, this means 10 concurrent auth DB queries per request wave.
+`get_current_active_user` at `backend/app/api/deps.py:655` delegates to the active-user resolver. Measure cache hits and misses separately. The resolver uses a process-local TTL cache and checks the generation before publishing a refreshed entry.
 
 ## Semaphore & Lock Inventory
 
@@ -74,13 +63,7 @@ headroom = floor(pool_size / connections_per_request) - concurrent_users
 
 Where `connections_per_request` is the count of separate pool connections consumed across the full middleware + dependency chain for the worst-case request path.
 
-**Example at 10 concurrent users with a vault-scoped POST:**
-- Each request: auth (1 connection) + evaluate_policy (1 connection, standalone) = 2 connections
-- Main pool: 10
-- Without double-connection fix: `floor(10 / 2) - 10 = -5` → **exhausted** (5 users worth of requests blocking)
-- With double-connection fix: `floor(10 / 1) - 10 = 0` → **at capacity**
-
-The headroom formula reveals that eliminating the double-connection pattern is a 2× improvement in effective capacity.
+For a pool of 10, ten requests holding one connection each use all available slots. If each request holds two connections concurrently, the same pool has room for five complete requests. Treat this as a capacity estimate and verify checkout order and timeout behavior under load.
 
 ## `asyncio.to_thread` Usage Pattern
 

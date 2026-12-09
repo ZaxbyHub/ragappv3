@@ -34,13 +34,15 @@ Backend job:
   committed lock, re-resolve with
   `uv pip compile --universal --generate-hashes --no-strip-extras --no-header --python-version 3.11`,
   and byte-compare (`git diff --no-index --exit-code`) — run from the REPO
-  ROOT so the `# via` annotations match (see `just backend-verify-locks`)
+  ROOT so the `# via` annotations match (see `just backend-verify-locks`),
+  then `python scripts/check_p05_lock_wheel_digests.py --online` (every lock
+  entry's hashes against live PyPI publisher metadata, issue #801)
 - `pip install --require-hashes -r requirements-lock-ci.txt` (universal lock;
   excludes the stubbed heavy packages — `lancedb`, `pyarrow` come from the
   lock, `unstructured[all-docs]`/`sentence-transformers` are stubbed at test
   time, see caveats below)
 - `pip install -r requirements-dev.txt`
-- `pip install pytest-xdist`
+- `pip install pytest-xdist==3.8.0`
 - `ruff check .`
 - `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` — **full backend suite (9,866 tests in the recorded 2026-10-28 Backend run; FR-4 made it the full suite)**.
   Job timeout is **60m** (raised from 30m in PR #215 to accommodate the 3918-test full suite + coverage step on slow CI Linux runners; local baseline is ~3-5m, CI is ~18m, plus coverage runs another ~18m).
@@ -51,6 +53,24 @@ Backend job:
   interrupt starved-pool joins; a GIL-held hang starves both methods and is the
   disclosed residual class. The dedicated canary step re-proves this every CI
   run. The conftest.py has 4 fixtures (CSRF bypass, rate-limiter reset, SQLite pool reset, bcrypt cache for 'pass123' test password) that the test suite relies on.
+
+Native lock install job (issue #801; `windows-latest` + `macos-latest`,
+armed by the Detect docker scope job's `native_lock` filter:
+`backend/requirements*.txt`, `scripts/update-lock.sh`,
+`scripts/update-lock.ps1`, `scripts/p05_wheel_sources.py`, `ci.yml`):
+
+- per lock, in a fresh Python 3.11 venv:
+  `python -m pip install --require-hashes -r backend/requirements-lock-ci.txt`
+  and `python -m pip install --require-hashes -r backend/requirements-lock.txt`,
+  each followed by `pip check`
+- a `lancedb`/`pyarrow` round-trip smoke in both venvs
+- `python scripts/p05_wheel_sources.py <reports>`: fails if a package
+  installed from an sdist (allowlist: `langdetect`)
+- Cannot run on a Linux host. To pre-check a relock, dry-run each lock for
+  `--platform win_amd64` and `--platform macosx_15_0_arm64` with
+  `--no-deps --python-version 3.11.9 --implementation cp --abi cp311` after
+  dropping the entries whose environment markers fail for that target (pip
+  evaluates markers against the HOST, not `--platform`).
 
 Repository contract job:
 
@@ -85,9 +105,14 @@ Repository contract job:
 - `python scripts/check_test_collection_scope.py` — fails if a pytest test
   file (`test_*.py` / `*_test.py`) exists outside `backend/tests/`, where
   `pytest tests/` would never collect it (issue #563 / C11).
+- `python scripts/check_p01_email_docs.py` — checks that the no-tag email
+  example documents rejection by the vault-routing policy.
 - `python scripts/check_settings_consumers.py` — fails if a settings field
   loses its last consumer (an unwired setting), a consumer reads an unknown
   field, or the documented settings-consumer contract drifts (issue #662).
+- `python scripts/check_g02_connection_result_type.py` — fails if a
+  `ConnectionTestResult` declaration lacks the optional
+  `reranker?: ConnectionCheck` field.
 - `python scripts/check_batch_mock_seq.py` — fails if a batch-save mock
   sequence drifts from the recorded call-shape contract.
 - `python scripts/check_a04_http500_detail_hygiene.py` — fails if any audited
@@ -141,6 +166,20 @@ Repository contract job:
   (100 s enforced + 35 s allowance), an enforced component drifts in the code
   that enforces it, or a surface stops quoting that derivation verbatim
   (issues #854/#799).
+- `python scripts/check_p05_lock_wheel_digests.py` — fails if a lock's
+  `lancedb` hashes stop matching the committed publisher snapshot
+  (`scripts/p05_lock_wheel_digests.json`): a covered-platform wheel digest is
+  missing, a hash matches no published file, or a lock line is not a
+  `name[extras]==version` entry the gate can parse. `--online` (Backend job,
+  Verify lockfiles step) checks every lock entry against live PyPI; after a
+  relock that moves `lancedb`, run `--refresh` (issue #801).
+- `python scripts/check_p05_ci_tool_pins.py` — fails if any `pip install` in
+  `ci.yml`, or any `-r` file it follows, installs a requirement that is not
+  `==`-pinned (issue #801).
+- `python scripts/check_p05_install_recipes.py` — fails if `backend/README.md`,
+  `docs/engineering/lockfiles.md` or `INSTALLATION.md` mixes a hash-pinned lock
+  and unhashed requirements in one `pip install`, or if `INSTALLATION.md`
+  installs from an unlocked requirement file (issue #801).
 
 SAST job:
 
@@ -204,7 +243,9 @@ python scripts/check_runtime_contract.py
 python scripts/check_config_contract.py
 python scripts/check_double_hold_routes.py
 python scripts/check_g06_setup_docs.py --check all
+python scripts/check_p01_email_docs.py
 python scripts/check_settings_consumers.py
+python scripts/check_g02_connection_result_type.py
 python scripts/check_batch_mock_seq.py
 python scripts/check_pr_scope_drift.py
 python scripts/check_sast_baseline.py
@@ -221,6 +262,9 @@ python scripts/check_l09_memory_response_fields.py
 python scripts/check_n05_draftclaim_nullable.py
 python scripts/check_p03_graceful_shutdown.py
 python scripts/check_p03_shutdown_envelope.py
+python scripts/check_p05_lock_wheel_digests.py
+python scripts/check_p05_ci_tool_pins.py
+python scripts/check_p05_install_recipes.py
 python scripts/run_bandit.py
 ```
 
@@ -308,7 +352,7 @@ depends on out-of-repo memory).
 | secretscan rglob-during-coverage-walk (#943) | `scripts/check_secretscan.py` crashes with a `FileNotFoundError` traceback from inside its repo-wide `Path.rglob` walk — a transient directory (coverage artifacts written under the repo root mid-suite) vanished between the parent listing and the recursion. | The diff touches no secretscan/coverage wiring, and the crash coincides with a coverage step writing transient artifacts under the repo root. Known producers are already closed: vitest coverage confined via `--coverage.reportsDirectory` (`backend/tests/test_issue258_coverage_gate.py`) and the walks made vanish-tolerant (`backend/tests/test_943_secretscan_walk_robustness.py`). |
 | Backend whole-job freeze, empty live log | The job dies at exactly its `timeout-minutes: 60` with ALL xdist workers silent mid-suite (~14 min of green progress at 94-98% passed) and NO pytest-timeout markers in the log. Absent TIMEOUT markers are the tell: the wait is C-level (socket/DNS/pipe), uninterruptible by pytest-timeout. 2026-10-23 incident: master froze identically 4 minutes later on a tree without the PR. | `gh run view <master-run> --job <backend-job> --log` shows the same silent cutoff at the same wall-clock on master (compare last-PASSED timestamps and percentages across trees), and the local full suite with `--timeout-method=thread --no-cov` completes. |
 | #1021 hang-class canary timeout | The env-gated canary step (`RUN_CI_HANG_CANARY=1`) fails `backend/tests/test_ci_hang_canary.py::test_wedge_starved_pool_join_aborted_by_configured_timeout` with `Failed: Timeout (>30.0s) from pytest-timeout` and a crashed worker (PR #1095 feedback push, run 42448434901; cleared by `gh run rerun --failed` with zero code change). | The diff touches neither `backend/tests/test_ci_hang_canary.py` nor its canary step in `ci.yml`; the canary is a deliberately committed wedge whose timely abort depends on runner scheduling. |
-| admission-cleanup load sensitivity (PR #1193) | `backend/tests/test_c08_admission_rejected_cleanup.py` fails inside the full-suite xdist Backend job (run 44980853822 at head 6667069d, alongside a #1021-family canary timeout in the same job); the follow-up run 44984995043 at head 86142f8a was green with zero application-code change. Mechanism undiagnosed — classified diff-foreign per the protocol below, not by a reproduced mechanism. | The only delta between the failed and passed heads is `backend/tests/eval/test_live_eval_adapter.py` (an unrelated eval-adapter test file, not the failing surface, no shared fixtures), and the failure set did not repeat on the rerun. If a rerun at the SAME head reproduces it, treat as a regression and diagnose. |
+| admission-cleanup load sensitivity (PR #1193) | `backend/tests/test_c08_admission_rejected_cleanup.py` fails inside the full-suite xdist Backend job (run 44980853822 at head 6667069d, alongside a #1021-family canary timeout in the same job); the follow-up run 44984995043 at head 86142f8a was green with zero application-code change. Mechanism DIAGNOSED as the issue #1226 GC-window: the test's `gc.collect()` runs INSIDE its `warnings.catch_warnings(record=True)` block and counts every "never awaited" RuntimeWarning, so un-awaited `AsyncMockMixin._execute_mock_call` coroutines leaked by earlier tests on the same xdist worker are finalized there and attributed to this test (same shape: this test on PR #1139 run 43727991627; the #558 C13 stub-chain test on PR #1172 run 46003734704 attempt 1; the #558 C13 real-table test on PR #1218 run 46069326250 attempt 1; `backend/tests/test_safe_concurrent_ingestion.py` on PR #1238 run 46154287019). Issue #1226 fixes the four tests known to carry the shape (this one, both `test_issue558_c13_*` tests, and `test_safe_concurrent_ingestion.py`'s publication-rollback test) with a bare `gc.collect()` before the capture window plus a deny-list that exempts only `_execute_mock_call` (the #565 gate's own exemption). If a never-awaited failure naming another test appears, check that test for the same in-window shape before rerunning. | The only delta between the failed and passed heads is `backend/tests/eval/test_live_eval_adapter.py` (an unrelated eval-adapter test file, not the failing surface, no shared fixtures), and the failure set did not repeat on the rerun. If a rerun at the SAME head reproduces it, treat as a regression and diagnose. |
 
 ### Classification protocol (runs before the rerun decision)
 

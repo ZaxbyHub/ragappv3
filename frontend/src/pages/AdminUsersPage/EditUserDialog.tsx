@@ -24,7 +24,8 @@ import { roleOptionsFor } from "./roleOptions";
 interface EditUserDialogProps {
   open: boolean;
   user: User | null;
-  onSave: (user: User, fullName: string, role: UserRole) => Promise<void>;
+  /** Resolves true only when the save mutation succeeded (#1224). */
+  onSave: (user: User, fullName: string, role: UserRole) => Promise<boolean>;
   onClose: () => void;
   isSuperAdmin: boolean;
 }

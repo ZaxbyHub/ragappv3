@@ -83,6 +83,7 @@ class TestRunEvalMain(unittest.TestCase):
                 json.dumps(report["run_report"]), encoding="utf-8"
             )
             loaded = load_run_report(envelope)
+            self.assertEqual(loaded.metric_version, "file-rank-v2")
             self.assertEqual(loaded.run_id, "run-eval")
 
     def test_main_rejects_bad_manifest(self):

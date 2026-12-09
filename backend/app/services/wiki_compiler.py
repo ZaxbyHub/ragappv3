@@ -11,7 +11,6 @@ wiki claim when its source_quote verifies against the chunk it cites.
 import asyncio
 import concurrent.futures
 import contextvars
-import json
 import logging
 import re
 import sqlite3
@@ -734,7 +733,6 @@ class WikiCompiler:
             entities_created.append(entity)
 
         entity_id_map: dict[str, int] = {e.canonical_name: e.id for e in entities_created}
-        now = datetime.utcnow().isoformat()
 
         for role_claim in extraction.role_claims:
             subj_name = role_claim["subject"]
@@ -896,24 +894,10 @@ class WikiCompiler:
             self._db.commit()
             claims_created.append(self._store.get_claim(claim.id))
 
-            # Lint finding for every unverified claim (only on first creation).
-            # origin='compiler' (issue #791): the lint reconciler must never
-            # auto-resolve these rows — they belong to the compile path.
-            if _created and claim_status == "unverified":
-                self._db.execute(
-                    """INSERT INTO wiki_lint_findings
-                       (vault_id, finding_type, severity, title, details,
-                        related_page_ids_json, related_claim_ids_json, status, origin, created_at, updated_at)
-                       VALUES (?, 'unsupported_claim', 'low', ?, ?, '[]', ?, 'open', 'compiler', ?, ?)""",
-                    (
-                        vault_id,
-                        "Unverified claim: extracted from query answer with no per-claim citations",
-                        sentence[:200],
-                        json.dumps([claim.id]),
-                        now, now,
-                    ),
-                )
-                self._db.commit()
+            # The claim can survive a failed finding write. Retry the finding
+            # for uncited claims even when the claim already existed.
+            if claim_status == "unverified":
+                self._store.ensure_unverified_query_lint_finding(vault_id, claim.id, sentence)
 
             subj_id = entity_id_map.get(subj_name)
             obj_id = entity_id_map.get(obj_name)

@@ -486,14 +486,18 @@ async def _default_complete(
     client = None
     try:
         if logical_mode == "editorial":
-            client = create_editorial_client()
+            factory = create_editorial_client
         elif logical_mode == "instant" and instant_endpoint_configured(settings):
-            client = create_instant_client()
+            factory = create_instant_client
         else:
             # SPEC §14.2: single-model deployments must work — an unconfigured
             # instant endpoint degrades to the thinking one, matching
             # _provider_model_name / _provider_base_url above.
-            client = create_thinking_client()
+            factory = create_thinking_client
+        # LLMClient.__init__ runs the SSRF guard, which resolves DNS (blocking
+        # getaddrinfo): construct off the event loop (issue #1251). The
+        # constructor binds no loop state; start() captures the owner loop.
+        client = await asyncio.to_thread(factory)
         await client.start()
         _assert_redirects_disabled(client)
         # SPEC §9.2: record provider kind/model, never keys or endpoints.

@@ -8,6 +8,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { EmptyState } from "@/components/EmptyState";
 import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
+import { SearchSnippet } from "@/components/shared/SearchSnippet";
 import { VaultSelector } from "@/components/vault/VaultSelector";
 import { useVaultStore } from "@/stores/useVaultStore";
 import {
@@ -245,7 +246,9 @@ export default function SearchPage() {
                 </Link>
                 {result.snippet && (
                   <p className="text-xs text-muted-foreground line-clamp-2 break-words mt-1">
-                    {result.snippet}
+                    {result.type === "document" ? (
+                      <SearchSnippet text={result.snippet} segments={result.snippet_segments} />
+                    ) : result.snippet}
                   </p>
                 )}
               </CardContent>

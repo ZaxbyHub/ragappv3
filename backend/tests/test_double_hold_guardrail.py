@@ -17,6 +17,11 @@ and classification is proven to bite independently of the live tree:
 - the documented draft_room upload_draft_input exception is honored by
   (file, handler) name and is NARROW (a different handler in the same file
   is not exempt)
+- the helper lane (issue #1217): an acquisition or release inside a
+  same-module helper the handler awaits or calls inline is attributed to the
+  handler (also when nested in ``wait_for``/``gather``/``shield``); only a
+  helper call handed to ``create_task``/``ensure_future``/``add_task`` is
+  not followed; a guarded ``if conn is None`` pool fallback still counts
 
 RED for these contracts wherever the corresponding rule is missing from the
 script; GREEN with the script as shipped.
@@ -491,3 +496,144 @@ def test_main_fails_closed_when_no_route_modules_are_found(tmp_path, monkeypatch
     err = capsys.readouterr().err
     assert exit_code == 2, (exit_code, err)
     assert "no route modules found" in err, err
+
+
+def _route_with_helper(defaults: str, handler_body: str, helper: str) -> str:
+    return (
+        "import asyncio\n"
+        "from fastapi import APIRouter, Depends\n"
+        "router = APIRouter()\n"
+        "\n"
+        f"{helper}\n"
+        "\n"
+        "@router.post('/x')\n"
+        f"async def h({defaults}):\n"
+        f"    {handler_body}\n"
+    )
+
+
+_ASYNC_ACQUIRING_HELPER = (
+    "async def _do_work(db_pool):\n"
+    "    conn = await db_pool.get_connection_async()\n"
+    "    return conn"
+)
+
+
+def test_awaited_helper_acquisition_is_attributed_to_handler():
+    """#1217 shape: the handler awaits a module-level helper that checks out."""
+    src = _route_with_helper(
+        "user=Depends(require_vault_permission('write'))",
+        "return await _do_work(pool)",
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    violations = guard.scan_source("synthetic.py", src)
+    assert any(
+        "C-DBLHOLD-1" in v and "(in _do_work)" in v for v in violations
+    ), violations
+
+
+def test_bare_sync_helper_acquisition_and_release_are_attributed():
+    helper = (
+        "def _audit(db_pool):\n"
+        "    conn = db_pool.get_connection()\n"
+        "    db_pool.release_connection(conn)"
+    )
+    src = _route_with_helper(
+        "user=Depends(require_role('admin'))",
+        "_audit(pool)\n    return 1",
+        helper,
+    )
+    violations = guard.scan_source("synthetic.py", src)
+    assert any("C-DBLHOLD-1" in v and "(in _audit)" in v for v in violations), violations
+    assert any("C-DBLHOLD-3" in v and "(in _audit)" in v for v in violations), violations
+
+
+def test_task_spawned_helper_is_not_followed():
+    """A fire-and-forget task owns its own connection lifetime."""
+    src = _route_with_helper(
+        "user=Depends(require_role('admin'))",
+        "asyncio.create_task(_do_work(pool))\n    return 1",
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    assert guard.scan_source("synthetic.py", src) == []
+
+
+def test_helper_under_non_holding_dependency_passes():
+    src = _route_with_helper(
+        "_a=Depends(require_scope('x'))",
+        "return await _do_work(pool)",
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    assert guard.scan_source("synthetic.py", src) == []
+
+
+def test_helper_taking_the_request_connection_passes():
+    helper = (
+        "async def _do_work(conn):\n"
+        "    return await asyncio.to_thread(conn.execute, 'SELECT 1')"
+    )
+    src = _route_with_helper(
+        "user=Depends(require_role('admin')), db=Depends(get_db)",
+        "return await _do_work(db)",
+        helper,
+    )
+    assert guard.scan_source("synthetic.py", src) == []
+
+
+@pytest.mark.parametrize(
+    "handler_body",
+    [
+        "return await asyncio.wait_for(_do_work(pool), 5)",
+        "return await asyncio.gather(_do_work(pool))",
+        "return await asyncio.shield(_do_work(pool))",
+        "return await asyncio.create_task(_do_work(pool))",
+        "return await asyncio.ensure_future(_do_work(pool))",
+    ],
+)
+def test_helper_nested_in_awaited_wrapper_is_followed(handler_body):
+    """wait_for/gather/shield still run the helper within the request."""
+    src = _route_with_helper(
+        "user=Depends(require_role('admin'))",
+        handler_body,
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    violations = guard.scan_source("synthetic.py", src)
+    assert any(
+        "C-DBLHOLD-1" in v and "(in _do_work)" in v for v in violations
+    ), (handler_body, violations)
+
+
+@pytest.mark.parametrize(
+    "handler_body",
+    [
+        "asyncio.create_task(_do_work(pool))\n    return 1",
+        "asyncio.ensure_future(_do_work(pool))\n    return 1",
+        "loop.create_task(_do_work(pool))\n    return 1",
+        "create_task(_do_work(pool))\n    return 1",
+        "background_tasks.add_task(_do_work(pool))\n    return 1",
+    ],
+)
+def test_only_task_spawners_exempt_a_helper(handler_body):
+    src = _route_with_helper(
+        "user=Depends(require_role('admin'))",
+        handler_body,
+        _ASYNC_ACQUIRING_HELPER,
+    )
+    assert guard.scan_source("synthetic.py", src) == [], handler_body
+
+
+def test_guarded_pool_fallback_in_helper_counts_fail_closed():
+    """Acquisitions are counted unconditionally, even behind conn is None."""
+    helper = (
+        "async def _do_work(pool, conn=None):\n"
+        "    if conn is None:\n"
+        "        conn = await pool.get_connection_async()\n"
+        "    return conn"
+    )
+    src = _route_with_helper(
+        "user=Depends(require_role('admin')), db=Depends(get_db)",
+        "return await _do_work(pool, conn=db)",
+        helper,
+    )
+    violations = guard.scan_source("synthetic.py", src)
+    assert any("C-DBLHOLD-1" in v and "(in _do_work)" in v for v in violations), violations

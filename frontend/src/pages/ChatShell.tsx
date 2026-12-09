@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 import { getChatSession } from "@/lib/api";
 import { mapSessionMessage } from "@/lib/chatMessageMapper";
 import { useChatShellStore } from "@/stores/useChatShellStore";
+import { getMaxRightPaneWidth, isWideEvidenceViewport } from "@/stores/evidenceViewport";
 import { useChatMessages, useChatStore, type Message } from "@/stores/useChatStore";
 import { useChatModeStore } from "@/stores/useChatModeStore";
 import { useTestMode } from "@/fixtures/TestModeContext";
@@ -42,6 +43,60 @@ function useIsMobile(breakpoint = 768) {
   return isMobile;
 }
 
+// Store transitions must be observed synchronously: React may batch the entire stream.
+type ChatSnapshot = ReturnType<typeof useChatStore.getState>;
+type PendingPreview = {
+  id: string;
+  session: string | null;
+  turnId: string | undefined;
+  selectedSource: ReturnType<typeof useChatShellStore.getState>["selectedEvidenceSource"];
+  selectedMessage: string | null;
+  selectedTab: ReturnType<typeof useChatShellStore.getState>["activeRightTab"];
+};
+function createPreviewObserver() {
+  let pendingPreview: PendingPreview | null = null;
+  return (state: ChatSnapshot) => {
+    if (pendingPreview && pendingPreview.session !== state.activeChatId) pendingPreview = null;
+    if (state.isStreaming) {
+      const id = state.streamingMessageId;
+      if (!id) return;
+      const turnId = state.messagesById[id]?.turnId;
+      if (pendingPreview?.id === id && pendingPreview.session === state.activeChatId) return;
+      if (turnId && pendingPreview?.turnId === turnId && pendingPreview.session === state.activeChatId) {
+        pendingPreview.id = id;
+        return;
+      }
+      const shell = useChatShellStore.getState();
+      pendingPreview = {
+        id, turnId, session: state.activeChatId,
+        selectedSource: shell.selectedEvidenceSource,
+        selectedMessage: shell.selectedEvidenceMessageId,
+        selectedTab: shell.activeRightTab,
+      };
+      return;
+    }
+    const pending = pendingPreview;
+    if (!pending) return;
+    const completed = state.messagesById[pending.id] ?? (pending.turnId
+      ? state.messageIds.map((id) => state.messagesById[id]).find((message) => message?.role === "assistant" && message.turnId === pending.turnId)
+      : undefined);
+    if (completed?.role !== "assistant" || completed.status !== "complete" || !completed.sources?.[0]) {
+      pendingPreview = null;
+      return;
+    }
+    pendingPreview = null;
+    const shell = useChatShellStore.getState();
+    if (!isWideEvidenceViewport() || !shell.rightPaneOpen ||
+        shell.selectedEvidenceSource !== pending.selectedSource ||
+        shell.selectedEvidenceMessageId !== pending.selectedMessage ||
+        shell.activeRightTab !== pending.selectedTab) return;
+    shell.setSelectedEvidenceSource(completed.sources[0]);
+    shell.setSelectedEvidenceMessageId(completed.id);
+    shell.setActiveRightTab("preview");
+    shell.openRightPane();
+  };
+}
+
 export default function ChatShell() {
   const testMode = useTestMode();
   const { sessionId } = useParams<{ sessionId?: string }>();
@@ -58,7 +113,9 @@ export default function ChatShell() {
     setSessionRailWidth,
     setActiveSessionId,
     closeRightPane,
+    setRightPaneOpenByUser,
     evidenceReturnFocusId,
+    setEvidenceSheetOpen,
   } = useChatShellStore();
 
   const isMobile = useIsMobile();
@@ -107,6 +164,18 @@ export default function ChatShell() {
   useEffect(() => {
     setSheetExpanded(false);
   }, [rightPaneOpen, isBelowLg]);
+
+  // Issue #1256: while the below-lg evidence sheet is open (either snap) the
+  // Activity tray stays behind it at its floor anchor instead of riding up
+  // with the composer; publish that state for the tray. Cleared when the
+  // sheet closes, the viewport reaches lg, or ChatShell unmounts.
+  // Optional-chained for partial store mocks (repo convention).
+  const evidenceSheetOpen = isBelowLg && rightPaneOpen;
+  useEffect(() => {
+    if (!evidenceSheetOpen) return;
+    setEvidenceSheetOpen?.(true);
+    return () => setEvidenceSheetOpen?.(false);
+  }, [evidenceSheetOpen, setEvidenceSheetOpen]);
 
   // Drag gesture lifecycle (plan-critic R1+R3, review PRR-009/015): the
   // handle carries touch-action none so the browser never converts a handle
@@ -165,6 +234,38 @@ export default function ChatShell() {
   // chip to return to (issue #508 / PRODUCT-ENH-10).
   const rightPaneToggleRef = useRef<HTMLButtonElement>(null);
   const messages = useChatMessages();
+  const [maxRightPaneWidth, setMaxRightPaneWidth] = useState(getMaxRightPaneWidth);
+  useEffect(() => {
+    if (typeof useChatStore.subscribe !== "function" || typeof useChatStore.getState !== "function") return;
+    const observePreview = createPreviewObserver();
+    const unsubscribe = useChatStore.subscribe(observePreview);
+    observePreview(useChatStore.getState());
+    return unsubscribe;
+  }, []);
+  useEffect(() => {
+    let wasWide = isWideEvidenceViewport();
+    const clampWidth = () => {
+      const wide = isWideEvidenceViewport();
+      const maxWidth = getMaxRightPaneWidth();
+      setMaxRightPaneWidth(maxWidth);
+      const {
+        rightPaneWidth, rightPaneUserPreference, setRightPaneWidth: clamp,
+        openRightPane: open, closeRightPane: close,
+      } = useChatShellStore.getState();
+      if (wide !== wasWide && rightPaneUserPreference == null) {
+        if (wide) {
+          clamp(Math.round(window.innerWidth * 0.3));
+          open();
+        } else {
+          close();
+        }
+      }
+      wasWide = wide;
+      if (rightPaneWidth > maxWidth) clamp(rightPaneWidth);
+    };
+    window.addEventListener("resize", clampWidth);
+    return () => window.removeEventListener("resize", clampWidth);
+  }, []);
   // Mobile Sheet uses its own state, toggled by the same button
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
   type ResizeCleanup = (commitPending: boolean) => void;
@@ -435,9 +536,29 @@ export default function ChatShell() {
   }, [isMobile]);
 
   // PRODUCT-ENH-10 (issue #508): Escape closes the evidence pane (desktop
-  // aside or mobile drawer) and restores focus — AFTER the close, via rAF so
-  // the DOM is stable — to the citation chip that opened it, falling back to
-  // the pane toggle button.
+  // aside or mobile drawer) and restores focus — AFTER the close, via rAF
+  // so the DOM is stable — to the citation chip that opened it, falling
+  // back to the pane toggle button. Shared by both close paths: the
+  // window-level listener below (desktop aside) and the mobile sheet's
+  // onEscapeKeyDown (Radix's DismissableLayer consumes Escape at
+  // document-capture with preventDefault(), so the window-level handler
+  // stands down whenever the Radix sheet is mounted — the sheet must
+  // close and restore focus itself; issue #1060).
+  const closePaneAndRestoreFocus = useCallback(() => {
+    if (setRightPaneOpenByUser) setRightPaneOpenByUser(false);
+    else closeRightPane();
+    requestAnimationFrame(() => {
+      const chip = evidenceReturnFocusId
+        ? document.querySelector(`[data-citation-chip-message="${evidenceReturnFocusId}"]`)
+        : null;
+      if (chip instanceof HTMLElement) {
+        chip.focus();
+      } else {
+        rightPaneToggleRef.current?.focus();
+      }
+    });
+  }, [closeRightPane, evidenceReturnFocusId, setRightPaneOpenByUser]);
+
   useEffect(() => {
     if (!rightPaneOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -445,21 +566,11 @@ export default function ChatShell() {
       // Defer to handlers that already consumed Escape (e.g. SessionRail's
       // rename input preventDefaults so the window-level listeners stand down).
       if (event.defaultPrevented) return;
-      closeRightPane();
-      requestAnimationFrame(() => {
-        const chip = evidenceReturnFocusId
-          ? document.querySelector(`[data-citation-chip-message="${evidenceReturnFocusId}"]`)
-          : null;
-        if (chip instanceof HTMLElement) {
-          chip.focus();
-        } else {
-          rightPaneToggleRef.current?.focus();
-        }
-      });
+      closePaneAndRestoreFocus();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rightPaneOpen, closeRightPane, evidenceReturnFocusId]);
+  }, [rightPaneOpen, closePaneAndRestoreFocus]);
 
   const handleResizeStart = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -468,7 +579,7 @@ export default function ChatShell() {
     beginResizeGesture(
       "mouse",
       startWidth,
-      (clientX) => Math.max(320, Math.min(600, startWidth + startX - clientX)),
+      (clientX) => Math.max(320, Math.min(getMaxRightPaneWidth(), startWidth + startX - clientX)),
       setRightPaneWidth
     );
   };
@@ -550,7 +661,7 @@ export default function ChatShell() {
     beginResizeGesture(
       "touch",
       startWidth,
-      (clientX) => Math.max(320, Math.min(600, startWidth + startX - clientX)),
+      (clientX) => Math.max(320, Math.min(getMaxRightPaneWidth(), startWidth + startX - clientX)),
       setRightPaneWidth
     );
   };
@@ -634,7 +745,12 @@ export default function ChatShell() {
         open={mobileSheetOpen && isMobile}
         onOpenChange={(open) => !open && setMobileSheetOpen(false)}
       >
-        <SheetContent side="left" className="w-[280px] p-0 md:hidden" aria-describedby="chat-sessions-desc">
+        <SheetContent
+          side="left"
+          className="w-[280px] p-0 md:hidden"
+          aria-labelledby="chat-sessions-title"
+          aria-describedby="chat-sessions-desc"
+        >
           <SheetHeader className="sr-only">
             <SheetTitle id="chat-sessions-title">Chat Sessions</SheetTitle>
             <SheetDescription id="chat-sessions-desc">Navigate between chat sessions</SheetDescription>
@@ -654,7 +770,8 @@ export default function ChatShell() {
            below-lg viewports, pad the chat column by the sheet height so the
            bottom-docked composer rides ABOVE the non-modal sheet instead of
            underneath it. Keep the 45vh literals in sync with the SheetContent
-           height class below. The padding transition (review PRR-014) tracks
+           height class below and with ActivityTray's behind-sheet list cap
+           (ActivityTray.mobileDefault.test.tsx fails when they differ). The padding transition (review PRR-014) tracks
            the sheet's animated height instead of jumping ahead of it. */
         style={{ paddingBottom: isBelowLg && rightPaneOpen ? (sheetExpanded ? "85vh" : "45vh") : undefined }}
       >
@@ -742,7 +859,7 @@ export default function ChatShell() {
             aria-label="Resize details panel"
             aria-orientation="vertical"
             aria-valuemin={320}
-            aria-valuemax={600}
+            aria-valuemax={maxRightPaneWidth}
             aria-valuenow={rightPaneWidth}
             tabIndex={0}
           />
@@ -758,7 +875,16 @@ export default function ChatShell() {
           (PRODUCT-ENH-10): no overlay, no focus trap — composer and transcript
           stay interactive while the evidence drawer is open. */}
       {isBelowLg && (
-        <Sheet modal={false} open={rightPaneOpen} onOpenChange={(open) => !open && closeRightPane()}>
+        <Sheet
+          modal={false}
+          open={rightPaneOpen}
+          onOpenChange={(open) => {
+            if (!open) {
+              if (setRightPaneOpenByUser) setRightPaneOpenByUser(false);
+              else closeRightPane();
+            }
+          }}
+        >
           {/* Review PRR-002: scroll lives on the inner region so SheetContent's
               built-in close stays pinned; the duplicated custom close was
               removed (the built-in control remains the single close). */}
@@ -767,7 +893,8 @@ export default function ChatShell() {
             overlay={false}
             /* Issue #771 (UI-ENH-05): collapsed keeps the #689 45vh peek
                (ChatShell.test.tsx pins that class in the collapsed default);
-               expanded snaps to 85vh. */
+               expanded snaps to 85vh. ActivityTray caps its list under the
+               same 45vh peek (ActivityTray.mobileDefault.test.tsx ties them). */
             className={`flex ${sheetExpanded ? "h-[85vh]" : "h-[45vh]"} flex-col rounded-t-xl p-0 lg:hidden transition-[height] duration-200`}
             /* Review PRR-016: the sheet's data-state duration variants
                (500ms open / 300ms closed) out-specify the duration-200
@@ -776,7 +903,21 @@ export default function ChatShell() {
                animation duration (animation-duration, also variant-set) is
                untouched. */
             style={{ transitionDuration: "200ms" }}
+            /* The SheetTitle below overrides its id, so Radix's own
+               aria-labelledby (which targets its generated titleId) dangles;
+               point it at the real id. */
+            aria-labelledby="evidence-sources-title"
             aria-describedby="evidence-sources-desc"
+            onEscapeKeyDown={(event) => {
+              // PRODUCT-ENH-10 via the Radix close path: DismissableLayer
+              // swallows Escape at document-capture with preventDefault()
+              // BEFORE the window-level handler above runs, so the mobile
+              // sheet closes and restores focus itself. Consuming the
+              // event here also stands Radix's own dismiss down — the
+              // controlled `open` prop follows closeRightPane().
+              event.preventDefault();
+              closePaneAndRestoreFocus();
+            }}
           >
             {/* Snap-point handle (issue #771 AC8): touch-action none keeps the
                 browser from converting a handle drag into a native pan; the

@@ -105,6 +105,18 @@ one JSON object, so a multi-run JSONL file is not a valid input). Commit
 both artifacts per experiment so downstream consumers (F2 / #36) can
 re-derive comparisons.
 
+Live runs record the requested `top_k`, each query's `effective_top_k`,
+and `metric_version` in the response and stored reports. Effective depth
+counts the returned rank slots within the cutoff. The current engine
+includes unidentified file slots. Legacy adapters can report only the
+IDs they return. Depth is zero for an empty result and null for an
+unavailable retrieval. Starting with `file-rank-v2`, repeated file IDs
+earn gain once, and only unique judgments contribute to the ideal
+ranking at the requested cutoff. A short result keeps the same ideal
+ranking. The offline runner also records the scorer version in its
+`run_report` envelope. Compare runs with matching metric versions.
+Rerun an older baseline before comparing it with a versioned result.
+
 ## 5. Optional: live judge evaluation (never in CI)
 
 `app.services.eval_judge.JudgeAdapter` scores candidate answers through a

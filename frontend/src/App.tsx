@@ -236,8 +236,8 @@ function MainAppShell({ children, testMode = false }: { children: React.ReactNod
   return (
     <TestModeProvider testMode={testMode}>
       {/* Global command palette (issue #258 / legacy-14; v2 per issue #775):
-          Ctrl/Cmd+K opens the palette from shell routes off /chat (the chat
-          rail owns the combo on /chat by design). Closed state renders
+          Ctrl/Cmd+K opens the palette on every shell route, /chat included
+          (issue #1254 — the chat session search moved to Ctrl/Cmd+/). Closed state renders
           nothing, so it is layout-inert. The keyboard-shortcuts
           surface ("?" + the dialog) is mounted HERE at the app shell since
           issue #775 — one mount on every shell route instead of
@@ -343,7 +343,7 @@ function App() {
                 }
               />
               <Route
-                path="/chat"
+                path="/chat/:sessionId?"
                 element={
                   <ProtectedRoute testMode={TEST_MODE}>
                     <MainAppShell testMode={TEST_MODE}>
@@ -354,16 +354,6 @@ function App() {
               />
               {/* /chat/redesign removed — redirect to canonical /chat */}
               <Route path="/chat/redesign" element={<ProtectedRoute testMode={TEST_MODE}><Navigate to="/chat" replace /></ProtectedRoute>} />
-              <Route
-                path="/chat/:sessionId"
-                element={
-                  <ProtectedRoute testMode={TEST_MODE}>
-                    <MainAppShell testMode={TEST_MODE}>
-                      <ChatShell />
-                    </MainAppShell>
-                  </ProtectedRoute>
-                }
-              />
               {/* Versioned code/document canvas opened from a chat answer
                   (issue #509). Same PageShell/protected wrapper as the chat
                   routes; 404/disabled states render inside CanvasPage. */}

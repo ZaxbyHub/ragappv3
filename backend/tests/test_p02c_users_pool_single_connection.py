@@ -38,6 +38,13 @@ class _CountingPool:
         self.checkouts += 1
         return self.real.get_connection()
 
+    async def get_connection_async(self, *args, **kwargs):
+        # get_db checks out through the async entry point (issue #1220). The
+        # real pool's async checkout calls ITS OWN get_connection, not this
+        # wrapper's, so each checkout is counted once here.
+        self.checkouts += 1
+        return await self.real.get_connection_async(*args, **kwargs)
+
     def release_connection(self, conn):
         self.releases += 1
         self.real.release_connection(conn)

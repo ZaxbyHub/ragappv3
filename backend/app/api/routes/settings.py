@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import sqlite3
@@ -5,6 +6,7 @@ import threading
 from typing import Optional
 from urllib.parse import urlparse
 
+import anyio.from_thread
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, field_validator, model_validator
@@ -23,6 +25,7 @@ from app.config import (
 )
 from app.limiter import limiter
 from app.security import CSRFManager, csrf_protect, issue_csrf_token
+from app.services.kms_compile_processor import KMSCompileProcessor
 from app.services.model_provider_policy import ProviderPolicyError, _parse_strict_origin
 from app.services.ssrf import URLBlocked, assert_url_safe
 from app.services.ssrf_transport import SSRFSafeTransport
@@ -45,6 +48,15 @@ def _validate_model_url_shape(v):
     if "@" in v:
         raise ValueError("URL must not contain credentials (@)")
     return v
+
+
+def _validate_api_key(value: Optional[str]) -> Optional[str]:
+    if value is not None:
+        if len(value) > 4096:
+            raise ValueError("api_key must be at most 4096 characters")
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("must not contain control characters")
+    return value
 
 
 class SettingsUpdate(BaseModel):
@@ -845,8 +857,15 @@ class SettingsUpdate(BaseModel):
             raise ValueError("wiki_llm_curator_model must not contain control characters")
         return v
 
+    @field_validator("chat_api_key", "instant_api_key")
+    @classmethod
+    def validate_api_key(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_api_key(value)
+
 
 ALLOWED_FIELDS = [
+    "maintenance_mode",
+    "enable_model_validation",
     "chunk_size",
     "chunk_overlap",
     "max_context_chunks",
@@ -1105,7 +1124,9 @@ def _validate_updated_urls(update: SettingsUpdate) -> None:
             ) from exc
 
 
-def _validate_settings_update(update: SettingsUpdate) -> dict[str, object]:
+def _validate_settings_update(
+    update: SettingsUpdate, *, validate_urls: bool = True
+) -> dict[str, object]:
     """Validate a settings update and return changed values.
 
     The returned dict applies the legacy→new conversion precedence (issue
@@ -1116,7 +1137,8 @@ def _validate_settings_update(update: SettingsUpdate) -> dict[str, object]:
     (chunk_size x4 → chunk_size_chars etc.) so ``_apply_validated_settings``
     applies it to the singleton; an explicit replacement field always wins.
     """
-    _validate_updated_urls(update)
+    if validate_urls:
+        _validate_updated_urls(update)
     values: dict[str, object] = {}
     for field in ALLOWED_FIELDS:
         value = getattr(update, field)
@@ -1162,11 +1184,16 @@ def _validate_settings_update(update: SettingsUpdate) -> dict[str, object]:
     ):
         raise HTTPException(
             status_code=422,
-            detail=(
-                f"chunk_overlap_chars ({effective_overlap}) must be strictly "
-                f"less than chunk_size_chars ({effective_size}) — the chunker "
-                f"rejects overlap >= chunk size at ingest time (issue #698)"
-            ),
+            detail=[
+                {
+                    "loc": ["body", "chunk_overlap_chars"],
+                    "type": "value_error",
+                    "msg": (
+                        f"Value error, chunk_overlap_chars ({effective_overlap}) "
+                        f"must be strictly less than chunk_size_chars ({effective_size})"
+                    ),
+                }
+            ],
         )
     return converted
 
@@ -1246,7 +1273,7 @@ class SettingsResponse(BaseModel):
     chunk_overlap_chars: int
     retrieval_top_k: int
     vector_metric: str
-    max_distance_threshold: Optional[float] = None
+    max_distance_threshold: Optional[float] = 0.75
     embedding_doc_prefix: str
     embedding_query_prefix: str
     retrieval_window: int
@@ -1272,13 +1299,13 @@ class SettingsResponse(BaseModel):
     # Reranker config
     reranker_url: str = ""
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
-    reranking_enabled: bool = False
-    reranker_top_n: int = 5
+    reranking_enabled: bool = True
+    reranker_top_n: int = 7
     initial_retrieval_top_k: int = 20
 
     # Hybrid search config
     hybrid_search_enabled: bool = True
-    hybrid_alpha: float = 0.5
+    hybrid_alpha: float = 0.6
 
     # Retrieval scheduling + prompt budget (issue #511)
     retrieval_consolidated_rerank: bool = True
@@ -1520,13 +1547,17 @@ def _build_settings_dict() -> dict:
     return base
 
 
-# Fields that disclose infrastructure topology (URLs) and model identities to
-# a caller. Blanked on GET /settings for callers below the admin role so a
-# viewer/member cannot map the deployment's internal hosts/ports or model
-# inventory. Admins/superadmins (and admin-secret / service-account callers,
-# which are hardcoded to the superadmin role) still see the real values so the
-# Settings form is populated for them.
+# Fields that disclose deployment infrastructure or configuration when
+# returned by GET /settings: data storage location, listening port, CORS and
+# service origins, service URLs, and model identities. Blank them for callers
+# below the admin role so viewers/members cannot map the deployment or its
+# configured model inventory. Admins/superadmins (and admin-secret /
+# service-account callers, which are hardcoded to the superadmin role) still
+# see the real values so the Settings form is populated for them.
 INFRA_REDACTED_FIELDS: tuple[str, ...] = (
+    "data_dir",
+    "port",
+    "backend_cors_origins",
     "ollama_embedding_url",
     "ollama_chat_url",
     "instant_chat_url",
@@ -1542,10 +1573,8 @@ INFRA_REDACTED_FIELDS: tuple[str, ...] = (
     "multimodal_chat_url",
     "multimodal_model",
     # The multimodal allowlist is itself a list of normalized scheme://host:port
-    # origins — exactly the topology (internal hosts/ports) that redaction exists
-    # to hide from viewers/members, and the sibling redaction of multimodal_chat_url
-    # is defeated if the allowlist is returned wholesale. A non-empty list also
-    # discloses that a multimodal backend is wired at all.
+    # origins and reveals deployment topology. A non-empty list also reveals
+    # that a multimodal backend is configured.
     "multimodal_allowed_model_origins",
     # Operator API-key presence flags (issue #622): whether a keyed provider
     # is in use is itself a configuration fact a non-admin should not learn.
@@ -1561,9 +1590,9 @@ _REDACT_TO_FALSE_FIELDS: frozenset[str] = frozenset(
     {"chat_api_key_set", "instant_api_key_set"}
 )
 
-# These booleans are redacted for the same deployment-privacy reason as their
-# related infrastructure fields, but must remain separate from the type-aware
-# blanking set above. They are forced to False for non-admin responses.
+# These feature flags can reveal which optional services are configured. Hide
+# them from non-admin responses alongside the related infrastructure fields,
+# but keep them separate from the type-aware blanking set above.
 _NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS: frozenset[str] = frozenset(
     {
         "wiki_llm_curator_enabled",
@@ -1574,7 +1603,7 @@ _NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS: frozenset[str] = frozenset(
 
 
 def _redact_infra_for_non_admin(settings_dict: dict, role: str) -> dict:
-    """Blank infra-URL/model fields for callers below the admin role.
+    """Blank deployment details for callers below the admin role.
 
     Also forces ``wiki_llm_curator_enabled`` to False for non-admins: the
     curator URL and model are redacted, so leaving the enable flag True would
@@ -1600,8 +1629,10 @@ def _redact_infra_for_non_admin(settings_dict: dict, role: str) -> dict:
             # list[str] response field, so blank it to [] (not "") or SettingsResponse
             # validation would fail for every non-admin. The api-key presence
             # flags (issue #622) are bools and blank to False for the same reason.
-            if field == "multimodal_allowed_model_origins":
+            if field in {"multimodal_allowed_model_origins", "backend_cors_origins"}:
                 settings_dict[field] = []
+            elif field == "port":
+                settings_dict[field] = 0
             elif field in _REDACT_TO_FALSE_FIELDS:
                 settings_dict[field] = False
             else:
@@ -1616,6 +1647,9 @@ def _redact_infra_for_non_admin(settings_dict: dict, role: str) -> dict:
     if isinstance(effective_sources, dict):
         for field in (*INFRA_REDACTED_FIELDS, *_NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS):
             effective_sources.pop(field, None)
+        for field in tuple(effective_sources):
+            if field.startswith("multimodal_"):
+                del effective_sources[field]
     return settings_dict
 
 
@@ -1735,6 +1769,14 @@ _INSTANT_CLIENT_FIELDS = (
     "chat_api_key",
     "lm_studio_ttl",
     "lm_studio_context_length",
+)
+# Settings whose change must reach the running multimodal enrichment client.
+_MULTIMODAL_CLIENT_FIELDS = (
+    "multimodal_chat_url",
+    "multimodal_model",
+    "multimodal_timeout_seconds",
+    "multimodal_concurrency",
+    "multimodal_mode",
 )
 # In unified topology the Instant lane runs on the Thinking pair and control.
 _UNIFIED_INSTANT_CLIENT_FIELDS = (
@@ -1921,12 +1963,17 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
     ):
         background_processor.set_llm_client(_effective_ingestion_client())
     mm_client = getattr(app.state, "multimodal_client", None)
-    if mm_client is not None and (
-        update.multimodal_chat_url is not None or update.multimodal_model is not None
-    ):
+    if mm_client is not None and _update_touches(update, _MULTIMODAL_CLIENT_FIELDS):
+        # Issue #1249: timeout, concurrency and mode reach the live
+        # enrichment client too, not only URL and model. Query-time vision
+        # builds a fresh client per request from live settings, so it needs
+        # no rebind.
         mm_client.reconfigure(
             base_url=settings.multimodal_chat_url,
             model=settings.multimodal_model,
+            timeout=settings.multimodal_timeout_seconds,
+            concurrency=settings.multimodal_concurrency,
+            logical_mode=settings.multimodal_mode or "thinking",
         )
 
 
@@ -2058,6 +2105,73 @@ def _clear_embedding_startup_degrade(app, update: SettingsUpdate) -> None:
         logger.info("Embedding endpoint saved; startup embedding-config degrade cleared")
 
 
+# post_settings/put_settings run in threadpool workers; serialize the KMS
+# worker's check-and-construct so two racing saves cannot start two workers
+# competing for the same job leases (issue #1246).
+_KMS_WORKER_START_LOCK = threading.Lock()
+# Same bound lifespan uses for the boot start.
+_KMS_WORKER_START_TIMEOUT = 10
+
+
+def _start_kms_worker_if_enabled(app, update: SettingsUpdate) -> None:
+    """Start the KMS compile worker when ``kms_enabled`` is saved true live.
+
+    Lifespan starts the worker only when KMS is enabled at boot, so turning
+    it on later reopened the KMS routes and ingest-time job creation with no
+    worker to drain the queue until restart (issue #1246). The handlers are
+    sync ``def`` routes in an anyio worker thread, so ``start()`` runs on the
+    app's event loop via ``anyio.from_thread.run``.
+
+    Like lifespan, a new processor is published to the slot before it is
+    started and stays there when the start fails or times out. A processor
+    in the slot that is not running (a failed boot or live start) is
+    started again on the same object; ``start()`` is retryable and reuses
+    an orphan reset that is still running. A start failure is logged and
+    never fails the save; the next enabling save retries. Turning KMS off
+    live does not stop a running worker: it drains its queue and is stopped
+    at shutdown.
+    """
+    if update.kms_enabled is not True:
+        return
+    with _KMS_WORKER_START_LOCK:
+        if not settings.kms_enabled:
+            return
+        processor = getattr(app.state, "kms_compile_processor", None)
+        if processor is not None and processor.is_running:
+            return
+        if processor is not None and processor.is_stopped:
+            # Lifespan shutdown stopped it; a save racing shutdown must not
+            # start a new poll task after stop().
+            return
+        if processor is None and getattr(app.state, "db_pool", None) is None:
+            logger.warning(
+                "KMS enabled but no database pool is available; "
+                "KMSCompileProcessor not started (starts at next restart)"
+            )
+            return
+        try:
+            if processor is None:
+                processor = KMSCompileProcessor(pool=app.state.db_pool)
+                app.state.kms_compile_processor = processor
+
+            async def _start() -> None:
+                await asyncio.wait_for(
+                    processor.start(), timeout=_KMS_WORKER_START_TIMEOUT
+                )
+
+            anyio.from_thread.run(_start)
+        # CancelledError is a BaseException: it reaches this thread when the
+        # loop cancels the start task (shutdown), and must not fail the save.
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
+            logger.warning(
+                "KMSCompileProcessor live start failed (the next save that "
+                "enables KMS, or a restart, retries): %s",
+                exc,
+            )
+            return
+        logger.info("KMS enabled; KMSCompileProcessor started live (no restart needed)")
+
+
 def _reconcile_file_watcher(request: Request) -> None:
     """Reconcile the running FileWatcher with the saved auto-scan settings.
 
@@ -2102,6 +2216,43 @@ def get_settings(
     return SettingsResponse.model_validate(settings_dict)
 
 
+# Settings writes run in worker threads of a single app process. Keep validation
+# against live settings, the SQLite commit, and publication in writer order.
+_SETTINGS_SAVE_LOCK = threading.Lock()
+
+
+def _save_settings(
+    update: SettingsUpdate, request: Request, conn: sqlite3.Connection
+) -> SettingsResponse:
+    _validate_updated_urls(update)
+    with _SETTINGS_SAVE_LOCK:
+        _enforce_curator_required_when_enabled(update)
+        values = _validate_settings_update(update, validate_urls=False)
+        prior_embedding_identity = _effective_embedding_identity()
+        prior_embedding_config = _prior_embedding_config()
+        _persist_settings(conn, update)
+        _apply_validated_settings(values)
+        if _effective_embedding_identity() != prior_embedding_identity:
+            # The database is already committed. Invalidate readiness before
+            # a client rebind can fail (issue #695).
+            _invalidate_vector_store_readiness(request.app, prior_embedding_config)
+        _clear_embedding_startup_degrade(request.app, update)
+
+    # KMS startup can wait for work on the app loop. Release the write lock
+    # before it, and retain its ordering before the fallible rebind (#1246).
+    _start_kms_worker_if_enabled(request.app, update)
+    with _SETTINGS_SAVE_LOCK:
+        _hot_rebind_llm_clients(request.app, update)
+        if (
+            update.auto_scan_enabled is not None
+            or update.auto_scan_interval_minutes is not None
+        ):
+            _reconcile_file_watcher(request)
+        return SettingsResponse.model_validate(
+            {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
+        )
+
+
 @router.post("/settings/", response_model=SettingsResponse, include_in_schema=False)
 @router.post("/settings", response_model=SettingsResponse)
 @limiter.limit(settings.admin_rate_limit)
@@ -2113,29 +2264,7 @@ def post_settings(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """Apply settings update and persist to database."""
-    _enforce_curator_required_when_enabled(update)
-    values = _validate_settings_update(update)
-    prior_embedding_identity = _effective_embedding_identity()
-    prior_embedding_config = _prior_embedding_config()
-    _persist_settings(conn, update)
-    _apply_validated_settings(values)
-    if _effective_embedding_identity() != prior_embedding_identity:
-        # Before _hot_rebind_llm_clients on purpose: persist has already
-        # committed and that hook is not exception-tolerant, so a rebind
-        # failure must not leave the silent-mismatch window open (issue #695).
-        _invalidate_vector_store_readiness(request.app, prior_embedding_config)
-    _clear_embedding_startup_degrade(request.app, update)
-    _hot_rebind_llm_clients(request.app, update)
-    if (
-        update.auto_scan_enabled is not None
-        or update.auto_scan_interval_minutes is not None
-    ):
-        _reconcile_file_watcher(request)
-    # Re-derive effective_sources now that we've persisted.
-    result = SettingsResponse.model_validate(
-        {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
-    )
-    return result
+    return _save_settings(update, request, conn)
 
 
 @router.put("/settings/", response_model=SettingsResponse, include_in_schema=False)
@@ -2149,28 +2278,7 @@ def put_settings(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """Update settings (upserts into settings_kv)."""
-    _enforce_curator_required_when_enabled(update)
-    values = _validate_settings_update(update)
-    prior_embedding_identity = _effective_embedding_identity()
-    prior_embedding_config = _prior_embedding_config()
-    _persist_settings(conn, update)
-    _apply_validated_settings(values)
-    if _effective_embedding_identity() != prior_embedding_identity:
-        # Before _hot_rebind_llm_clients on purpose: persist has already
-        # committed and that hook is not exception-tolerant, so a rebind
-        # failure must not leave the silent-mismatch window open (issue #695).
-        _invalidate_vector_store_readiness(request.app, prior_embedding_config)
-    _clear_embedding_startup_degrade(request.app, update)
-    _hot_rebind_llm_clients(request.app, update)
-    if (
-        update.auto_scan_enabled is not None
-        or update.auto_scan_interval_minutes is not None
-    ):
-        _reconcile_file_watcher(request)
-    result = SettingsResponse.model_validate(
-        {**_build_settings_dict(), "effective_sources": _compute_effective_sources(conn)}
-    )
-    return result
+    return _save_settings(update, request, conn)
 
 
 @router.get("/csrf-token")
@@ -2215,7 +2323,8 @@ def _embedding_probe_payload(url: str) -> dict:
 
 
 @router.get("/settings/connection")
-async def test_connection(user: dict = Depends(get_current_active_user)):
+@limiter.limit(settings.admin_rate_limit)
+async def test_connection(request: Request, user: dict = Depends(get_current_active_user)):
     """Test connectivity to Ollama endpoints and reranker.
 
     The embeddings target is probed with a minimal POST embedding request
@@ -2242,8 +2351,9 @@ async def test_connection(user: dict = Depends(get_current_active_user)):
         "embeddings": settings.ollama_embedding_url,
         "chat": settings.ollama_chat_url,
     }
-    if settings.reranker_url:
-        targets["reranker"] = settings.reranker_url
+    reranker_url = (settings.reranker_url or "").strip()
+    if reranker_url:
+        targets["reranker"] = reranker_url
 
     # Role-aware redaction (issue #660): callers below the admin role must not
     # learn the deployment's inference topology. Applied to the finished
@@ -2357,14 +2467,9 @@ class _ProbeBody(BaseModel):
     model: str
     api_key: Optional[str] = None
 
-    @field_validator("model", "api_key")
+    @field_validator("model")
     @classmethod
     def _reject_control_characters(cls, v: Optional[str]) -> Optional[str]:
-        # Same invariant as SettingsUpdate's curator-model validator: control
-        # characters must never reach outbound requests. For api_key this is
-        # load-bearing — a CRLF would otherwise be rejected late by h11 and
-        # surface as a misleading "unreachable" probe status instead of a
-        # clean validation error.
         if v is not None and any(ord(c) < 32 or ord(c) == 127 for c in v):
             raise ValueError("must not contain control characters")
         return v
@@ -2386,9 +2491,7 @@ class _ProbeBody(BaseModel):
     @field_validator("api_key")
     @classmethod
     def _bound_api_key(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and len(v) > 4096:
-            raise ValueError("api_key must be at most 4096 characters")
-        return v
+        return _validate_api_key(v)
 
 
 @router.post("/settings/probe")
@@ -2458,9 +2561,21 @@ class _CuratorTestBody(BaseModel):
     url: Optional[str] = None
     model: Optional[str] = None
 
+    @field_validator("url", mode="before")
+    @classmethod
+    def _validate_url(cls, value):
+        return SettingsUpdate.validate_curator_url(value)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, value):
+        return SettingsUpdate.validate_curator_model(value)
+
 
 @router.post("/settings/curator/test")
+@limiter.limit(settings.admin_rate_limit)
 async def test_curator_connection(
+    request: Request,
     body: Optional[_CuratorTestBody] = None,
     _role: dict = Depends(require_role("admin")),
     _csrf_token: str = Depends(csrf_protect),
@@ -2476,7 +2591,11 @@ async def test_curator_connection(
     the client; errors are surfaced in the body so the UI can render
     them inline.
     """
-    from app.services.curator_ssrf import CuratorURLBlocked, assert_curator_url_safe
+    from app.services.curator_ssrf import (
+        CuratorURLBlocked,
+        assert_curator_url_safe,
+        local_curator_opt_in_enabled,
+    )
 
     url = (body.url if body and body.url is not None else settings.wiki_llm_curator_url) or ""
     model = (
@@ -2491,9 +2610,10 @@ async def test_curator_connection(
             "error": "Curator URL and model are required.",
         }
 
-    # SSRF guard.
+    # SSRF guard. It resolves DNS (blocking getaddrinfo), so it runs off the
+    # event loop (issue #1251).
     try:
-        assert_curator_url_safe(url)
+        await asyncio.to_thread(assert_curator_url_safe, url)
     except CuratorURLBlocked as e:
         return {
             "ok": False,
@@ -2537,11 +2657,12 @@ async def test_curator_connection(
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=False,
-            transport=SSRFSafeTransport(),
+            # Same ALLOW_LOCAL_CURATOR opt-in as the guard above (issue #1251).
+            transport=SSRFSafeTransport(opt_in_enabled=local_curator_opt_in_enabled),
         ) as client:
             resp = await client.post(endpoint, json=payload)
         latency_ms = int((_time.monotonic() - started) * 1000)
-        if resp.status_code >= 300:
+        if not 200 <= resp.status_code < 300:
             logger.debug(
                 "Curator probe error body (HTTP %d): %s",
                 resp.status_code,
@@ -2551,21 +2672,22 @@ async def test_curator_connection(
                 "ok": False,
                 "model": model,
                 "latency_ms": latency_ms,
-                # issue #982 Family A: bounded summary in the admin-channel
-                # error; full body at DEBUG.
+                # Issue #982: the admin response keeps only a bounded summary.
                 "error": (
                     f"Curator returned HTTP {resp.status_code} "
                     f"(body_len={len(resp.text)})"
                 ),
             }
-        # Parsing the response is best-effort — if the model returns plain
-        # text instead of JSON, the test still passes (the curator client
-        # in PR C does robust JSON extraction during real runs).
+        try:
+            content = resp.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            content = None
+        ok = isinstance(content, str) and bool(content.strip())
         return {
-            "ok": True,
+            "ok": ok,
             "model": model,
             "latency_ms": latency_ms,
-            "error": None,
+            "error": None if ok else "Curator returned no usable model reply.",
         }
     except httpx.TimeoutException:
         latency_ms = int((_time.monotonic() - started) * 1000)

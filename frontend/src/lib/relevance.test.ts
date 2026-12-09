@@ -62,7 +62,7 @@ describe("getRelevanceLabel", () => {
     it("test_distance_tangential — getRelevanceLabel(0.9, 'distance').text === 'Tangential'", () => {
       const result = getRelevanceLabel(0.9, "distance");
       expect(result.text).toBe("Tangential");
-      expect(result.color).toBe("text-destructive");
+      expect(result.color).toBe("text-muted-foreground");
     });
 
     it("test_distance_boundary_056 — getRelevanceLabel(0.56, 'distance').text === 'Highly Relevant' (inclusive, better side)", () => {
@@ -121,7 +121,7 @@ describe("getRelevanceLabel", () => {
     it("test_rerank_tangential — getRelevanceLabel(0.05, 'rerank').text === 'Tangential'", () => {
       const result = getRelevanceLabel(0.05, "rerank");
       expect(result.text).toBe("Tangential");
-      expect(result.color).toBe("text-destructive");
+      expect(result.color).toBe("text-muted-foreground");
     });
 
     it("test_rerank_boundary_07 — getRelevanceLabel(0.7, 'rerank').text === 'Highly Relevant' (inclusive, better side)", () => {

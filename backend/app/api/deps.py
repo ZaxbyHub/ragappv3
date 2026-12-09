@@ -13,6 +13,8 @@ from enum import IntEnum
 from threading import Lock
 from typing import TYPE_CHECKING, Optional
 
+import anyio
+import anyio.to_thread
 from fastapi import Cookie, Depends, Header, HTTPException, Query, Request
 
 from app.config import Settings, settings
@@ -145,14 +147,53 @@ if TYPE_CHECKING:
     from app.services.vector_store import VectorStore
 
 
-def get_db():
-    """Yield a database connection from the pool, releasing it when done."""
+# Release tasks whose awaiting request teardown was cancelled (see get_db).
+_pending_releases: set[asyncio.Future] = set()
+
+
+async def get_db():
+    """Yield a database connection from the pool, releasing it when done.
+
+    An ``async`` generator so the checkout runs on the pool's dedicated
+    checkout executor (``get_connection_async``) instead of the anyio worker
+    pool: a sync generator held a worker token for the whole wait on an
+    exhausted pool, starving every sync dependency such as ``csrf_protect``
+    (issue #1220). ``get_connection_async`` keeps the exhaustion
+    ``RuntimeError`` and returns a connection whose checkout completes after
+    the awaiting request was cancelled.
+
+    The release runs on a worker thread, as the sync generator's teardown did:
+    ``release_connection`` rolls back a connection left in a transaction, and
+    when a cancelled request's ``asyncio.to_thread`` write is still running on
+    the connection that rollback waits on the SQLite mutex for up to
+    ``busy_timeout``, which would stall the event loop. The thread gets a
+    fresh ``CapacityLimiter(1)`` (as FastAPI's ``contextmanager_in_threadpool``
+    exit does) so teardown never queues behind the default worker pool that an
+    exhausted pool can saturate (#1220). The release is scheduled as its own
+    task and awaited through ``asyncio.shield``: a cancellation that reaches
+    the teardown interrupts only the wait, never the release itself (a bare
+    ``await`` would let a cancel delivered at anyio's pre-submit checkpoint
+    skip the release and leak the connection), and is re-raised.
+    """
     pool = get_pool(str(settings.sqlite_path))
-    conn = pool.get_connection()
+    conn = await pool.get_connection_async()
     try:
         yield conn
     finally:
-        pool.release_connection(conn)
+        release = asyncio.ensure_future(
+            anyio.to_thread.run_sync(
+                pool.release_connection, conn, limiter=anyio.CapacityLimiter(1)
+            )
+        )
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+            # Only this wait was cancelled; the shielded task still completes
+            # the release. Hold a strong reference until it does (the event
+            # loop keeps only weak references to tasks).
+            _pending_releases.add(release)
+            release.add_done_callback(_pending_releases.discard)
+            raise
 
 
 def get_db_pool(request: Request) -> SQLiteConnectionPool:

@@ -69,8 +69,33 @@ vi.mock("@/components/ui/sheet", () => ({
   Sheet: ({ children, open, modal }: { children: React.ReactNode; open?: boolean; modal?: boolean; onOpenChange?: (open: boolean) => void }) => {
     return <div data-testid="sheet-mock" data-open={open ? "true" : "false"} data-modal={modal === false ? "false" : "true"}>{open ? children : null}</div>;
   },
-  SheetContent: ({ children, className, side, overlay }: { children: React.ReactNode; className?: string; side?: string; overlay?: boolean }) => (
-    <div data-testid="sheet-content" data-side={side} data-overlay={overlay === false ? "false" : "true"} className={className}>
+  SheetContent: ({
+    children,
+    className,
+    side,
+    overlay,
+    onEscapeKeyDown,
+  }: {
+    children: React.ReactNode;
+    className?: string;
+    side?: string;
+    overlay?: boolean;
+    // Faithful to Radix DialogContent: DismissableLayer invokes this on
+    // Escape at document-capture (before window-level listeners), so the
+    // #1060 regression test drives it through the DOM-node property below.
+    onEscapeKeyDown?: (event: { preventDefault: () => void }) => void;
+  }) => (
+    <div
+      data-testid="sheet-content"
+      data-side={side}
+      data-overlay={overlay === false ? "false" : "true"}
+      className={className}
+      ref={(el) => {
+        if (el) {
+          (el as HTMLElement & { onEscapeKeyDown?: (event: { preventDefault: () => void }) => void }).onEscapeKeyDown = onEscapeKeyDown;
+        }
+      }}
+    >
       {children}
     </div>
   ),
@@ -289,6 +314,65 @@ describe("ChatShell Mobile Layout", () => {
       expect(closedMain).not.toBeNull();
       const pad = (closedMain as HTMLElement).style.paddingBottom;
       expect(pad === "" || pad === "0px").toBe(true);
+    });
+  });
+
+  describe("test_evidence_sheet_open_flag (issue #1256)", () => {
+    it("publishes evidenceSheetOpen while the below-lg sheet is open at either snap, and clears it on close and unmount", () => {
+      const setEvidenceSheetOpen = vi.fn();
+      (mockStoreState as unknown as Record<string, unknown>).setEvidenceSheetOpen = setEvidenceSheetOpen;
+      mockStoreState.rightPaneOpen = true;
+      mockStoreState.activeRightTab = "evidence";
+      matchMediaMatches = true; // below-lg
+
+      const view = render(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      // Peek (45vh): published.
+      expect(setEvidenceSheetOpen).toHaveBeenCalledTimes(1);
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(true);
+
+      // Snapping between 45vh and 85vh keeps the flag set (no re-publish).
+      fireEvent.click(screen.getByRole("button", { name: "Expand evidence sheet" }));
+      fireEvent.click(screen.getByRole("button", { name: "Collapse evidence sheet" }));
+      expect(setEvidenceSheetOpen).toHaveBeenCalledTimes(1);
+
+      // Closing the pane clears it.
+      mockStoreState.rightPaneOpen = false;
+      view.rerender(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(false);
+
+      // Re-opening publishes again; unmount clears it.
+      mockStoreState.rightPaneOpen = true;
+      view.rerender(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(true);
+      view.unmount();
+      expect(setEvidenceSheetOpen).toHaveBeenLastCalledWith(false);
+    });
+
+    it("does not publish evidenceSheetOpen at lg+ with the pane open", () => {
+      const setEvidenceSheetOpen = vi.fn();
+      (mockStoreState as unknown as Record<string, unknown>).setEvidenceSheetOpen = setEvidenceSheetOpen;
+      mockStoreState.rightPaneOpen = true;
+      mockStoreState.activeRightTab = "evidence";
+      matchMediaMatches = false; // lg+
+
+      render(
+        <BrowserRouter>
+          <ChatShell />
+        </BrowserRouter>
+      );
+      expect(setEvidenceSheetOpen).not.toHaveBeenCalled();
     });
   });
 
@@ -1054,6 +1138,12 @@ describe("Evidence drawer non-modality + Escape focus restore (issue #508 WU-12)
     expect(document.activeElement).toBe(composer);
   });
 
+  // NOTE (#1060): this drives the window-level Escape handler directly. On the
+  // mobile (Radix Sheet) path real Radix consumes Escape at document-capture
+  // and calls the sheet's own onEscapeKeyDown instead; that path is covered by
+  // the onEscapeKeyDown test below and, against the real primitive, by
+  // frontend/e2e/k08-evidence-sheet-snap.spec.ts (the mocked Sheet here does
+  // not model that consumption).
   it("Escape closes the pane and restores focus to the citation chip anchor", async () => {
     matchMediaMatches = true;
     mockStoreState.rightPaneOpen = true;
@@ -1071,6 +1161,48 @@ describe("Evidence drawer non-modality + Escape focus restore (issue #508 WU-12)
     document.body.appendChild(chip);
 
     fireEvent.keyDown(window, { key: "Escape" });
+    expect(mockStoreState.closeRightPane).toHaveBeenCalledTimes(1);
+
+    await flushAnimationFrames();
+    expect(document.activeElement).toBe(chip);
+    document.body.removeChild(chip);
+  });
+
+  it("the mobile sheet's own Radix escape path closes the pane and restores chip focus (issue #1060)", async () => {
+    matchMediaMatches = true;
+    mockStoreState.rightPaneOpen = true;
+    mockStoreState.evidenceReturnFocusId = "msg-9";
+
+    render(
+      <BrowserRouter>
+        <ChatShell />
+      </BrowserRouter>
+    );
+
+    const chip = document.createElement("span");
+    chip.setAttribute("data-citation-chip-message", "msg-9");
+    chip.tabIndex = -1;
+    document.body.appendChild(chip);
+
+    // Radix's DismissableLayer consumes Escape at document-capture with
+    // preventDefault() BEFORE ChatShell's window-level listener, so while
+    // the sheet is mounted the window path never fires (issue #1060). Drive
+    // the sheet's own onEscapeKeyDown exactly as Radix does.
+    const bottom = Array.from(document.querySelectorAll("[data-testid='sheet-content']")).find(
+      (el) => el.getAttribute("data-side") === "bottom"
+    );
+    const onEscapeKeyDown = (bottom as unknown as {
+      onEscapeKeyDown?: (event: { preventDefault: () => void }) => void;
+    }).onEscapeKeyDown;
+    expect(onEscapeKeyDown).toBeInstanceOf(Function);
+
+    const event = { preventDefault: vi.fn() };
+    act(() => {
+      onEscapeKeyDown!(event);
+    });
+    // The handler consumes the event (standing Radix's own dismiss down)
+    // and drives the shared close-and-restore path itself.
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
     expect(mockStoreState.closeRightPane).toHaveBeenCalledTimes(1);
 
     await flushAnimationFrames();

@@ -42,6 +42,20 @@ describe("getSourceBadgeLabel", () => {
 describe("SourceCards synthesized badge", () => {
   const noop = () => {};
 
+  it("preserves the opening word and renders snippet markup as text", () => {
+    const snippet = "Recirculation interval <em>note</em>";
+    const { container } = render(
+      <SourceCards
+        sources={[{ id: "source", filename: "manual.pdf", snippet }]}
+        onSourceClick={noop}
+        onViewAll={noop}
+      />,
+    );
+
+    expect(screen.getByText(snippet)).toBeVisible();
+    expect(container.querySelector("em")).toBeNull();
+  });
+
   it("shows a Synthesized badge and suppresses the relevance label for synthesized sources", () => {
     const synthesized: Source = {
       id: "syn",

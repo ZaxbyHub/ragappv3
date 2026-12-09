@@ -20,7 +20,7 @@ Parse the MODE: DEEP_DIVE header to extract:
 - `profile`: one of standard | security | ux | architecture | full (default: standard)
 - `max_explorers`: integer 1..8 (default: 6, or 8 for full profile)
 - `output`: markdown | json (default: markdown)
-- `update_main`: boolean (default: true) — whether to fetch/ff-only main before starting
+- `update_main`: boolean (default: true) — whether to refresh and fast-forward the default branch before starting
 - `allow_dirty`: boolean (default: false) — whether to proceed with uncommitted changes
 
 If the header is malformed or missing required fields, report the error and stop.
@@ -28,7 +28,7 @@ If the header is malformed or missing required fields, report the error and stop
 ## Step 1 — Repo Readiness
 
 1. Check git working tree status. If dirty and `allow_dirty` is false, warn the user and ask whether to proceed. Do NOT proceed automatically.
-2. If `update_main` is true and tree is clean: check current branch. If not on `main`, report current branch to user and ASK FOR CONFIRMATION before switching. Only after explicit user approval: `git fetch origin main && git checkout main && git merge --ff-only origin/main`. If ff-only fails, warn the user and ask before proceeding.
+2. If `update_main` is true and the tree is clean, run `git symbolic-ref --short refs/remotes/origin/HEAD`. It prints `origin/<name>` (currently `origin/master`). If the ref is unavailable, refresh it with `git remote set-head origin --auto` and resolve it again. Strip the `origin/` prefix to get `<name>`. If the current branch differs from `<name>`, report it and wait for explicit approval before running `git switch <name>`. With `<name>` checked out, run `git fetch origin <name>` followed by `git merge --ff-only origin/<name>`. If resolution, switch, fetch, or fast-forward fails, report the error and ask before proceeding.
 3. Record the current HEAD commit hash for the report.
 
 ## Step 2 — Scope Resolution

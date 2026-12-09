@@ -341,21 +341,26 @@ function AdminUsersPageContent({ authOwner, principalGeneration }: { authOwner: 
   };
   const runDialogMutation = async (kind: DialogKind, userId: number | null,
     work: () => Promise<unknown>, apply: ((users: User[]) => User[]) | null,
-    success: string, failure: string): Promise<void> => {
+    success: string, failure: string): Promise<boolean> => {
     const value = dialogRef.current;
-    if (!dialog || value?.token !== dialog.token || !currentDialog(value) || value.kind !== kind || (value.user?.id ?? null) !== userId || value.mutation) return;
+    if (!dialog || value?.token !== dialog.token || !currentDialog(value) || value.kind !== kind || (value.user?.id ?? null) !== userId || value.mutation) return false;
     const attempt = {};
     value.mutation = attempt;
     publishDialog(value);
     try {
       await work();
-      if (!isCurrentSession()) return;
-      if (apply) setUsers(previous => isCurrentSession() ? apply(previous) : previous);
-      toast.success(success);
-      if (currentDialog(value) && value.mutation === attempt) closeDialog(value);
-      if (kind === "create" && isCurrentSession()) void latestFetchUsers.current();
+      if (isCurrentSession()) {
+        if (apply) setUsers(previous => isCurrentSession() ? apply(previous) : previous);
+        toast.success(success);
+        if (currentDialog(value) && value.mutation === attempt) closeDialog(value);
+        if (kind === "create") void latestFetchUsers.current();
+      }
+      // #1224: success/failure must be observable across the onX callback
+      // boundary so dialogs only reset their fields when the mutation landed.
+      return true;
     } catch (error) {
       if (isCurrentSession()) toast.error(errorDetail(error, failure));
+      return false;
     } finally {
       if (currentDialog(value) && value.mutation === attempt) {
         value.mutation = null;

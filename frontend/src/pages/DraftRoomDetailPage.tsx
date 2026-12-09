@@ -151,20 +151,22 @@ export default function DraftRoomDetailPage() {
     };
   }, [isDirty, setConfirmLeave]);
 
-  const [derivedStatus, setDerivedStatus] = useState<DraftDerivedStatus>({
-    sourceOnly: false,
-    retrievalPartial: false,
-    evidenceInvalidated: false,
-  });
+  const [derivedStatus, setDerivedStatus] = useState<{
+    draftId: number;
+    status: DraftDerivedStatus;
+  }>();
+  const status = derivedStatus?.draftId === draftIdNum ? derivedStatus.status : undefined;
   const handleDerivedStatus = useCallback((next: DraftDerivedStatus) => {
     setDerivedStatus((prev) =>
-      prev.sourceOnly === next.sourceOnly &&
-      prev.retrievalPartial === next.retrievalPartial &&
-      prev.evidenceInvalidated === next.evidenceInvalidated
+      prev?.draftId === draftIdNum &&
+      prev.status.sourceOnly === next.sourceOnly &&
+      prev.status.retrievalPartial === next.retrievalPartial &&
+      prev.status.evidenceInvalidated === next.evidenceInvalidated &&
+      prev.status.stageFailure === next.stageFailure
         ? prev
-        : next
+        : { draftId: draftIdNum, status: next }
     );
-  }, []);
+  }, [draftIdNum]);
 
   const workspaceRef = useRef<DraftWorkspaceHandle>(null);
   const handleRerunResearch = useCallback(() => workspaceRef.current?.requestCompile("research"), []);
@@ -258,15 +260,17 @@ export default function DraftRoomDetailPage() {
         draft={draft}
         detail={detail}
         factStatus={(detail.current_revision_summary?.fact_status ?? null) as DraftFactStatus | null}
-        sourceOnly={derivedStatus.sourceOnly}
-        retrievalPartial={derivedStatus.retrievalPartial}
-        evidenceInvalidated={derivedStatus.evidenceInvalidated}
+        sourceOnly={status?.sourceOnly ?? false}
+        retrievalPartial={status?.retrievalPartial ?? false}
+        evidenceInvalidated={status?.evidenceInvalidated ?? false}
+        stageFailure={status?.stageFailure}
         vaultAccess={draft.vault_access}
         onRerunResearch={handleRerunResearch}
         onRerunNewsroom={handleRerunNewsroom}
       />
 
       <DraftWorkspace
+        key={draftIdNum}
         ref={workspaceRef}
         draftId={draftIdNum}
         draft={draft}

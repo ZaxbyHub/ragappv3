@@ -55,7 +55,13 @@ from app.services.eval_adapter import (
     RetrievalOutcome,
 )
 from app.services.feedback_reranker import FeedbackReranker
-from app.services.llm_client import LLMClient, LLMError, ReasoningDelta
+from app.services.llm_client import (
+    LLMClient,
+    LLMError,
+    ReasoningDelta,
+    instant_endpoint_configured,
+    thinking_endpoint_configured,
+)
 from app.services.memory_store import MemoryStore
 from app.services.prompt_builder import PromptBuilderService, calculate_primary_count
 from app.services.query_transformer import QueryPlanner, QueryTransformer
@@ -444,13 +450,38 @@ class RAGEngine:
 
     @property
     def thinking_client(self) -> LLMClient:
-        """LLM client for Thinking mode. Falls back to ``self.llm_client`` when no explicit override was passed at construction."""
-        return self._thinking_client_override or self.llm_client
+        """LLM client for Thinking mode. Falls back to ``self.llm_client`` when no explicit override was passed at construction.
+
+        An override whose endpoint pair a settings save has cleared (the
+        client is parked, issue #1246) is skipped; the pair is read live.
+        In production lifespan makes ``self.llm_client`` the same object as
+        the Thinking override, so this check changes the result only when a
+        distinct Thinking override exists; it never returns a configured
+        lane in place of a cleared Thinking lane.
+        """
+        override = self._thinking_client_override
+        if override is not None and thinking_endpoint_configured(settings):
+            return override
+        return self.llm_client
 
     @property
     def instant_client(self) -> LLMClient:
-        """LLM client for Instant mode. Falls back to ``self.llm_client`` when no explicit override was passed at construction."""
-        return self._instant_client_override or self.llm_client
+        """LLM client for Instant mode. Falls back to ``self.llm_client`` when no explicit override was passed at construction.
+
+        Never returns a client whose lane is unconfigured (issue #1246): an
+        override whose pair a settings save cleared is skipped, and the
+        ``self.llm_client`` fallback (the Thinking lane's client) is used
+        only while the Thinking pair is configured.
+
+        Raises:
+            LLMError: no configured chat lane remains.
+        """
+        override = self._instant_client_override
+        if override is not None and instant_endpoint_configured(settings):
+            return override
+        if thinking_endpoint_configured(settings):
+            return self.llm_client
+        raise LLMError("no configured chat lane")
 
     @property
     def aux_llm_client(self) -> LLMClient:
@@ -1197,7 +1228,18 @@ class RAGEngine:
             effective_reranker_top_n = settings.instant_reranker_top_n
             effective_memory_top_k = settings.instant_memory_context_top_k
             effective_max_tokens = settings.instant_max_tokens
-            active_client = self.instant_client
+            try:
+                active_client = self.instant_client
+            except LLMError as exc:
+                # Both chat lanes were cleared after the route's 409 guard
+                # (issue #1246): fail like a generation with no lane left.
+                if stream:
+                    _merge_request_llm_failure(
+                        {"status": "error", "error": str(exc), "stream": True}
+                    )
+                    yield {"type": "error", "message": str(exc), "code": "LLM_ERROR"}
+                    return
+                raise RAGEngineError(f"LLM chat failed: {exc}") from exc
         else:
             effective_initial_top_k = self.initial_retrieval_top_k
             effective_reranker_top_n = self.reranker_top_n
@@ -1970,10 +2012,13 @@ class RAGEngine:
                     and not skip_fused_evaluation
                 ):
                     try:
-                        evaluator_key = id(self.aux_llm_client)
+                        # Read once: a concurrent save can change which lane
+                        # the accessor returns (issue #1246).
+                        aux = self.aux_llm_client
+                        evaluator_key = id(aux)
                         if evaluator_key not in self._retrieval_evaluators:
                             self._retrieval_evaluators[evaluator_key] = RetrievalEvaluator(
-                                self.aux_llm_client
+                                aux
                             )
                         _fusion_evaluator = self._retrieval_evaluators[evaluator_key]
                         eval_result = await _fusion_evaluator.evaluate(
@@ -3677,10 +3722,13 @@ class RAGEngine:
                     and not skip_evaluation
                 ):
                     try:
-                        evaluator_key = id(self.aux_llm_client)
+                        # Read once: a concurrent save can change which lane
+                        # the accessor returns (issue #1246).
+                        aux = self.aux_llm_client
+                        evaluator_key = id(aux)
                         if evaluator_key not in self._retrieval_evaluators:
                             self._retrieval_evaluators[evaluator_key] = RetrievalEvaluator(
-                                self.aux_llm_client
+                                aux
                             )
                         retrieval_evaluator = self._retrieval_evaluators[evaluator_key]
                         eval_result = await retrieval_evaluator.evaluate(
@@ -3760,7 +3808,16 @@ class RAGEngine:
         """
         target = client or self.llm_client
         last_error: Optional[LLMError] = None
-        for candidate in self._fallback_clients(target):
+        chain = self._fallback_clients(target)
+        if not chain:
+            # Every candidate is a cleared lane's parked client (issue #1246).
+            no_lane = LLMError("no configured chat lane")
+            _merge_request_llm_failure(
+                {"status": "error", "error": str(no_lane), "stream": True}
+            )
+            yield {"type": "error", "message": str(no_lane), "code": "LLM_ERROR"}
+            return
+        for candidate in chain:
             emitted_content = False
             try:
                 # Forward an explicit per-request temperature when provided
@@ -3866,7 +3923,13 @@ class RAGEngine:
         """
         target = client or self.llm_client
         last_error: Optional[LLMError] = None
-        for candidate in self._fallback_clients(target):
+        chain = self._fallback_clients(target)
+        if not chain:
+            # Every candidate is a cleared lane's parked client (issue #1246).
+            no_lane = LLMError("no configured chat lane")
+            _merge_request_llm_failure({"status": "error", "error": str(no_lane)})
+            raise RAGEngineError(f"LLM chat failed: {no_lane}") from no_lane
+        for candidate in chain:
             try:
                 # Forward an explicit per-request temperature when provided
                 # (issue #510 CHAT-003); omitted keeps the provider default.
@@ -3962,12 +4025,34 @@ class RAGEngine:
         Exact duplicates (same url AND model) still collapse to one entry.
         Clients without a usable base_url attribute (test fakes) fall back to
         an identity-based key so distinct fakes are never collapsed.
+
+        Clients of lanes whose endpoint pair a settings save cleared are
+        dropped from every position, the primary included (issue #1246). The
+        result is empty when no configured lane remains; both callers turn
+        that into their ``no configured chat lane`` error.
         """
-        candidates = [primary, self.instant_client, self.thinking_client, self.llm_client]
+        instant_override = self._instant_client_override
+        thinking_override = self._thinking_client_override
+        candidates = [
+            primary,
+            instant_override or self.llm_client,
+            thinking_override or self.llm_client,
+            self.llm_client,
+        ]
+        # Clients of lanes whose endpoint pair a settings save cleared (the
+        # parked clients, issue #1246) are never tried, not even as the
+        # primary. ``self.llm_client`` is the Thinking lane's client.
+        cleared: List[LLMClient] = []
+        if instant_override is not None and not instant_endpoint_configured(settings):
+            cleared.append(instant_override)
+        if not thinking_endpoint_configured(settings):
+            cleared.extend(c for c in (thinking_override, self.llm_client) if c is not None)
         out: List[LLMClient] = []
         seen: set[tuple] = set()
         for candidate in candidates:
             if candidate is None:
+                continue
+            if any(candidate is c for c in cleared):
                 continue
             url = getattr(candidate, "base_url", None)
             if url:
@@ -4700,12 +4785,14 @@ class RAGEngine:
             indexed_file_ids=indexed_file_ids,
         )
         capped = relevant_chunks[:top_k]
+        file_rank_slots = tuple(src.file_id or None for src in capped)
         return RetrievalOutcome(
             status="ok",
-            retrieved_ids=[src.file_id for src in capped if src.file_id],
+            retrieved_ids=[file_id for file_id in file_rank_slots if file_id is not None],
             artifact_ids=[
                 src.artifact_id for src in capped if getattr(src, "artifact_id", None)
             ],
+            file_rank_slots=file_rank_slots,
         )
 
     # ------------------------------------------------------------------
