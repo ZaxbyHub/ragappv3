@@ -555,9 +555,24 @@ class TestEngineFallbackAndAgentic:
         thinking = lc.create_thinking_client()
         instant = lc.create_instant_client()
         engine = self._engine(thinking, instant)
-        assert engine._candidate_max_tokens(thinking, thinking, 32768) == 32768
-        assert engine._candidate_max_tokens(instant, thinking, 32768) == 4096
-        assert engine._candidate_max_tokens(instant, thinking, 1000) == 1000
+        messages = [
+            {"role": "system", "content": "System instructions for a short chat."},
+            {"role": "user", "content": "What is the answer?"},
+        ]
+        from app.services.token_accounting import chat_prompt_token_count
+
+        prompt_tokens = chat_prompt_token_count(messages)
+        thinking_remaining = engine._candidate_context_limit(thinking) - prompt_tokens
+        instant_remaining = engine._candidate_context_limit(instant) - prompt_tokens
+        assert engine._candidate_max_tokens(thinking, thinking, 32768, messages) == min(
+            32768, thinking_remaining
+        )
+        assert engine._candidate_max_tokens(instant, thinking, 32768, messages) == min(
+            4096, instant_remaining
+        )
+        assert engine._candidate_max_tokens(instant, thinking, 1000, messages) == min(
+            1000, instant_remaining
+        )
 
     def test_cross_lane_fallback_reports_the_serving_mode(self):
         thinking = lc.create_thinking_client()

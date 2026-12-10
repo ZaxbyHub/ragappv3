@@ -2620,9 +2620,13 @@ async def non_stream_chat_response(
     citation_confidence = None
     unverifiable_claims = None
 
+    # Keep the JSON response contract while using the provider's per-chunk
+    # read timeout for thinking requests.
+    use_streaming_transport = (mode or settings.default_chat_mode) == ChatMode.THINKING
     try:
         async for chunk in rag_engine.query(
             message, history, stream=False, vault_id=vault_id, mode=mode,
+            stream_provider=use_streaming_transport,
             require_vault=require_vault, user_id=user_id,
             temperature=temperature, retrieval_mode=retrieval_mode,
             citation_mode=citation_mode, metadata_filter=metadata_filter,

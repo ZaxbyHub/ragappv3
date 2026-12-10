@@ -15,7 +15,11 @@ from app.config import settings
 from app.services.citation_validator import PROMPT_REFUSAL_SENTENCE
 from app.services.document_retrieval import RAGSource
 from app.services.memory_store import MemoryRecord
-from app.services.token_accounting import count_tokens
+from app.services.token_accounting import (
+    chat_prompt_token_count,
+    conservative_token_count,
+    count_tokens,
+)
 
 if TYPE_CHECKING:
     from app.services.kms_retrieval import KMSEvidence
@@ -358,6 +362,9 @@ class PromptBuilderService:
         kms_evidence: Optional[List["KMSEvidence"]] = None,
         system_prompt_override: Optional[str] = None,
         citation_mode: Optional[str] = None,
+        *,
+        max_prompt_tokens: Optional[int] = None,
+        offered_label_capture: Optional[Dict[str, set[str]]] = None,
     ) -> List[Dict[str, str]]:
         """Build the complete message list for LLM completion.
 
@@ -410,9 +417,22 @@ class PromptBuilderService:
             suppressed = " ".join(kept)
             return suppressed if suppressed.strip() else None
 
+        # Count formatted source blocks, including escaped metadata and match markers.
+        # Reserve space for the two section headings, the anchor heading, and separators.
+        source_tokens_left = None
+        first_rendered_section: Optional[str] = None
+        if (
+            settings.parent_retrieval_enabled
+            and any(chunk.parent_window_text for chunk in chunks)
+            and type(settings.context_max_tokens) is int
+            and settings.context_max_tokens > 0
+        ):
+            source_tokens_left = max(0, settings.context_max_tokens - 32)
+
         def _format_if_unique(
             chunk: "RAGSource", label_index: int
         ) -> Optional[str]:
+            nonlocal first_rendered_section, source_tokens_left
             suppressed_text = _suppress_covered_sentences(chunk.text)
             suppressed_parent = _suppress_covered_sentences(
                 chunk.parent_window_text
@@ -427,7 +447,21 @@ class PromptBuilderService:
                 text=suppressed_text or "",
                 parent_window_text=suppressed_parent,
             )
-            return self.format_chunk(adjusted, label_index)
+            section = self.format_chunk(adjusted, label_index)
+            if source_tokens_left is None:
+                return section
+            cost = conservative_token_count(section) + 2
+            if cost > source_tokens_left and adjusted.parent_window_text and adjusted.text:
+                section = self.format_chunk(
+                    dataclasses.replace(adjusted, parent_window_text=None), label_index
+                )
+                cost = conservative_token_count(section) + 2
+            if cost > source_tokens_left:
+                return None
+            source_tokens_left -= cost
+            if label_index == 1:
+                first_rendered_section = section
+            return section
 
         primary_sections = [
             section
@@ -578,7 +612,12 @@ class PromptBuilderService:
             top_chunk = primary_chunks[0]
             top_chunk_tokens = max(1, int(len(top_chunk.text) / 3.5))
             if top_chunk_tokens <= settings.context_max_tokens * 0.5:
-                anchor_box[0] = self.format_chunk(top_chunk, 1)
+                if source_tokens_left is None:
+                    anchor_box[0] = self.format_chunk(top_chunk, 1)
+                elif first_rendered_section and (
+                    conservative_token_count(first_rendered_section) + 2 <= source_tokens_left
+                ):
+                    anchor_box[0] = first_rendered_section
 
         def _compose_user_content(omission_note: Optional[str]) -> str:
             """Assemble the final user message content from the current
@@ -626,11 +665,18 @@ class PromptBuilderService:
             )
             return user_content
 
-        # Optional total prompt budget (issue #511 FULL-ENH-01). Disabled by
-        # default: with prompt_budget_enabled off (or unusable settings) the
-        # assembly below is byte-identical to the pre-budget behavior and
-        # last_budget_report is None.
+        # The optional configured budget and the selected client's window
+        # both apply. Only run the shedding pass if it may remove anything.
         budget = self._resolve_budget()
+        if max_prompt_tokens is not None:
+            if budget is not None:
+                budget = min(budget, max_prompt_tokens)
+            elif chat_prompt_token_count([
+                {"content": effective_prompt},
+                *history_messages,
+                {"content": _compose_user_content(None)},
+            ]) > max_prompt_tokens:
+                budget = max_prompt_tokens
         omission_note: Optional[str] = None
         if budget is None:
             self.last_budget_report = None
@@ -646,7 +692,17 @@ class PromptBuilderService:
                 memory_items=memory_items,
                 compose=_compose_user_content,
                 anchor_box=anchor_box,
+                include_chat_framing=max_prompt_tokens is not None,
             )
+
+        if offered_label_capture is not None:
+            # Each block begins with a label generated by its formatter.
+            # Do not scan the prompt body, where source text may contain labels.
+            blocks = [*primary_sections, *supporting_sections]
+            blocks.extend(text for items in (memory_items, wiki_items, kms_items) for text, _ in items)
+            if anchor_box[0]:
+                blocks.append(anchor_box[0])
+            offered_label_capture["labels"] = {block[1:block.index("]")] for block in blocks}
 
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": effective_prompt},
@@ -692,6 +748,7 @@ class PromptBuilderService:
         memory_items: List[Tuple[str, bool]],
         compose: Callable[[Optional[str]], str],
         anchor_box: Optional[List[Optional[str]]] = None,
+        include_chat_framing: bool = False,
     ) -> Optional[str]:
         """Shed lowest-value sections in place until the assembled prompt
         (system + history + all context sections + memories + query) fits
@@ -749,6 +806,10 @@ class PromptBuilderService:
             )
 
         def _total_tokens(note: Optional[str]) -> int:
+            if include_chat_framing:
+                return chat_prompt_token_count([
+                    {"content": system_prompt}, *history_messages, {"content": compose(note)}
+                ])
             joined = "\n".join(
                 [system_prompt]
                 + [str(m.get("content", "")) for m in history_messages]
