@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 114313,
+      "loc": 114478,
       "nosec": 0,
       "skipped_tests": 74
     },
@@ -166,7 +166,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3869,
+      "loc": 3937,
       "nosec": 0,
       "skipped_tests": 8
     },
@@ -829,7 +829,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 5391,
+      "loc": 5483,
       "nosec": 0,
       "skipped_tests": 6
     },
@@ -1089,7 +1089,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3988,
+      "loc": 3990,
       "nosec": 0,
       "skipped_tests": 3
     },
@@ -1596,7 +1596,7 @@
       "SEVERITY.LOW": 19,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3881,
+      "loc": 3882,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -1882,7 +1882,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 351,
+      "loc": 353,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -3597,7 +3597,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "3211                 cursor = conn.execute(\n3212                     \"UPDATE files SET enrichment_status = (\"\n3213                     + est.aggregate_status_case_sql()\n3214                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
+      "code": "3339                 cursor = conn.execute(\n3340                     \"UPDATE files SET enrichment_status = (\"\n3341                     + est.aggregate_status_case_sql()\n3342                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
       "col_offset": 20,
       "end_col_offset": 60,
       "filename": "backend/app/services/background_tasks.py",
@@ -3608,10 +3608,10 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 3212,
+      "line_number": 3340,
       "line_range": [
-        3212,
-        3213
+        3340,
+        3341
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
