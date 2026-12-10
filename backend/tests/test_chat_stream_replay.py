@@ -343,6 +343,10 @@ async def test_retention_purges_older_turn_rows_on_new_turn(env):
     old_turn = "old-turn"
     await _collect_all(env.make_stream(old_turn))
     assert await _await_for(lambda: len(env.event_rows(old_turn)) == 4)
+    # The SSE reader can see done while the producer is still finalizing.
+    # Retention preserves that live producer until its task exits.
+    old_key = (env.session_id, old_turn)
+    assert await _await_for(lambda: old_key not in chat_routes._turn_registry())
     await _collect_all(env.make_stream("new-turn"))
     assert await _await_for(lambda: env.event_rows(old_turn) == [])
 

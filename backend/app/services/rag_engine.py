@@ -127,9 +127,6 @@ _SUB_QUERY_RRF_K = 60
 _request_llm_metrics: ContextVar[dict] = ContextVar(
     "_request_llm_metrics", default={}
 )
-_request_distillation_provenance: ContextVar[list] = ContextVar(
-    "_request_distillation_provenance", default=[]
-)
 
 
 def _set_request_llm_metrics(metrics: Dict[str, Any]) -> None:
@@ -995,7 +992,7 @@ class RAGEngine:
         # read them) but every response-facing read below uses the
         # request-local values.
         _set_request_llm_metrics({})
-        _request_distillation_provenance.set([])
+        distillation_provenance: list = []
         # E3 stage durations (#518): measured per-phase wall time for this
         # turn — planning (query understanding up to the Searching signal),
         # searching (retrieval/embedding), reading (context assembly), and
@@ -1542,7 +1539,7 @@ class RAGEngine:
         # The plan is stored on trace.query_plan and consumed by task 3.2.
         # ------------------------------------------------------------------
         plan: List[str] = []  # Default: empty (used if planner is unavailable)
-        if active_client is not None:
+        if active_client is not None and not skip_query_transformation:
             try:
                 query_planner = self._get_query_planner(self.aux_llm_client)
                 plan = await query_planner.plan(retrieval_query)
@@ -2244,7 +2241,7 @@ class RAGEngine:
                     # GENERATION success (see the success paths in
                     # _stream_llm_response/_get_llm_response) so a failed turn
                     # never leaves provenance state behind for the next request.
-                    _request_distillation_provenance.set(list(sentence_provenance or []))
+                    distillation_provenance = list(sentence_provenance or [])
                     logger.info(
                         "[query] Context distillation: kept %d sentences with provenance",
                         len(sentence_provenance),
@@ -2498,6 +2495,7 @@ class RAGEngine:
                         messages, client=active_client, max_tokens=effective_max_tokens,
                         temperature=temperature,
                         finish_reason_capture=llm_finish_reason_capture,
+                        distillation_provenance=distillation_provenance,
                     ):
                         chunk_type = chunk.get("type", "unknown")
                         logger.debug("[query] Yielding '%s' chunk (stream)", chunk_type)
@@ -2509,6 +2507,7 @@ class RAGEngine:
                         messages, client=active_client, max_tokens=effective_max_tokens,
                         temperature=temperature,
                         finish_reason_capture=llm_finish_reason_capture,
+                        distillation_provenance=distillation_provenance,
                     ):
                         chunk_type = chunk.get("type", "unknown")
                         logger.debug("[query] Yielding '%s' chunk (non-stream)", chunk_type)
@@ -2798,7 +2797,7 @@ class RAGEngine:
             confidence_result = score_citations(
                 html.unescape(full_response),
                 support_texts,
-                sentence_provenance=_request_distillation_provenance.get(),
+                sentence_provenance=distillation_provenance,
                 support_texts_by_label=support_by_label,
             )
             trace.citation_confidence = confidence_result.citation_confidence
@@ -3826,6 +3825,7 @@ class RAGEngine:
         max_tokens: int = 32768,
         temperature: Optional[float] = None,
         finish_reason_capture: Optional[Dict[str, Any]] = None,
+        distillation_provenance: Optional[list] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream LLM response chunks.
 
@@ -3906,7 +3906,7 @@ class RAGEngine:
                 self._last_llm_metrics = metrics
                 _set_request_llm_metrics(metrics)
                 self._last_distillation_provenance = list(
-                    _request_distillation_provenance.get() or []
+                    distillation_provenance or []
                 )
                 if finish_reason_capture is not None:
                     finish_reason_capture["finish_reason"] = metrics.get(
@@ -3929,10 +3929,10 @@ class RAGEngine:
                     exc,
                 )
         if last_error is not None:
-            _merge_request_llm_failure(
-                dict(getattr(candidate, "last_metrics", {}) or {})
-                or {"status": "error", "error": str(last_error), "stream": True}
-            )
+            metrics = dict(getattr(candidate, "last_metrics", {}) or {})
+            if metrics.get("status") in (None, "ok"):
+                metrics.update(status="error", error=str(last_error), stream=True)
+            _merge_request_llm_failure(metrics)
             yield {"type": "error", "message": str(last_error), "code": "LLM_ERROR"}
 
     async def _get_llm_response(
@@ -3942,6 +3942,7 @@ class RAGEngine:
         max_tokens: int = 32768,
         temperature: Optional[float] = None,
         finish_reason_capture: Optional[Dict[str, Any]] = None,
+        distillation_provenance: Optional[list] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Get non-streaming LLM response.
 
@@ -4003,7 +4004,7 @@ class RAGEngine:
                 self._last_llm_metrics = metrics
                 _set_request_llm_metrics(metrics)
                 self._last_distillation_provenance = list(
-                    _request_distillation_provenance.get() or []
+                    distillation_provenance or []
                 )
                 if finish_reason_capture is not None:
                     finish_reason_capture["finish_reason"] = metrics.get(
@@ -4019,10 +4020,10 @@ class RAGEngine:
                     exc,
                 )
         if last_error is not None:
-            _merge_request_llm_failure(
-                dict(getattr(candidate, "last_metrics", {}) or {})
-                or {"status": "error", "error": str(last_error)}
-            )
+            metrics = dict(getattr(candidate, "last_metrics", {}) or {})
+            if metrics.get("status") in (None, "ok"):
+                metrics.update(status="error", error=str(last_error))
+            _merge_request_llm_failure(metrics)
             raise RAGEngineError(f"LLM chat failed: {last_error}") from last_error
 
     @staticmethod
