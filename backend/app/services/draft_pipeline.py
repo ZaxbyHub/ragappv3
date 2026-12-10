@@ -1874,7 +1874,12 @@ class _CompileRun:
                 )
             # SPEC §9.2 / issue §6 law 13: the allowlist is re-checked before
             # EVERY call, so a mid-job policy revocation is honored.
-            assert_provider_allowed(base_url, sensitive=self._ctx.sensitive)
+            # Issue #1289: the gate reaches DNS (`assert_url_safe` ->
+            # `getaddrinfo`), so it runs on a worker thread; a slow resolver
+            # must never stall the event loop for the other requests.
+            await asyncio.to_thread(
+                assert_provider_allowed, base_url, sensitive=self._ctx.sensitive
+            )
 
             self._budget.model_calls += 1
             kind = "transient_retry" if attempt else attempt_kind

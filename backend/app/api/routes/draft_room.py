@@ -2124,7 +2124,9 @@ async def _provider_reachable(base_url: str) -> bool:
 
 async def _preflight_providers(sensitive: bool) -> None:
     """Fail fast when a provider the compile will call is unreachable."""
-    _assert_provider_policy(sensitive=sensitive)
+    # Issue #1289: `_assert_provider_policy` reaches DNS for every logical
+    # mode, so the whole gate runs on a worker thread instead of the loop.
+    await asyncio.to_thread(_assert_provider_policy, sensitive=sensitive)
     for logical_mode in ("thinking", "instant", "editorial"):
         base_url = _provider_base_url_for_mode(logical_mode)
         if not base_url:
