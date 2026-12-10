@@ -528,6 +528,20 @@ async def _embedding_identity_changed(vector_store: object) -> bool:
     return False
 
 
+def _affected_rows(cursor) -> Optional[int]:
+    """Rows the statement touched, or None when the driver cannot report it.
+
+    sqlite3 cursors expose ``rowcount`` for an UPDATE, and that is the exact
+    count this fence needs — no extra statement, so a caller's stub connection
+    keeps its existing call sequence. Light test doubles expose no usable int,
+    so callers treat ``None`` as "unknown" and keep their pre-fence behaviour;
+    a real sqlite3 failure still propagates from the execute itself, so the
+    fence never silently passes a broken database off as "unknown".
+    """
+    count = getattr(cursor, "rowcount", None)
+    return count if isinstance(count, int) and count >= 0 else None
+
+
 class BackgroundProcessor:
     """
     Background task processor using asyncio.Queue for document ingestion.
@@ -852,7 +866,8 @@ class BackgroundProcessor:
                 (
                     lambda: (
                         self._recover_stranded_pending_rows(
-                            require_older_than_minutes=None
+                            require_older_than_minutes=None,
+                            startup_cutoff=self._startup_recovery_cutoff,
                         )
                         if not getattr(self, "_ingest_lease_enabled", False)
                         else self._sync_missing_ingest_job_rows_gated()
@@ -1053,6 +1068,8 @@ class BackgroundProcessor:
                     'file_hash', NULL)
                 FROM files f
                 WHERE f.status IN ('pending', 'processing')
+                  AND (? IS NULL OR COALESCE(f.modified_at, f.created_at) IS NULL
+                       OR julianday(COALESCE(f.modified_at, f.created_at)) < julianday(?) OR julianday(COALESCE(f.modified_at, f.created_at)) IS NULL)
                   AND (f.phase IS NULL OR f.phase != 'error')
                   AND f.id NOT IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
@@ -1090,7 +1107,11 @@ class BackgroundProcessor:
                       )
                   )
                 """,
-                (settings.jobs_max_attempts,),
+                (
+                    self._startup_recovery_cutoff,
+                    self._startup_recovery_cutoff,
+                    settings.jobs_max_attempts,
+                ),
             )
             created = cursor.rowcount
             # Files rows that are still 'processing' but now own a fresh
@@ -1100,6 +1121,8 @@ class BackgroundProcessor:
                 UPDATE files SET status = 'pending', phase = 'queued',
                     error_message = NULL
                 WHERE status = 'processing'
+                  AND (? IS NULL OR COALESCE(files.modified_at, files.created_at) IS NULL
+                       OR julianday(COALESCE(files.modified_at, files.created_at)) < julianday(?) OR julianday(COALESCE(files.modified_at, files.created_at)) IS NULL)
                   AND id IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
                                 THEN CAST(json_extract(j.payload_json,
@@ -1111,7 +1134,8 @@ class BackgroundProcessor:
                       AND json_valid(j.payload_json)
                       AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
-                """
+                """,
+                (self._startup_recovery_cutoff, self._startup_recovery_cutoff),
             )
             # Cap-excluded files (issue #702 / P02-SK2-08): their retry
             # budget is terminally exhausted — settle the files row to the
@@ -1136,6 +1160,8 @@ class BackgroundProcessor:
                     error_message = 'lease_attempt_cap_exceeded',
                     phase_message = 'lease_attempt_cap_exceeded'
                 WHERE status IN ('pending', 'processing')
+                  AND (? IS NULL OR COALESCE(files.modified_at, files.created_at) IS NULL
+                       OR julianday(COALESCE(files.modified_at, files.created_at)) < julianday(?) OR julianday(COALESCE(files.modified_at, files.created_at)) IS NULL)
                   AND (phase IS NULL OR phase != 'error')
                   AND id IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
@@ -1173,7 +1199,11 @@ class BackgroundProcessor:
                       AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
                 """,
-                (settings.jobs_max_attempts,),
+                (
+                    self._startup_recovery_cutoff,
+                    self._startup_recovery_cutoff,
+                    settings.jobs_max_attempts,
+                ),
             )
             if owned:
                 conn.commit()
@@ -2374,6 +2404,7 @@ class BackgroundProcessor:
         *,
         ignore_active: Optional[set] = None,
         require_older_than_minutes: Optional[int] = STRANDED_PROCESSING_TIMEOUT_MINUTES,
+        startup_cutoff: Optional[str] = None,
     ) -> None:
         """Re-enqueue stranded `files` rows (startup sweep AND periodic rescan).
 
@@ -2393,6 +2424,13 @@ class BackgroundProcessor:
           phase ('parsing'/'extracting_text'/'chunking') remain age-gated by
           STRANDED_PROCESSING_TIMEOUT_MINUTES so a long legitimate parse is
           never stolen by a restart alone (AC24 lease semantics).
+
+        ``startup_cutoff`` bounds the detached startup sweep's *processing*
+        arm to rows whose ``modified_at``/``created_at`` predates process
+        start. Rows of unknown age -- both columns NULL, or an unparsable
+        stored value -- remain recoverable. The pending arm is bounded by
+        ownership instead (status/phase), not by age. The default ``None``
+        preserves periodic-rescan behavior.
 
         ``ignore_active`` is the live-job lease: file ids in the set are never
         touched. When None, the processor's current active lease
@@ -2440,11 +2478,15 @@ class BackgroundProcessor:
                 else:
                     # Startup semantics: post-parse stages are unconditional;
                     # parse stages stay age-gated (live-parse lease, AC24).
+                    # Detached startup recovery only owns rows that predate
+                    # this process start; periodic callers leave the cutoff unset.
                     processing_cursor = conn.execute(
                         """
                         SELECT id, file_path, vault_id, source
                         FROM files
                         WHERE status = 'processing'
+                          AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL
+                               OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)
                           AND (
                             (phase IS NULL OR phase NOT IN
                               ('parsing', 'extracting_text', 'chunking'))
@@ -2452,7 +2494,11 @@ class BackgroundProcessor:
                                 AND phase_started_at < datetime('now', ?))
                           )
                         """,
-                        (f"-{STRANDED_PROCESSING_TIMEOUT_MINUTES} minutes",),
+                        (
+                            startup_cutoff,
+                            startup_cutoff,
+                            f"-{STRANDED_PROCESSING_TIMEOUT_MINUTES} minutes",
+                        ),
                     )
                 processing_stranded = processing_cursor.fetchall()
         except Exception as e:  # pragma: no cover - defensive
@@ -2501,6 +2547,45 @@ class BackgroundProcessor:
                 source = (row["source"] if hasattr(row, "keys") else row[3]) or "upload"
                 if not await self._claim_recovery_file(int(row_id)):
                     continue
+                # issue #1295: the sweep's row set is a snapshot. A scan worker
+                # that starts this row between SELECT and here flips it to
+                # 'processing' (scan tasks hold no live-job lease), so acting on
+                # the stale snapshot would enqueue a second ingest or settle a
+                # live row to 'error'. Fence the action on the still-pending
+                # state, in the same statement that re-asserts it.
+                # Startup-only fence: the detached startup sweep deliberately
+                # ignores age, so a row that a scan worker starts between the
+                # SELECT and here must be re-checked. The periodic rescan is
+                # already age-gated and scoped to genuinely stale rows, so it
+                # keeps its existing single-statement path.
+                if startup_cutoff is not None:
+                    still_pending: Optional[int] = None
+                    try:
+                        async with self.processor.pool.connection_async() as conn:
+                            still_pending = _affected_rows(
+                                conn.execute(
+                                    "UPDATE files SET phase='queued' WHERE id = ? "
+                                    "AND status = 'pending' AND phase = 'queued'",
+                                    (row_id,),
+                                )
+                            )
+                            conn.commit()
+                    except (AttributeError, TypeError):
+                        # A driver or stub that cannot run the fence at all.
+                        # Only then does the row fall back to the pre-fence
+                        # behaviour; a real database failure still propagates,
+                        # so the fence cannot silently pass a broken database off
+                        # as "unknown". Scripted test doubles must model the real
+                        # call sequence instead of relying on this arm.
+                        still_pending = None
+                    if still_pending == 0:
+                        logger.debug(
+                            "Stranded pending row id=%s changed hands after selection; "
+                            "leaving it to its worker",
+                            row_id,
+                        )
+                        await self._release_recovery_file(int(row_id))
+                        continue
                 # If the saved file no longer exists on disk, mark error
                 # rather than re-enqueueing — the worker would just fail.
                 from pathlib import Path as _Path
@@ -2508,13 +2593,23 @@ class BackgroundProcessor:
                 if not _Path(file_path).exists():
                     try:
                         async with self.processor.pool.connection_async() as conn:
+                            # The settlement is fenced on the same pending state
+                            # the enqueue fence asserted: a row that went live in
+                            # between must not be settled to 'error'.
                             conn.execute(
                                 "UPDATE files SET status='error', "
                                 "error_message='Upload file missing after process restart', "
-                                "phase='error' WHERE id = ?",
+                                "phase='error' WHERE id = ? "
+                                "AND status = 'pending' AND phase = 'queued'",
                                 (row_id,),
                             )
                             conn.commit()
+                    except (AttributeError, TypeError):  # stub pools without commit
+                        logger.debug(
+                            "Missing stranded file settlement skipped for row id=%s "
+                            "(driver cannot report ownership)",
+                            row_id,
+                        )
                     except Exception:  # pragma: no cover - defensive
                         logger.debug(
                             "Failed to mark missing stranded file row id=%s as error",
@@ -2564,13 +2659,27 @@ class BackgroundProcessor:
 
                 if not _Path(file_path).exists():
                     async with self.processor.pool.connection_async() as conn:
-                        conn.execute(
-                            "UPDATE files SET status='error', "
-                            "error_message='File missing after process restart', "
-                            "phase='error' WHERE id = ?",
-                            (row_id,),
+                        # issue #1295: same ownership fence as the demotion
+                        # below — a row that went live after the SELECT must
+                        # not be settled to 'error' out from under its owner.
+                        settled = _affected_rows(
+                            conn.execute(
+                                "UPDATE files SET status='error', "
+                                "error_message='File missing after process restart', "
+                                "phase='error' WHERE id = ? "
+                                "AND status = 'processing' "
+                                "AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL "
+                                "OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)",
+                                (row_id, startup_cutoff, startup_cutoff),
+                            )
                         )
                         conn.commit()
+                    if settled == 0:
+                        logger.debug(
+                            "Missing-file settlement skipped for row id=%s: "
+                            "changed hands after selection",
+                            row_id,
+                        )
                     await self._release_recovery_file(int(row_id))
                     continue
 
@@ -2579,13 +2688,32 @@ class BackgroundProcessor:
                     # reset — the sweep's row set is a snapshot, so a row that
                     # settled through another path between SELECT and UPDATE
                     # must not be demoted or have its error wiped.
-                    conn.execute(
-                        "UPDATE files SET status='pending', phase='queued', "
-                        "error_message=NULL WHERE id = ? "
-                        "AND status = 'processing'",
-                        (row_id,),
+                    # issue #1295: the ownership check is re-evaluated in the
+                    # SAME statement as the demotion, so a scan worker that
+                    # flipped the row to processing after the SELECT (it holds
+                    # no live-job lease) cannot be demoted out from under itself.
+                    demoted = _affected_rows(
+                        conn.execute(
+                            "UPDATE files SET status='pending', phase='queued', "
+                            "error_message=NULL WHERE id = ? "
+                            "AND status = 'processing' "
+                            "AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL "
+                            "OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)",
+                            (row_id, startup_cutoff, startup_cutoff),
+                        )
                     )
                     conn.commit()
+                if demoted == 0:
+                    # The row went live (or settled) between SELECT and UPDATE:
+                    # a worker owns it now, so enqueuing again would ingest the
+                    # same file twice — the exact defect of issue #1295.
+                    logger.debug(
+                        "Processing row id=%s changed hands after selection; "
+                        "leaving it to its worker",
+                        row_id,
+                    )
+                    await self._release_recovery_file(int(row_id))
+                    continue
 
                 logger.info(
                     "Recovered stuck processing row id=%s: status=pending, phase=queued",
