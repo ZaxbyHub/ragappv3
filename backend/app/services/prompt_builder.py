@@ -15,7 +15,11 @@ from app.config import settings
 from app.services.citation_validator import PROMPT_REFUSAL_SENTENCE
 from app.services.document_retrieval import RAGSource
 from app.services.memory_store import MemoryRecord
-from app.services.token_accounting import conservative_token_count, count_tokens
+from app.services.token_accounting import (
+    chat_prompt_token_count,
+    conservative_token_count,
+    count_tokens,
+)
 
 if TYPE_CHECKING:
     from app.services.kms_retrieval import KMSEvidence
@@ -661,19 +665,17 @@ class PromptBuilderService:
             )
             return user_content
 
-        # Optional total prompt budget (issue #511 FULL-ENH-01). Disabled by
-        # default: with prompt_budget_enabled off (or unusable settings) the
-        # assembly below is byte-identical to the pre-budget behavior and
-        # last_budget_report is None.
+        # The optional configured budget and the selected client's window
+        # both apply. Only run the shedding pass if it may remove anything.
         budget = self._resolve_budget()
         if max_prompt_tokens is not None:
             if budget is not None:
                 budget = min(budget, max_prompt_tokens)
-            elif conservative_token_count("\n".join(
-                [effective_prompt]
-                + [str(message.get("content", "")) for message in history_messages]
-                + [_compose_user_content(None)]
-            )) > max_prompt_tokens:
+            elif chat_prompt_token_count([
+                {"content": effective_prompt},
+                *history_messages,
+                {"content": _compose_user_content(None)},
+            ]) > max_prompt_tokens:
                 budget = max_prompt_tokens
         omission_note: Optional[str] = None
         if budget is None:
@@ -690,9 +692,7 @@ class PromptBuilderService:
                 memory_items=memory_items,
                 compose=_compose_user_content,
                 anchor_box=anchor_box,
-                count_prompt=(
-                    conservative_token_count if max_prompt_tokens is not None else count_tokens
-                ),
+                include_chat_framing=max_prompt_tokens is not None,
             )
 
         if offered_label_capture is not None:
@@ -748,7 +748,7 @@ class PromptBuilderService:
         memory_items: List[Tuple[str, bool]],
         compose: Callable[[Optional[str]], str],
         anchor_box: Optional[List[Optional[str]]] = None,
-        count_prompt: Callable[[str], int] = count_tokens,
+        include_chat_framing: bool = False,
     ) -> Optional[str]:
         """Shed lowest-value sections in place until the assembled prompt
         (system + history + all context sections + memories + query) fits
@@ -806,12 +806,16 @@ class PromptBuilderService:
             )
 
         def _total_tokens(note: Optional[str]) -> int:
+            if include_chat_framing:
+                return chat_prompt_token_count([
+                    {"content": system_prompt}, *history_messages, {"content": compose(note)}
+                ])
             joined = "\n".join(
                 [system_prompt]
                 + [str(m.get("content", "")) for m in history_messages]
                 + [compose(note)]
             )
-            return count_prompt(joined)
+            return count_tokens(joined)
 
         # Removal candidates in strict shed-priority order. Each carries its
         # standalone token cost for the fast estimate pass; the final fit is

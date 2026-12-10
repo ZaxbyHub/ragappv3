@@ -69,7 +69,7 @@ from app.services.query_transformer import QueryPlanner, QueryTransformer
 from app.services.rag_trace import RAGTrace
 from app.services.retrieval_evaluator import RetrievalEvaluator
 from app.services.telemetry import _status_to_outcome, current_turn_id, get_telemetry
-from app.services.token_accounting import conservative_token_count
+from app.services.token_accounting import chat_prompt_token_count
 from app.services.vector_store import (
     SearchSemaphoreTimeoutError,
     VectorStore,
@@ -2449,9 +2449,13 @@ class RAGEngine:
 
         def build_chat_prompt(candidate: LLMClient) -> List[Dict[str, str]]:
             context_limit = self._candidate_context_limit(candidate)
-            budget_kwargs = (
-                {"max_prompt_tokens": context_limit - 1} if context_limit is not None else {}
-            )
+            budget_kwargs = {}
+            if context_limit is not None:
+                requested = self._requested_candidate_output(
+                    candidate, active_client, effective_max_tokens
+                )
+                reserve = self._candidate_output_reserve(context_limit, requested)
+                budget_kwargs["max_prompt_tokens"] = context_limit - reserve
             label_capture: Dict[str, set[str]] = {}
             prompt = self.prompt_builder.build_messages(
                 user_input, chat_history, relevant_chunks, memories, relevance_hint,
@@ -4081,12 +4085,23 @@ class RAGEngine:
             _merge_request_llm_failure(metrics)
             raise RAGEngineError(f"LLM chat failed: {last_error}") from last_error
 
-    @staticmethod
-    def _candidate_context_limit(candidate: LLMClient) -> Optional[int]:
+    def _candidate_context_limit(self, candidate: LLMClient) -> Optional[int]:
         """Read the loaded client's pins and apply the optional app context cap."""
+        ollama_pin = getattr(candidate, "num_ctx", None)
+        if candidate is self._instant_client_override and ollama_pin is None:
+            thinking = self.thinking_client
+            # Unified Instant shares the loaded Thinking model, but carries
+            # no Ollama residency settings of its own.
+            if (
+                candidate is not thinking
+                and getattr(candidate, "base_url", None)
+                and candidate.base_url == getattr(thinking, "base_url", None)
+                and candidate.model == getattr(thinking, "model", None)
+            ):
+                ollama_pin = getattr(thinking, "num_ctx", None)
         limits = [
             value for value in (
-                getattr(candidate, "num_ctx", None),
+                ollama_pin,
                 getattr(candidate, "context_length", None),
                 settings.model_context_tokens if settings.prompt_budget_enabled is True else None,
             )
@@ -4094,9 +4109,24 @@ class RAGEngine:
         ]
         return min(limits) if limits else None
 
-    @classmethod
+    @staticmethod
+    def _requested_candidate_output(
+        candidate: LLMClient, target: LLMClient, max_tokens: int
+    ) -> int:
+        own = getattr(candidate, "max_tokens", None)
+        if candidate is not target and type(own) is int and own > 0:
+            return min(max_tokens, own)
+        return max_tokens
+
+    @staticmethod
+    def _candidate_output_reserve(limit: int, requested: int) -> int:
+        reserve = settings.prompt_reserve_output_tokens
+        if type(reserve) is not int or reserve < 1:
+            return 1
+        return max(1, min(reserve, requested, limit // 2))
+
     def _candidate_request(
-        cls,
+        self,
         candidate: LLMClient,
         target: LLMClient,
         max_tokens: int,
@@ -4104,34 +4134,35 @@ class RAGEngine:
         rebuild_prompt: Optional[Callable[[LLMClient], List[Dict[str, str]]]],
     ) -> Tuple[List[Dict[str, str]], int]:
         try:
-            return messages, cls._candidate_max_tokens(candidate, target, max_tokens, messages)
+            available = self._candidate_max_tokens(candidate, target, max_tokens, messages)
         except LLMError:
             if candidate is target or rebuild_prompt is None:
                 raise
-        # The primary's prompt can exceed a smaller fallback window. Use the
-        # same source labels and the fallback's cap when rebuilding it.
+        else:
+            limit = self._candidate_context_limit(candidate)
+            if candidate is target or rebuild_prompt is None or limit is None:
+                return messages, available
+            requested = self._requested_candidate_output(candidate, target, max_tokens)
+            if available >= self._candidate_output_reserve(limit, requested):
+                return messages, available
+        # Recover output headroom on a smaller fallback where the prompt
+        # can be reduced. The final fit still allows protected evidence.
         rebuilt = rebuild_prompt(candidate)
-        return rebuilt, cls._candidate_max_tokens(candidate, target, max_tokens, rebuilt)
+        return rebuilt, self._candidate_max_tokens(candidate, target, max_tokens, rebuilt)
 
-    @classmethod
     def _candidate_max_tokens(
-        cls,
+        self,
         candidate: LLMClient,
         target: LLMClient,
         max_tokens: int,
         messages: List[Dict[str, str]],
     ) -> int:
         """Cap the requested output using the actual prompt and candidate window."""
-        own = getattr(candidate, "max_tokens", None)
-        if candidate is not target and type(own) is int and own > 0:
-            max_tokens = min(max_tokens, own)
-        limit = cls._candidate_context_limit(candidate)
+        max_tokens = self._requested_candidate_output(candidate, target, max_tokens)
+        limit = self._candidate_context_limit(candidate)
         if limit is None:
             return max_tokens
-        prompt_tokens = conservative_token_count("\n".join(
-            str(message.get("content", "")) for message in messages
-        ))
-        remaining = limit - prompt_tokens
+        remaining = limit - chat_prompt_token_count(messages)
         if remaining < 1:
             raise LLMError("Chat prompt exceeds the available model context")
         return min(max_tokens, remaining)

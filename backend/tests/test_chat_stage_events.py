@@ -232,6 +232,9 @@ class FakePromptBuilder:
         wiki_evidence: Optional[Any] = None,
         kms_evidence: Optional[Any] = None,
         system_prompt_override: Optional[str] = None, citation_mode: Optional[str] = None,
+        *,
+        max_prompt_tokens: Optional[int] = None,
+        offered_label_capture: Optional[Dict[str, set[str]]] = None,
     ) -> List[Dict[str, str]]:
         return [{"role": "user", "content": user_input}]
 
