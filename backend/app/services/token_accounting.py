@@ -80,6 +80,11 @@ def fallback_count_tokens(text: str) -> int:
     return max(cjk + math.ceil(other / _NON_CJK_CHARS_PER_TOKEN), 1)
 
 
+def conservative_token_count(text: str) -> int:
+    """Keep the chat budget at least as conservative as its legacy estimate."""
+    return max(count_tokens(text), math.ceil(len(text) / 3.5))
+
+
 def _get_encoding() -> Optional[Any]:
     """Return the lazily-initialized tiktoken encoding, or None when the
     tokenizer is unavailable (not installed or get_encoding failed)."""

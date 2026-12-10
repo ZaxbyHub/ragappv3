@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import (
     Any,
     AsyncIterator,
+    Callable,
     Dict,
     FrozenSet,
     List,
@@ -68,6 +69,7 @@ from app.services.query_transformer import QueryPlanner, QueryTransformer
 from app.services.rag_trace import RAGTrace
 from app.services.retrieval_evaluator import RetrievalEvaluator
 from app.services.telemetry import _status_to_outcome, current_turn_id, get_telemetry
+from app.services.token_accounting import conservative_token_count
 from app.services.vector_store import (
     SearchSemaphoreTimeoutError,
     VectorStore,
@@ -947,10 +949,14 @@ class RAGEngine:
         can_write_memory: bool = False,
         vision_context: Optional[VisionRunContext] = None,
         document_ids: Optional[List[int]] = None,
+        *,
+        stream_provider: bool = False,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Execute a RAG query: embed, search, build prompt, call LLM.
 
         Args:
+            stream_provider: Read the provider stream while buffering a complete
+                answer when the caller requested a non-streaming response.
             require_vault: When True, raise ValueError if vault_id is None.
                 Callers that serve authenticated user contexts should set this
                 to prevent cross-vault data leakage via an unscoped query.
@@ -2438,13 +2444,29 @@ class RAGEngine:
         finally:
             # Synchronous cancel only: never await during GeneratorExit.
             _cancel_overlap_tasks()
-        messages = self.prompt_builder.build_messages(
-            user_input, chat_history, relevant_chunks, memories, relevance_hint,
-            wiki_evidence=wiki_evidence if wiki_evidence else None,
-            kms_evidence=kms_evidence if kms_evidence else None,
-            system_prompt_override=effective_prompt_override,
-            citation_mode=active_citation_mode,
-        )
+
+        offered_by_prompt: Dict[int, set[str]] = {}
+
+        def build_chat_prompt(candidate: LLMClient) -> List[Dict[str, str]]:
+            context_limit = self._candidate_context_limit(candidate)
+            budget_kwargs = (
+                {"max_prompt_tokens": context_limit - 1} if context_limit is not None else {}
+            )
+            label_capture: Dict[str, set[str]] = {}
+            prompt = self.prompt_builder.build_messages(
+                user_input, chat_history, relevant_chunks, memories, relevance_hint,
+                wiki_evidence=wiki_evidence if wiki_evidence else None,
+                kms_evidence=kms_evidence if kms_evidence else None,
+                system_prompt_override=effective_prompt_override,
+                citation_mode=active_citation_mode,
+                offered_label_capture=label_capture,
+                **budget_kwargs,
+            )
+            if "labels" in label_capture:
+                offered_by_prompt[id(prompt)] = label_capture["labels"]
+            return prompt
+
+        messages = build_chat_prompt(active_client)
 
         # Stream or non-stream LLM response. Capture the assembled
         # content so citation labels can be parsed for the trace.
@@ -2453,7 +2475,7 @@ class RAGEngine:
         # synchronously at stream completion into this per-call dict, so the
         # post-yield read cannot observe a concurrent request's metrics on
         # the shared client singleton.
-        llm_finish_reason_capture: Dict[str, Optional[str]] = {}
+        llm_finish_reason_capture: Dict[str, Any] = {}
 
         # FR-015: Signal "Drafting" stage — the LLM is now generating tokens.
         get_telemetry().record_stage(
@@ -2496,6 +2518,7 @@ class RAGEngine:
                         temperature=temperature,
                         finish_reason_capture=llm_finish_reason_capture,
                         distillation_provenance=distillation_provenance,
+                        rebuild_prompt=build_chat_prompt,
                     ):
                         chunk_type = chunk.get("type", "unknown")
                         logger.debug("[query] Yielding '%s' chunk (stream)", chunk_type)
@@ -2506,8 +2529,10 @@ class RAGEngine:
                     async for chunk in self._get_llm_response(
                         messages, client=active_client, max_tokens=effective_max_tokens,
                         temperature=temperature,
+                        stream_provider=stream_provider,
                         finish_reason_capture=llm_finish_reason_capture,
                         distillation_provenance=distillation_provenance,
+                        rebuild_prompt=build_chat_prompt,
                     ):
                         chunk_type = chunk.get("type", "unknown")
                         logger.debug("[query] Yielding '%s' chunk (non-stream)", chunk_type)
@@ -2582,6 +2607,11 @@ class RAGEngine:
         # memories_used contains only memories the assistant actually cited.
         # _build_done_message (and the file-hash SELECT it runs) is sync, so it
         # is dispatched off the event loop — review F-04.
+        rendered_labels = offered_by_prompt.get(llm_finish_reason_capture.get("prompt_id"))
+
+        def only_rendered(labels: set[str]) -> set[str]:
+            return labels if rendered_labels is None else labels & rendered_labels
+
         done_msg = await asyncio.to_thread(
             self._build_done_message,
             relevant_chunks,
@@ -2593,12 +2623,17 @@ class RAGEngine:
             variants_dropped,
             exact_match_promoted,
             token_pack_stats,
-            cited_labels=cited_memory_labels(full_response),
+            cited_labels=only_rendered(cited_memory_labels(full_response)),
             wiki_candidates=wiki_evidence,
-            cited_wiki_labels=set(cited_wikis),
+            cited_wiki_labels=only_rendered(set(cited_wikis)),
             kms_candidates=kms_evidence,
-            cited_kms_labels=set(cited_kms),
+            cited_kms_labels=only_rendered(set(cited_kms)),
         )
+        if rendered_labels is not None:
+            done_msg["sources"] = [
+                source for source in done_msg["sources"]
+                if source.get("source_label") in rendered_labels
+            ]
         # Abstention decision (issue #510 RAG-007) — explicit and structural,
         # never a substring guess over the prose: a true abstention is an
         # answer with NO citations AND no citable evidence; any citation
@@ -2658,6 +2693,9 @@ class RAGEngine:
                     for ev in (kms_evidence or [])
                 },
             }
+            offered_labels = {
+                kind: only_rendered(labels) for kind, labels in offered_labels.items()
+            }
             parsed_by_kind: Dict[str, set] = {
                 "S": set(),
                 "M": set(),
@@ -2678,12 +2716,7 @@ class RAGEngine:
             )
             # Citations can only be required when citable evidence was
             # offered at all — documents, memories, wiki, or KMS.
-            any_citable_evidence = bool(
-                done_msg.get("sources")
-                or memories
-                or wiki_evidence
-                or kms_evidence
-            )
+            any_citable_evidence = any(offered_labels.values())
             if any_citable_evidence and (
                 not has_valid_citation or phantom_labels
             ):
@@ -2767,7 +2800,10 @@ class RAGEngine:
         # with PR 9's disclosed limitation.
         try:
             support_texts: List[str] = []
-            for chunk in relevant_chunks:
+            for index, chunk in enumerate(relevant_chunks, start=1):
+                if rendered_labels is not None and f"S{index}" not in rendered_labels:
+                    support_texts.append("")  # Preserve positional labels after shedding.
+                    continue
                 parts: List[str] = []
                 raw = chunk.metadata.get("raw_text") or chunk.text
                 if raw:
@@ -3826,6 +3862,7 @@ class RAGEngine:
         temperature: Optional[float] = None,
         finish_reason_capture: Optional[Dict[str, Any]] = None,
         distillation_provenance: Optional[list] = None,
+        rebuild_prompt: Optional[Callable[[LLMClient], List[Dict[str, str]]]] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Stream LLM response chunks.
 
@@ -3859,9 +3896,10 @@ class RAGEngine:
             try:
                 # Forward an explicit per-request temperature when provided
                 # (issue #510 CHAT-003); omitted keeps the provider default.
-                stream_kwargs: Dict[str, Any] = {
-                    "max_tokens": self._candidate_max_tokens(candidate, target, max_tokens)
-                }
+                candidate_messages, candidate_output = self._candidate_request(
+                    candidate, target, max_tokens, messages, rebuild_prompt
+                )
+                stream_kwargs: Dict[str, Any] = {"max_tokens": candidate_output}
                 if temperature is not None:
                     stream_kwargs["temperature"] = temperature
                 # Cross-lane fallback: the answer comes from the other mode's
@@ -3870,7 +3908,7 @@ class RAGEngine:
                 # fallback that itself fails never relabels the turn.
                 pending_mode = self._fallback_mode(candidate, target)
                 async for chunk in candidate.chat_completion_stream(
-                    messages, **stream_kwargs
+                    candidate_messages, **stream_kwargs
                 ):
                     if isinstance(chunk, ReasoningDelta):
                         # Issue #554: provider reasoning rides a distinct
@@ -3884,6 +3922,9 @@ class RAGEngine:
                     if pending_mode is not None:
                         yield {"type": "mode", "mode": pending_mode}
                         pending_mode = None
+                    if not emitted_content and finish_reason_capture is not None and rebuild_prompt is not None:
+                        # Preserve evidence identity even if a visible stream fails later.
+                        finish_reason_capture["prompt_id"] = id(candidate_messages)
                     emitted_content = True
                     yield {"type": "content", "content": chunk}
 
@@ -3943,6 +3984,8 @@ class RAGEngine:
         temperature: Optional[float] = None,
         finish_reason_capture: Optional[Dict[str, Any]] = None,
         distillation_provenance: Optional[list] = None,
+        rebuild_prompt: Optional[Callable[[LLMClient], List[Dict[str, str]]]] = None,
+        stream_provider: bool = False,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Get non-streaming LLM response.
 
@@ -3971,14 +4014,24 @@ class RAGEngine:
             try:
                 # Forward an explicit per-request temperature when provided
                 # (issue #510 CHAT-003); omitted keeps the provider default.
-                completion_kwargs: Dict[str, Any] = {
-                    "max_tokens": self._candidate_max_tokens(candidate, target, max_tokens)
-                }
+                candidate_messages, candidate_output = self._candidate_request(
+                    candidate, target, max_tokens, messages, rebuild_prompt
+                )
+                completion_kwargs: Dict[str, Any] = {"max_tokens": candidate_output}
                 if temperature is not None:
                     completion_kwargs["temperature"] = temperature
-                content = await candidate.chat_completion(
-                    messages, **completion_kwargs
-                )
+                if stream_provider:
+                    # Buffer one candidate at a time. If it fails after text,
+                    # discard its buffer and let the next candidate answer.
+                    content = "".join([
+                        chunk async for chunk in candidate.chat_completion_stream(
+                            candidate_messages, **completion_kwargs
+                        ) if not isinstance(chunk, ReasoningDelta)
+                    ])
+                else:
+                    content = await candidate.chat_completion(
+                        candidate_messages, **completion_kwargs
+                    )
                 # Same visible-answer contract as _stream_llm_response,
                 # classified at the content level (the streaming sibling
                 # tracks emitted chunks instead of a completed string): a
@@ -4007,6 +4060,8 @@ class RAGEngine:
                     distillation_provenance or []
                 )
                 if finish_reason_capture is not None:
+                    if rebuild_prompt is not None:
+                        finish_reason_capture["prompt_id"] = id(candidate_messages)
                     finish_reason_capture["finish_reason"] = metrics.get(
                         "finish_reason"
                     )
@@ -4027,21 +4082,59 @@ class RAGEngine:
             raise RAGEngineError(f"LLM chat failed: {last_error}") from last_error
 
     @staticmethod
-    def _candidate_max_tokens(
-        candidate: LLMClient, target: LLMClient, max_tokens: int
-    ) -> int:
-        """Generation budget for ``candidate`` in a fallback chain.
+    def _candidate_context_limit(candidate: LLMClient) -> Optional[int]:
+        """Read the loaded client's pins and apply the optional app context cap."""
+        limits = [
+            value for value in (
+                getattr(candidate, "num_ctx", None),
+                getattr(candidate, "context_length", None),
+                settings.model_context_tokens if settings.prompt_budget_enabled is True else None,
+            )
+            if type(value) is int and value > 0
+        ]
+        return min(limits) if limits else None
 
-        The primary keeps the caller's mode budget. A fallback client is
-        capped at its own configured default (e.g. a Thinking-mode 32768
-        budget must not be sent to an Instant model configured for 4096).
-        """
-        if candidate is target:
-            return max_tokens
+    @classmethod
+    def _candidate_request(
+        cls,
+        candidate: LLMClient,
+        target: LLMClient,
+        max_tokens: int,
+        messages: List[Dict[str, str]],
+        rebuild_prompt: Optional[Callable[[LLMClient], List[Dict[str, str]]]],
+    ) -> Tuple[List[Dict[str, str]], int]:
+        try:
+            return messages, cls._candidate_max_tokens(candidate, target, max_tokens, messages)
+        except LLMError:
+            if candidate is target or rebuild_prompt is None:
+                raise
+        # The primary's prompt can exceed a smaller fallback window. Use the
+        # same source labels and the fallback's cap when rebuilding it.
+        rebuilt = rebuild_prompt(candidate)
+        return rebuilt, cls._candidate_max_tokens(candidate, target, max_tokens, rebuilt)
+
+    @classmethod
+    def _candidate_max_tokens(
+        cls,
+        candidate: LLMClient,
+        target: LLMClient,
+        max_tokens: int,
+        messages: List[Dict[str, str]],
+    ) -> int:
+        """Cap the requested output using the actual prompt and candidate window."""
         own = getattr(candidate, "max_tokens", None)
-        if isinstance(own, int) and own > 0:
-            return min(max_tokens, own)
-        return max_tokens
+        if candidate is not target and type(own) is int and own > 0:
+            max_tokens = min(max_tokens, own)
+        limit = cls._candidate_context_limit(candidate)
+        if limit is None:
+            return max_tokens
+        prompt_tokens = conservative_token_count("\n".join(
+            str(message.get("content", "")) for message in messages
+        ))
+        remaining = limit - prompt_tokens
+        if remaining < 1:
+            raise LLMError("Chat prompt exceeds the available model context")
+        return min(max_tokens, remaining)
 
     def _fallback_mode(self, candidate: LLMClient, target: LLMClient) -> Optional[str]:
         """Chat mode a fallback ``candidate`` serves, when it crosses lanes."""
