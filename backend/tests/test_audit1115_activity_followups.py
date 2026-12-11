@@ -463,16 +463,24 @@ class TestThreadOffloadWiring:
         collected_threads: list[int] = []
         real_to_thread = asyncio_module.to_thread
         real_collect = activity_module._collect_snapshot
+        # Issue #1292: the route now offloads through the connection lease helper
+        # rather than asyncio.to_thread directly. The pin is the same: the
+        # collection must run off the event-loop thread.
+        real_offload = activity_module.to_thread_on_connection
 
         def to_thread_spy(fn, *args, **kwargs):
             loop_threads.append(threading.get_ident())
             return real_to_thread(fn, *args, **kwargs)
 
+        async def offload_spy(conn, fn, *args, **kwargs):
+            loop_threads.append(threading.get_ident())
+            return await real_offload(conn, fn, *args, **kwargs)
+
         def recording_collect(*args, **kwargs):
             collected_threads.append(threading.get_ident())
             return real_collect(*args, **kwargs)
 
-        monkeypatch.setattr(activity_module.asyncio, "to_thread", to_thread_spy)
+        monkeypatch.setattr(activity_module, "to_thread_on_connection", offload_spy)
         monkeypatch.setattr(
             activity_module, "_collect_snapshot", recording_collect
         )

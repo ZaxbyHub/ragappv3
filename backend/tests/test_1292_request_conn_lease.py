@@ -278,22 +278,6 @@ def test_begin_worker_rejects_submission_after_release_starts():
         lease.begin_worker()
 
 
-async def test_shutdown_executor_refuses_new_submissions(monkeypatch):
-    """PC-7: after lifespan shutdown the executor does not silently re-arm."""
-    fake = _FakePool()
-    lease = ConnectionLease(fake, object())
-    register_lease(lease)
-    try:
-        db_lease.shutdown_lease_executor(wait=True)
-        with pytest.raises(RuntimeError, match="shut down"):
-            await to_thread_on_connection(lease.conn, lambda: None)
-        # The failed submission must not leave a worker token behind.
-        assert lease.in_flight == 0
-    finally:
-        unregister_lease(lease.conn)
-        db_lease.reset_lease_executor_for_tests()
-
-
 async def test_detached_child_cannot_submit_after_release():
     """A child task that inherited the scope fails closed once the request ends."""
     fake = _FakePool()
@@ -359,15 +343,32 @@ async def test_connection_async_publication_failure_releases_exactly_once(
     pool.close_all()
 
 
-async def test_lifespan_rearm_allows_submissions_after_shutdown():
-    """PC-12: a new lifespan must re-enable request-connection submissions."""
+async def test_submission_after_shutdown_recreates_the_executor():
+    """PC-7/PC-12: a completed drain must not poison later submissions.
+
+    Only the drain window itself refuses work; afterwards a fresh executor is
+    created, which is what lets one process serve a second lifespan (and what
+    stops a shutdown test from failing every later request in the session).
+    """
     fake = _FakePool()
     lease = ConnectionLease(fake, object())
     register_lease(lease)
     try:
         db_lease.shutdown_lease_executor(wait=True)
-        with pytest.raises(RuntimeError, match="shut down"):
-            await to_thread_on_connection(lease.conn, lambda: None)
+        assert await to_thread_on_connection(lease.conn, lambda: 11) == 11
+        assert lease.in_flight == 0
+    finally:
+        unregister_lease(lease.conn)
+        db_lease.reset_lease_executor_for_tests()
+
+
+async def test_lifespan_rearm_allows_submissions_after_shutdown():
+    """PC-12: re-arm at lifespan startup re-enables submissions."""
+    fake = _FakePool()
+    lease = ConnectionLease(fake, object())
+    register_lease(lease)
+    try:
+        db_lease.shutdown_lease_executor(wait=True)
         db_lease.rearm_lease_executor()
         assert await to_thread_on_connection(lease.conn, lambda: 7) == 7
     finally:

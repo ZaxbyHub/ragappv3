@@ -43,7 +43,12 @@ _EXECUTOR_MAX_WORKERS = 32
 
 _executor: Optional[ThreadPoolExecutor] = None
 _executor_lock = threading.Lock()
-_shutdown = False
+# True only while a shutdown drain is in progress. It must not outlive the drain:
+# a process (or a test session) that shuts one lifespan down and then serves
+# another must be able to submit again. Requests arriving during the drain itself
+# are rejected, which is the window that matters — no new work can slip past the
+# pool close.
+_draining = False
 
 
 class ConnectionLease:
@@ -204,8 +209,8 @@ def current_leases() -> dict[int, ConnectionLease]:
 def _get_executor() -> ThreadPoolExecutor:
     global _executor
     with _executor_lock:
-        if _shutdown:
-            raise RuntimeError("request-connection executor is shut down")
+        if _draining:
+            raise RuntimeError("request-connection executor is draining for shutdown")
         if _executor is None:
             _executor = ThreadPoolExecutor(
                 max_workers=_EXECUTOR_MAX_WORKERS,
@@ -215,42 +220,46 @@ def _get_executor() -> ThreadPoolExecutor:
 
 
 def shutdown_lease_executor(wait: bool = True) -> None:
-    """Stop accepting request-connection work and drain the executor.
+    """Stop accepting request-connection work, drain, then release the executor.
 
     Called from the application lifespan *before* the pool closes, so no worker
-    can outlive the pool it borrowed from. Idempotent; a later submission raises
-    instead of silently recreating threads during shutdown.
+    can outlive the pool it borrowed from. Submissions are refused only while the
+    drain is running; once it completes the executor is gone and a later
+    submission (a new lifespan, or a subsequent test) creates a fresh one.
     """
-    global _executor, _shutdown
+    global _executor, _draining
     with _executor_lock:
-        _shutdown = True
+        _draining = True
         executor = _executor
         _executor = None
-    if executor is not None:
-        # ``wait`` joins the workers. They are bounded by the connection's
-        # ``busy_timeout``, so this cannot hang indefinitely on a live SQLite
-        # handle; the lifespan supplies its own budget around this call.
-        executor.shutdown(wait=wait, cancel_futures=not wait)
+    try:
+        if executor is not None:
+            # ``wait`` joins the workers. They are bounded by the connection's
+            # ``busy_timeout``, so this cannot hang indefinitely on a live SQLite
+            # handle; the lifespan supplies its own budget around this call.
+            executor.shutdown(wait=wait, cancel_futures=not wait)
+    finally:
+        with _executor_lock:
+            _draining = False
 
 
 def rearm_lease_executor() -> None:
-    """Re-enable request-connection work for a new application lifespan.
+    """Clear a drain window left set by an interrupted shutdown.
 
-    Shutdown permanently stops submissions; a process that restarts the app
-    in-process (tests, an embedded server, a supervisor that re-enters the
-    lifespan) must re-arm explicitly. Called from lifespan startup.
+    Called at lifespan startup so an early startup failure cannot leave the
+    process unable to submit request-connection work.
     """
-    global _shutdown
+    global _draining
     with _executor_lock:
-        _shutdown = False
+        _draining = False
 
 
 def reset_lease_executor_for_tests() -> None:
     """Re-arm the executor after ``shutdown_lease_executor`` (tests only)."""
-    global _executor, _shutdown
+    global _executor, _draining
     with _executor_lock:
         _executor = None
-        _shutdown = False
+        _draining = False
 
 
 def lease_checkout(pool: Any, conn: Any) -> ConnectionLease:
