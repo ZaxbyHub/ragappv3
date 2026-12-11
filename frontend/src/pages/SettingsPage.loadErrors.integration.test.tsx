@@ -73,4 +73,72 @@ describe("SettingsPage load clears stale errors", () => {
 
     expect(useSettingsStore.getState().errors).toEqual({});
   });
+
+  // PC-9 discharge (plan-critic round 1, Phase 4.5): the merge must compare
+  // live values against snapshots captured WHEN THE GET WAS ISSUED, not
+  // against resolution-time dirtiness alone.
+
+  it("keeps an edit that was already dirty when the GET began (pre-existing-dirty)", async () => {
+    let resolveSettings!: (value: SettingsResponse) => void;
+    mockGetSettings.mockReturnValue(new Promise<SettingsResponse>((resolve) => {
+      resolveSettings = resolve;
+    }));
+    // The operator edits BEFORE this page's GET is issued (shell pre-fill
+    // made the form interactive): live=X, loaded=B.
+    act(() => {
+      useSettingsStore.getState().setSettings(mockSettings);
+      useSettingsStore.getState().initializeForm(mockSettings);
+      useSettingsStore.getState().updateFormField("chat_model", "mid-flight-edit");
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={queryClient}><SettingsPage /></QueryClientProvider>);
+    await screen.findByRole("tab", { name: /overview/i });
+
+    // The server would overwrite the pre-GET edit with its own value; the
+    // request-time dirty flag (requestSnapshot != loadedSnapshot) must win.
+    const serverValue = { ...mockSettings, chat_model: "server-side-model" };
+    await act(async () => {
+      resolveSettings(serverValue as SettingsResponse);
+      await Promise.resolve();
+    });
+
+    const state = useSettingsStore.getState();
+    expect(state.formData.chat_model).toBe("mid-flight-edit");
+    expect(state.dirtyFields().has("chat_model")).toBe(true);
+  });
+
+  it("takes the server value when an in-flight edit reverts to the request-time baseline", async () => {
+    let resolveSettings!: (value: SettingsResponse) => void;
+    mockGetSettings.mockReturnValue(new Promise<SettingsResponse>((resolve) => {
+      resolveSettings = resolve;
+    }));
+    const baseline = mockSettings.chat_model;
+    act(() => {
+      useSettingsStore.getState().setSettings(mockSettings);
+      useSettingsStore.getState().initializeForm(mockSettings);
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={queryClient}><SettingsPage /></QueryClientProvider>);
+    await screen.findByRole("tab", { name: /overview/i });
+
+    // During the flight the operator types then reverts to the exact
+    // request-time value: live == requestSnapshot == loadedSnapshot for this
+    // field, so there is no net user edit and the server value must win.
+    act(() => {
+      useSettingsStore.getState().updateFormField("chat_model", "typed-then-reverted");
+      useSettingsStore.getState().updateFormField("chat_model", baseline);
+    });
+
+    const serverValue = { ...mockSettings, chat_model: "server-side-model" };
+    await act(async () => {
+      resolveSettings(serverValue as SettingsResponse);
+      await Promise.resolve();
+    });
+
+    const state = useSettingsStore.getState();
+    expect(state.formData.chat_model).toBe("server-side-model");
+    expect(state.dirtyFields().has("chat_model")).toBe(false);
+  });
 });
