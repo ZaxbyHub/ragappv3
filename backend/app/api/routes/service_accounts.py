@@ -8,7 +8,6 @@ table. The raw key is returned exactly once at issuance and is never stored.
 Management endpoints (/api/service-accounts/*) require admin:config scope.
 """
 
-import asyncio
 import hashlib
 import logging
 import secrets
@@ -19,6 +18,11 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.models.database import get_pool
+from app.models.db_lease import (
+    lease_checkout,
+    to_thread_on_connection,
+    unregister_lease,
+)
 from app.security import (
     admin_scope_fingerprint,
     csrf_protect,
@@ -121,8 +125,9 @@ async def create_service_account(
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             """
             INSERT INTO service_accounts
@@ -134,10 +139,10 @@ async def create_service_account(
              # SCOPES (not the token), via the shared security helper.
              admin_scope_fingerprint(_auth.get("user_id", ""))),
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
         sa_id = cursor.lastrowid
     except Exception as exc:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         if "UNIQUE constraint failed" in str(exc):
             raise HTTPException(
                 status_code=409,
@@ -145,7 +150,8 @@ async def create_service_account(
             )
         raise
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
     return ServiceAccountIssueResponse(
         id=sa_id,
@@ -163,8 +169,9 @@ async def list_service_accounts(
     """List all service accounts (metadata only — raw keys are never returned)."""
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             """
             SELECT id, name, scopes, created_at, last_rotated_at, revoked_at
@@ -172,9 +179,10 @@ async def list_service_accounts(
             ORDER BY id ASC
             """,
         )
-        rows = await asyncio.to_thread(cursor.fetchall)
+        rows = await to_thread_on_connection(conn, cursor.fetchall)
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
     return [
         ServiceAccountMetadata(
@@ -210,6 +218,7 @@ async def rotate_service_account_key(
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         # Generate new key BEFORE the atomic conditional UPDATE to avoid
         # allocating entropy on a row that may already be revoked.
@@ -217,7 +226,7 @@ async def rotate_service_account_key(
 
         # Atomic conditional UPDATE: only succeeds if the SA is not revoked.
         # Uses rowcount to detect the already-revoked / not-found case.
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             """
             UPDATE service_accounts
@@ -229,30 +238,31 @@ async def rotate_service_account_key(
             """,
             (grace_expires, new_hash, now, sa_id),
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
 
         if cursor.rowcount == 0:
             # Determine whether it was "not found" or "already revoked" by
             # doing a lightweight existence check (not worth a full SELECT).
-            check = await asyncio.to_thread(
+            check = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT revoked_at IS NOT NULL FROM service_accounts WHERE id = ?",
                 (sa_id,),
             )
-            row = await asyncio.to_thread(check.fetchone)
+            row = await to_thread_on_connection(conn, check.fetchone)
             if row is None:
                 raise HTTPException(status_code=404, detail="Service account not found")
             raise HTTPException(status_code=400, detail="Cannot rotate a revoked service account")
 
         # Fetch metadata for response
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, name, scopes, last_rotated_at FROM service_accounts WHERE id = ?",
             (sa_id,),
         )
-        meta_row = await asyncio.to_thread(cursor.fetchone)
+        meta_row = await to_thread_on_connection(conn, cursor.fetchone)
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
     return ServiceAccountRotateResponse(
         id=meta_row[0],
@@ -277,26 +287,28 @@ async def revoke_service_account(
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, revoked_at FROM service_accounts WHERE id = ?",
             (sa_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(conn, cursor.fetchone)
 
         if row is None:
             raise HTTPException(status_code=404, detail="Service account not found")
         if row[1] is not None:
             raise HTTPException(status_code=400, detail="Service account is already revoked")
 
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE service_accounts SET revoked_at = ? WHERE id = ?",
             (now, sa_id),
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
     return ServiceAccountRevokeResponse(id=sa_id, revoked_at=now)

@@ -16,6 +16,11 @@ import redis
 from fastapi import Header, HTTPException, Request, Response
 
 from app.config import settings
+from app.models.db_lease import (
+    lease_checkout,
+    to_thread_on_connection,
+    unregister_lease,
+)
 from app.utils.paths import csrf_cookie_path
 
 logger = logging.getLogger("security")
@@ -499,12 +504,14 @@ def require_service_account(required_scopes: list[str]):
 
         pool = get_pool(str(settings.sqlite_path))
         conn = await pool.get_connection_async()
+        lease = lease_checkout(pool, conn)
         try:
-            row, _via_previous = await asyncio.to_thread(
+            row, _via_previous = await to_thread_on_connection(conn,
                 lookup_service_account, conn, key_hash
             )
         finally:
-            pool.release_connection(conn)
+            unregister_lease(conn)
+            lease.release_when_idle()
 
         if row is None:
             raise HTTPException(status_code=401, detail="Invalid or unknown service account key")

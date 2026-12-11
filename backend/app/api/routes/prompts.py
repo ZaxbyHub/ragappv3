@@ -5,7 +5,6 @@ mutating routes only — safe (GET) methods are exempt per
 docs/engineering/conventions.md.
 """
 
-import asyncio
 import re
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,6 +12,11 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.models.database import get_pool
+from app.models.db_lease import (
+    lease_checkout,
+    to_thread_on_connection,
+    unregister_lease,
+)
 from app.security import admin_scope_fingerprint, csrf_protect, require_scope
 from app.services.ab_testing import ABTestingService
 from app.services.prompt_store import PromptVersionStore
@@ -78,9 +82,10 @@ async def list_prompt_versions(
     """List all prompt versions (metadata only, no full content)."""
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         store = PromptVersionStore(conn)
-        versions = await asyncio.to_thread(store.list_versions)
+        versions = await to_thread_on_connection(conn, store.list_versions)
         return [
             PromptVersionMetadata(
                 id=v.id,
@@ -92,7 +97,8 @@ async def list_prompt_versions(
             for v in versions
         ]
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 @router.get("/active", response_model=PromptVersionContent | None)
@@ -102,9 +108,10 @@ async def get_active_prompt_version(
     """Get the currently-active prompt version (metadata + content)."""
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         store = PromptVersionStore(conn)
-        version = await asyncio.to_thread(store.get_active)
+        version = await to_thread_on_connection(conn, store.get_active)
         if version is None:
             return None
         return PromptVersionContent(
@@ -116,7 +123,8 @@ async def get_active_prompt_version(
             created_by=version.created_by,
         )
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 @router.post(
@@ -160,9 +168,10 @@ async def create_prompt_version(
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         store = PromptVersionStore(conn)
-        created = await asyncio.to_thread(
+        created = await to_thread_on_connection(conn,
             store.create_version,
             payload.version.strip(),
             payload.content,
@@ -185,7 +194,8 @@ async def create_prompt_version(
             )
         raise
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 @router.post(
@@ -204,9 +214,10 @@ async def activate_prompt_version(
     """
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         store = PromptVersionStore(conn)
-        activated = await asyncio.to_thread(store.activate, version)
+        activated = await to_thread_on_connection(conn, store.activate, version)
         return ActivatePromptVersionResponse(
             id=activated.id,
             version=activated.version,
@@ -215,7 +226,8 @@ async def activate_prompt_version(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 # ---------------------------------------------------------------------------
@@ -288,12 +300,13 @@ async def create_ab_experiment(
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         ab_service = ABTestingService(conn)
         # Validate that both version strings exist in prompt_versions
         store = PromptVersionStore(conn)
-        ctrl = await asyncio.to_thread(store.get_version, payload.control_version)
-        chlg = await asyncio.to_thread(store.get_version, payload.challenger_version)
+        ctrl = await to_thread_on_connection(conn, store.get_version, payload.control_version)
+        chlg = await to_thread_on_connection(conn, store.get_version, payload.challenger_version)
         if ctrl is None:
             raise HTTPException(
                 status_code=400,
@@ -305,7 +318,7 @@ async def create_ab_experiment(
                 detail=f"challenger_version={payload.challenger_version!r} not found",
             )
         try:
-            exp = await asyncio.to_thread(
+            exp = await to_thread_on_connection(conn,
                 ab_service.create_experiment,
                 payload.name.strip(),
                 payload.control_version,
@@ -342,7 +355,8 @@ async def create_ab_experiment(
             challenger_exposures=0,
         )
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 @router.get("/ab-experiments", response_model=list[ExperimentResponse])
@@ -352,9 +366,10 @@ async def list_ab_experiments(
     """List all A/B experiments with per-variant exposure counts."""
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         ab_service = ABTestingService(conn)
-        experiments = await asyncio.to_thread(ab_service.list_experiments)
+        experiments = await to_thread_on_connection(conn, ab_service.list_experiments)
         return [
             ExperimentResponse(
                 id=ewc.experiment.id,
@@ -372,7 +387,8 @@ async def list_ab_experiments(
             for ewc in experiments
         ]
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 @router.post("/ab-experiments/{experiment_id}/end", response_model=ExperimentResponse)
@@ -395,17 +411,18 @@ async def end_ab_experiment(
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         ab_service = ABTestingService(conn)
         try:
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 ab_service.end_experiment, experiment_id, payload.winner
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
         # Fetch updated listing to get exposure counts
-        experiments = await asyncio.to_thread(ab_service.list_experiments)
+        experiments = await to_thread_on_connection(conn, ab_service.list_experiments)
         for ewc in experiments:
             if ewc.experiment.id == experiment_id:
                 return ExperimentResponse(
@@ -424,7 +441,8 @@ async def end_ab_experiment(
         # Should not reach here — end_experiment succeeded
         raise HTTPException(status_code=404, detail="Experiment not found after end")
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 # ---------------------------------------------------------------------------
@@ -441,9 +459,10 @@ async def get_prompt_version(
     """Recover a prior prompt version by name (returns full content)."""
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         store = PromptVersionStore(conn)
-        pv = await asyncio.to_thread(store.get_version, version)
+        pv = await to_thread_on_connection(conn, store.get_version, version)
         if pv is None:
             raise HTTPException(
                 status_code=404,
@@ -458,4 +477,5 @@ async def get_prompt_version(
             created_by=pv.created_by,
         )
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()

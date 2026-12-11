@@ -23,6 +23,11 @@ from app.models.database import (
     get_pool,
     lookup_service_account,
 )
+from app.models.db_lease import (
+    lease_checkout,
+    to_thread_on_connection,
+    unregister_lease,
+)
 from app.security import constant_time_equals, get_csrf_manager  # noqa: F401
 from app.security.recovery_routes import is_recovery_exempt
 from app.services.auth_service import (
@@ -174,15 +179,29 @@ async def get_db():
     the teardown interrupts only the wait, never the release itself (a bare
     ``await`` would let a cancel delivered at anyio's pre-submit checkpoint
     skip the release and leak the connection), and is re-raised.
+
+    The scheduled call is ``ConnectionLease.release_when_idle`` rather than
+    ``pool.release_connection`` (issue #1292): a worker thread still using the
+    connection defers the release until it finishes, so the next borrower never
+    shares the handle with a stranded thread.
     """
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
+    # Issue #1292: the connection is leased for this request so a worker thread
+    # still using it cannot be undercut by the release. The lease is published on
+    # a context variable that ``to_thread_on_connection`` reads; teardown releases
+    # *when idle*, which is immediate on the normal path and deferred to the last
+    # worker's completion after a cancellation. ``lease_checkout`` releases the
+    # raw checkout if creating or publishing the lease fails, so it cannot leak.
+    lease = lease_checkout(pool, conn)
     try:
         yield conn
     finally:
+        unregister_lease(conn)
         release = asyncio.ensure_future(
             anyio.to_thread.run_sync(
-                pool.release_connection, conn, limiter=anyio.CapacityLimiter(1)
+                lease.release_when_idle, limiter=anyio.CapacityLimiter(1)
             )
         )
         try:
@@ -561,7 +580,7 @@ async def _resolve_active_user(
                     _ACTIVE_USER_CACHE.pop(cache_key, None)
 
     if cached_user is None:
-        row = await asyncio.to_thread(
+        row = await to_thread_on_connection(conn,
             lambda: _fetch_user_row_with_pwc(conn, user_id)
         )
 
@@ -735,7 +754,7 @@ async def get_current_user_or_service_account(
     # _resolve_active_user's _fetch_user_row_with_pwc + asyncio.to_thread pattern.
     # Issue #724 (T1-01-S-09): the shared lookup carries the rotation grace —
     # the previous key stays valid here exactly as on require_service_account.
-    row, _via_previous = await asyncio.to_thread(
+    row, _via_previous = await to_thread_on_connection(db,
         lookup_service_account, db, key_hash
     )
     if not row:
@@ -810,10 +829,12 @@ async def require_health_probe_auth(
         return await result if inspect.iscoroutine(result) else result
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         return await _resolve_active_user(conn, request, authorization, access_token)
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 async def require_deep_health_probe_auth(
@@ -884,12 +905,14 @@ async def evaluate_policy(
     """
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
+    lease = lease_checkout(pool, conn)
     try:
         return await _evaluate_policy(
             conn, principal, resource_type, resource_id, action
         )
     finally:
-        pool.release_connection(conn)
+        unregister_lease(conn)
+        lease.release_when_idle()
 
 
 def require_vault_permission(*actions: str):
@@ -971,7 +994,7 @@ async def get_user_accessible_vault_ids(user: dict, db) -> list:
     if user_role in ("superadmin", "admin"):
         return []  # Empty list means "all vaults"
 
-    rows = await asyncio.to_thread(lambda: db.execute("SELECT id FROM vaults").fetchall())
+    rows = await to_thread_on_connection(db, lambda: db.execute("SELECT id FROM vaults").fetchall())
     vault_ids = [row[0] for row in rows]
     permissions = await get_effective_vault_permissions(db, user, vault_ids)
     return [
@@ -997,7 +1020,7 @@ async def get_user_orgs(user_id: int, db: sqlite3.Connection) -> list[int]:
     Returns:
         List of organization IDs the user belongs to
     """
-    rows = await asyncio.to_thread(
+    rows = await to_thread_on_connection(db,
         lambda: db.execute(
             "SELECT org_id FROM org_members WHERE user_id = ?", (user_id,)
         ).fetchall()

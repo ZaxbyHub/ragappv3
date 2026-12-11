@@ -1,0 +1,64 @@
+# Issue #1292 reviewed inventory of raw worker submissions in the
+# request path. Every entry is a site that does NOT run on a
+# request-scoped connection (telemetry, sanitising, storage, service
+# objects with their own lifecycle). Leased sites do not appear here.
+# Regenerate with: WRITE_ALLOWLIST=1 pytest
+#   tests/test_1292_request_conn_lease_guard.py
+app/api/routes/admin.py::get_maintenance::0 | callable: _maintenance_response
+app/api/routes/admin.py::set_maintenance::0 | callable: service.set_flag
+app/api/routes/admin.py::set_maintenance::1 | callable: _maintenance_response
+app/api/routes/canvas.py::_load_artifact_or_404::0 | callable: store.get_by_uid
+app/api/routes/canvas.py::create_session_artifact::0 | callable: store.create_artifact
+app/api/routes/canvas.py::create_session_artifact::1 | callable: store.get_version
+app/api/routes/canvas.py::download_canvas_version::0 | callable: store.get_version
+app/api/routes/canvas.py::edit_canvas_range::0 | callable: store.get_version
+app/api/routes/canvas.py::edit_canvas_range::1 | callable: store.append_version
+app/api/routes/canvas.py::export_canvas_manifest::0 | callable: store.get_version
+app/api/routes/canvas.py::get_canvas_artifact::0 | callable: store.get_version
+app/api/routes/canvas.py::get_canvas_version::0 | callable: store.get_version
+app/api/routes/canvas.py::list_canvas_versions::0 | callable: store.list_versions
+app/api/routes/canvas.py::list_session_artifacts::0 | callable: store.list_for_session
+app/api/routes/canvas.py::restore_canvas_version::0 | callable: store.get_version
+app/api/routes/canvas.py::restore_canvas_version::1 | callable: store.append_version
+app/api/routes/canvas.py::save_canvas_version::0 | callable: store.append_version
+app/api/routes/chat.py::_reset_turn_stream::0 | callable: _purge_stream_events_sync
+app/api/routes/chat.py::add_message::0 | callable: sanitize_chat_messages_content
+app/api/routes/chat.py::add_messages_batch::0 | callable: sanitize_chat_messages_content
+app/api/routes/chat.py::chat::0 | callable: get_telemetry().record_chat_turn
+app/api/routes/chat.py::non_stream_chat_response::0 | callable: sanitize_chat_messages_content
+app/api/routes/chat.py::shutdown_turn_finalizers::0 | callable: _drain_turn_finalize_executor
+app/api/routes/chat.py::stream_chat_response::0 | callable: _canonical_done_content
+app/api/routes/chat.py::stream_chat_response::1 | callable: _log_stream_event_sync
+app/api/routes/chat.py::stream_chat_response::2 | callable: get_telemetry().record_chat_turn
+app/api/routes/chat.py::stream_chat_response::3 | callable: _prewrite_user_turn
+app/api/routes/chat.py::stream_chat_response::4 | callable: _wait_durable_turn_finalize
+app/api/routes/chat.py::stream_chat_response::5 | callable: _max_stream_event_seq_sync
+app/api/routes/chat.py::stream_chat_response::6 | callable: _fetch_stream_events_sync
+app/api/routes/chat.py::stream_chat_response::7 | callable: _fetch_stream_events_sync
+app/api/routes/chat.py::stream_chat_response::8 | callable: get_telemetry().record_chat_turn
+app/api/routes/documents.py::_delete_file_record::0 | callable: _unlink_document_file
+app/api/routes/documents.py::delete_all_vault_documents::0 | callable: _unlink_document_file
+app/api/routes/draft_room.py::_compensate_upload_enrollment::0 | callable: lambda: storage.resolve(relpath).unlink(missing_ok=True)
+app/api/routes/draft_room.py::_delete_input_row_best_effort::0 | callable: store.delete_input_row
+app/api/routes/draft_room.py::_preflight_providers::0 | callable: _assert_provider_policy
+app/api/routes/draft_room.py::_run_store::0 | callable: func
+app/api/routes/draft_room.py::upload_draft_input::0 | callable: storage.discard
+app/api/routes/draft_room.py::upload_draft_input::1 | callable: storage.finalize
+app/api/routes/draft_room.py::upload_draft_input::2 | callable: storage.discard
+app/api/routes/email.py::get_email_status::0 | callable: _get_today_stats
+app/api/routes/health.py::_embedding_endpoint_still_unusable::0 | callable: EmbeddingService.validate_base_url
+app/api/routes/health.py::health_check::0 | callable: lambda: bg_processor.queue_size
+app/api/routes/memories.py::_perform_memory_search::0 | callable: memory_store.search_memories
+app/api/routes/memories.py::create_memory::0 | callable: memory_store.add_memory
+app/api/routes/quality_reports.py::submit_quality_report::0 | callable: _config_ref
+app/api/routes/settings.py::test_curator_connection::0 | callable: assert_curator_url_safe
+app/api/routes/users.py::delete_user::0 | callable: draft_deletion.commit_purge
+app/api/routes/users.py::delete_user::1 | callable: draft_deletion.restore_purge
+app/api/routes/users.py::delete_user::2 | callable: draft_deletion.restore_purge
+app/api/routes/users.py::delete_user::3 | callable: delete_settled.wait
+app/api/routes/users.py::delete_user::4 | callable: draft_deletion.restore_purge
+app/api/routes/vaults.py::_drained_vault_recovery::0 | callable: restore
+app/api/routes/vaults.py::delete_vault::0 | callable: draft_deletion.commit_purge
+app/api/routes/vaults.py::delete_vault::1 | callable: _unlink_document_file
+app/api/routes/vaults.py::delete_vault::2 | callable: shutil.rmtree
+app/api/routes/vaults.py::update_vault::0 | callable: _rename_vault_folder

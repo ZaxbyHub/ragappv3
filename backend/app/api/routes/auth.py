@@ -1,6 +1,5 @@
 """Authentication routes."""
 
-import asyncio
 import hashlib
 import logging
 import sqlite3
@@ -18,6 +17,9 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import (
     CSRF_COOKIE_NAME,
     csrf_protect,
@@ -378,7 +380,7 @@ async def register(
                         pass
                     raise
 
-            user_id, role = await asyncio.to_thread(_register_db)
+            user_id, role = await to_thread_on_connection(db, _register_db)
         except HTTPException:
             # F-2.1: let the 409 from _register_db propagate unchanged. Without
             # this branch the broad `except Exception` below would convert the
@@ -447,7 +449,7 @@ async def login(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """Login and receive access token + refresh cookie."""
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(db,
         lambda: db.execute(
             "SELECT id, username, hashed_password, full_name, role, is_active, failed_attempts, locked_until, must_change_password FROM users WHERE username = ? COLLATE NOCASE",
             (body.username,),
@@ -523,7 +525,7 @@ async def login(
         # commit await must not lose the lockout-counter audit row.
         async def _unit() -> None:
             nonlocal fresh_failed_attempts
-            fresh_failed_attempts = await asyncio.to_thread(
+            fresh_failed_attempts = await to_thread_on_connection(db,
                 _record_failed_attempt_db, db, user_id
             )
             await drain_audit(safe_record_security_event(
@@ -613,7 +615,7 @@ async def login(
                         pass
                     raise
 
-            await asyncio.to_thread(_login_create_session)
+            await to_thread_on_connection(db, _login_create_session)
         except Exception:
             logger.error("Failed to create session", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
@@ -679,7 +681,7 @@ async def refresh(
     token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
 
     # Initial token lookup
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(db,
         lambda: db.execute(
             """SELECT s.id, s.user_id, s.expires_at, u.username, u.role, u.is_active
                FROM user_sessions s JOIN users u ON s.user_id = u.id
@@ -696,7 +698,7 @@ async def refresh(
     # Check expiry
     expires_at = datetime.fromisoformat(expires_at_str)
     if expires_at < datetime.now(timezone.utc):
-        await asyncio.to_thread(_delete_expired_session_db, db, session_id)
+        await to_thread_on_connection(db, _delete_expired_session_db, db, session_id)
         raise HTTPException(status_code=401, detail="Refresh token expired", headers={"WWW-Authenticate": "Bearer"})
 
     if not is_active:
@@ -710,7 +712,7 @@ async def refresh(
 
     try:
         # Wrap entire exclusive-lock block in a single to_thread call
-        await asyncio.to_thread(lambda: _rotate_refresh_token_block(
+        await to_thread_on_connection(db, lambda: _rotate_refresh_token_block(
             db, session_id, token_hash, user_id, new_refresh_token_hash, new_expires_at, request
         ))
     except HTTPException:
@@ -795,7 +797,7 @@ async def logout(
                     pass
         if refresh_token:
             token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
-            row = await asyncio.to_thread(
+            row = await to_thread_on_connection(db,
                 lambda: db.execute(
                     """SELECT u.id, u.username
                        FROM user_sessions s JOIN users u ON s.user_id = u.id
@@ -819,7 +821,7 @@ async def logout(
                             pass
                         raise
 
-                await asyncio.to_thread(_logout_db, db, token_hash)
+                await to_thread_on_connection(db, _logout_db, db, token_hash)
             except Exception:
                 logger.error("Failed to delete session during logout", exc_info=True)
         await drain_audit(safe_record_security_event(
@@ -847,7 +849,7 @@ async def setup_status(db=Depends(get_db)):
             "users_enabled": False,
             "auth_mode": "single_admin",
         }
-    user_count = await asyncio.to_thread(
+    user_count = await to_thread_on_connection(db,
         lambda: db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     )
     return {
@@ -899,7 +901,7 @@ async def update_me(
                     pass
                 raise
 
-        row = await asyncio.to_thread(_update_me_db)
+        row = await to_thread_on_connection(db, _update_me_db)
     except Exception:
         logger.error("Failed to update user", exc_info=True)
         raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
@@ -934,7 +936,7 @@ async def change_password(
     role = user["role"]
 
     # Fetch current hashed password
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(db,
         lambda: db.execute(
             "SELECT hashed_password FROM users WHERE id = ?",
             (user_id,),
@@ -1014,7 +1016,7 @@ async def change_password(
                         pass
                     raise
 
-            await asyncio.to_thread(_change_password_db)
+            await to_thread_on_connection(db, _change_password_db)
         except HTTPException:
             # PRR-003: let any HTTPException from inside _change_password_db
             # propagate unchanged, mirroring the register handler's F-2.1 shim.
@@ -1083,7 +1085,7 @@ async def list_sessions(
     # a same-day ISO 'T' value sorts above ('T' > ' '), which used to keep
     # earlier-today expiries listed as active (issue #722 AC9).
     now_iso = datetime.now(timezone.utc).isoformat()
-    rows = await asyncio.to_thread(
+    rows = await to_thread_on_connection(db,
         lambda: db.execute(
             """SELECT id, user_id, refresh_token_hash, ip_address, user_agent, created_at, expires_at
                FROM user_sessions
@@ -1124,7 +1126,7 @@ async def revoke_session(
     Returns 204 on success.
     """
     # Verify session belongs to user
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(db,
         lambda: db.execute(
             "SELECT id FROM user_sessions WHERE id = ? AND user_id = ?",
             (session_id, user["id"]),
@@ -1155,7 +1157,7 @@ async def revoke_session(
                         pass
                     raise
 
-            await asyncio.to_thread(_revoke_session_db)
+            await to_thread_on_connection(db, _revoke_session_db)
         except Exception:
             logger.error("Failed to revoke session", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
@@ -1194,7 +1196,7 @@ async def revoke_all_sessions(
     token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
 
     # Find current session
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(db,
         lambda: db.execute(
             "SELECT id FROM user_sessions WHERE refresh_token_hash = ? AND user_id = ?",
             (token_hash, user["id"]),
@@ -1244,7 +1246,7 @@ async def revoke_all_sessions(
                         pass
                     raise
 
-            await asyncio.to_thread(_revoke_all_sessions_db)
+            await to_thread_on_connection(db, _revoke_all_sessions_db)
         except Exception:
             logger.error("Failed to revoke all sessions", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")

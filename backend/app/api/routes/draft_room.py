@@ -104,6 +104,9 @@ from app.api.deps import (
 from app.config import settings
 from app.limiter import limiter
 from app.models.database import SQLiteConnectionPool
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.background_tasks import BackgroundProcessor
 from app.services.document_artifacts import RASTER_IMAGE_EXTENSIONS
@@ -1463,7 +1466,7 @@ async def _build_summary(
     evaluate: Callable,
     user: dict,
 ) -> DraftSummary:
-    extras = await asyncio.to_thread(_sync_summary_extras, conn, store, draft)
+    extras = await to_thread_on_connection(conn, _sync_summary_extras, conn, store, draft)
     vault_access = await _vault_access_label(evaluate, user, draft.vault_id)
     return DraftSummary(
         id=draft.id,
@@ -1497,7 +1500,7 @@ async def _build_detail(
     evaluate: Callable,
     user: dict,
 ) -> DraftDetail:
-    extras = await asyncio.to_thread(_sync_detail_extras, conn, store, draft)
+    extras = await to_thread_on_connection(conn, _sync_detail_extras, conn, store, draft)
     vault_access = await _vault_access_label(evaluate, user, draft.vault_id)
     current = extras["current"]
     active_job = extras["active_job"]
@@ -3271,7 +3274,7 @@ async def delete_draft(
     # storage error mapping stays verbatim INSIDE the unit.
     async def _unit() -> None:
         try:
-            await asyncio.to_thread(
+            await to_thread_on_connection(db,
                 deletion.delete_draft, store, draft_id=draft_id, owner_id=owner_id
             )
         except DraftStoreError as exc:
@@ -3653,7 +3656,7 @@ async def update_draft_input(
             locked_spans_json=locked_spans_json,
         )
     )
-    active_job_id, last_job_id = await asyncio.to_thread(
+    active_job_id, last_job_id = await to_thread_on_connection(db,
         lambda: (
             store.get_active_parse_job_id(input_id),
             store.get_last_parse_job_id(input_id),
@@ -3706,7 +3709,7 @@ async def delete_draft_input(
     await _require_vault_read(evaluate, user, draft.vault_id)
     deletion = DraftDeletionService(storage)
     try:
-        await asyncio.to_thread(
+        await to_thread_on_connection(db,
             deletion.delete_input,
             store,
             draft_id=draft_id,
@@ -4835,7 +4838,7 @@ async def promote_draft_source(
     # effect (copied bytes, `files` row, `draft_promotions` row, enqueue) —
     # see `_validate_promotion_organization` for why this must run first.
     if body.folder_id is not None or body.tag_ids:
-        await asyncio.to_thread(
+        await to_thread_on_connection(db,
             _validate_promotion_organization,
             db,
             vault_id=draft.vault_id,
@@ -4924,7 +4927,7 @@ async def promote_draft_source(
         organization_error: Optional[str] = None
         if body.folder_id is not None or body.tag_ids:
             try:
-                await asyncio.to_thread(
+                await to_thread_on_connection(db,
                     _apply_promotion_organization,
                     db,
                     vault_id=draft.vault_id,

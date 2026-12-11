@@ -21,6 +21,9 @@ from app.api.deps import (
 from app.api.routes.auth import async_hash_password
 from app.config import settings
 from app.models.database import transaction_context
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.auth_service import password_strength_check
 from app.services.authz_policy import (
@@ -224,22 +227,22 @@ async def create_user(
 
     try:
         # Check username uniqueness (case-insensitive)
-        cursor = await asyncio.to_thread(conn.execute, "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (body.username,))
-        if await asyncio.to_thread(cursor.fetchone):
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (body.username,))
+        if await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(
                 status_code=400,
                 detail=f"Username '{body.username}' already exists",
             )
 
         # Insert the new user and default assignments in one transaction.
-        cursor = await asyncio.to_thread(conn.execute, """INSERT INTO users (username, hashed_password, full_name, role, is_active, must_change_password)
+        cursor = await to_thread_on_connection(db, conn.execute, """INSERT INTO users (username, hashed_password, full_name, role, is_active, must_change_password)
             VALUES (?, ?, ?, ?, 1, 1)""", (body.username, hashed_password, body.full_name, body.role))
         user_id = cursor.lastrowid
 
         # Fetch the created user before commit so response construction remains
         # part of the same rollback boundary as creation and default grants.
-        cursor = await asyncio.to_thread(conn.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
-        row = await asyncio.to_thread(cursor.fetchone)
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
+        row = await to_thread_on_connection(db, cursor.fetchone)
         if row is None:
             raise RuntimeError("Failed to retrieve created user")
 
@@ -272,10 +275,10 @@ async def create_user(
         )
         return response
     except HTTPException:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(db, conn.rollback)
         raise
     except Exception as exc:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(db, conn.rollback)
         logger.error("Failed to create user with default assignments", exc_info=True)
         raise HTTPException(
             status_code=500,
@@ -304,17 +307,17 @@ async def list_users(
         if q:
             escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             search_pattern = f"%{escaped}%"
-            count_cursor = await asyncio.to_thread(conn.execute, "SELECT COUNT(*) FROM users WHERE username LIKE ? ESCAPE '\\' OR full_name LIKE ? ESCAPE '\\'", (search_pattern, search_pattern))
-            total = (await asyncio.to_thread(count_cursor.fetchone))[0]
-            cursor = await asyncio.to_thread(conn.execute, """SELECT id, username, full_name, role, is_active, created_at
+            count_cursor = await to_thread_on_connection(db, conn.execute, "SELECT COUNT(*) FROM users WHERE username LIKE ? ESCAPE '\\' OR full_name LIKE ? ESCAPE '\\'", (search_pattern, search_pattern))
+            total = (await to_thread_on_connection(db, count_cursor.fetchone))[0]
+            cursor = await to_thread_on_connection(db, conn.execute, """SELECT id, username, full_name, role, is_active, created_at
                    FROM users WHERE username LIKE ? ESCAPE '\\' OR full_name LIKE ? ESCAPE '\\'
                    ORDER BY id LIMIT ? OFFSET ?""", (search_pattern, search_pattern, limit, skip))
         else:
-            count_cursor = await asyncio.to_thread(conn.execute, "SELECT COUNT(*) FROM users")
-            total = (await asyncio.to_thread(count_cursor.fetchone))[0]
-            cursor = await asyncio.to_thread(conn.execute, """SELECT id, username, full_name, role, is_active, created_at
+            count_cursor = await to_thread_on_connection(db, conn.execute, "SELECT COUNT(*) FROM users")
+            total = (await to_thread_on_connection(db, count_cursor.fetchone))[0]
+            cursor = await to_thread_on_connection(db, conn.execute, """SELECT id, username, full_name, role, is_active, created_at
                    FROM users ORDER BY id LIMIT ? OFFSET ?""", (limit, skip))
-        rows = await asyncio.to_thread(cursor.fetchall)
+        rows = await to_thread_on_connection(db, cursor.fetchall)
 
         users = []
         for row in rows:
@@ -345,8 +348,8 @@ async def get_user(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
 
     try:
-        cursor = await asyncio.to_thread(conn.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
-        row = await asyncio.to_thread(cursor.fetchone)
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
+        row = await to_thread_on_connection(db, cursor.fetchone)
 
         if not row:
             raise HTTPException(status_code=404, detail="User not found")
@@ -379,8 +382,8 @@ async def update_user(
     Cannot change own role to prevent admin locking themselves out.
     """
     # Verify target user exists
-    cursor = await asyncio.to_thread(db.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
-    target_row = await asyncio.to_thread(cursor.fetchone)
+    cursor = await to_thread_on_connection(db, db.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
+    target_row = await to_thread_on_connection(db, cursor.fetchone)
 
     if not target_row:
         raise HTTPException(status_code=404, detail="User not found")
@@ -396,8 +399,8 @@ async def update_user(
 
     if body.username is not None:
         # Check username uniqueness (case-insensitive)
-        dup_cursor = await asyncio.to_thread(db.execute, "SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?", (body.username, user_id))
-        if await asyncio.to_thread(dup_cursor.fetchone):
+        dup_cursor = await to_thread_on_connection(db, db.execute, "SELECT id FROM users WHERE username = ? COLLATE NOCASE AND id != ?", (body.username, user_id))
+        if await to_thread_on_connection(db, dup_cursor.fetchone):
             raise HTTPException(
                 status_code=409, detail="Username already taken"
             )
@@ -451,8 +454,8 @@ async def update_user(
     sql = f"UPDATE users SET {', '.join(update_fields)} WHERE id = ?"
     if demotes_last_superadmin:
         sql += " AND (SELECT COUNT(*) FROM users WHERE role = 'superadmin' AND is_active = 1) > 1"
-    update_cursor = await asyncio.to_thread(db.execute, sql, tuple(update_values))
-    if demotes_last_superadmin and await asyncio.to_thread(lambda: update_cursor.rowcount) == 0:
+    update_cursor = await to_thread_on_connection(db, db.execute, sql, tuple(update_values))
+    if demotes_last_superadmin and await to_thread_on_connection(db, lambda: update_cursor.rowcount) == 0:
         raise HTTPException(
             status_code=400, detail="Cannot demote the last superadmin"
         )
@@ -470,7 +473,7 @@ async def update_user(
         # user. Runs BEFORE the rewrite and excludes the old-name rows so it
         # can never touch the user's own invites; revoked_at format matches
         # revoke_org_invite.
-        await asyncio.to_thread(
+        await to_thread_on_connection(db,
             db.execute,
             """UPDATE org_invites SET revoked_at = ?
                 WHERE email = ? COLLATE NOCASE
@@ -480,7 +483,7 @@ async def update_user(
         )
         # Step 2: re-bind the user's own pending invites to the new username
         # so the renamed user can still accept them.
-        await asyncio.to_thread(
+        await to_thread_on_connection(db,
             db.execute,
             """UPDATE org_invites SET email = ?
                 WHERE email = ? COLLATE NOCASE
@@ -507,8 +510,8 @@ async def update_user(
     )
 
     # Fetch updated user
-    cursor = await asyncio.to_thread(db.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
-    row = await asyncio.to_thread(cursor.fetchone)
+    cursor = await to_thread_on_connection(db, db.execute, "SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?", (user_id,))
+    row = await to_thread_on_connection(db, cursor.fetchone)
     if row is None:
         # Post-commit re-read guard: a concurrent delete must answer 404, not
         # an untyped TypeError 500 (issue #726 census, T1-01-S2-08 class).
@@ -538,8 +541,8 @@ async def admin_reset_password(
     Forces must_change_password=1 for the target user.
     """
     # Verify target user exists
-    cursor = await asyncio.to_thread(db.execute, "SELECT id, role FROM users WHERE id = ?", (user_id,))
-    target_row = await asyncio.to_thread(cursor.fetchone)
+    cursor = await to_thread_on_connection(db, db.execute, "SELECT id, role FROM users WHERE id = ?", (user_id,))
+    target_row = await to_thread_on_connection(db, cursor.fetchone)
     if not target_row:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -595,7 +598,7 @@ async def admin_reset_password(
     # written, then re-raised. An invalidate_active_user_cache failure keeps
     # its original propagation and skips the audit.
     async def _unit() -> None:
-        await asyncio.to_thread(_admin_reset_password_db)
+        await to_thread_on_connection(db, _admin_reset_password_db)
 
         invalidate_active_user_cache(user_id)
         await drain_audit(safe_record_security_event(
@@ -634,8 +637,8 @@ async def update_user_role(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
 
     try:
-        cursor = await asyncio.to_thread(conn.execute, "SELECT role FROM users WHERE id = ?", (user_id,))
-        target_row = await asyncio.to_thread(cursor.fetchone)
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT role FROM users WHERE id = ?", (user_id,))
+        target_row = await to_thread_on_connection(db, cursor.fetchone)
 
         if not target_row:
             raise HTTPException(status_code=404, detail="User not found")
@@ -644,14 +647,14 @@ async def update_user_role(
 
         if current_role == "superadmin" and body.role != "superadmin":
             # Atomic guard: only demote if there are other active superadmins
-            await asyncio.to_thread(cursor.execute, """UPDATE users SET role = ?
+            await to_thread_on_connection(db, cursor.execute, """UPDATE users SET role = ?
                    WHERE id = ? AND (SELECT COUNT(*) FROM users WHERE role = 'superadmin' AND is_active = 1) > 1""", (body.role, user_id))
-            if await asyncio.to_thread(lambda: cursor.rowcount) == 0:
+            if await to_thread_on_connection(db, lambda: cursor.rowcount) == 0:
                 raise HTTPException(
                     status_code=400, detail="Cannot demote the last superadmin"
                 )
         else:
-            await asyncio.to_thread(cursor.execute, "UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
+            await to_thread_on_connection(db, cursor.execute, "UPDATE users SET role = ? WHERE id = ?", (body.role, user_id))
         # Issue #1043 residual 3: commit + cache invalidation + drained
         # audit as one unit (the bare commit await was an un-drained
         # boundary — the frozen test_commit_boundary_audit leg drives this
@@ -703,8 +706,8 @@ async def update_user_active(
                 status_code=400, detail="Cannot deactivate your own account"
             )
 
-        cursor = await asyncio.to_thread(conn.execute, "SELECT role, is_active FROM users WHERE id = ?", (user_id,))
-        target_row = await asyncio.to_thread(cursor.fetchone)
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT role, is_active FROM users WHERE id = ?", (user_id,))
+        target_row = await to_thread_on_connection(db, cursor.fetchone)
 
         if not target_row:
             raise HTTPException(status_code=404, detail="User not found")
@@ -720,14 +723,14 @@ async def update_user_active(
 
         if target_role == "superadmin" and not body.is_active and currently_active:
             # Atomic guard: only deactivate if there are other active superadmins
-            await asyncio.to_thread(cursor.execute, """UPDATE users SET is_active = ?
+            await to_thread_on_connection(db, cursor.execute, """UPDATE users SET is_active = ?
                    WHERE id = ? AND (SELECT COUNT(*) FROM users WHERE role = 'superadmin' AND is_active = 1) > 1""", (0, user_id))
-            if await asyncio.to_thread(lambda: cursor.rowcount) == 0:
+            if await to_thread_on_connection(db, lambda: cursor.rowcount) == 0:
                 raise HTTPException(
                     status_code=400, detail="Cannot deactivate the last superadmin"
                 )
         else:
-            await asyncio.to_thread(cursor.execute, "UPDATE users SET is_active = ? WHERE id = ?", (1 if body.is_active else 0, user_id))
+            await to_thread_on_connection(db, cursor.execute, "UPDATE users SET is_active = ? WHERE id = ?", (1 if body.is_active else 0, user_id))
 
         if not body.is_active:
             # Deactivation revokes the user's sessions in the same transaction
@@ -736,7 +739,7 @@ async def update_user_active(
             # reactivation. Missing-table tolerance mirrors
             # admin_reset_password (pre-migration DBs / test fixtures).
             try:
-                await asyncio.to_thread(
+                await to_thread_on_connection(db,
                     conn.execute,
                     "DELETE FROM user_sessions WHERE user_id = ?",
                     (user_id,),
@@ -887,8 +890,8 @@ async def delete_user(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
 
     try:
-        cursor = await asyncio.to_thread(conn.execute, "SELECT role, username FROM users WHERE id = ?", (user_id,))
-        target_row = await asyncio.to_thread(cursor.fetchone)
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT role, username FROM users WHERE id = ?", (user_id,))
+        target_row = await to_thread_on_connection(db, cursor.fetchone)
 
         if not target_row:
             raise HTTPException(status_code=404, detail="User not found")
@@ -902,8 +905,8 @@ async def delete_user(
             )
 
         # Prevent orphaning organizations by deleting their sole owner
-        cursor = await asyncio.to_thread(conn.execute, "SELECT org_id FROM org_members WHERE user_id = ? AND role = 'owner'", (user_id,))
-        owned_orgs = [row[0] for row in await asyncio.to_thread(cursor.fetchall)]
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT org_id FROM org_members WHERE user_id = ? AND role = 'owner'", (user_id,))
+        owned_orgs = [row[0] for row in await to_thread_on_connection(db, cursor.fetchall)]
         if owned_orgs:
             raise HTTPException(
                 status_code=400,
@@ -915,7 +918,7 @@ async def delete_user(
         # cascades away their vault_members rows and org/group memberships,
         # which must not strand any vault with zero effective admins. The
         # authoritative recheck runs inside the deletion transaction.
-        orphaned_vaults = await asyncio.to_thread(
+        orphaned_vaults = await to_thread_on_connection(db,
             _vaults_orphaned_by_user_delete, conn, user_id
         )
         _refuse_user_delete_orphaning_vaults(orphaned_vaults)
@@ -938,7 +941,7 @@ async def delete_user(
         draft_purge_plan = None
         try:
             draft_store = DraftStore(conn)
-            draft_purge_plan = await asyncio.to_thread(
+            draft_purge_plan = await to_thread_on_connection(db,
                 draft_deletion.prepare_purge_for_user, draft_store, user_id
             )
             logger.info(
@@ -1223,7 +1226,7 @@ async def delete_user(
                         if conn.in_transaction:
                             rollback_cancelled, rollback_error = await _drain(
                                 asyncio.ensure_future(
-                                    asyncio.to_thread(lambda: conn.rollback())
+                                    to_thread_on_connection(db, lambda: conn.rollback())
                                 )
                             )
                             recovery_cancelled = recovery_cancelled or rollback_cancelled
@@ -1336,19 +1339,19 @@ async def get_user_organizations(
     """Get all organizations a user belongs to (admin/superadmin only)."""
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
-        cursor = await asyncio.to_thread(conn.execute, "SELECT id FROM users WHERE id = ?", (user_id,))
-        if not await asyncio.to_thread(cursor.fetchone):
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT id FROM users WHERE id = ?", (user_id,))
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="User not found")
 
         # For non-superadmins, verify caller shares an org with target user
         if user.get("role") != "superadmin":
             # Get target user's orgs
-            await asyncio.to_thread(cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (user_id,))
-            target_orgs = {row[0] for row in await asyncio.to_thread(cursor.fetchall)}
+            await to_thread_on_connection(db, cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (user_id,))
+            target_orgs = {row[0] for row in await to_thread_on_connection(db, cursor.fetchall)}
             # Get caller's orgs
             caller_id = user.get("id")
-            await asyncio.to_thread(cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (caller_id,))
-            caller_orgs = {row[0] for row in await asyncio.to_thread(cursor.fetchall)}
+            await to_thread_on_connection(db, cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (caller_id,))
+            caller_orgs = {row[0] for row in await to_thread_on_connection(db, cursor.fetchall)}
             # Check overlap
             if not target_orgs & caller_orgs:  # intersection
                 raise HTTPException(
@@ -1356,11 +1359,11 @@ async def get_user_organizations(
                     detail="Cannot view organizations of users outside your organization",
                 )
 
-        cursor = await asyncio.to_thread(conn.execute, """SELECT o.id, o.name, o.description, om.role, om.joined_at
+        cursor = await to_thread_on_connection(db, conn.execute, """SELECT o.id, o.name, o.description, om.role, om.joined_at
                FROM org_members om JOIN organizations o ON om.org_id = o.id
                WHERE om.user_id = ? ORDER BY o.name""", (user_id,))
         orgs = []
-        for row in await asyncio.to_thread(cursor.fetchall):
+        for row in await to_thread_on_connection(db, cursor.fetchall):
             orgs.append({
                 "id": row[0],
                 "name": row[1],
@@ -1599,7 +1602,7 @@ async def update_user_organizations(
     # re-raised.
     async def _unit() -> None:
         nonlocal result
-        result = await asyncio.to_thread(_update_orgs)
+        result = await to_thread_on_connection(db, _update_orgs)
         await drain_audit(safe_record_security_event(
             conn,
             event_type="membership.organizations_replaced",
@@ -1633,19 +1636,19 @@ async def get_user_groups(
 
     try:
         # Verify user exists
-        cursor = await asyncio.to_thread(conn.execute, "SELECT id FROM users WHERE id = ?", (user_id,))
-        if not await asyncio.to_thread(cursor.fetchone):
+        cursor = await to_thread_on_connection(db, conn.execute, "SELECT id FROM users WHERE id = ?", (user_id,))
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="User not found")
 
         # For non-superadmins, verify caller shares an org with target user
         if user.get("role") != "superadmin":
             # Get target user's orgs
-            await asyncio.to_thread(cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (user_id,))
-            target_orgs = {row[0] for row in await asyncio.to_thread(cursor.fetchall)}
+            await to_thread_on_connection(db, cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (user_id,))
+            target_orgs = {row[0] for row in await to_thread_on_connection(db, cursor.fetchall)}
             # Get caller's orgs
             caller_id = user.get("id")
-            await asyncio.to_thread(cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (caller_id,))
-            caller_orgs = {row[0] for row in await asyncio.to_thread(cursor.fetchall)}
+            await to_thread_on_connection(db, cursor.execute, "SELECT org_id FROM org_members WHERE user_id = ?", (caller_id,))
+            caller_orgs = {row[0] for row in await to_thread_on_connection(db, cursor.fetchall)}
             # Check overlap
             if not target_orgs & caller_orgs:  # intersection
                 raise HTTPException(
@@ -1654,11 +1657,11 @@ async def get_user_groups(
                 )
 
         # Get groups the user is a member of
-        cursor = await asyncio.to_thread(conn.execute, """SELECT g.id, g.name, g.description, g.org_id
+        cursor = await to_thread_on_connection(db, conn.execute, """SELECT g.id, g.name, g.description, g.org_id
                FROM groups g
                JOIN group_members gm ON g.id = gm.group_id
                WHERE gm.user_id = ?""", (user_id,))
-        rows = await asyncio.to_thread(cursor.fetchall)
+        rows = await to_thread_on_connection(db, cursor.fetchall)
 
         groups = []
         for row in rows:
@@ -1900,7 +1903,7 @@ async def update_user_groups(
     # re-raised.
     async def _unit() -> None:
         nonlocal groups
-        groups = await asyncio.to_thread(_update_groups)
+        groups = await to_thread_on_connection(db, _update_groups)
         await drain_audit(safe_record_security_event(
             conn,
             event_type="membership.groups_replaced",

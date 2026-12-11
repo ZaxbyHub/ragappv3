@@ -28,6 +28,9 @@ from app.api.deps import (
     require_model_ready,
 )
 from app.config import settings
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.admission import (
     AdmissionClass,
@@ -734,7 +737,7 @@ async def update_wiki_claim(
 
         # Fetch every source row for this claim and require at least
         # one verifiable quote against the file's parsed_text.
-        source_rows = await asyncio.to_thread(
+        source_rows = await to_thread_on_connection(db,
             lambda: db.execute(
                 "SELECT * FROM wiki_claim_sources WHERE claim_id = ?",
                 (claim_id,),
@@ -755,7 +758,7 @@ async def update_wiki_claim(
             if not quote or file_id is None:
                 continue
             any_file_source = True
-            file_row = await asyncio.to_thread(
+            file_row = await to_thread_on_connection(db,
                 lambda fid=int(file_id): db.execute(
                     "SELECT parsed_text FROM files WHERE id = ?",
                     (fid,),
@@ -1015,7 +1018,7 @@ async def promote_memory_to_wiki(
             async with get_admission_controller().admit(
                 AdmissionClass.BACKGROUND
             ):
-                result = await asyncio.to_thread(
+                result = await to_thread_on_connection(db,
                     compiler.promote_memory,
                     memory_id=request.memory_id,
                     vault_id=request.vault_id,
