@@ -15,9 +15,16 @@ test.describe("settings status badges at narrow width (#779)", () => {
     await page.goto("/settings");
 
     const badgeLabels = ["Backend", "Embeddings", "Chat"] as const;
+    const serviceHealthCard = page.getByRole("heading", { name: "Service health" })
+      .locator("xpath=ancestor::div[.//span[contains(@class,'inline-flex')]][1]");
     const badgeLocator = (label: string) =>
-      page.locator("span.inline-flex").filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) });
+      serviceHealthCard.locator("span.inline-flex").filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) });
+    const cardBadges = serviceHealthCard.locator("span.inline-flex").filter({
+      hasText: /^(Backend|Embeddings|Chat)$/,
+    });
     const row = badgeLocator("Backend").locator("..");
+    await expect(serviceHealthCard).toBeVisible();
+    await expect(cardBadges).toHaveCount(3);
     await expect(row).toBeVisible();
     const bounds = await row.boundingBox();
     expect(bounds).not.toBeNull();

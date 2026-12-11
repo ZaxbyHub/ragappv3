@@ -50,7 +50,7 @@ export function RAGSettings({
                 value={formData.max_distance_threshold}
                 onChange={(e) => onChange("max_distance_threshold", e.target.value)}
                 aria-label="Max Distance Threshold"
-                className="flex-1"
+                className="flex-1 accent-primary"
               />
             </div>
             {errors.max_distance_threshold && (
@@ -148,7 +148,7 @@ export function RAGSettings({
               <p role="alert" className="text-xs text-destructive">{errors.embedding_doc_prefix}</p>
             )}
             <p className="text-xs text-muted-foreground">
-              Prefix added to document chunks before embedding (default: &quot;Passage: &quot;)
+              Prefix added to document chunks before embedding (default is empty).
             </p>
             <ReindexFieldWarning />
           </div>
@@ -166,7 +166,7 @@ export function RAGSettings({
               <p role="alert" className="text-xs text-destructive">{errors.embedding_query_prefix}</p>
             )}
             <p className="text-xs text-muted-foreground">
-              Prefix added to queries before embedding (default: &quot;Query: &quot;)
+              Prefix added to queries before embedding (default is empty).
             </p>
             <ReindexFieldWarning />
           </div>

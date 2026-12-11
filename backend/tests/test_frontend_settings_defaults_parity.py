@@ -11,6 +11,7 @@ from app.config import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_STORE_PATH = REPO_ROOT / "frontend/src/stores/useSettingsStore.ts"
+FRONTEND_SRC = REPO_ROOT / "frontend/src"
 
 _FROM_SETTINGS = re.compile(
     r"function\s+fromSettings\s*\(settings:\s*SettingsResponse\)"
@@ -25,18 +26,89 @@ _DEFAULT_FORM_DATA = re.compile(
 _LITERAL_FALLBACK = re.compile(
     r"(?m)^\s*(?P<field>[A-Za-z_]\w*)\s*:\s*"
     r"settings\.(?P=field)\s*\?\?\s*"
-    r"(?P<value>true|false|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,"
+    r"(?P<value>true|false|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"|[A-Za-z_]\w*)\s*,",
 )
+# A literal is a boolean, a number or a quoted string.  A literal must be
+# followed by a delimiter so that expressions such as ``10 * 1024 * 1024``
+# are never read as the literal ``10``.
+_LITERAL_VALUE = (
+    r"\"[^\"\\]*\"|'[^'\\]*'|true|false|"
+    r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+)
+_LITERAL_END = r"(?=\s*[,;)\]}]|\s*$)"
 _OBJECT_LITERAL = re.compile(
     r"(?m)^\s*(?P<field>[A-Za-z_]\w*)\s*:\s*"
-    r"(?P<value>true|false|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,"
+    r"(?P<value>true|false|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    r"|\"[^\"\\]*\"|'[^'\\]*'|[A-Za-z_]\w*)\s*,",
 )
+# Inline component fallbacks: ``formData.<field> ?? <literal|constant>``.
+_INLINE_FALLBACK = re.compile(
+    r"formData\.(?P<field>[A-Za-z_]\w*)\s*\?\?\s*"
+    r"(?P<value>" + _LITERAL_VALUE + r"|[A-Za-z_]\w*)" + _LITERAL_END,
+    re.MULTILINE,
+)
+# The same fallback without the value, used to prove the scan is not blind.
+_INLINE_FALLBACK_SHAPE = re.compile(
+    r"formData\.(?P<field>[A-Za-z_]\w*)\s*\?\?",
+)
+# Module level constants a fallback may reference instead of a literal.
+_INLINE_CONSTANT = re.compile(
+    r"(?m)\b(?:const|let|var)\s+(?P<name>[A-Za-z_]\w*)\s*(?::[^=;\n]+)?=\s*"
+    r"(?P<value>" + _LITERAL_VALUE + r")" + _LITERAL_END,
+)
+# fromSettings string fallbacks: ``decodeStr(settings.<field> ..., "literal")``.
+_DECODE_STR_FALLBACK = re.compile(
+    r"decodeStr\(\s*settings\.(?P<field>[A-Za-z_]\w*)\b(?P<args>[^()]*),\s*"
+    r"(?P<value>" + _LITERAL_VALUE + r"|[A-Za-z_]\w*)\s*\)",
+)
+# fromSettings string fallbacks written as a direct ``?? "literal"``.
+_DIRECT_STRING_FALLBACK = re.compile(
+    r"settings\.(?P<field>[A-Za-z_]\w*)\s*\?\?\s*"
+    r"(?P<value>\"[^\"\\]*\"|'[^'\\]*'|[A-Za-z_]\w*)" + _LITERAL_END,
+    re.MULTILINE,
+)
+_DECODE_STR_SHAPE = re.compile(r"decodeStr\(\s*settings\.(?P<field>[A-Za-z_]\w*)\b")
+_DIRECT_STRING_SHAPE = re.compile(r"settings\.(?P<field>[A-Za-z_]\w*)\s*\?\?\s*\"")
 
 
-def _literal_value(raw: str) -> bool | int | float:
+def _literal_value(raw: str) -> bool | int | float | str:
+    if raw[:1] in {'"', "'"}:
+        return raw[1:-1]
     if raw in {"true", "false"}:
         return raw == "true"
     return float(raw) if any(c in raw for c in ".eE") else int(raw)
+
+
+def _resolve_literal(raw: str, constants: dict[str, Any]) -> Any:
+    """Resolve a literal, following one level of local constant references.
+
+    Returns ``None`` when the token is not a comparable literal (an imported
+    constant, a member expression, ...); such a token carries no default the
+    backend could contradict.
+    """
+    if raw in constants:
+        return constants[raw]
+    if raw[:1] in {'"', "'"}:
+        return raw[1:-1]
+    if raw in {"true", "false"}:
+        return raw == "true"
+    if raw[:1].isalpha() or raw[:1] == "_":
+        return None
+    try:
+        return _literal_value(raw)
+    except ValueError:
+        return None
+
+
+def _file_constants(source: str) -> dict[str, Any]:
+    """Collect the literal module-level constants declared in a source file."""
+    constants: dict[str, Any] = {}
+    for item in _INLINE_CONSTANT.finditer(source):
+        value = _resolve_literal(item.group("value"), constants)
+        if value is not None:
+            constants[item.group("name")] = value
+    return constants
 
 
 def _settings() -> Settings:
@@ -49,20 +121,28 @@ def _frontend_literal_fallbacks() -> dict[str, Any]:
     source = FRONTEND_STORE_PATH.read_text(encoding="utf-8")
     match = _FROM_SETTINGS.search(source)
     assert match is not None, "fromSettings(SettingsResponse) mapping was not found"
-    return {
-        item.group("field"): _literal_value(item.group("value"))
-        for item in _LITERAL_FALLBACK.finditer(match.group("body"))
-    }
+    constants = _file_constants(source)
+    fallbacks: dict[str, Any] = {}
+    for item in _LITERAL_FALLBACK.finditer(match.group("body")):
+        value = _resolve_literal(item.group("value"), constants)
+        if value is None:
+            continue
+        fallbacks[item.group("field")] = value
+    return fallbacks
 
 
 def _frontend_seed_defaults() -> dict[str, Any]:
     source = FRONTEND_STORE_PATH.read_text(encoding="utf-8")
     match = _DEFAULT_FORM_DATA.search(source)
     assert match is not None, "defaultFormData seed object was not found"
-    return {
-        item.group("field"): _literal_value(item.group("value"))
-        for item in _OBJECT_LITERAL.finditer(match.group("body"))
-    }
+    constants = _file_constants(source)
+    defaults: dict[str, Any] = {}
+    for item in _OBJECT_LITERAL.finditer(match.group("body")):
+        value = _resolve_literal(item.group("value"), constants)
+        if value is None:
+            continue
+        defaults[item.group("field")] = value
+    return defaults
 
 
 def _same_default(frontend: Any, backend: Any) -> bool:
@@ -70,6 +150,63 @@ def _same_default(frontend: Any, backend: Any) -> bool:
     if isinstance(frontend, bool) or isinstance(backend, bool):
         return type(frontend) is bool and type(backend) is bool and frontend is backend
     return frontend == backend
+
+
+def _frontend_sources() -> list[Path]:
+    """Every frontend source file that may carry an inline fallback."""
+    sources: list[Path] = []
+    for pattern in ("*.ts", "*.tsx"):
+        for path in sorted(FRONTEND_SRC.rglob(pattern)):
+            if ".test." in path.name or ".spec." in path.name:
+                continue
+            sources.append(path)
+    return sources
+
+
+def _frontend_inline_fallbacks() -> tuple[
+    dict[str, list[tuple[str, Any]]], dict[str, list[str]]
+]:
+    """Scan the frontend for ``formData.<field> ?? <literal>`` fallbacks.
+
+    Returns the comparable literals per field plus the raw (unparsed)
+    occurrences per field, so a caller can tell an empty default set from a
+    blind scan.
+    """
+    literals: dict[str, list[tuple[str, Any]]] = {}
+    raw: dict[str, list[str]] = {}
+    for path in _frontend_sources():
+        source = path.read_text(encoding="utf-8")
+        constants = _file_constants(source)
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        for item in _INLINE_FALLBACK_SHAPE.finditer(source):
+            raw.setdefault(item.group("field"), []).append(relative)
+        for item in _INLINE_FALLBACK.finditer(source):
+            value = _resolve_literal(item.group("value"), constants)
+            if value is None:
+                continue
+            literals.setdefault(item.group("field"), []).append((relative, value))
+    return literals, raw
+
+
+def _frontend_string_fallbacks() -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Scan fromSettings for the string fallback used for each field."""
+    source = FRONTEND_STORE_PATH.read_text(encoding="utf-8")
+    match = _FROM_SETTINGS.search(source)
+    assert match is not None, "fromSettings(SettingsResponse) mapping was not found"
+    body = match.group("body")
+    constants = _file_constants(source)
+    fallbacks: dict[str, Any] = {}
+    raw: dict[str, list[str]] = {}
+    for pattern in (_DECODE_STR_SHAPE, _DIRECT_STRING_SHAPE):
+        for item in pattern.finditer(body):
+            raw.setdefault(item.group("field"), []).append("useSettingsStore.ts")
+    for pattern in (_DECODE_STR_FALLBACK, _DIRECT_STRING_FALLBACK):
+        for item in pattern.finditer(body):
+            value = _resolve_literal(item.group("value"), constants)
+            if value is None:
+                continue
+            fallbacks.setdefault(item.group("field"), value)
+    return fallbacks, raw
 
 
 def test_settings_response_class_defaults_match_backend_settings() -> None:
@@ -144,6 +281,115 @@ def test_from_settings_fallbacks_match_backend_settings() -> None:
         "fromSettings literal fallbacks differ from Settings(): "
         f"{mismatches}"
     )
+
+    # Inline component fallbacks: a component that renders
+    # ``formData.<field> ?? <literal>`` must not invent its own default.
+    inline_literals, inline_raw = _frontend_inline_fallbacks()
+    assert inline_literals or not inline_raw, (
+        "inline component fallback scan found no comparable literals"
+    )
+    known_inline = {
+        "initial_retrieval_top_k",
+        "reranker_top_n",
+        "hybrid_alpha",
+        "thinking_reasoning_control",
+        "thinking_reasoning_effort",
+        "editorial_reasoning_control",
+        "instant_reasoning_control",
+        "editorial_enable_thinking",
+    }
+    # A known field that still carries an inline fallback has to be scanned;
+    # a field whose fallback was removed has nothing left to contradict.
+    assert not (known_inline & inline_raw.keys()) - inline_literals.keys(), (
+        "inline component fallback scan missed known fields: "
+        f"{(known_inline & inline_raw.keys()) - inline_literals.keys()}"
+    )
+    inline_mismatches: dict[str, list[tuple[str, Any, Any]]] = {}
+    for field, occurrences in inline_literals.items():
+        if field not in settings_fields:
+            continue
+        backend_value = getattr(settings, field)
+        for relative_path, literal in occurrences:
+            if not _same_default(literal, backend_value):
+                inline_mismatches.setdefault(field, []).append(
+                    (relative_path, literal, backend_value)
+                )
+    assert not inline_mismatches, (
+        "inline component fallbacks differ from Settings(): "
+        f"{inline_mismatches}"
+    )
+
+    # fromSettings string fallbacks (``decodeStr(settings.<field>, "x")`` and
+    # ``settings.<field> ?? "x"``) must not contradict the backend default.
+    string_fallbacks, string_raw = _frontend_string_fallbacks()
+    assert string_fallbacks or not string_raw, (
+        "fromSettings string fallback scan found no comparable literals"
+    )
+    known_string_fields = {
+        "reranker_model",
+        "ollama_embedding_url",
+        "embedding_model",
+    }
+    assert not (known_string_fields & string_raw.keys()) - string_fallbacks.keys(), (
+        "fromSettings string fallback scan missed known fields: "
+        f"{(known_string_fields & string_raw.keys()) - string_fallbacks.keys()}"
+    )
+    string_mismatches: dict[str, tuple[Any, Any]] = {}
+    for field, literal in string_fallbacks.items():
+        if field not in settings_fields:
+            continue
+        backend_value = getattr(settings, field)
+        if not isinstance(backend_value, str):
+            continue
+        if not _same_default(literal, backend_value):
+            string_mismatches[field] = (literal, backend_value)
+    assert not string_mismatches, (
+        "fromSettings string fallbacks differ from Settings(): "
+        f"{string_mismatches}"
+    )
+
+
+def test_default_form_data_matches_backend_settings() -> None:
+    """Every defaultFormData literal equals a freshly built Settings()."""
+    settings = _settings()
+    seed_defaults = _frontend_seed_defaults()
+    settings_fields = Settings.model_fields
+
+    # These known fields make a parser or source-shape change fail loudly
+    # instead of allowing an empty/partial scan to pass vacuously.
+    required_fields = {
+        "retrieval_top_k",
+        "max_distance_threshold",
+        "reranker_top_n",
+        "hybrid_alpha",
+        "embedding_doc_prefix",
+        "embedding_query_prefix",
+        "reranker_model",
+        "ollama_embedding_url",
+        "embedding_model",
+    }
+    assert required_fields <= seed_defaults.keys(), (
+        "defaultFormData scan missed known fields: "
+        f"{required_fields - seed_defaults.keys()}"
+    )
+
+    comparable = {
+        name: value for name, value in seed_defaults.items() if name in settings_fields
+    }
+    assert len(comparable) >= 40, (
+        "defaultFormData scan overlapped too few Settings fields: "
+        f"{len(comparable)}"
+    )
+    mismatches = {
+        name: (seed_defaults[name], getattr(settings, name))
+        for name in comparable
+        if not _same_default(seed_defaults[name], getattr(settings, name))
+    }
+    assert not mismatches, (
+        "defaultFormData differs from Settings(): "
+        f"{mismatches}"
+    )
+
 
 def test_default_form_data_seed_and_reset_defaults_match_backend_settings() -> None:
     settings = _settings()

@@ -163,6 +163,7 @@ export default function SetupPage() {
       <div className="flex min-h-screen items-center justify-center p-4">
         <Card className="w-full max-w-md">
           <CardHeader className="space-y-1">
+            <p className="text-xs text-muted-foreground text-center">Step 2 of 2</p>
             {/* a11y (issue #622 / PRR-019): the step swap unmounts the
                 focused submit button, so focus is programmatically moved to
                 the new step's heading (tabIndex -1, outlined on focus). */}
@@ -190,6 +191,7 @@ export default function SetupPage() {
     <div className="flex min-h-screen items-center justify-center p-4">
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-1">
+          <p className="text-xs text-muted-foreground text-center">Step 1 of 2</p>
           <div className="flex items-center justify-center mb-2">
             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-primary/10">
               <Database className="h-6 w-6 text-primary" />

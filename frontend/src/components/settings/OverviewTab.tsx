@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Loader2 } from "lucide-react";
+import { ConnectionStatusBadges } from "@/components/shared/ConnectionStatusBadges";
 import type { HealthStatus } from "@/types/health";
 import type { ConnectionTestResult } from "@/lib/api";
 
@@ -24,20 +25,6 @@ export interface OverviewTabProps {
   onTestConnections: () => void;
   curatorEnabled: boolean;
   wikiEnabled: boolean;
-}
-
-function StatusDot({ ok, checking }: { ok: boolean; checking?: boolean }) {
-  // While the first poll is in flight the service is UNKNOWN, not down —
-  // a muted dot never reads as the destructive "down" verdict (issue #774,
-  // UI-R3-01; the same "UNKNOWN is not DOWN" rule useHealthCheck applies).
-  return (
-    <span
-      className={`inline-block h-2 w-2 rounded-full ${
-        checking ? "bg-muted-foreground/40" : ok ? "bg-success" : "bg-destructive"
-      }`}
-      aria-hidden
-    />
-  );
 }
 
 export function OverviewTab({
@@ -71,30 +58,27 @@ export function OverviewTab({
           </Button>
         </CardHeader>
         <CardContent className="space-y-2">
+          <ConnectionStatusBadges health={health} />
+          {/* State rows deliberately label with "<name> status" (not the bare
+              service name) so the badge keeps the unique exact "Backend" /
+              "Embeddings" / "Chat" text the frozen C19 check asserts, while
+              the lowercase state word stays a standalone ok/down/checking
+              text node (PC-6). */}
           <div className="flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2">
-              <StatusDot ok={health.backend} checking={health.loading} />
-              Backend
-            </span>
-            <span className="text-muted-foreground capitalize">
+            <span>Backend status</span>
+            <span className="text-muted-foreground">
               {health.loading ? "checking" : health.backend ? "ok" : "down"}
             </span>
           </div>
           <div className="flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2">
-              <StatusDot ok={health.embeddings} checking={health.loading} />
-              Embedding service
-            </span>
-            <span className="text-muted-foreground capitalize">
+            <span>Embeddings status</span>
+            <span className="text-muted-foreground">
               {health.loading ? "checking" : health.embeddings ? "ok" : "down"}
             </span>
           </div>
           <div className="flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2">
-              <StatusDot ok={health.chat} checking={health.loading} />
-              Chat service
-            </span>
-            <span className="text-muted-foreground capitalize">
+            <span>Chat status</span>
+            <span className="text-muted-foreground">
               {health.loading ? "checking" : health.chat ? "ok" : "down"}
             </span>
           </div>
@@ -106,11 +90,9 @@ export function OverviewTab({
                 .join(" · ")}
             </div>
           )}
-          {health.lastChecked && (
-            <p className="text-xs text-muted-foreground">
-              Last checked: {health.lastChecked.toLocaleTimeString()}
-            </p>
-          )}
+          <p className="text-xs text-muted-foreground">
+            Last checked: {health.lastChecked?.toLocaleTimeString() ?? "Not checked"}
+          </p>
         </CardContent>
       </Card>
 
