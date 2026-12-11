@@ -1146,7 +1146,7 @@ class RAGEngine:
                 )
                 registry.register(retrieval_tool)
                 registry.register(synthesis_tool)
-                planner = AgenticPlanner(registry, llm_client=agentic_client)
+                planner = AgenticPlanner(registry, llm_client=self.aux_llm_client)
                 result = await planner.plan_and_execute(user_input, vault_id=vault_id)
                 # #715 TQ-instruction-batch-4-07: the planner's source dicts
                 # carried a private _chunk_text evidence channel for
@@ -2222,7 +2222,7 @@ class RAGEngine:
                     # stays CONFIDENT and synthesis would not fire anyway, but we also
                     # withhold the client so it is structurally impossible in Instant.
                     synthesis_client = (
-                        active_client
+                        self.aux_llm_client
                         if (
                             settings.context_distillation_synthesis_enabled
                             and not (

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
@@ -236,6 +237,66 @@ _DEFAULT_MAX_TOKENS = 32768
 # vocabulary has one edit point. Non-truncation tokens ("stop", None, or an
 # omitted field) are accepted as complete generations.
 TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens", "max_length"})
+_AUX_REPORTABLE_FINISH_REASONS = frozenset({"stop", "tool_calls", "content_filter"})
+
+
+@dataclass
+class _AuxiliaryCompletion:
+    finish_reason: Optional[str] = None
+    reasoning_present: Optional[bool] = None
+
+
+_auxiliary_completion: ContextVar[Optional[_AuxiliaryCompletion]] = ContextVar(
+    "auxiliary_completion", default=None,
+)
+
+
+def auxiliary_deadline() -> float:
+    """Monotonic deadline that can be shared with a caller's existing retry."""
+    return asyncio.get_running_loop().time() + settings.auxiliary_request_timeout_seconds
+
+
+async def auxiliary_chat_completion(
+    client: "LLMClient", site: str, *args: Any, deadline: Optional[float] = None, **kwargs: Any
+) -> str:
+    """Bound optional provider work while retaining the client's string API."""
+    if deadline is None:
+        deadline = auxiliary_deadline()
+    if asyncio.get_running_loop().time() >= deadline:
+        raise LLMError(f"Auxiliary model call {site} exceeded its time budget")
+
+    completion = _AuxiliaryCompletion()
+    token = _auxiliary_completion.set(completion)
+    try:
+        async with asyncio.timeout_at(deadline):
+            response = await client.chat_completion(*args, **kwargs)
+    except TimeoutError:
+        # The auxiliary SLA cancels the attempt without charging the shared
+        # provider breaker. Provider-reported failures still use its policy.
+        raise LLMError(f"Auxiliary model call {site} exceeded its time budget") from None
+    except Exception as exc:
+        # Keep typed provider diagnostics without forwarding exception text,
+        # which may carry URLs, response content, or other provider details.
+        cause = exc.__cause__ if isinstance(exc, LLMError) else None
+        if isinstance(cause, httpx.HTTPStatusError):
+            detail = f"provider returned HTTP {cause.response.status_code}"
+        elif isinstance(cause, httpx.TimeoutException):
+            detail = "provider request timed out"
+        else:
+            detail = type(exc).__name__
+        raise LLMError(f"Auxiliary model call {site} failed ({detail})") from exc
+    finally:
+        _auxiliary_completion.reset(token)
+
+    if not response or not response.strip():
+        logger.warning(
+            "Auxiliary model call %s returned empty content (finish_reason=%s, reasoning_present=%s)",
+            site,
+            completion.finish_reason or "unknown",
+            completion.reasoning_present if completion.reasoning_present is not None else "unknown",
+        )
+        return ""
+    return response
 
 
 class _UnsetMaxTokens(int):
@@ -1107,12 +1168,24 @@ class LLMClient:
             # off by the token limit (issue #511 FULL-ENH-01). None when the
             # provider omits the field.
             finish_reason = data["choices"][0].get("finish_reason")
-            if (
+            auxiliary = _auxiliary_completion.get()
+            reasoning_present = bool(message.get("reasoning_content") or message.get("reasoning"))
+            truncated = (
+                isinstance(finish_reason, str) and finish_reason in TRUNCATION_FINISH_REASONS
+            )
+            if auxiliary is not None:
+                # Provider-controlled values never pass through to the auxiliary diagnostic.
+                if isinstance(finish_reason, str) and (
+                    truncated or finish_reason in _AUX_REPORTABLE_FINISH_REASONS
+                ):
+                    auxiliary.finish_reason = finish_reason
+                auxiliary.reasoning_present = reasoning_present
+            elif (
                 not (content or "").strip()
-                and finish_reason in TRUNCATION_FINISH_REASONS
+                and truncated
                 # A 1-token health probe always stops on length; not starvation.
                 and (payload.get("max_tokens") or 0) > 1
-                and (message.get("reasoning_content") or message.get("reasoning"))
+                and reasoning_present
             ):
                 # Issue #712 starvation signature: the model reasoned until the
                 # token limit and produced no answer. Callers treat empty

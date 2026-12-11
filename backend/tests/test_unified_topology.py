@@ -604,7 +604,7 @@ class TestEngineFallbackAndAgentic:
         assert {"type": "content", "content": "answer"} in out
         assert seen[1] == {"client": "instant", "max_tokens": 4096}
 
-    def test_agentic_path_uses_the_selected_mode_client(self):
+    def test_agentic_planner_uses_instant_client_in_both_modes(self):
         import test_agentic_control_parity as parity
 
         import app.services.rag_engine as rag_engine
@@ -645,7 +645,7 @@ class TestEngineFallbackAndAgentic:
             with patch.object(rag_engine, "AgenticPlanner", _Planner):
                 asyncio.run(_run(ChatMode.INSTANT))
                 asyncio.run(_run(ChatMode.THINKING))
-            assert used == [instant, thinking]
+            assert used == [instant, instant]
         finally:
             for a, v in saved.items():
                 setattr(settings, a, v)

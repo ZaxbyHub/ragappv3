@@ -16,7 +16,7 @@ from html import unescape as _xml_unescape
 from typing import Any, Dict, List, Optional
 
 from app.services.agentic_tools import ToolRegistry
-from app.services.llm_client import no_think_call_kwargs
+from app.services.llm_client import auxiliary_chat_completion, no_think_call_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -253,8 +253,8 @@ class AgenticPlanner:
         )
 
         try:
-            response: str = await self._llm.chat_completion(
-                messages=[
+            response = await auxiliary_chat_completion(
+                self._llm, "agentic_planner", messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
@@ -286,13 +286,17 @@ class AgenticPlanner:
                     },
                 },
             )
+            if not response:
+                return {"action": "synthesize", "sub_query": ""}
             parsed = json.loads(response.strip())
             action = parsed.get("action", "synthesize")
             if action not in ("retrieve_more", "synthesize"):
                 action = "synthesize"
             return {"action": action, "sub_query": parsed.get("sub_query", "")}
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[AgenticPlanner] LLM decision failed: %s", exc)
+            logger.warning(
+                "[AgenticPlanner] LLM decision failed (%s)", type(exc).__name__
+            )
             return {"action": "synthesize", "sub_query": ""}
 
     # ------------------------------------------------------------------

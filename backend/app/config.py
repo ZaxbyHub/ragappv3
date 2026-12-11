@@ -254,6 +254,13 @@ class Settings(BaseSettings):
     """Same contract for the Instant client, defaulting to the pre-#652
     hardcoded ``create_instant_client`` constant."""
 
+    auxiliary_request_timeout_seconds: float = Field(
+        default=30.0, gt=0, le=86400, allow_inf_nan=False,
+    )
+    """Total time available to one auxiliary model operation, including any
+    built-in retry. Applies to retrieval helpers, agentic planning, and
+    distillation synthesis."""
+
     instant_enable_thinking: bool = False
     """Whether Instant-mode chat requests should leave the model's chat-template
     thinking mode enabled. False (default) sends the family-appropriate no-think

@@ -212,6 +212,11 @@ def _create_llm_clients() -> "tuple[LLMClient | None, LLMClient | None]":
             "is disabled until the endpoint is fixed: %s",
             e,
         )
+    if thinking is not None and instant is None:
+        logger.info(
+            "Auxiliary model calls fall back to the Thinking client because the Instant client "
+            "is unavailable."
+        )
     return thinking, instant
 
 
