@@ -14,8 +14,8 @@ from app.config import settings
 from app.models.database import get_pool
 from app.models.db_lease import (
     lease_checkout,
+    release_checkout,
     to_thread_on_connection,
-    unregister_lease,
 )
 from app.security import admin_scope_fingerprint, csrf_protect, require_scope
 from app.services.ab_testing import ABTestingService
@@ -97,8 +97,7 @@ async def list_prompt_versions(
             for v in versions
         ]
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 @router.get("/active", response_model=PromptVersionContent | None)
@@ -123,8 +122,7 @@ async def get_active_prompt_version(
             created_by=version.created_by,
         )
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 @router.post(
@@ -194,8 +192,7 @@ async def create_prompt_version(
             )
         raise
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 @router.post(
@@ -226,8 +223,7 @@ async def activate_prompt_version(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 # ---------------------------------------------------------------------------
@@ -355,8 +351,7 @@ async def create_ab_experiment(
             challenger_exposures=0,
         )
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 @router.get("/ab-experiments", response_model=list[ExperimentResponse])
@@ -387,8 +382,7 @@ async def list_ab_experiments(
             for ewc in experiments
         ]
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 @router.post("/ab-experiments/{experiment_id}/end", response_model=ExperimentResponse)
@@ -441,8 +435,7 @@ async def end_ab_experiment(
         # Should not reach here — end_experiment succeeded
         raise HTTPException(status_code=404, detail="Experiment not found after end")
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 # ---------------------------------------------------------------------------
@@ -477,5 +470,4 @@ async def get_prompt_version(
             created_by=pv.created_by,
         )
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)

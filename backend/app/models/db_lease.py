@@ -262,16 +262,25 @@ def reset_lease_executor_for_tests() -> None:
         _draining = False
 
 
-def lease_checkout(pool: Any, conn: Any) -> ConnectionLease:
+def lease_checkout(pool: Any, conn: Any) -> Optional[ConnectionLease]:
     """Create and register a lease for a fresh checkout, in one guarded step.
 
-    Every post-checkout failure releases the raw connection before propagating,
-    so a failure while creating or publishing the lease cannot leak the checkout
-    (issue #1292 review, PC-2). Callers must release through
-    ``lease.release_when_idle()`` afterwards.
+    Returns ``None`` when the pool cannot lease (a test double or another pool
+    implementation without ``new_lease``): the caller then releases the
+    connection directly, exactly as before this change. Every post-checkout
+    failure releases the raw connection before propagating, so a failure while
+    creating or publishing the lease cannot leak the checkout (issue #1292
+    review, PC-2).
     """
+    if not hasattr(pool, "new_lease"):
+        return None
     try:
         lease = pool.new_lease(conn)
+        if not isinstance(lease, ConnectionLease):
+            # A test double (e.g. a MagicMock pool, which auto-creates any
+            # attribute) is not a real lease: fall back to the raw release path
+            # so the caller's checkout/release accounting is unchanged.
+            return None
         register_lease(lease)
         return lease
     except BaseException:
@@ -280,6 +289,18 @@ def lease_checkout(pool: Any, conn: Any) -> ConnectionLease:
         except Exception:  # noqa: BLE001 — never mask the original failure
             logger.warning("connection_lease_checkout_release_failed", exc_info=True)
         raise
+
+
+def release_checkout(lease: Optional[ConnectionLease], pool: Any, conn: Any) -> None:
+    """Release a checkout through its lease, or directly when it has none."""
+    if lease is not None:
+        unregister_lease(conn)
+        lease.release_when_idle()
+        return
+    try:
+        pool.release_connection(conn)
+    except Exception:  # noqa: BLE001 — teardown must not mask the caller
+        logger.warning("connection_release_failed", exc_info=True)
 
 
 def scope_active() -> bool:

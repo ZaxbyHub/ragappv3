@@ -75,12 +75,18 @@ def get_function_source(module, func_name):
 
 
 def count_to_thread_calls(source):
-    """Count the number of asyncio.to_thread calls in source code."""
+    """Count the offloaded SQLite calls in source code.
+
+    Issue #1292: request-connection work now goes through
+    ``to_thread_on_connection`` (which leases the connection and then runs it on a
+    worker thread). Both forms are an offload; the pin here is that the SQLite
+    call is not executed inline on the event loop.
+    """
     if not source:
         return 0
     count = 0
     for line in source.split('\n'):
-        if 'asyncio.to_thread' in line:
+        if 'asyncio.to_thread' in line or 'to_thread_on_connection' in line:
             count += 1
     return count
 
@@ -121,9 +127,12 @@ def count_to_thread_call_nodes(source):
     class CallVisitor(ast.NodeVisitor):
         def visit_Call(self, node):
             nonlocal count
-            if isinstance(node.func, ast.Attribute) and node.func.attr == 'to_thread':
-                value = node.func.value
-                if (isinstance(value, ast.Name) and value.id == 'asyncio'):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == 'to_thread_on_connection':
+                count += 1
+            elif isinstance(func, ast.Attribute) and func.attr == 'to_thread':
+                value = func.value
+                if isinstance(value, ast.Name) and value.id == 'asyncio':
                     count += 1
             self.generic_visit(node)
 
@@ -150,7 +159,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, '_resolve_active_user')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         self.assertIn('lambda', source)
 
     def test_get_current_active_user_no_async_in_to_thread(self):
@@ -168,7 +177,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, 'get_effective_vault_permissions')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         count = count_to_thread_calls(source)
         self.assertGreaterEqual(count, 4, f"Expected at least 4, got {count}")
 
@@ -187,7 +196,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, 'get_user_accessible_vault_ids')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_get_user_accessible_vault_ids_no_async_in_to_thread(self):
         """get_user_accessible_vault_ids does NOT pass async functions to to_thread."""
@@ -204,7 +213,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, 'get_user_orgs')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         self.assertIn('lambda', source)
 
     def test_get_user_orgs_no_async_in_to_thread(self):
@@ -267,7 +276,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'register')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         count = count_to_thread_calls(source)
         self.assertGreaterEqual(count, 1, f"Expected at least 1, got {count}")
 
@@ -286,7 +295,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'login')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_login_no_async_in_to_thread(self):
         """login does NOT pass async functions to to_thread."""
@@ -303,7 +312,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'refresh')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_refresh_no_async_in_to_thread(self):
         """refresh does NOT pass async functions to to_thread."""
@@ -320,7 +329,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'logout')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_update_me_uses_to_thread(self):
         """update_me endpoint wraps SQLite calls in asyncio.to_thread."""
@@ -328,7 +337,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'update_me')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_change_password_uses_to_thread(self):
         """change_password endpoint wraps SQLite calls in asyncio.to_thread."""
@@ -336,7 +345,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'change_password')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_change_password_no_async_in_to_thread(self):
         """change_password does NOT pass async functions to to_thread."""
@@ -353,7 +362,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'list_sessions')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_list_sessions_no_async_in_to_thread(self):
         """list_sessions does NOT pass async functions to to_thread."""
@@ -370,7 +379,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'revoke_session')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_revoke_session_no_async_in_to_thread(self):
         """revoke_session does NOT pass async functions to to_thread."""
@@ -387,7 +396,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'revoke_all_sessions')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
 
     def test_revoke_all_sessions_no_async_in_to_thread(self):
         """revoke_all_sessions does NOT pass async functions to to_thread."""

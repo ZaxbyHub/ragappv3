@@ -20,8 +20,8 @@ from app.config import settings
 from app.models.database import get_pool
 from app.models.db_lease import (
     lease_checkout,
+    release_checkout,
     to_thread_on_connection,
-    unregister_lease,
 )
 from app.security import (
     admin_scope_fingerprint,
@@ -150,8 +150,7 @@ async def create_service_account(
             )
         raise
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
     return ServiceAccountIssueResponse(
         id=sa_id,
@@ -181,8 +180,7 @@ async def list_service_accounts(
         )
         rows = await to_thread_on_connection(conn, cursor.fetchall)
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
     return [
         ServiceAccountMetadata(
@@ -261,8 +259,7 @@ async def rotate_service_account_key(
         )
         meta_row = await to_thread_on_connection(conn, cursor.fetchone)
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
     return ServiceAccountRotateResponse(
         id=meta_row[0],
@@ -308,7 +305,6 @@ async def revoke_service_account(
         )
         await to_thread_on_connection(conn, conn.commit)
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
     return ServiceAccountRevokeResponse(id=sa_id, revoked_at=now)

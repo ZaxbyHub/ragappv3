@@ -93,7 +93,12 @@ def find_awaited_async_calls(source):
 
 
 def is_within_to_thread(node, tree):
-    """Check if an AST node is within an asyncio.to_thread call."""
+    """Check if an AST node is within an offload call.
+
+    Issue #1292: request-connection work is offloaded through
+    ``to_thread_on_connection`` as well as ``asyncio.to_thread``; both count as
+    "inside an offload" for this test's purpose.
+    """
     class ToThreadChecker(ast.NodeVisitor):
         def __init__(self, target_node):
             self.target_node = target_node
@@ -102,7 +107,11 @@ def is_within_to_thread(node, tree):
 
         def visit_Call(self, node):
             old_call = self.current_call
-            if isinstance(node.func, ast.Attribute) and node.func.attr == 'to_thread':
+            func = node.func
+            is_offload = (
+                isinstance(func, ast.Name) and func.id == 'to_thread_on_connection'
+            ) or (isinstance(func, ast.Attribute) and func.attr == 'to_thread')
+            if is_offload:
                 self.current_call = node
                 if node is self.target_node or self._is_ancestor(node, self.target_node):
                     self.is_inside = True
@@ -456,7 +465,7 @@ class TestVaultsDbOperationsUseToThread(unittest.TestCase):
 
         source = get_function_source(vaults, '_fetch_vault_with_counts')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         self.assertIn('conn.execute', source)
 
     def test_fetch_all_vaults_uses_to_thread_for_db(self):
@@ -465,7 +474,7 @@ class TestVaultsDbOperationsUseToThread(unittest.TestCase):
 
         source = get_function_source(vaults, '_fetch_all_vaults')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         self.assertIn('conn.execute', source)
 
     def test_fetch_accessible_vaults_uses_to_thread_for_db(self):
@@ -474,7 +483,7 @@ class TestVaultsDbOperationsUseToThread(unittest.TestCase):
 
         source = get_function_source(vaults, '_accessible_vaults_with_total')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        self.assertIn('to_thread', source)
         self.assertIn('conn.execute', source)
 
 

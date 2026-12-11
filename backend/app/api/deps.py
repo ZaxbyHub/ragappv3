@@ -25,8 +25,8 @@ from app.models.database import (
 )
 from app.models.db_lease import (
     lease_checkout,
+    release_checkout,
     to_thread_on_connection,
-    unregister_lease,
 )
 from app.security import constant_time_equals, get_csrf_manager  # noqa: F401
 from app.security.recovery_routes import is_recovery_exempt
@@ -198,10 +198,13 @@ async def get_db():
     try:
         yield conn
     finally:
-        unregister_lease(conn)
         release = asyncio.ensure_future(
             anyio.to_thread.run_sync(
-                lease.release_when_idle, limiter=anyio.CapacityLimiter(1)
+                release_checkout,
+                lease,
+                pool,
+                conn,
+                limiter=anyio.CapacityLimiter(1),
             )
         )
         try:
@@ -833,8 +836,7 @@ async def require_health_probe_auth(
     try:
         return await _resolve_active_user(conn, request, authorization, access_token)
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 async def require_deep_health_probe_auth(
@@ -911,8 +913,7 @@ async def evaluate_policy(
             conn, principal, resource_type, resource_id, action
         )
     finally:
-        unregister_lease(conn)
-        lease.release_when_idle()
+        release_checkout(lease, pool, conn)
 
 
 def require_vault_permission(*actions: str):

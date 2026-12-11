@@ -18,8 +18,8 @@ from fastapi import Header, HTTPException, Request, Response
 from app.config import settings
 from app.models.db_lease import (
     lease_checkout,
+    release_checkout,
     to_thread_on_connection,
-    unregister_lease,
 )
 from app.utils.paths import csrf_cookie_path
 
@@ -510,8 +510,7 @@ def require_service_account(required_scopes: list[str]):
                 lookup_service_account, conn, key_hash
             )
         finally:
-            unregister_lease(conn)
-            lease.release_when_idle()
+            release_checkout(lease, pool, conn)
 
         if row is None:
             raise HTTPException(status_code=401, detail="Invalid or unknown service account key")
