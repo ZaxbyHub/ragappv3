@@ -235,11 +235,14 @@ class TestRolePostAlias:
         assert response.status_code == 403
         assert self._role_in_db() == "member"
 
-    def test_plain_post_without_token_is_forbidden(self):
+    def test_plain_post_without_csrf_token_is_forbidden(self):
+        # Bearer auth is present; only the CSRF header and cookie are omitted,
+        # so the 403 must come from the CSRF gate, not the role gate.
         response = self._post_role(
             (self.superadmin_id, "superadmin", "superadmin"), csrf=False
         )
         assert response.status_code == 403
+        assert "CSRF" in response.json()["detail"]
         assert self._role_in_db() == "member"
 
     def test_post_with_legacy_override_header_still_reaches_handler(self):
