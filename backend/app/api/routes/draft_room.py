@@ -3172,6 +3172,7 @@ async def get_draft_detail(
 
 
 @router.patch("/drafts/{draft_id}", response_model=DraftSummary)
+@router.post("/drafts/{draft_id}", response_model=DraftSummary, include_in_schema=False)
 async def update_draft(
     draft_id: int,
     body: DraftUpdateRequest,
@@ -3617,6 +3618,7 @@ async def upload_draft_input(
 
 
 @router.patch("/drafts/{draft_id}/inputs/{input_id}", response_model=DraftInput)
+@router.post("/drafts/{draft_id}/inputs/{input_id}", response_model=DraftInput, include_in_schema=False)
 async def update_draft_input(
     draft_id: int,
     input_id: int,

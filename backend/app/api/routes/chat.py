@@ -4794,6 +4794,7 @@ async def truncate_session_messages(
 
 
 @router.patch("/chat/sessions/{session_id}/messages/{message_id}/feedback")
+@router.post("/chat/sessions/{session_id}/messages/{message_id}/feedback", include_in_schema=False)
 @limiter.limit(settings.chat_rate_limit)
 async def set_message_feedback(
     request: Request,

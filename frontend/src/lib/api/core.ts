@@ -1,5 +1,5 @@
 import { APP_BASENAME } from "@/lib/paths";
-import axios, { AxiosRequestConfig, AxiosRequestHeaders } from "axios";
+import axios, { AxiosRequestHeaders } from "axios";
 import { appPath } from "../paths";
 import { type AuthOwner, captureAuthPrincipalGeneration, captureAuthOwner, enqueueAuthTransport, getAuthTransportContext, getAuthTransportOwner, isCurrentAuthOwner, StaleAuthOwnerError } from "./auth-lifecycle";
 
@@ -523,20 +523,6 @@ apiClient.interceptors.request.use((config) => {
 // Attach CSRF protection for all mutating requests on apiClient
 attachCsrfInterceptor(apiClient);
 
-/**
- * Method override for PATCH behind a body-replacing portal.
- *
- * The portal in front of this deployment rejects PATCH requests outright,
- * so every PATCH call is expressed as POST + `X-HTTP-Method-Override: PATCH`.
- * The backend rewrites the method before routing — but only for paths that
- * already have a PATCH handler — so CSRF, auth, and the route contract are
- * identical to a native PATCH. Use this instead of `apiClient.patch` for
- * every PATCH call site (see the PATCH inventory in the portal-resilience
- * notes); the request interceptor still attaches the CSRF token because
- * the wire method is POST.
- */
-export const METHOD_OVERRIDE_HEADER = "X-HTTP-Method-Override";
-
 const MUTATING_METHODS = new Set(["post", "put", "patch", "delete"]);
 
 /** * whether a failed request should refresh the CSRF token and retry once.
@@ -608,29 +594,6 @@ function readErrorCodeHeader(headers: unknown): string | null {
   if (typeof raw === "string" && raw) return raw;
   if (Array.isArray(raw) && typeof raw[0] === "string" && raw[0]) return raw[0];
   return null;
-}
-
-/** * config that expresses a PATCH as POST + `X-HTTP-Method-Override: PATCH`.
- *
- * The portal in front of this deployment rejects PATCH requests outright,
- * so every PATCH call site sends POST plus this header; the backend rewrites
- * the method before routing (only for paths that have a PATCH handler), so
- * CSRF, auth, and the route contract are identical to a native PATCH.
- *
- * This is a config BUILDER rather than a request helper on purpose: call
- * sites keep issuing `apiClient.post(url, data, withMethodOverride())`, so
- * the module-level `apiClient` binding they resolve stays the seam tests
- * mock. A helper that closed over the real instance would bypass those
- * mocks and hit the network in unit tests.
- */
-export function withMethodOverride(config?: AxiosRequestConfig): AxiosRequestConfig {
-  return {
-    ...(config ?? {}),
-    headers: {
-      ...((config?.headers ?? {}) as Record<string, string>),
-      [METHOD_OVERRIDE_HEADER]: "PATCH",
-    },
-  };
 }
 
 // Parse JWT token to extract expiry timestamp (exp claim)

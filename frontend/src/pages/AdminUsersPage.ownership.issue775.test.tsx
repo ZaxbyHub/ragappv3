@@ -45,8 +45,6 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/api", () => ({
   default: mocks.api,
-  withMethodOverride: () => ({ 'X-HTTP-Method-Override': 'PATCH' }),
-  METHOD_OVERRIDE_HEADER: 'X-HTTP-Method-Override',
   ERROR_CODE_HEADER: 'X-Meridian-Error-Code',
 }));
 vi.mock("@/stores/useAuthStore", () => ({ useAuthStore: mocks.auth.useAuthStore }));
@@ -393,10 +391,10 @@ describe("AdminUsersPage issue #775 ownership and query races", () => {
     if (!retainedA) throw new Error("expected the A role callback to be captured");
     mocks.api.post.mockReturnValueOnce(patch.promise);
     fireEvent.change(role, { target: { value: "admin" } });
+    // Superseded: plain POST, no config arg and no X-HTTP-Method-Override.
     expect(mocks.api.post).toHaveBeenCalledWith(
       "/users/2/role",
       { role: "admin" },
-      expect.objectContaining({ "X-HTTP-Method-Override": "PATCH" }),
     );
 
     queueGet(usersUrl(), usersB.promise.then(() => ({ data: { users: [targetUser], total: 40 } })));
@@ -417,7 +415,6 @@ describe("AdminUsersPage issue #775 ownership and query races", () => {
     expect(mocks.api.post).toHaveBeenLastCalledWith(
       "/users/2/role",
       { role: "admin" },
-      expect.objectContaining({ "X-HTTP-Method-Override": "PATCH" }),
     );
 
     await act(async () => patch.resolve({ data: {} }));

@@ -1,22 +1,14 @@
 /**
  * Portal-resilience client contracts (branch: fix/portal-resilience).
  *
- * - apiPatch expresses PATCH as POST + X-HTTP-Method-Override (the portal
- *   rejects PATCH on the wire; the backend rewrites the method before
- *   routing only for paths that have a PATCH handler).
  * - parseDraftRoomError falls back to the X-Meridian-Error-Code response
  *   header when the portal replaced the JSON error body with HTML.
  * - draftCompileFailureMessage maps provider_origin_not_allowed to an
  *   administrator-configuration message (retrying cannot help).
  */
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import {
-  METHOD_OVERRIDE_HEADER,
-  apiClient,
-  shouldRefreshAndRetryAfter403,
-  withMethodOverride,
-} from "./core";
+import { shouldRefreshAndRetryAfter403 } from "./core";
 import { draftCompileFailureMessage, parseDraftRoomError } from "./draftRoom";
 
 describe("shouldRefreshAndRetryAfter403 (T4b)", () => {
@@ -40,44 +32,6 @@ describe("shouldRefreshAndRetryAfter403 (T4b)", () => {
   it("never retries non-mutating methods", () => {
     for (const method of ["get", "head", "options", undefined]) {
       expect(shouldRefreshAndRetryAfter403(403, method, false)).toBe(false);
-    }
-  });
-});
-
-describe("withMethodOverride (T2b)", () => {
-  it("adds X-HTTP-Method-Override: PATCH to the headers", () => {
-    const config = withMethodOverride();
-    expect(config.headers).toEqual({ "X-HTTP-Method-Override": "PATCH" });
-  });
-
-  it("preserves caller headers and config alongside the override header", () => {
-    const signal = new AbortController().signal;
-    const config = withMethodOverride({
-      headers: { "X-Custom": "1" },
-      signal,
-    });
-    expect((config.headers as Record<string, string>)["X-Custom"]).toBe("1");
-    expect((config.headers as Record<string, string>)["X-HTTP-Method-Override"]).toBe("PATCH");
-    expect(config.signal).toBe(signal);
-  });
-
-  it("is used by call sites through apiClient.post so the module seam tests mock stays intact", async () => {
-    const spy = vi
-      .spyOn(apiClient, "post")
-      .mockResolvedValue({ data: { ok: true } } as never);
-    try {
-      await apiClient.post("/drafts/42", { title: "t" }, withMethodOverride());
-      expect(spy).toHaveBeenCalledTimes(1);
-      const [url, data, config] = spy.mock.calls[0];
-      expect(url).toBe("/drafts/42");
-      expect(data).toEqual({ title: "t" });
-      expect(
-        (config as { headers: Record<string, string> }).headers[
-          "X-HTTP-Method-Override"
-        ],
-      ).toBe("PATCH");
-    } finally {
-      spy.mockRestore();
     }
   });
 });

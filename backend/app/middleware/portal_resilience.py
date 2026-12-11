@@ -10,6 +10,13 @@ bodies with its own HTML page:
    so a POST-only path is never silently reinterpreted; the matched route's
    CSRF/auth dependencies run exactly as they would for a native PATCH.
 
+   The portal was later found to reject the override header as well (HTML
+   403 before the request reaches the app), so the frontend now sends a
+   plain POST to a POST alias registered on the same path as every PATCH
+   route (``include_in_schema=False``, same handler; pinned by
+   ``backend/tests/test_portal_post_aliases.py``). This middleware is kept
+   for stale browser tabs and older clients that still send the override.
+
 2. ``ErrorCodeHeaderMiddleware`` — mirrors the machine-readable error code
    from every non-2xx JSON body (``{"detail": ..., "code": ...}``) into the
    ``X-Meridian-Error-Code`` response header, so a client can still classify

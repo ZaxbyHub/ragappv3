@@ -419,6 +419,7 @@ async def get_organization(
 
 
 @router.patch("/{org_id}")
+@router.post("/{org_id}", include_in_schema=False)
 async def update_organization(
     org_id: int,
     req: OrganizationUpdateRequest,
@@ -1223,6 +1224,7 @@ async def accept_org_invite(
 
 
 @router.patch("/{org_id}/members/{member_user_id}")
+@router.post("/{org_id}/members/{member_user_id}", include_in_schema=False)
 async def update_org_member_role(
     org_id: int,
     member_user_id: int,

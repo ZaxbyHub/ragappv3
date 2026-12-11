@@ -365,6 +365,7 @@ async def get_user(
 
 
 @router.patch("/{user_id}")
+@router.post("/{user_id}", include_in_schema=False)
 async def update_user(
     user_id: int,
     request: Request,
@@ -525,6 +526,7 @@ async def update_user(
 
 
 @router.patch("/{user_id}/password")
+@router.post("/{user_id}/password", include_in_schema=False)
 async def admin_reset_password(
     user_id: int,
     request: Request,
@@ -616,6 +618,7 @@ async def admin_reset_password(
 
 
 @router.patch("/{user_id}/role")
+@router.post("/{user_id}/role", include_in_schema=False)
 async def update_user_role(
     user_id: int,
     request: Request,
@@ -680,6 +683,7 @@ async def update_user_role(
 
 
 @router.patch("/{user_id}/active")
+@router.post("/{user_id}/active", include_in_schema=False)
 async def update_user_active(
     user_id: int,
     request: Request,

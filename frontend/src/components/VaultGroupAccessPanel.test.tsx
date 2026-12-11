@@ -231,6 +231,26 @@ describe('VaultGroupAccessPanel', () => {
     expect(screen.queryByTestId('dialog')).not.toBeInTheDocument();
   });
 
+  it('sends a permission change as a plain POST with no method-override header', async () => {
+    const { apiClient } = await import('@/lib/api');
+    (apiClient.get as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ data: {
+      group_access: [{ group_id: 7, group_name: 'Editors', org_name: 'Example Org', permission: 'read', granted_at: '2024-01-01' }],
+      total: 1,
+    } });
+    mockApiClient.post.mockResolvedValueOnce({ data: {} });
+    await act(async () => { render(<VaultGroupAccessPanel vaultId={1} />); });
+    await waitFor(() => expect(inTable().getByText('Editors')).toBeInTheDocument());
+
+    fireEvent.change(inTable().getByLabelText('Change permission for Editors'), { target: { value: 'write' } });
+
+    await waitFor(() => expect(mockApiClient.post).toHaveBeenCalledTimes(1));
+    expect(mockApiClient.post).toHaveBeenCalledWith(
+      '/vaults/1/group-access/7',
+      { permission: 'write' },
+      { signal: expect.any(AbortSignal) },
+    );
+  });
+
   it('unlocks group revoke cancellation after the delete fails', async () => {
     const { apiClient } = await import('@/lib/api');
     const { toast } = await import('sonner');
