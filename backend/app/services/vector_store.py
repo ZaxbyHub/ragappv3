@@ -25,7 +25,7 @@ from lancedb.index import FTS, IvfPq
 
 from app.config import settings
 from app.models import migration_journal
-from app.utils.fusion import rrf_fuse
+from app.utils.fusion import cross_scale_span_ids, rrf_fuse
 
 
 async def _list_table_names(db: object) -> list[str]:
@@ -149,6 +149,20 @@ def _lance_escape(value) -> str:
     ``delete_by_vault()`` (line ~1385) for remaining call sites.
     """
     return str(value).replace("'", "''")
+
+
+def _scale_search_filter(
+    scale: str, filter_expr: Optional[str], vault_id: Optional[str],
+) -> str:
+    scale_filter = f"chunk_scale = '{_lance_escape(scale)}'"
+    if vault_id is not None:
+        vault_filter = f"vault_id = '{_lance_escape(vault_id)}'"
+        if filter_expr:
+            return f"({filter_expr}) AND ({scale_filter}) AND ({vault_filter})"
+        return f"{scale_filter} AND ({vault_filter})"
+    if filter_expr:
+        return f"({filter_expr}) AND ({scale_filter})"
+    return scale_filter
 
 
 class VectorStoreError(RuntimeError):
@@ -798,6 +812,13 @@ class VectorStore:
         Raises:
             VectorStoreError: If the semaphore acquisition times out.
         """
+        semaphore = await self._acquire_search_slot()
+        try:
+            yield
+        finally:
+            semaphore.release()
+
+    async def _acquire_search_slot(self) -> asyncio.Semaphore:
         semaphore = self._get_search_semaphore()
         try:
             await asyncio.wait_for(
@@ -809,10 +830,31 @@ class VectorStore:
                 f"Search semaphore acquisition timed out after {_get_search_semaphore_timeout()}s; "
                 f"concurrency={getattr(semaphore, '_value', '?')}"
             )
+        return semaphore
+
+    async def _cross_scale_span_ids(
+        self, result_lists: List[List[Dict[str, Any]]]
+    ) -> Dict[str, str]:
+        # Acquire before submitting, so canceled requests cannot accumulate an
+        # unbounded queue of CPU jobs. A worker retains its slot until it exits,
+        # even if the request awaiting it is canceled.
+        semaphore = await self._acquire_search_slot()
         try:
-            yield
-        finally:
+            future = asyncio.get_running_loop().run_in_executor(
+                None, cross_scale_span_ids, result_lists
+            )
+        except BaseException:
             semaphore.release()
+            raise
+
+        def release_slot(done: asyncio.Future) -> None:
+            semaphore.release()
+            if not done.cancelled():
+                # Retrieve failures even when the request was canceled.
+                done.exception()
+
+        future.add_done_callback(release_slot)
+        return await asyncio.shield(future)
 
     async def connect(self) -> "VectorStore":
         """Connect to LanceDB.
@@ -1738,23 +1780,8 @@ class VectorStore:
         safe_scale = _lance_escape(scale)
         scale_filter = f"chunk_scale = '{safe_scale}'"
 
-        # Combine with vault filter if present
-        # Dense arm fallback: LanceDB's .where() requires a single string predicate;
-        # there is no parameter-binding API for the dense path. The vault_id is
-        # already a string column so integer behaviour is unaffected.
-        if vault_id is not None:
-            safe_vault_id = _lance_escape(vault_id)
-            vault_filter = f"vault_id = '{safe_vault_id}'"
-            if filter_expr:
-                combined_filter = (
-                    f"({filter_expr}) AND ({scale_filter}) AND ({vault_filter})"
-                )
-            else:
-                combined_filter = f"{scale_filter} AND ({vault_filter})"
-        elif filter_expr:
-            combined_filter = f"({filter_expr}) AND ({scale_filter})"
-        else:
-            combined_filter = scale_filter
+        # Dense and default-presence paths share the same escaping/predicate.
+        combined_filter = _scale_search_filter(scale, filter_expr, vault_id)
 
         # Dense vector search with scale filter
         # NOTE: Using query_type="vector" to bypass LanceDB's buggy auto-detection
@@ -1942,20 +1969,38 @@ class VectorStore:
         fetch_k = limit * 2
 
         if settings.multi_scale_indexing_enabled and settings.multi_scale_chunk_sizes:
-            # Parse scale sizes
-            scale_strs = [
-                s.strip()
-                for s in settings.multi_scale_chunk_sizes.split(",")
-                if s.strip()
-            ]
+            scale_strs = list(dict.fromkeys(
+                size.strip()
+                for size in settings.multi_scale_chunk_sizes.split(",")
+                if size.strip()
+            ))
 
-            if len(scale_strs) > 1:
-                # Multi-scale search: query each scale with limited concurrency
-                # and perform cross-scale RRF
+            if scale_strs:
+                if "default" not in scale_strs:
+                    scale_strs.append("default")
 
                 async def _sem_search_single_scale(scale: str) -> List[Dict[str, Any]]:
                     """Semaphore-guarded wrapper for _search_single_scale."""
                     async with self._acquire_search_semaphore():
+                        table = self.table
+                        if scale == "default" and table is not None:
+                            try:
+                                rows = await (
+                                    table.query()
+                                    .where(_scale_search_filter(scale, filter_expr, vault_id))
+                                    .select(["id"])
+                                    .limit(1)
+                                    .to_list()
+                                )
+                            except SearchSemaphoreTimeoutError:
+                                raise
+                            except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                                # The probe is only an optimization. A failed
+                                # probe cannot prove the scope has no rows.
+                                logger.debug("Default scale probe failed (%s)", type(exc).__name__)
+                            else:
+                                if not rows:
+                                    return []
                         return await self._search_single_scale(
                             embedding=embedding,
                             scale=scale,
@@ -1976,11 +2021,7 @@ class VectorStore:
                     *search_tasks, return_exceptions=True
                 )
 
-                # Collect results from each successful scale into its own
-                # list so we can run true cross-scale Reciprocal Rank
-                # Fusion. Previously this code summed per-scale RRF scores
-                # directly, ignoring rank position across scales and
-                # making ``multi_scale_rrf_k`` a no-op.
+                # Keep each successful scale's ranked list separate for RRF.
                 per_scale_lists: List[List[Dict[str, Any]]] = []
                 for i, scale_results in enumerate(scale_results_list):
                     if isinstance(scale_results, SearchSemaphoreTimeoutError):
@@ -1999,23 +2040,22 @@ class VectorStore:
                         )
                         per_scale_lists.append([])
 
-                # Defer to the shared rrf_fuse helper so the math is
-                # consistent with the multi-query and memory paths. The
-                # ``k`` parameter (``settings.multi_scale_rrf_k``) now
-                # actually shapes cross-scale ranking.
+                # Scale-specific public IDs stay on the returned records.
+                # The aliases let overlapping spans accumulate rank evidence.
                 fused = rrf_fuse(
                     per_scale_lists,
                     k=settings.multi_scale_rrf_k,
                     limit=limit,
+                    canonical_ids=await self._cross_scale_span_ids(per_scale_lists),
                 )
 
                 logger.info(
-                    f"Multi-scale search: queried {len(scale_strs)} scales, "
+                    f"Multi-scale search: evaluated {len(scale_strs)} scale legs, "
                     f"returning {len(fused)} results (multi_scale_rrf_k={settings.multi_scale_rrf_k})"
                 )
                 return fused
 
-        # Single-scale or multi-scale disabled: use existing behavior
+        # Multi-scale disabled or no configured scale: use the unscaled path.
 
         if self.table is None:
             return []
