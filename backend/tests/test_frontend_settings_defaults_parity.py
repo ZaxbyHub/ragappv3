@@ -217,6 +217,42 @@ def _resolve_seed_value(raw: str, constants: dict[str, Any]) -> Any:
     return None
 
 
+def _normalize_seed_key(key_text: str) -> tuple[str, str | None]:
+    """Map a property key shape to a comparable field name, or flag it.
+
+    Returns ``(field, None)`` when the key names a real Settings field
+    shape — a bare identifier, a quoted identifier, or a computed key whose
+    inner expression is a string literal (``["retrieval_top_k"]`` resolves
+    to ``retrieval_top_k`` and is therefore compared). Returns
+    ``(raw_key, reason)`` when the shape cannot name a field at runtime:
+    a computed key with a non-literal inner expression (``[SOME_NAME]`` —
+    runtime name unknown) or any other unsupported shape. Nothing resolves
+    under a key that comparison would silently exclude (round-7 R4).
+    """
+    if re.fullmatch(r"[A-Za-z_]\w*", key_text):
+        return key_text, None
+    if (
+        len(key_text) >= 2
+        and key_text[0] == key_text[-1]
+        and key_text[0] in {'"', "'"}
+    ):
+        inner = key_text[1:-1]
+        if re.fullmatch(r"[A-Za-z_]\w*", inner):
+            return inner, None
+        return key_text, "unsupported-key-shape"
+    if key_text.startswith("[") and key_text.endswith("]"):
+        inner = key_text[1:-1].strip()
+        if (
+            len(inner) >= 2
+            and inner[0] == inner[-1]
+            and inner[0] in {'"', "'"}
+            and re.fullmatch(r"[A-Za-z_]\w*", inner[1:-1])
+        ):
+            return inner[1:-1], None
+        return key_text, "computed-key"
+    return key_text, "unsupported-key-shape"
+
+
 def _seed_defaults_from_body(
     body: str, constants: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -276,7 +312,11 @@ def _seed_defaults_from_body(
             resolved.pop(field, None)
             flagged[field] = "unparsed-entry"
             continue
-        field = item.group("key").strip().strip("\"'")
+        field, key_reason = _normalize_seed_key(item.group("key").strip())
+        if key_reason is not None:
+            resolved.pop(field, None)
+            flagged[field] = key_reason
+            continue
         value = item.group("value").strip()
         pending_depth = _bracket_delta(value)
         if pending_depth > 0:
@@ -551,6 +591,24 @@ def test_default_form_data_matches_backend_settings() -> None:
     )
     assert spread_resolved == {}
     assert spread_flagged == {"...otherDefaults": "unparsed-entry"}
+
+    # Demonstration (round-7 R4): a computed key with a string-literal inner
+    # resolves to its ACTUAL property name and is compared — it must not sit
+    # under the bracketed key that comparison would silently exclude.
+    computed_resolved, computed_flagged = _seed_defaults_from_body(
+        '  ["retrieval_top_k"]: 999,\n', {}
+    )
+    assert computed_resolved == {"retrieval_top_k": 999}
+    assert computed_flagged == {}
+
+    # Demonstration (round-7 R4): a computed key whose inner expression is
+    # not a literal cannot name a field at runtime — flagged, not compared
+    # under a phantom key.
+    dynamic_resolved, dynamic_flagged = _seed_defaults_from_body(
+        "  [SOME_NAME]: 1,\n", {}
+    )
+    assert dynamic_resolved == {}
+    assert dynamic_flagged == {"[SOME_NAME]": "computed-key"}
 
     # These known fields make a parser or source-shape change fail loudly
     # instead of allowing an empty/partial scan to pass vacuously.
