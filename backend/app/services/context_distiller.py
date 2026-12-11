@@ -463,14 +463,19 @@ class ContextDistiller:
                 {"role": "system", "content": _SYNTHESIS_PROMPT_SYSTEM},
                 {"role": "user", "content": user_msg},
             ]
-            from app.services.llm_client import no_think_call_kwargs
+            from app.services.llm_client import (
+                auxiliary_chat_completion,
+                no_think_call_kwargs,
+            )
 
-            result = await self._llm_client.chat_completion(
-                messages,
+            result = await auxiliary_chat_completion(
+                self._llm_client, "context_distillation", messages,
                 max_tokens=300,
                 temperature=0.1,
                 **no_think_call_kwargs(self._llm_client),
             )
+            if not result:
+                return sources
             result = result.strip()
         except Exception as exc:
             logger.warning("Context distillation synthesis LLM call failed: %s", exc)
