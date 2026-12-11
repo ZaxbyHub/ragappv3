@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -47,9 +47,9 @@ def setup_db(monkeypatch):
             pool.close_all()
         _pool_cache.clear()
 
-    # Initialize full schema (includes files/memories/chat_sessions for vault count queries)
-    from app.models.database import init_db
-    init_db(db_path)
+    # Build the current production schema before seeding users.
+    conn = setup_test_db(db_path)
+    conn.close()
 
     # Patch settings
     monkeypatch.setattr("app.config.settings.data_dir", Path(temp_dir))
