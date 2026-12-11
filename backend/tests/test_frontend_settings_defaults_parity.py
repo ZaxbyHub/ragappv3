@@ -131,11 +131,66 @@ def _frontend_literal_fallbacks() -> dict[str, Any]:
     return fallbacks
 
 
-# One top-level defaultFormData entry per line. The value runs to end of line;
-# a single trailing comma is stripped by the resolver. An entry this pattern
-# cannot read (multi-line arrays, commented entries) is FLAGGED by the strict
-# parser below rather than skipped — fail-closed per review round-5 R4.
-_SEED_LINE = re.compile(r"(?m)^[ \t]+(?P<field>[A-Za-z_]\w*)\s*:\s*(?P<value>.+)$")
+# Any indented `key: value` property line, whatever the key's shape: bare
+# identifiers, quoted keys ("retrieval_top_k"), computed keys ([expr]) — the
+# key text runs to the first colon. Lines that never reach this pattern
+# (spread entries, method shorthand, ...) are FLAGGED by the strict parser
+# below rather than skipped — fail-closed per review rounds 5/6 R4.
+_SEED_PROPERTY = re.compile(r"^[ \t]+(?P<key>[^:\n]+?)\s*:\s*(?P<value>.*)$")
+
+
+def _strip_line_comment(line: str) -> str:
+    """Remove a trailing ``//`` comment from one line, respecting quotes."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if quote:
+            out.append(char)
+            if char == "\\" and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+            i += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+            out.append(char)
+            i += 1
+            continue
+        if char == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            break
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _bracket_delta(text: str) -> int:
+    """Net open-bracket count of ``text``, ignoring brackets inside strings."""
+    depth = 0
+    quote = ""
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if quote:
+            if char == "\\" and i + 1 < len(text):
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+            i += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char in "{[(":
+            depth += 1
+        elif char in "}])":
+            depth -= 1
+        i += 1
+    return depth
 
 
 def _resolve_seed_value(raw: str, constants: dict[str, Any]) -> Any:
@@ -165,23 +220,25 @@ def _resolve_seed_value(raw: str, constants: dict[str, Any]) -> Any:
 def _seed_defaults_from_body(
     body: str, constants: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Parse a defaultFormData body fail-closed.
+    """Enumerate a defaultFormData body fail-closed.
 
-    Returns ``(resolved, flagged)``. ``flagged`` maps every entry that could
-    not be resolved to a comparable literal to a reason
-    (``unresolvable-identifier`` or ``unrecognized-expression``); the caller
-    must compare or explicitly justify each flagged entry — nothing may be
+    Every indented line is accounted for: comment lines are skipped;
+    ``key: value`` properties (any key shape) are resolved or flagged
+    (``unresolvable-identifier`` / ``unrecognized-expression``); continuation
+    lines of a multi-line value are folded into their property; any other
+    indented line (spread, method shorthand, ...) is flagged
+    ``unparsed-entry``. Returns ``(resolved, flagged)`` — the caller must
+    compare or explicitly justify every flagged entry; nothing may be
     silently skipped while count thresholds still pass.
     """
     resolved: dict[str, Any] = {}
     flagged: dict[str, str] = {}
-    for item in _SEED_LINE.finditer(body):
-        field = item.group("field")
-        raw = item.group("value")
-        value = _resolve_seed_value(raw, constants)
+
+    def record(field: str, raw_value: str) -> None:
+        value = _resolve_seed_value(raw_value, constants)
         if value is None:
             resolved.pop(field, None)
-            token = raw.strip()
+            token = raw_value.strip()
             if token.endswith(","):
                 token = token[:-1].rstrip()
             reason = (
@@ -193,6 +250,43 @@ def _seed_defaults_from_body(
         else:
             flagged.pop(field, None)
             resolved[field] = value
+
+    pending_key: str | None = None
+    pending_value = ""
+    pending_depth = 0
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        clean = _strip_line_comment(raw_line).rstrip()
+        if not clean.strip():
+            continue
+        if pending_key is not None:
+            piece = _strip_line_comment(stripped)
+            pending_value += " " + piece
+            pending_depth += _bracket_delta(piece)
+            if pending_depth <= 0:
+                record(pending_key, pending_value)
+                pending_key = None
+                pending_value = ""
+            continue
+        item = _SEED_PROPERTY.match(clean)
+        if item is None:
+            field = clean.strip().rstrip(",")
+            resolved.pop(field, None)
+            flagged[field] = "unparsed-entry"
+            continue
+        field = item.group("key").strip().strip("\"'")
+        value = item.group("value").strip()
+        pending_depth = _bracket_delta(value)
+        if pending_depth > 0:
+            pending_key = field
+            pending_value = value
+            continue
+        record(field, value)
+    if pending_key is not None:
+        # EOF with an unterminated multi-line value: surface it, never hide it.
+        record(pending_key, pending_value)
     return resolved, flagged
 
 
@@ -441,6 +535,22 @@ def test_default_form_data_matches_backend_settings() -> None:
     )
     assert probe_resolved == {}
     assert probe_flagged == {"retrieval_top_k": "unrecognized-expression"}
+
+    # Demonstration (round-6 R4): a quoted key — valid TypeScript the bare-key
+    # regex used to miss entirely — is enumerated and resolved, not skipped.
+    quoted_resolved, quoted_flagged = _seed_defaults_from_body(
+        '  "retrieval_top_k": 999,\n', {}
+    )
+    assert quoted_resolved == {"retrieval_top_k": 999}
+    assert quoted_flagged == {}
+
+    # Demonstration (round-6 R4): a valid-but-unsupported property shape
+    # (spread entry) is flagged, never silently omitted from the scan.
+    spread_resolved, spread_flagged = _seed_defaults_from_body(
+        "  ...otherDefaults,\n", {}
+    )
+    assert spread_resolved == {}
+    assert spread_flagged == {"...otherDefaults": "unparsed-entry"}
 
     # These known fields make a parser or source-shape change fail loudly
     # instead of allowing an empty/partial scan to pass vacuously.
