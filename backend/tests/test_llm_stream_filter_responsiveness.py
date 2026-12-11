@@ -14,11 +14,14 @@ This spec drives the REAL ``_ThinkStreamFilter`` imported from the tree
 under test and holds it to two things:
 
 * a fixed wall-clock budget per input size for one ``feed`` on the flood,
-  derived from a generous per-character allowance and compared with a
-  same-size plain-text control, and
-* a growth bound between the two sizes, so a cost that grows with the
-  square of the input cannot slip under the budget even when it stays
-  below the per-size budget.
+  derived from a generous per-character allowance (the same-size plain-text
+  control can only raise that budget on a slow host, never lower it), and
+* a growth bound between the two sizes. Its slack term means it bounds
+  growth only once the small-size cost is above a few milliseconds: a cost
+  that grows with the square of the input but stays well under a millisecond
+  at the small size is separated by
+  ``test_llm_stream_filter_responsiveness_scaling.py``, at 448,000 and
+  3,580,000 characters.
 
 The flood carries no ``>``, so it holds no opener: the filter must pass it
 through unchanged. That is checked separately, so a "fix" that buys its
@@ -60,9 +63,12 @@ _REPEATS = 5
 # measured time of BOTH the flood and the fix) keeps its headroom.
 _PER_CHAR_BUDGET_MS = 0.0015
 
-# The flood may also not cost more than this multiple of the plain-text
-# control of the same size: the whole point of the fix is that the flood
-# costs about what ordinary content costs.
+# The per-character allowance is the gate. This multiple of the plain-text
+# control of the same size can only LOOSEN the budget (on a slow host the
+# control reading rises with the flood reading), so this spec does not
+# assert that the flood costs about what ordinary content costs: at the
+# documented controls the allowance is 30x to 50x above this control term,
+# and far more above the plain-text reading itself.
 _CONTROL_MULTIPLE = 50.0
 
 # ... but a noisy control reading (a machine hiccup during the control

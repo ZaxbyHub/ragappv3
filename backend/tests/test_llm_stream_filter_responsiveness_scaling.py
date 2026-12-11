@@ -15,17 +15,20 @@ holds it to two things:
   allowance, and
 * a growth bound between the two sizes (linear grows 8x; the bound is 20x).
 
-It does not repeat the plain-text control multiple: a correct fix that walks
-the buffer in Python would exceed it, and the smaller spec already holds the
-control. The sizes run in ascending order and each is asserted before the
-next runs, so a quadratic filter fails at the small size instead of paying
-the large one.
+It does not repeat the plain-text control: a correct fix that walks the
+buffer in Python would exceed a tight control multiple, and the smaller
+spec's control term only ever loosens its budget, so it does not hold the
+flood to the control's cost either. The sizes run in ascending order and each
+is asserted before the next runs, so a quadratic filter fails at the small
+size instead of paying the large one.
 
-Two more shapes are held to the same standard. A search that gives up only
-for a literal space, or that looks for the closing ``>`` before deciding
-whether a head is an opener, passes everything above and stays quadratic on
-a tab-headed flood and on a flood of ``<think`` heads followed by a word
-character.
+Two more shapes are held to a per-character budget or a growth bound. A
+search that gives up only for a literal space, or that looks for the closing
+``>`` before deciding whether a head is an opener, passes everything above
+and stays quadratic on a tab-headed flood and on a flood of ``<think`` heads
+followed by a word character. The tab-headed flood is held to the
+per-character budget at 448,000 characters; the non-opener-head flood is
+held to a growth bound between 224,000 and 896,000 characters.
 """
 
 import time
@@ -42,7 +45,8 @@ _LARGE_SIZE = 3_580_000
 # Per-character allowance for one ``feed`` on the flood. A linear search of
 # the buffer costs well under 0.001 us per character in C and about 50 ns
 # per character as a Python loop over every character, so 0.1 us per
-# character keeps more than 10x of headroom for either on this host.
+# character leaves about 2x of headroom for such a loop on this host, and
+# far more for the C-level scan the tree uses.
 _PER_CHAR_BUDGET_MS = 0.0001
 
 # The input grows 8x; a linear implementation grows ~8x. 20x allows 2.5x of
@@ -52,7 +56,10 @@ _MAX_GROWTH_FACTOR = 20.0
 
 # For the non-opener-head flood (4x the size): a linear implementation grows
 # ~4x; a search that rescans the rest of the buffer at every head grows about
-# 14x. 8x leaves 2x of headroom on each side.
+# 14x. Against a linear implementation the bound leaves 2x of headroom (1.75x
+# against the rescan); measured ratios for a linear search vary more than
+# that step suggests (2.3x to 6x was observed), so this gate has no absolute
+# slack and is the tighter of the two here.
 _MAX_GROWTH_FACTOR_NON_OPENER = 8.0
 
 _REPEATS = 5

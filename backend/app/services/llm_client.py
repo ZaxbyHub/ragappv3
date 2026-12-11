@@ -117,10 +117,10 @@ _THINKING_PROCESS_MARKER = "Thinking Process:"
 _PREFIX_HOLD_LIMIT = 4096
 
 
-def _find_think_open(text: str, pos: int = 0) -> Optional[tuple[int, int]]:
-    """Bounds of the first complete ``<think ...>`` opener at or after ``pos``, as
+def _find_think_open(text: str) -> Optional[tuple[int, int]]:
+    """Bounds of the first complete ``<think ...>`` opener, as
     ``<think(?:\\s[^>]*)?>`` matches it, in time linear in ``len(text)`` (issue #1305)."""
-    search_pos = pos
+    search_pos = 0
     while (head := _THINK_OPEN_HEAD_RE.search(text, search_pos)) is not None:
         start, end = head.start(), head.end()
         if end < len(text):

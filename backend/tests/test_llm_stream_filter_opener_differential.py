@@ -147,6 +147,8 @@ _CASES = [
     ("opener_with_attributes", '<think type="reasoning">secret</think>Answer'),
     ("opener_with_spaces_before_gt", "<think >secret</think>Answer"),
     ("opener_with_tab_attribute", '<think\ttype="x">secret</think>Answer'),
+    # ``\s`` is Unicode-aware: a non-breaking space is opener whitespace too.
+    ("opener_with_non_ascii_space", "<think\xa0type>secret</think>Answer"),
     ("opener_with_newline_in_tag", "<think\nfoo>secret</think>Answer"),
     ("opener_ends_at_first_gt", "<think a>b>secret</think>Answer"),
     ("empty_opener", "<think></think>Answer"),
@@ -170,6 +172,12 @@ _CASES = [
     ("unclosed_prefix_with_space", "<think "),
     ("unclosed_prefix_with_attribute", '<think type="r'),
     ("non_space_after_think", "<thinkx>not a tag</think>Answer"),
+    # A rejected head that is not an opener, then a real one: the search must
+    # continue past the rejected head instead of giving up.
+    ("rejected_head_then_opener", "<thinkx>not a tag</think><think>secret</think>Answer"),
+    # A second ``<think`` inside the first head's attribute run: the opener
+    # ends at the first ``>``, so the whole run is one opener.
+    ("nested_head_in_attribute_run", "<think a <think>b>secret</think>Answer"),
     ("punctuation_after_think", "<think-foo>not a tag</think>Answer"),
     ("thinking_tag_is_not_an_opener", "<thinking>notes</thinking>"),
     ("thinker_word", "<thinker>x"),
