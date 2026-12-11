@@ -131,18 +131,81 @@ def _frontend_literal_fallbacks() -> dict[str, Any]:
     return fallbacks
 
 
-def _frontend_seed_defaults() -> dict[str, Any]:
+# One top-level defaultFormData entry per line. The value runs to end of line;
+# a single trailing comma is stripped by the resolver. An entry this pattern
+# cannot read (multi-line arrays, commented entries) is FLAGGED by the strict
+# parser below rather than skipped — fail-closed per review round-5 R4.
+_SEED_LINE = re.compile(r"(?m)^[ \t]+(?P<field>[A-Za-z_]\w*)\s*:\s*(?P<value>.+)$")
+
+
+def _resolve_seed_value(raw: str, constants: dict[str, Any]) -> Any:
+    """Resolve one defaultFormData entry value.
+
+    Returns ``None`` when the entry is not a comparable literal — the caller
+    must treat that as a flagged entry, never as a skip.
+    """
+    value = raw.strip()
+    if value.endswith(","):
+        value = value[:-1].rstrip()
+    resolved = _resolve_literal(value, constants)
+    if resolved is not None:
+        return resolved
+    if value == "[]":
+        return []
+    if re.fullmatch(r"\d+(?:[ \t]*\*[ \t]*\d+)+", value):
+        product = 1
+        for factor in re.split(r"[ \t]*\*[ \t]*", value):
+            product *= int(factor)
+        return product
+    if re.fullmatch(r"\d[\d_]*", value):
+        return int(value.replace("_", ""))
+    return None
+
+
+def _seed_defaults_from_body(
+    body: str, constants: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Parse a defaultFormData body fail-closed.
+
+    Returns ``(resolved, flagged)``. ``flagged`` maps every entry that could
+    not be resolved to a comparable literal to a reason
+    (``unresolvable-identifier`` or ``unrecognized-expression``); the caller
+    must compare or explicitly justify each flagged entry — nothing may be
+    silently skipped while count thresholds still pass.
+    """
+    resolved: dict[str, Any] = {}
+    flagged: dict[str, str] = {}
+    for item in _SEED_LINE.finditer(body):
+        field = item.group("field")
+        raw = item.group("value")
+        value = _resolve_seed_value(raw, constants)
+        if value is None:
+            resolved.pop(field, None)
+            token = raw.strip()
+            if token.endswith(","):
+                token = token[:-1].rstrip()
+            reason = (
+                "unresolvable-identifier"
+                if re.fullmatch(r"[A-Za-z_]\w*", token)
+                else "unrecognized-expression"
+            )
+            flagged[field] = reason
+        else:
+            flagged.pop(field, None)
+            resolved[field] = value
+    return resolved, flagged
+
+
+def _frontend_seed_defaults_strict() -> tuple[dict[str, Any], dict[str, str]]:
+    """Parse the real defaultFormData fail-closed: (resolved, flagged)."""
     source = FRONTEND_STORE_PATH.read_text(encoding="utf-8")
     match = _DEFAULT_FORM_DATA.search(source)
     assert match is not None, "defaultFormData seed object was not found"
-    constants = _file_constants(source)
-    defaults: dict[str, Any] = {}
-    for item in _OBJECT_LITERAL.finditer(match.group("body")):
-        value = _resolve_literal(item.group("value"), constants)
-        if value is None:
-            continue
-        defaults[item.group("field")] = value
-    return defaults
+    return _seed_defaults_from_body(match.group("body"), _file_constants(source))
+
+
+def _frontend_seed_defaults() -> dict[str, Any]:
+    return _frontend_seed_defaults_strict()[0]
 
 
 def _same_default(frontend: Any, backend: Any) -> bool:
@@ -352,8 +415,32 @@ def test_from_settings_fallbacks_match_backend_settings() -> None:
 def test_default_form_data_matches_backend_settings() -> None:
     """Every defaultFormData literal equals a freshly built Settings()."""
     settings = _settings()
-    seed_defaults = _frontend_seed_defaults()
+    seed_defaults, flagged = _frontend_seed_defaults_strict()
     settings_fields = Settings.model_fields
+
+    # Fail-closed (review round-5 R4): every defaultFormData entry must be
+    # compared or explicitly justified as non-comparable here. An entry the
+    # parser cannot resolve must never be silently skipped while the required
+    # subset and count thresholds below still pass.
+    non_comparable_justified: dict[str, str] = {}
+    unexpected = {
+        field: reason
+        for field, reason in flagged.items()
+        if field not in non_comparable_justified
+    }
+    assert not unexpected, (
+        "defaultFormData entries escaped comparison "
+        "(resolve them or add a non_comparable_justified reason): "
+        f"{unexpected}"
+    )
+
+    # Demonstration: an unrecognized backend-overlapping expression is
+    # flagged by the parser, not dropped.
+    probe_resolved, probe_flagged = _seed_defaults_from_body(
+        "  retrieval_top_k: computeIt(),\n", {}
+    )
+    assert probe_resolved == {}
+    assert probe_flagged == {"retrieval_top_k": "unrecognized-expression"}
 
     # These known fields make a parser or source-shape change fail loudly
     # instead of allowing an empty/partial scan to pass vacuously.
