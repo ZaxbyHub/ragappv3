@@ -34,6 +34,7 @@ except ImportError:
 
 from _db_pool import SimpleConnectionPool
 from fastapi.testclient import TestClient
+from meridian_audit.test_b1006 import _validate
 
 from app.api.deps import get_db
 from app.config import settings
@@ -137,6 +138,86 @@ class KMSFixTestBase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Test: kms_enabled master switch
 # ---------------------------------------------------------------------------
+
+
+class TestKMSJobResponseContract(KMSFixTestBase):
+    def test_job_responses_and_openapi_schemas(self):
+        headers = self._write_headers()
+        openapi = app.openapi()
+        paths = openapi["paths"]
+        queued_schema = paths["/api/kms/recompile"]["post"]["responses"]["202"]
+        compile_schema = paths["/api/kms/documents/{file_id}/compile"]["post"][
+            "responses"
+        ]["202"]
+        self.assertEqual(compile_schema["content"], queued_schema["content"])
+        self.assertTrue(queued_schema["content"]["application/json"]["schema"])
+
+        queued = self.client.post("/api/kms/recompile?vault_id=2", headers=headers)
+        self.assertEqual(queued.status_code, 202, queued.text)
+        job_id = queued.json()["job_id"]
+        listing = self.client.get("/api/kms/jobs?vault_id=2", headers=headers)
+        detail = self.client.get(f"/api/kms/jobs/{job_id}?vault_id=2", headers=headers)
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(listing.json()["jobs"], [detail.json()])
+        self.assertEqual(detail.json()["id"], job_id)
+        self.assertEqual(detail.json()["status"], queued.json()["status"])
+        queued_json_schema = queued_schema["content"]["application/json"]["schema"]
+        _validate(queued.json(), queued_json_schema, openapi)
+        schemas = {}
+        for path, response in (
+            ("/api/kms/jobs", listing),
+            ("/api/kms/jobs/{job_id}", detail),
+        ):
+            schema = paths[path]["get"]["responses"]["200"]["content"][
+                "application/json"
+            ]["schema"]
+            self.assertTrue(schema)
+            schemas[path] = schema
+            _validate(response.json(), schema, openapi)
+
+        broken = detail.json()
+        del broken["created_at"]
+        with self.assertRaisesRegex(AssertionError, "required field created_at missing"):
+            _validate(broken, schemas["/api/kms/jobs/{job_id}"], openapi)
+
+        conn = self._connection_pool.get_connection()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO files (file_name, file_path, file_size, status, vault_id) "
+                "VALUES ('contract.txt', '/contract.txt', 12, 'indexed', 2)"
+            )
+            file_id = cursor.lastrowid
+            conn.commit()
+        finally:
+            self._connection_pool.release_connection(conn)
+        compiled = self.client.post(
+            f"/api/kms/documents/{file_id}/compile?vault_id=2", headers=headers
+        )
+        self.assertEqual(compiled.status_code, 202, compiled.text)
+        _validate(compiled.json(), queued_json_schema, openapi)
+
+
+    def test_legacy_job_with_null_created_at_keeps_its_wire_value(self):
+        conn = self._connection_pool.get_connection()
+        try:
+            cursor = conn.execute(
+                "INSERT INTO kms_compile_jobs (vault_id, trigger_type, status, created_at) "
+                "VALUES (2, 'manual', 'pending', NULL)"
+            )
+            job_id = cursor.lastrowid
+            conn.commit()
+        finally:
+            self._connection_pool.release_connection(conn)
+
+        headers = self._write_headers()
+        with patch.object(settings, "wiki_kms_job_lease_enabled", False):
+            detail = self.client.get(f"/api/kms/jobs/{job_id}?vault_id=2", headers=headers)
+            listing = self.client.get("/api/kms/jobs?vault_id=2", headers=headers)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(listing.status_code, 200, listing.text)
+        self.assertIsNone(detail.json()["created_at"])
+        self.assertIn(detail.json(), listing.json()["jobs"])
 
 
 class TestKMSEnabledSwitch(KMSFixTestBase):

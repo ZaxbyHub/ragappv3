@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from app.config import settings
-from app.services.fts_query import FTS_CANDIDATE_CAP, build_fts_match_query
+from app.services.fts_query import FTS_CANDIDATE_CAP, build_kms_fts_query
 from app.services.job_lease import (
     ensure_jobs_schema,
     redact_legacy_error_text,
@@ -277,7 +277,7 @@ class KMSStore:
             "created_at, updated_at, last_compiled_at"
         )
         if search:
-            ids = self._fts_entry_ids(search)
+            ids = self._fts_entry_ids(search, vault_id)
             if not ids:
                 return []
             placeholders = ",".join("?" * len(ids))
@@ -308,7 +308,7 @@ class KMSStore:
     ) -> int:
         params: list[Any] = []
         if search:
-            ids = self._fts_entry_ids(search)
+            ids = self._fts_entry_ids(search, vault_id)
             if not ids:
                 return 0
             placeholders = ",".join("?" * len(ids))
@@ -424,23 +424,26 @@ class KMSStore:
         self._db.commit()
         return self.get_entry(cur.lastrowid)  # type: ignore[return-value]
 
-    def _fts_entry_ids(self, query: str) -> list[int]:
-        """FTS candidate entry ids for ``query`` (bm25-ranked, bounded).
+    def _fts_entry_ids(self, query: str, vault_id: int) -> list[int]:
+        """Return vault-scoped, strictly AND-matched FTS ids.
 
-        SEARCH-004 (#515): the raw query is tokenized via the shared
-        ``fts_query.build_fts_match_query`` helper first, so an ordinary
-        hyphenated term like ``Model-X`` reaches FTS5 as ``model* x*`` instead
-        of raw column-filter syntax. The OperationalError guard below stays
-        as a last resort for anything the tokenizer cannot make safe.
+        The vault predicate is applied before the candidate cap so matches in
+        other vaults cannot crowd this vault out of the candidate set.
         """
-        fts_query = build_fts_match_query(query)
+        fts_query = build_kms_fts_query(query)
         if not fts_query:
             return []
         try:
             rows = self._db.execute(
-                "SELECT rowid FROM kms_entries_fts WHERE kms_entries_fts MATCH ? "
-                "ORDER BY rank LIMIT ?",
-                (fts_query, FTS_CANDIDATE_CAP),
+                """
+                SELECT kms_entries_fts.rowid
+                FROM kms_entries_fts
+                JOIN kms_entries e ON e.id = kms_entries_fts.rowid
+                WHERE kms_entries_fts MATCH ? AND e.vault_id = ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (fts_query, vault_id, FTS_CANDIDATE_CAP),
             ).fetchall()
         except sqlite3.OperationalError:
             # Malformed FTS5 query (unbalanced quotes etc.) — treat as no match.

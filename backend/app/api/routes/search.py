@@ -601,11 +601,12 @@ async def unified_search(
 
     if "kms" in requested_types and fts_query and scope_vaults:
         kms_store = KMSStore(db)
-        # PRR-003 (#531): same TOTAL-per-type cap as the wiki arm above.
+        # Let KMS sanitize the original query so it can remove stop words
+        # before capping content terms and preserve literal acronyms.
         kms_typed: List[UnifiedSearchResult] = []
         for scope_vault in scope_vaults:
             for entry in kms_store.list_entries(
-                scope_vault, search=fts_query, page=1, per_page=limit
+                scope_vault, search=query_text, page=1, per_page=limit
             ):
                 kms_typed.append(
                     UnifiedSearchResult(
