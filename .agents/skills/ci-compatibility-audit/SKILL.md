@@ -406,7 +406,7 @@ BOTH discriminator checks pass:
    byte-identical failure on an application-code-free master commit proves
    pre-existence.
 
-Only then consider `gh run rerun <run-id> --failed` (a fresh runner). Before interpreting it, verify the run and rerun refer to the same PR head SHA; a rerun at a different head is not a same-head comparison. A same-head rerun is diagnostic evidence, not proof that a failure is harmless. Never chase the named tests of a moving-set family, and never rerun a failure whose set repeated identically — that is a regression wearing a flake costume.
+Only then run `gh run rerun <run-id> --failed` (a fresh runner). Before interpreting it, verify the run and rerun refer to the same PR head SHA; a rerun at a different head is not a same-head comparison. A same-head rerun is diagnostic evidence, not proof that a failure is harmless. Never chase the named tests of a moving-set family, and never rerun a failure whose set repeated identically — that is a regression wearing a flake costume.
 
 ## Output
 
