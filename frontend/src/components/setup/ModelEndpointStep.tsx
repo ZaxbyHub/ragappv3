@@ -17,6 +17,7 @@ import {
   type ProbeEndpointResult,
 } from "@/lib/api";
 import { Loader2, PlugZap } from "lucide-react";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 
 /**
  * First-setup step 2 (issue #622): choose chat model endpoints.
@@ -122,17 +123,21 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
     setSaving(true);
     try {
       const payload: Record<string, string> = {};
-      if (thinking.base_url || thinking.model) {
-        payload.ollama_chat_url = thinking.base_url;
-        payload.chat_model = thinking.model;
+      if (thinking.base_url || thinking.model || thinking.api_key) {
+        if (thinking.base_url) payload.ollama_chat_url = thinking.base_url;
+        if (thinking.model) payload.chat_model = thinking.model;
         if (thinking.api_key) payload.chat_api_key = thinking.api_key;
       }
       if (topology !== serverTopology) {
         payload.llm_topology = topology;
       }
-      if (topology === "split" && includeInstant && (instant.base_url || instant.model)) {
-        payload.instant_chat_url = instant.base_url;
-        payload.instant_chat_model = instant.model;
+      if (
+        topology === "split" &&
+        includeInstant &&
+        (instant.base_url || instant.model || instant.api_key)
+      ) {
+        if (instant.base_url) payload.instant_chat_url = instant.base_url;
+        if (instant.model) payload.instant_chat_model = instant.model;
         if (instant.api_key) payload.instant_api_key = instant.api_key;
       }
       if (Object.keys(payload).length > 0) {
@@ -246,20 +251,27 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
 
       <fieldset className="space-y-2" aria-describedby="wizard-topology-desc">
         <legend className="text-sm font-medium">Chat setup</legend>
-        {TOPOLOGY_OPTIONS.map((option) => (
-          <label key={option.value} className="flex items-center gap-2 text-sm">
-            <input
-              type="radio"
-              name="wizard-topology"
-              value={option.value}
-              checked={topology === option.value}
-              onChange={() => chooseTopology(option.value)}
-              disabled={saving}
-              className="h-4 w-4"
-            />
-            {option.label}
-          </label>
-        ))}
+        <RadioGroup
+          name="wizard-topology"
+          value={topology}
+          onValueChange={(value) => chooseTopology(value as LlmTopology)}
+          disabled={saving}
+          aria-label="Chat setup"
+          className="flex-col gap-2"
+        >
+          {TOPOLOGY_OPTIONS.map((option) => (
+            <div key={option.value} className="flex items-center gap-2">
+              <RadioGroupItem
+                value={option.value}
+                aria-label={option.label}
+                className="h-4 w-4"
+              />
+              <Label htmlFor={`radio-wizard-topology-${option.value}`}>
+                {option.label}
+              </Label>
+            </div>
+          ))}
+        </RadioGroup>
         <p id="wizard-topology-desc" className="text-xs text-muted-foreground">
           {topology === "unified"
             ? "Instant mode uses the model above with reasoning switched off per request — no separate Instant endpoint is needed."

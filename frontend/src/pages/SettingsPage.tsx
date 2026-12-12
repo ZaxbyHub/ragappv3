@@ -43,7 +43,6 @@ import {
   type SettingsTab,
 } from "@/stores/useSettingsStore";
 import { handleSettingsInputChange } from "@/components/settings/handleInputChange";
-import { ConnectionStatusBadges } from "@/components/shared/ConnectionStatusBadges";
 import type { HealthStatus } from "@/types/health";
 import { useHealthCheck } from "@/hooks/useHealthCheck";
 import { DocumentProcessingSettings } from "@/components/settings/DocumentProcessingSettings";
@@ -62,8 +61,27 @@ import { ReindexConfirmDialog } from "@/components/settings/ReindexConfirmDialog
 import {
   IDENTITY_REINDEX_FIELDS,
   REINDEX_REQUIRED_FIELDS,
+  fieldEquals,
+  FIELD_TAB,
 } from "@/stores/useSettingsStore";
 import { useVaultStore } from "@/stores/useVaultStore";
+import { useNavigationGuardStore } from "@/stores/useNavigationGuardStore";
+
+const UNSAVED_SETTINGS_WARNING = "You have unsaved settings changes. Leave this page?";
+const DISCARD_SETTINGS_WARNING = "Discard your unsaved settings changes?";
+const SETTINGS_TABS: readonly SettingsTab[] = [
+  "overview",
+  "models",
+  "documents",
+  "retrieval",
+  "wiki",
+  "maintenance",
+];
+
+function tabFromLocation(): SettingsTab {
+  const tab = new URLSearchParams(window.location.search).get("tab");
+  return SETTINGS_TABS.includes(tab as SettingsTab) ? (tab as SettingsTab) : "overview";
+}
 
 // Instant endpoint fields the Models tab hides in unified topology (the
 // backend ignores them there). Edits left over from split must not be sent:
@@ -76,14 +94,14 @@ const UNIFIED_HIDDEN_FIELDS: ReadonlyArray<keyof SettingsFormData> = [
   "instant_reasoning_control",
 ];
 
-function pickDirtyPayload(
+export function pickDirtyPayload(
   formData: SettingsFormData,
   loaded: SettingsFormData,
 ): UpdateSettingsRequest {
   const out: Record<string, unknown> = {};
   const hidden = formData.llm_topology === "unified" ? UNIFIED_HIDDEN_FIELDS : [];
   (Object.keys(formData) as Array<keyof SettingsFormData>).forEach((k) => {
-    if (formData[k] !== loaded[k] && !hidden.includes(k)) {
+    if (!fieldEquals(formData[k], loaded[k]) && !hidden.includes(k)) {
       out[k as string] = formData[k];
     }
   });
@@ -114,6 +132,7 @@ function SettingsPageContent({
     reindexIdentityChanged,
     setSettings,
     initializeForm,
+    initializeFormAfterLoad,
     initializeFormAfterSave,
     setSaving,
     setError,
@@ -124,12 +143,11 @@ function SettingsPageContent({
     validateForm,
     discard,
     dirtyFields,
-    dirtyByTab,
   } = useSettingsStore();
 
   const activeVaultId = useVaultStore((s) => s.activeVaultId);
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<SettingsTab>("overview");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(tabFromLocation);
   const [reindexDialogOpen, setReindexDialogOpen] = useState(false);
   // Retry counter for the initial-load error card: incrementing it re-runs
   // the load effect (state-driven retry). The effect body does not read
@@ -149,12 +167,18 @@ function SettingsPageContent({
       return;
     }
     let mounted = true;
+    const requestState = useSettingsStore.getState();
+    const loadedSnapshot = { ...requestState.loadedFormData };
     getSettings()
       .then((data) => {
         if (mounted) {
           setPageLoadFailed(false);
-          setSettings(data);
-          initializeForm(data);
+          // A stale response (a save or clear completed while this GET was in
+          // flight) must not update ANY representation: the store rejects it
+          // and returns false, so the settings object keeps the newer save
+          // too (feedback F-003, Stage B R1).
+          const applied = initializeFormAfterLoad(data, loadedSnapshot);
+          if (applied) setSettings(data);
         }
       })
       .catch((err) => {
@@ -170,12 +194,93 @@ function SettingsPageContent({
     return () => {
       mounted = false;
     };
-  }, [setSettings, initializeForm, setLoadError, setPageLoadFailed, testMode, loadAttempt]);
+  }, [
+    setSettings,
+    initializeForm,
+    initializeFormAfterLoad,
+    setLoadError,
+    setPageLoadFailed,
+    testMode,
+    loadAttempt,
+  ]);
 
   const dirtySet = dirtyFields();
+  // Hidden unified-topology Instant fields are excluded from the save
+  // payload (pickDirtyPayload); they must not arm the leave guard, the
+  // beforeunload prompt, or a dirty dot the user cannot act on
+  // (feedback F-005).
+  if (formData.llm_topology === "unified") {
+    UNIFIED_HIDDEN_FIELDS.forEach((f) => dirtySet.delete(f));
+  }
   const dirtyCount = dirtySet.size;
-  const tabDots = dirtyByTab();
+  // Derived from the filtered set so the Models dot agrees with the guard.
+  const tabDots: Record<SettingsTab, number> = {
+    overview: 0,
+    models: 0,
+    documents: 0,
+    retrieval: 0,
+    wiki: 0,
+    maintenance: 0,
+  };
+  dirtySet.forEach((f) => {
+    const tab = FIELD_TAB[f];
+    if (tab) tabDots[tab] += 1;
+  });
+  const errorsByTab = useMemo(() => {
+    const byTab: Partial<Record<SettingsTab, boolean>> = {};
+    (Object.keys(errors) as Array<keyof SettingsFormData>).forEach((field) => {
+      if (errors[field]) byTab[FIELD_TAB[field]] = true;
+    });
+    return byTab;
+  }, [errors]);
   const effectiveSources = settings?.effective_sources ?? {};
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", activeTab);
+    window.history.replaceState(window.history.state, "", url);
+  }, [activeTab]);
+
+  const setConfirmLeave = useNavigationGuardStore((state) => state.setConfirmLeave);
+  useEffect(() => {
+    if (!dirtyCount) {
+      setConfirmLeave(null);
+      return;
+    }
+    const confirmLeave = () => window.confirm(UNSAVED_SETTINGS_WARNING);
+    setConfirmLeave(confirmLeave);
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const onDocumentClick = (event: MouseEvent) => {
+      // Only real cross-document navigations prompt. Modifier clicks
+      // (new tab/window), download links, and same-document #fragment links
+      // (the PageShell skip link) never leave the page, so prompting for
+      // them was an accessibility regression (feedback FB-002).
+      if (event.defaultPrevented) return;
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const target = (event.target as HTMLElement | null)?.closest("a[href]");
+      if (!target) return;
+      const anchor = target as HTMLAnchorElement;
+      if (anchor.target && anchor.target !== "_self") return;
+      if (anchor.hasAttribute("download")) return;
+      if ((anchor.getAttribute("href") ?? "").startsWith("#")) return;
+      if (!confirmLeave()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    document.addEventListener("click", onDocumentClick, true);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      document.removeEventListener("click", onDocumentClick, true);
+      setConfirmLeave(null);
+    };
+  }, [dirtyCount, setConfirmLeave]);
 
   // Wrapper that the legacy components call with a loose signature.
   // Implementation lives in components/settings/handleInputChange.ts so
@@ -256,6 +361,13 @@ function SettingsPageContent({
 
   const handleSave = async () => {
     if (!validateForm()) {
+      const validationErrors = useSettingsStore.getState().errors;
+      const firstTabWithErrors = SETTINGS_TABS.find((tab) =>
+        Object.keys(validationErrors).some(
+          (field) => FIELD_TAB[field as keyof SettingsFormData] === tab,
+        ),
+      );
+      if (firstTabWithErrors) setActiveTab(firstTabWithErrors);
       toast.error("Please fix the highlighted errors before saving.");
       return;
     }
@@ -277,7 +389,14 @@ function SettingsPageContent({
   ): Promise<void> => {
     setError(null);
     try {
-      const submitSnapshot: SettingsFormData = { ...formData };
+      // Only the cleared field counts as submitted: every other field's
+      // snapshot is its loaded baseline, so unrelated unsaved edits differ
+      // from the snapshot and survive the post-clear re-init (feedback
+      // F-001 — the whole-form snapshot silently reverted them).
+      const submitSnapshot: SettingsFormData = {
+        ...loadedFormData,
+        [field]: formData[field],
+      };
       const updated = await updateSettings({
         [field]: "",
       } as UpdateSettingsRequest);
@@ -288,10 +407,14 @@ function SettingsPageContent({
       const msg = err instanceof Error ? err.message : "Failed to clear API key";
       setError(msg);
       toast.error(msg);
+      throw err;
     }
   };
 
   const handleDiscard = () => {
+    // The Discard action restores loaded values and stays on this page — its
+    // confirmation must describe that action, not leaving (feedback F-006).
+    if (!window.confirm(DISCARD_SETTINGS_WARNING)) return;
     discard();
     toast.info("Discarded unsaved changes");
   };
@@ -339,7 +462,11 @@ function SettingsPageContent({
   }
 
   const tabTrigger = (value: SettingsTab, label: string) => (
-    <TabsTrigger value={value} className="text-xs">
+    <TabsTrigger
+      value={value}
+      className="text-xs"
+      aria-label={errorsByTab[value] ? `Errors in ${label}` : undefined}
+    >
       <span className="flex items-center gap-1">
         {label}
         {tabDots[value] > 0 && (
@@ -489,11 +616,6 @@ function SettingsPageContent({
 }
 
 function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
-  const formatLastChecked = (date: Date | null) => {
-    if (!date) return "Not checked";
-    return `Last checked: ${date.toLocaleTimeString()}`;
-  };
-
   const [connectionResult, setConnectionResult] =
     useState<ConnectionTestResult | null>(null);
   const [isTestingConnections, setIsTestingConnections] = useState(false);
@@ -518,14 +640,6 @@ function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
       <PageTitleHeader
         title="Settings"
         description="Configure your application preferences"
-        actions={
-          <div className="flex flex-col items-end gap-1">
-            <ConnectionStatusBadges health={health} />
-            <span className="text-xs text-muted-foreground">
-              {formatLastChecked(health.lastChecked)}
-            </span>
-          </div>
-        }
       />
       <SettingsPageContent
         health={health}

@@ -15,9 +15,28 @@ test.describe("settings status badges at narrow width (#779)", () => {
     await page.goto("/settings");
 
     const badgeLabels = ["Backend", "Embeddings", "Chat"] as const;
+    // AMEND (issue #1255): badge locators are scoped to the Overview
+    // "Service health" card — the header actions health block is gone (one
+    // health surface). The 320px in-viewport and multi-row wrap assertions
+    // below are unchanged. A page-wide uniqueness count follows so a
+    // duplicate outside the card still fails this check (feedback F-010).
+    const serviceHealthCard = page.getByRole("heading", { name: "Service health" })
+      .locator("xpath=ancestor::div[.//span[contains(@class,'inline-flex')]][1]");
     const badgeLocator = (label: string) =>
-      page.locator("span.inline-flex").filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) });
+      serviceHealthCard.locator("span.inline-flex").filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) });
+    const cardBadges = serviceHealthCard.locator("span.inline-flex").filter({
+      hasText: /^(Backend|Embeddings|Chat)$/,
+    });
     const row = badgeLocator("Backend").locator("..");
+    await expect(serviceHealthCard).toBeVisible();
+    await expect(cardBadges).toHaveCount(3);
+    for (const label of badgeLabels) {
+      await expect(
+        page
+          .locator("span.inline-flex")
+          .filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) }),
+      ).toHaveCount(1);
+    }
     await expect(row).toBeVisible();
     const bounds = await row.boundingBox();
     expect(bounds).not.toBeNull();
