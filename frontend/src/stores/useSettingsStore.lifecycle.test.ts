@@ -76,7 +76,6 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
   it("a stale load response does not replace a baseline set by a later save (F-003)", () => {
     const s = () => useSettingsStore.getState();
     s().initializeForm(mockSettings);
-    const requestSnapshot = { ...s().formData };
     const loadedSnapshot = { ...s().loadedFormData };
     // A save completes while the GET is still in flight.
     s().updateFormField("retrieval_top_k", 99);
@@ -88,11 +87,7 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
     // The stale GET resolves with the pre-save server state: the store must
     // reject it AND report the rejection so callers skip their own update
     // (Stage B R1 — the settings object must not take the stale payload).
-    const applied = s().initializeFormAfterLoad(
-      mockSettings,
-      requestSnapshot,
-      loadedSnapshot,
-    );
+    const applied = s().initializeFormAfterLoad(mockSettings, loadedSnapshot);
     expect(applied).toBe(false);
     expect(s().loadedFormData.retrieval_top_k).toBe(99);
     expect(s().formData.retrieval_top_k).toBe(99);
@@ -104,12 +99,11 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
     s().initializeForm(mockSettings);
     const baseline = s().formData.retrieval_top_k;
     s().updateFormField("retrieval_top_k", 55);
-    const requestSnapshot = { ...s().formData };
     const loadedSnapshot = { ...s().loadedFormData };
     s().discard();
     expect(s().formData.retrieval_top_k).toBe(baseline);
     const fresh = { ...mockSettings, retrieval_top_k: 77 } as SettingsResponse;
-    s().initializeFormAfterLoad(fresh, requestSnapshot, loadedSnapshot);
+    s().initializeFormAfterLoad(fresh, loadedSnapshot);
     expect(s().formData.retrieval_top_k).toBe(77);
     expect(s().dirtyFields().has("retrieval_top_k")).toBe(false);
   });
@@ -117,10 +111,9 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
   it("an edit made while the load is in flight still survives", () => {
     const s = () => useSettingsStore.getState();
     s().initializeForm(mockSettings);
-    const requestSnapshot = { ...s().formData };
     const loadedSnapshot = { ...s().loadedFormData };
     s().updateFormField("retrieval_top_k", 66);
-    s().initializeFormAfterLoad(mockSettings, requestSnapshot, loadedSnapshot);
+    s().initializeFormAfterLoad(mockSettings, loadedSnapshot);
     expect(s().formData.retrieval_top_k).toBe(66);
     expect(s().dirtyFields().has("retrieval_top_k")).toBe(true);
   });
@@ -128,14 +121,9 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
   it("retained invalid values keep their validation error after a load (F-007)", () => {
     const s = () => useSettingsStore.getState();
     s().initializeForm(mockSettings);
-    const requestSnapshot = { ...s().formData };
     const loadedSnapshot = { ...s().loadedFormData };
     s().updateFormField("chunk_size_chars", 0);
-    const applied = s().initializeFormAfterLoad(
-      mockSettings,
-      requestSnapshot,
-      loadedSnapshot,
-    );
+    const applied = s().initializeFormAfterLoad(mockSettings, loadedSnapshot);
     expect(applied).toBe(true);
     expect(s().formData.chunk_size_chars).toBe(0);
     expect(s().errors.chunk_size_chars).toBeTruthy();
@@ -144,13 +132,12 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
   it("a retained size edit re-validates the unchanged overlap field (Stage B R2)", () => {
     const s = () => useSettingsStore.getState();
     s().initializeForm(mockSettings);
-    const requestSnapshot = { ...s().formData };
     const loadedSnapshot = { ...s().loadedFormData };
     // Overlap itself is untouched (equals the server value), but its
     // validator reads chunk size — a retained invalid size must surface
     // the dependent overlap error too.
     s().updateFormField("chunk_size_chars", 0);
-    s().initializeFormAfterLoad(mockSettings, requestSnapshot, loadedSnapshot);
+    s().initializeFormAfterLoad(mockSettings, loadedSnapshot);
     expect(s().formData.chunk_overlap_chars).toBe(
       mockSettings.chunk_overlap_chars,
     );
@@ -164,10 +151,9 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
     const s = () => useSettingsStore.getState();
     s().initializeForm(mockSettings);
     s().updateFormField("retrieval_top_k", 55);
-    const requestSnapshot = { ...s().formData };
     const loadedSnapshot = { ...s().loadedFormData };
     const fresh = { ...mockSettings, retrieval_top_k: 77 } as SettingsResponse;
-    s().initializeFormAfterLoad(fresh, requestSnapshot, loadedSnapshot);
+    s().initializeFormAfterLoad(fresh, loadedSnapshot);
     expect(s().formData.retrieval_top_k).toBe(55);
     expect(s().dirtyFields().has("retrieval_top_k")).toBe(true);
   });

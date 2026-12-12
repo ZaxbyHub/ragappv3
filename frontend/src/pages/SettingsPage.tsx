@@ -168,7 +168,6 @@ function SettingsPageContent({
     }
     let mounted = true;
     const requestState = useSettingsStore.getState();
-    const requestSnapshot = { ...requestState.formData };
     const loadedSnapshot = { ...requestState.loadedFormData };
     getSettings()
       .then((data) => {
@@ -178,11 +177,7 @@ function SettingsPageContent({
           // flight) must not update ANY representation: the store rejects it
           // and returns false, so the settings object keeps the newer save
           // too (feedback F-003, Stage B R1).
-          const applied = initializeFormAfterLoad(
-            data,
-            requestSnapshot,
-            loadedSnapshot,
-          );
+          const applied = initializeFormAfterLoad(data, loadedSnapshot);
           if (applied) setSettings(data);
         }
       })

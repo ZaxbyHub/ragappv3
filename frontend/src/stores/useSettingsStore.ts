@@ -305,7 +305,6 @@ export interface SettingsState {
    * either (feedback F-003, Stage B R1). */
   initializeFormAfterLoad: (
     settings: SettingsResponse,
-    requestSnapshot: SettingsFormData,
     loadedSnapshot: SettingsFormData,
   ) => boolean;
   /** Post-save re-initialization that preserves edits made while the save
@@ -945,7 +944,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     });
   },
 
-  initializeFormAfterLoad: (settings, _requestSnapshot, loadedSnapshot) => {
+  initializeFormAfterLoad: (settings, loadedSnapshot) => {
     const serverSnapshot = fromSettings(settings);
     const live = get().formData;
     // A save or clear completed while this load was in flight: the response

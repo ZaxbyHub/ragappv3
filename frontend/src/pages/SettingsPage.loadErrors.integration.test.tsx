@@ -96,7 +96,7 @@ describe("SettingsPage load clears stale errors", () => {
     await screen.findByRole("tab", { name: /overview/i });
 
     // The server would overwrite the pre-GET edit with its own value; the
-    // request-time dirty flag (requestSnapshot != loadedSnapshot) must win.
+    // live-vs-loaded dirty check (live != loadedSnapshot) must win.
     const serverValue = { ...mockSettings, chat_model: "server-side-model" };
     await act(async () => {
       resolveSettings(serverValue as SettingsResponse);
@@ -124,8 +124,8 @@ describe("SettingsPage load clears stale errors", () => {
     await screen.findByRole("tab", { name: /overview/i });
 
     // During the flight the operator types then reverts to the exact
-    // request-time value: live == requestSnapshot == loadedSnapshot for this
-    // field, so there is no net user edit and the server value must win.
+    // request-time value: live == loadedSnapshot for this field, so there
+    // is no net user edit and the server value must win.
     act(() => {
       useSettingsStore.getState().updateFormField("chat_model", "typed-then-reverted");
       useSettingsStore.getState().updateFormField("chat_model", baseline);
