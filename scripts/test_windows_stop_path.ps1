@@ -5,7 +5,8 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
 $scratch = Join-Path $tempRoot ("ragapp stop smoke " + [guid]::NewGuid().ToString('N'))
-$python = (Get-Command python -CommandType Application -ErrorAction Stop).Source
+$python = (Get-Command python -CommandType Application -ErrorAction Stop |
+    Select-Object -First 1).Source
 $priorMarker = $env:RAGAPP_MARKER_DIR
 $priorPython = $env:BACKEND_PYTHON
 $fixtures = [System.Collections.Generic.List[object]]::new()
