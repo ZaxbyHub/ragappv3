@@ -27,6 +27,7 @@ interface StreamHandlers {
   onMessage: (chunk: string) => void;
   onFinalContent: (content: string) => void;
   onComplete: () => Promise<void>;
+  onError: (error: Error) => void;
 }
 
 const apiMocks = vi.hoisted(() => ({
@@ -265,5 +266,27 @@ describe("useSendMessage first-message streaming across a remount", () => {
       await handlers!.onComplete();
     });
     expect(assistantContent()).toBe("tail not yet flushed");
+  });
+
+  it("onError writes the un-flushed tail synchronously", async () => {
+    await startFirstMessageAndRemount();
+
+    act(() => {
+      handlers!.onMessage("partial before failure");
+      handlers!.onError(new Error("stream failed"));
+    });
+    // No frame has run: only the onError drain can have written this.
+    expect(frameQueue.size).toBe(0);
+    expect(assistantContent()).toBe("partial before failure");
+
+    // Let the failed-turn save settle inside this test; it persists the
+    // partial answer from the turn's own copy.
+    await waitFor(() => {
+      expect(apiMocks.addChatMessagesBatch).toHaveBeenCalled();
+    });
+    const payload = apiMocks.addChatMessagesBatch.mock.calls.at(-1)?.[1] as Array<
+      Record<string, unknown>
+    >;
+    expect(payload.find((m) => m.role === "assistant")?.content).toBe("partial before failure");
   });
 });

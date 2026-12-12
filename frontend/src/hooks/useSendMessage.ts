@@ -992,7 +992,7 @@ export function useSendMessage(
           onReasoning: (chunk) => {
             // Issue #554: provider reasoning deltas accumulate locally and
             // become a typed part at completion — they never enter
-            // message.content or the coalesced answer append.
+            // message.content or the turn's streamed-content coalescer.
             if (sendGenRef.current !== gen) return;
             const now = Date.now();
             if (reasoningStartedAt === null) reasoningStartedAt = now;
