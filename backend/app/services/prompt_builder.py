@@ -596,6 +596,11 @@ class PromptBuilderService:
             )
             for idx, ev in enumerate(kms_evidence or [])
         ]
+        draft_kms_labels = {
+            f"[K{idx + 1}]"
+            for idx, ev in enumerate(kms_evidence or [])
+            if ev.status == "draft"
+        }
 
         # (Wiki-overlap suppression now happens at chunk level BEFORE
         # rendering — see `_format_if_unique` above — so only the covered
@@ -632,10 +637,23 @@ class PromptBuilderService:
                     + "\n\n".join(text for text, _ in wiki_items)
                 )
             if kms_items:
-                user_content_parts.append(
-                    "Knowledge Base Evidence (user-curated documentation):\n"
-                    + "\n\n".join(text for text, _ in kms_items)
-                )
+                reviewed_items = [
+                    text for text, _ in kms_items
+                    if text.split(" ", 1)[0] not in draft_kms_labels
+                ]
+                draft_items = [
+                    text for text, _ in kms_items
+                    if text.split(" ", 1)[0] in draft_kms_labels
+                ]
+                if reviewed_items:
+                    user_content_parts.append(
+                        "Knowledge Base Evidence (user-curated documentation):\n"
+                        + "\n\n".join(reviewed_items)
+                    )
+                if draft_items:
+                    user_content_parts.append(
+                        "Unreviewed Draft Evidence:\n" + "\n\n".join(draft_items)
+                    )
             if primary_sections:
                 primary_text = "\n\n".join(primary_sections)
                 user_content_parts.append(f"Primary Evidence:\n{primary_text}")

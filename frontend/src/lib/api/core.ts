@@ -1124,6 +1124,7 @@ export interface ChatStreamCallbacks {
   onMemories?: (memories: UsedMemory[]) => void;
   onWiki?: (wikiRefs: WikiReference[]) => void;
   onKMS?: (kmsRefs: KMSReference[]) => void;
+  onPublishedKmsInContext?: (included: boolean) => void;
   onCitationValidation?: (validation: CitationValidationDebug) => void;
   /**
    * Canonical, citation-repaired content sent on the `done` event when the
@@ -1204,6 +1205,8 @@ export interface ChatSessionMessage {
   wiki_refs?: WikiReference[] | null;
   /** KMS evidence cited as [K#] in this assistant message. Null on legacy rows. */
   kms_refs?: KMSReference[] | null;
+  /** Server-recorded presence of published KMS evidence in the answer context. */
+  published_kms_in_context?: boolean | null;
   created_at: string;
   feedback?: "up" | "down" | null;
   /** Chat mode used to generate this assistant message. Null on user rows / legacy data. */

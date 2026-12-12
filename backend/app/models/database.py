@@ -3270,6 +3270,20 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
                 conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {name} TEXT")  # column names are a fixed literal set, not user input
         if "runner_id" not in existing_msg_cols:
             conn.execute("ALTER TABLE chat_messages ADD COLUMN runner_id INTEGER")
+        if "published_kms_in_context" not in existing_msg_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE chat_messages ADD COLUMN published_kms_in_context INTEGER"
+                )
+            except sqlite3.OperationalError as exc:
+                # Another startup may have added this column after our schema read.
+                if str(exc).lower() != "duplicate column name: published_kms_in_context":
+                    raise
+                current_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(chat_messages)")
+                }
+                if "published_kms_in_context" not in current_columns:
+                    raise
 
         # Backfill whenever rows still lack a seq. added_seq alone is not a
         # sufficient guard: ALTER TABLE ADD COLUMN auto-commits outside the

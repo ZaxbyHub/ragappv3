@@ -15,7 +15,7 @@ function KMSCard({ kmsRef, supportScore }: KMSCardProps) {
   const body = kmsRef.excerpt ?? kmsRef.summary ?? "";
   const isLong = body.length > 160;
   const display = expanded || !isLong ? body : body.slice(0, 160) + "…";
-  const statusLabel = kmsRef.status ?? "";
+  const statusLabel = kmsRef.status === "draft" ? "Unreviewed" : kmsRef.status ?? "";
 
   const handleNavigate = () => {
     window.open(appPath(`/kms/${kmsRef.entry_id}`), "_blank", "noopener,noreferrer");
@@ -122,21 +122,27 @@ interface KMSCardsProps {
 
 export function KMSCards({ kmsRefs, citationConfidence }: KMSCardsProps) {
   if (!kmsRefs || kmsRefs.length === 0) return null;
+  const sections = [
+    { label: "Knowledge base:", entries: kmsRefs.filter((ref) => ref.status !== "draft") },
+    { label: "Unreviewed entries", entries: kmsRefs.filter((ref) => ref.status === "draft") },
+  ];
   return (
     <div className="mt-3 space-y-2" data-testid="kms-cards">
-      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        <Library className="h-3 w-3" aria-hidden />
-        Knowledge base:
-      </div>
-      <div className="space-y-1.5">
-        {kmsRefs.map((k) => (
-          <KMSCard
-            key={k.kms_label}
-            kmsRef={k}
-            supportScore={citationConfidence?.[k.kms_label]}
-          />
-        ))}
-      </div>
+      {sections.filter(({ entries }) => entries.length > 0).map(({ label, entries }) => (
+        <div key={label} role="group" aria-label={label} className="space-y-1.5">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <Library className="h-3 w-3" aria-hidden />
+            {label}
+          </div>
+          {entries.map((entry) => (
+            <KMSCard
+              key={entry.kms_label}
+              kmsRef={entry}
+              supportScore={citationConfidence?.[entry.kms_label]}
+            />
+          ))}
+        </div>
+      ))}
     </div>
   );
 }

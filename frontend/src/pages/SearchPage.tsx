@@ -251,6 +251,23 @@ export default function SearchPage() {
                     ) : result.snippet}
                   </p>
                 )}
+                {result.representations?.filter((item) =>
+                  item.type !== result.type || item.id !== result.id
+                ).map((item) => (
+                  <div key={`${item.type}:${item.id}`} className="mt-3 border-l-2 pl-3">
+                    <Badge variant="outline">{TYPE_LABELS[item.type]}</Badge>
+                    <Link to={item.url_hint} className="ml-2 text-sm font-medium hover:underline">
+                      {item.title}
+                    </Link>
+                    {item.snippet && (
+                      <p className="text-xs text-muted-foreground line-clamp-2 break-words mt-1">
+                        {item.type === "document"
+                          ? <SearchSnippet text={item.snippet} segments={item.snippet_segments} />
+                          : item.snippet}
+                      </p>
+                    )}
+                  </div>
+                ))}
               </CardContent>
             </Card>
           ))}

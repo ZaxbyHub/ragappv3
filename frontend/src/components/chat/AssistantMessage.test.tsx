@@ -580,3 +580,14 @@ describe("AssistantMessage - Hover Actions", () => {
     expect(onViewAllSources).toHaveBeenCalled();
   });
 });
+
+it("shows verified article evidence only for a positive server signal", () => {
+  const { rerender } = render(<AssistantMessage message={createMessage()} />);
+  expect(screen.queryByText("Verified article in context")).not.toBeInTheDocument();
+
+  rerender(<AssistantMessage message={createMessage({ publishedKmsInContext: true })} />);
+  expect(screen.getByText("Verified article in context")).toBeInTheDocument();
+
+  rerender(<AssistantMessage message={createMessage({ publishedKmsInContext: false })} />);
+  expect(screen.queryByText("Verified article in context")).not.toBeInTheDocument();
+});

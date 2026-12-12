@@ -189,6 +189,18 @@ class RAGEngineError(Exception):
 
 RAGSourceKind = Literal["document", "wiki", "kms"]
 
+def _published_kms_in_context(
+    evidence: list, rendered_labels: Optional[set[str]]
+) -> Optional[bool]:
+    """Report published KMS evidence actually included in the final prompt."""
+    if rendered_labels is None:
+        return None
+    return any(
+        item.status == "published" and item.label_placeholder in rendered_labels
+        for item in evidence
+    )
+
+
 _ALL_RAG_SOURCE_KINDS: FrozenSet[RAGSourceKind] = frozenset({"document", "wiki", "kms"})
 
 
@@ -2632,6 +2644,9 @@ class RAGEngine:
             cited_wiki_labels=only_rendered(set(cited_wikis)),
             kms_candidates=kms_evidence,
             cited_kms_labels=only_rendered(set(cited_kms)),
+        )
+        done_msg["published_kms_in_context"] = _published_kms_in_context(
+            kms_evidence or [], rendered_labels
         )
         if rendered_labels is not None:
             done_msg["sources"] = [

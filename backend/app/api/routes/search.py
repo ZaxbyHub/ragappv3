@@ -414,15 +414,8 @@ async def get_chunk_context(
 # Unified cross-entity discovery search (Issue #515 / PRODUCT-ENH-11)
 # ---------------------------------------------------------------------------
 
-class UnifiedSearchResult(BaseModel):
-    """One cross-entity discovery hit (Issue #515).
-
-    ``type`` discriminates the entity kind so clients can pick a renderer;
-    ``url_hint`` is the frontend path that opens the entity; ``score`` is
-    bm25-derived for documents and a deterministic title > summary > body
-    tier proxy for the FTS-backed stores whose public search APIs do not
-    expose a rank.
-    """
+class UnifiedSearchRepresentation(BaseModel):
+    """A visible search hit grouped with another representation of its source."""
 
     type: str
     id: int
@@ -432,6 +425,19 @@ class UnifiedSearchResult(BaseModel):
     vault_id: int
     url_hint: str
     score: float
+
+
+class UnifiedSearchResult(UnifiedSearchRepresentation):
+    """One cross-entity discovery hit (Issue #515).
+
+    ``type`` discriminates the entity kind so clients can pick a renderer;
+    ``url_hint`` is the frontend path that opens the entity; ``score`` is
+    bm25-derived for documents and a deterministic title > summary > body
+    tier proxy for the FTS-backed stores whose public search APIs do not
+    expose a rank.
+    """
+
+    representations: List[UnifiedSearchRepresentation] = Field(default_factory=list)
 
 
 class UnifiedSearchResponse(BaseModel):
@@ -545,6 +551,9 @@ async def unified_search(
     fts_query = _build_files_fts_query(query_text)
 
     results: List[UnifiedSearchResult] = []
+    # Identity is tracked only for already-authorized, matching result rows.
+    # Wiki attachments are resolved after the per-type limit has been applied.
+    source_files: Dict[tuple[str, int, int], int] = {}
 
     if "document" in requested_types and fts_query:
         # Direct reuse of the ranked documents search — it re-applies the same
@@ -563,6 +572,7 @@ async def unified_search(
             evaluate=evaluate,
         )
         for hit in doc_response.results:
+            source_files[("document", hit.vault_id, hit.id)] = hit.id
             results.append(
                 UnifiedSearchResult(
                     type="document",
@@ -607,6 +617,8 @@ async def unified_search(
             for entry in kms_store.list_entries(
                 scope_vault, search=fts_query, page=1, per_page=limit
             ):
+                if entry.file_id is not None and entry.source_type == "document":
+                    source_files[("kms", entry.vault_id, entry.id)] = entry.file_id
                 kms_typed.append(
                     UnifiedSearchResult(
                         type="kms",
@@ -672,4 +684,38 @@ async def unified_search(
 
     # Deterministic ordering: entity type, then score descending, then id.
     results.sort(key=lambda r: (_UNIFIED_TYPE_ORDER[r.type], -r.score, r.id))
-    return UnifiedSearchResponse(results=results)
+
+    # A page attached to more than one file represents an ambiguous association
+    # and must stay independent. Query associations only for visible wiki hits.
+    wiki_ids = [result.id for result in results if result.type == "wiki"]
+    if wiki_ids:
+        placeholders = ",".join("?" for _ in wiki_ids)
+        cursor = await to_thread_on_connection(
+            db,
+            db.execute,
+            f"SELECT page_id, vault_id, file_id FROM wiki_page_files WHERE page_id IN ({placeholders})",  # nosec B608
+            wiki_ids,
+        )
+        associations: Dict[tuple[int, int], List[int]] = {}
+        for row in await to_thread_on_connection(db, cursor.fetchall):
+            associations.setdefault((int(row[0]), int(row[1])), []).append(int(row[2]))
+        for result in results:
+            if result.type == "wiki":
+                file_ids = associations.get((result.id, result.vault_id), [])
+                if len(file_ids) == 1:
+                    source_files[("wiki", result.vault_id, result.id)] = file_ids[0]
+
+    grouped: List[UnifiedSearchResult] = []
+    by_source: Dict[tuple[int, int], UnifiedSearchResult] = {}
+    for result in results:
+        file_id = source_files.get((result.type, result.vault_id, result.id))
+        key = (result.vault_id, file_id) if file_id is not None else None
+        if key is None or key not in by_source:
+            grouped.append(result)
+            if key is not None:
+                by_source[key] = result
+        else:
+            by_source[key].representations.append(
+                UnifiedSearchRepresentation(**result.model_dump(exclude={"representations"}))
+            )
+    return UnifiedSearchResponse(results=grouped)

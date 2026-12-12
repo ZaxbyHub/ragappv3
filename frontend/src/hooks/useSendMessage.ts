@@ -947,6 +947,11 @@ export function useSendMessage(
             streamedKmsRefs = kmsRefs;
             updateMessage(assistantMessageId, { kmsRefs });
           },
+          onPublishedKmsInContext: (included) => {
+            if (sendGenRef.current !== gen) return;
+            if (useChatStore.getState().streamingMessageId !== assistantMessageId) return;
+            updateMessage(assistantMessageId, { publishedKmsInContext: included });
+          },
           onMode: (mode) => {
             updateMessage(assistantMessageId, { mode });
           },
