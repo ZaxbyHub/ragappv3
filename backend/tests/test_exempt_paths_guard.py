@@ -96,10 +96,11 @@ BLOCKED_AUTH_ROUTES: dict[str, str] = {
     "/auth/setup-status": "read-only setup probe; not a recovery surface",
     "/auth/sessions": "session enumeration is not a recovery surface",
     "/auth/sessions/{session_id}": "session mutation is not a recovery surface",
-    # PATCH /auth/me mutates profile/password and must stay blocked so the
-    # forced change-password flow is the only way out; GET /auth/me is
+    # PATCH /auth/me (and its POST alias, which the frontend sends because
+    # the portal blocks PATCH) mutates profile/password and must stay blocked
+    # so the forced change-password flow is the only way out; GET /auth/me is
     # predicate-exempt (the me-read rehydration surface).
-    "/auth/me": "PATCH is a mutation; only GET /auth/me is me-read exempt",
+    "/auth/me": "PATCH/POST are mutations; only GET /auth/me is me-read exempt",
 }
 
 

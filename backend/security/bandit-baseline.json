@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 115221,
+      "loc": 115404,
       "nosec": 0,
       "skipped_tests": 74
     },
@@ -140,7 +140,7 @@
       "SEVERITY.LOW": 15,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 972,
+      "loc": 973,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -166,7 +166,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3942,
+      "loc": 3943,
       "nosec": 0,
       "skipped_tests": 8
     },
@@ -192,7 +192,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4414,
+      "loc": 4416,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -322,7 +322,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1479,
+      "loc": 1481,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -426,7 +426,7 @@
       "SEVERITY.LOW": 3,
       "SEVERITY.MEDIUM": 5,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1364,
+      "loc": 1368,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -439,7 +439,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 513,
+      "loc": 515,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -569,7 +569,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 286,
+      "loc": 294,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1869,7 +1869,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 5607,
+      "loc": 5647,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2051,7 +2051,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 73,
+      "loc": 196,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2397,7 +2397,7 @@
       "test_name": "try_except_pass"
     },
     {
-      "code": "899                     db.rollback()\n900                 except Exception:\n901                     pass\n902                 raise\n",
+      "code": "900                     db.rollback()\n901                 except Exception:\n902                     pass\n903                 raise\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/api/routes/auth.py",
@@ -2408,17 +2408,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 900,
+      "line_number": 901,
       "line_range": [
-        900,
-        901
+        901,
+        902
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1014                         db.rollback()\n1015                     except Exception:\n1016                         pass\n1017                     raise\n",
+      "code": "1015                         db.rollback()\n1016                     except Exception:\n1017                         pass\n1018                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2429,17 +2429,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1015,
+      "line_number": 1016,
       "line_range": [
-        1015,
-        1016
+        1016,
+        1017
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1060         \"access_token\": access_token,\n1061         \"token_type\": \"bearer\",\n1062         \"expires_in\": 15 * 60,\n1063     }\n1064 \n1065 \n1066 @router.get(\"/sessions\")\n",
+      "code": "1061         \"access_token\": access_token,\n1062         \"token_type\": \"bearer\",\n1063         \"expires_in\": 15 * 60,\n1064     }\n1065 \n1066 \n1067 @router.get(\"/sessions\")\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2450,20 +2450,20 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1061,
+      "line_number": 1062,
       "line_range": [
-        1059,
         1060,
         1061,
         1062,
-        1063
+        1063,
+        1064
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1155                         db.rollback()\n1156                     except Exception:\n1157                         pass\n1158                     raise\n",
+      "code": "1156                         db.rollback()\n1157                     except Exception:\n1158                         pass\n1159                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2474,17 +2474,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1156,
+      "line_number": 1157,
       "line_range": [
-        1156,
-        1157
+        1157,
+        1158
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1244                         db.rollback()\n1245                     except Exception:\n1246                         pass\n1247                     raise\n",
+      "code": "1245                         db.rollback()\n1246                     except Exception:\n1247                         pass\n1248                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2495,17 +2495,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1245,
+      "line_number": 1246,
       "line_range": [
-        1245,
-        1246
+        1246,
+        1247
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1284         \"access_token\": access_token,\n1285         \"token_type\": \"bearer\",\n1286         \"expires_in\": 15 * 60,\n1287     }\n",
+      "code": "1285         \"access_token\": access_token,\n1286         \"token_type\": \"bearer\",\n1287         \"expires_in\": 15 * 60,\n1288     }\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2516,13 +2516,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1285,
+      "line_number": 1286,
       "line_range": [
-        1283,
         1284,
         1285,
         1286,
-        1287
+        1287,
+        1288
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -3087,7 +3087,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "508                         conn.execute(\n509                             f\"UPDATE organizations SET {', '.join(updates)} WHERE id = ?\",\n510                             attempt_params,\n",
+      "code": "509                         conn.execute(\n510                             f\"UPDATE organizations SET {', '.join(updates)} WHERE id = ?\",\n511                             attempt_params,\n",
       "col_offset": 28,
       "end_col_offset": 89,
       "filename": "backend/app/api/routes/organizations.py",
@@ -3098,16 +3098,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 509,
+      "line_number": 510,
       "line_range": [
-        509
+        510
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "453     update_values.append(user_id)\n454     sql = f\"UPDATE users SET {', '.join(update_fields)} WHERE id = ?\"\n455     if demotes_last_superadmin:\n",
+      "code": "454     update_values.append(user_id)\n455     sql = f\"UPDATE users SET {', '.join(update_fields)} WHERE id = ?\"\n456     if demotes_last_superadmin:\n",
       "col_offset": 10,
       "end_col_offset": 69,
       "filename": "backend/app/api/routes/users.py",
@@ -3118,16 +3118,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 454,
+      "line_number": 455,
       "line_range": [
-        454
+        455
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "589                 db.execute(\"ROLLBACK\")\n590             except Exception:\n591                 pass\n592             raise\n",
+      "code": "591                 db.execute(\"ROLLBACK\")\n592             except Exception:\n593                 pass\n594             raise\n",
       "col_offset": 12,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/users.py",
@@ -3138,17 +3138,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 590,
+      "line_number": 592,
       "line_range": [
-        590,
-        591
+        592,
+        593
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "609             request=request,\n610             metadata={\"must_change_password\": True, \"sessions_revoked\": sessions_revoked},\n611         ))\n",
+      "code": "611             request=request,\n612             metadata={\"must_change_password\": True, \"sessions_revoked\": sessions_revoked},\n613         ))\n",
       "col_offset": 22,
       "end_col_offset": 44,
       "filename": "backend/app/api/routes/users.py",
@@ -3159,16 +3159,16 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'True'",
-      "line_number": 610,
+      "line_number": 612,
       "line_range": [
-        610
+        612
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "616         \"message\": \"Password reset successfully\",\n617         \"must_change_password\": True,\n618     }\n619 \n620 \n621 @router.patch(\"/{user_id}/role\")\n",
+      "code": "618         \"message\": \"Password reset successfully\",\n619         \"must_change_password\": True,\n620     }\n621 \n622 \n623 @router.patch(\"/{user_id}/role\")\n",
       "col_offset": 8,
       "end_col_offset": 30,
       "filename": "backend/app/api/routes/users.py",
@@ -3179,19 +3179,19 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'True'",
-      "line_number": 617,
+      "line_number": 619,
       "line_range": [
-        615,
-        616,
         617,
-        618
+        618,
+        619,
+        620
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1452             cursor = conn.execute(\n1453                 f\"SELECT id FROM organizations WHERE id IN ({placeholders})\",\n1454                 tuple(org_ids),\n",
+      "code": "1456             cursor = conn.execute(\n1457                 f\"SELECT id FROM organizations WHERE id IN ({placeholders})\",\n1458                 tuple(org_ids),\n",
       "col_offset": 16,
       "end_col_offset": 76,
       "filename": "backend/app/api/routes/users.py",
@@ -3202,16 +3202,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1453,
+      "line_number": 1457,
       "line_range": [
-        1453
+        1457
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1744                     conn.execute(\n1745                         f\"\"\"DELETE FROM group_members\n1746                             WHERE user_id = ?\n1747                               AND group_id IN (\n1748                                   SELECT id FROM groups WHERE org_id IN ({placeholders})\n1749                               )\"\"\",\n1750                         (user_id, *caller_orgs),\n",
+      "code": "1748                     conn.execute(\n1749                         f\"\"\"DELETE FROM group_members\n1750                             WHERE user_id = ?\n1751                               AND group_id IN (\n1752                                   SELECT id FROM groups WHERE org_id IN ({placeholders})\n1753                               )\"\"\",\n1754                         (user_id, *caller_orgs),\n",
       "col_offset": 24,
       "end_col_offset": 34,
       "filename": "backend/app/api/routes/users.py",
@@ -3222,20 +3222,20 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1745,
+      "line_number": 1749,
       "line_range": [
-        1745,
-        1746,
-        1747,
-        1748,
-        1749
+        1749,
+        1750,
+        1751,
+        1752,
+        1753
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1784         cursor.execute(\n1785             f\"SELECT id, org_id FROM groups WHERE id IN ({placeholders})\",\n1786             tuple(body.group_ids),\n",
+      "code": "1788         cursor.execute(\n1789             f\"SELECT id, org_id FROM groups WHERE id IN ({placeholders})\",\n1790             tuple(body.group_ids),\n",
       "col_offset": 12,
       "end_col_offset": 73,
       "filename": "backend/app/api/routes/users.py",
@@ -3246,16 +3246,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1785,
+      "line_number": 1789,
       "line_range": [
-        1785
+        1789
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1835                 cursor.execute(\n1836                     f\"\"\"DELETE FROM group_members\n1837                         WHERE user_id = ?\n1838                           AND group_id IN (\n1839                               SELECT id FROM groups WHERE org_id IN ({placeholders})\n1840                               )\"\"\",\n1841                     (user_id, *caller_orgs),\n",
+      "code": "1839                 cursor.execute(\n1840                     f\"\"\"DELETE FROM group_members\n1841                         WHERE user_id = ?\n1842                           AND group_id IN (\n1843                               SELECT id FROM groups WHERE org_id IN ({placeholders})\n1844                               )\"\"\",\n1845                     (user_id, *caller_orgs),\n",
       "col_offset": 20,
       "end_col_offset": 34,
       "filename": "backend/app/api/routes/users.py",
@@ -3266,13 +3266,13 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1836,
+      "line_number": 1840,
       "line_range": [
-        1836,
-        1837,
-        1838,
-        1839,
-        1840
+        1840,
+        1841,
+        1842,
+        1843,
+        1844
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -4596,7 +4596,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "6550         # Create a deterministic seed from the text\n6551         seed_value = int(hashlib.md5(text.encode(\"utf-8\")).hexdigest(), 16) % (2**32)\n6552         random.seed(seed_value)\n",
+      "code": "6590         # Create a deterministic seed from the text\n6591         seed_value = int(hashlib.md5(text.encode(\"utf-8\")).hexdigest(), 16) % (2**32)\n6592         random.seed(seed_value)\n",
       "col_offset": 25,
       "end_col_offset": 58,
       "filename": "backend/app/services/vector_store.py",

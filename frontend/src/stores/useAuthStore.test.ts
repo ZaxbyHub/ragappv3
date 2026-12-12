@@ -805,16 +805,14 @@ describe("useAuthStore", () => {
 
       const state = useAuthStore.getState();
       expect(state.user).toEqual(updatedUser);
-      // T2b: /auth/me goes out as POST + X-HTTP-Method-Override.
+      // Superseded T2b assertion: the portal rejects the method-override
+      // header, so /auth/me goes out as a plain POST with only Authorization.
       expect(mockPatch).not.toHaveBeenCalled();
       expect(mockPostFn).toHaveBeenCalledWith(
         "/auth/me",
         { full_name: "Updated Name" },
         expect.objectContaining({
-          headers: expect.objectContaining({
-            Authorization: "Bearer jwt123",
-            "X-HTTP-Method-Override": "PATCH",
-          }),
+          headers: { Authorization: "Bearer jwt123" },
         }),
       );
     });
@@ -855,10 +853,7 @@ describe("useAuthStore", () => {
         "/auth/me",
         { full_name: "New Name" },
         expect.objectContaining({
-          headers: expect.objectContaining({
-            Authorization: "Bearer jwt-from-storage",
-            "X-HTTP-Method-Override": "PATCH",
-          }),
+          headers: { Authorization: "Bearer jwt-from-storage" },
         }),
       );
     });

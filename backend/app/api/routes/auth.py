@@ -873,6 +873,7 @@ async def get_me(user: dict = Depends(get_current_active_user)):
 
 
 @router.patch("/me")
+@router.post("/me", include_in_schema=False)
 async def update_me(
     body: UpdateProfileRequest,
     user: dict = Depends(get_current_active_user),

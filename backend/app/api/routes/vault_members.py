@@ -253,6 +253,7 @@ def add_vault_member(
 
 
 @router.patch("/{member_user_id}")
+@router.post("/{member_user_id}", include_in_schema=False)
 def update_vault_member(
     vault_id: int,
     member_user_id: int,
@@ -559,6 +560,7 @@ def grant_vault_group_access(
 
 
 @group_access_router.patch("/{group_id}")
+@group_access_router.post("/{group_id}", include_in_schema=False)
 def update_vault_group_access(
     vault_id: int,
     group_id: int,

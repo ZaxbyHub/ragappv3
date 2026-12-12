@@ -4796,6 +4796,7 @@ async def truncate_session_messages(
     return {"remaining_count": remaining, "tail_seq": tail_seq}
 
 
+@router.post("/chat/sessions/{session_id}/messages/{message_id}/feedback", include_in_schema=False)
 @router.patch("/chat/sessions/{session_id}/messages/{message_id}/feedback")
 @limiter.limit(settings.chat_rate_limit)
 async def set_message_feedback(
