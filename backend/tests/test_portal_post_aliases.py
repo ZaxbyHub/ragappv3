@@ -11,15 +11,22 @@ path as each PATCH route. This module pins:
   with matching route-level kwargs (dependencies, response_model,
   status_code, response_class), hidden from the OpenAPI schema;
 * mutation self-checks proving the census helper flags an un-aliased PATCH,
-  a differently-bound or visible alias, and an alias with different kwargs;
-* behavior: a plain POST to the role alias runs the real handler with its
-  real gates (superadmin + valid token -> 200 and DB updated; admin -> 403;
-  missing token -> 403), and the legacy override header still works.
+  a differently-bound or visible alias, and, for EACH attribute in
+  ``_ROUTE_KWARGS_THAT_MUST_MATCH``, an alias differing in only that attribute;
+* the chat-feedback alias (the only limiter-decorated PATCH route today)
+  resolves to a slowapi ``_route_limits`` registration, i.e. is rate-limited;
+* request-level parity on the real app for ALL PATCH routes: an
+  unauthenticated PATCH and POST to the same path get the same status (the
+  shared auth gate answers; nothing is mutated), and POST is never 405. This
+  proves routing/auth sharing only, not each handler's body behavior;
+* behavior of the role alias only: a plain POST runs the real handler with
+  its real gates (superadmin + valid token -> 200 and DB updated; admin ->
+  403; missing CSRF token -> 403), and the legacy override header still works.
 """
 
 import os
+import re
 import sys
-import tempfile
 import types
 
 try:
@@ -32,7 +39,8 @@ except ImportError:
     sys.modules["pyarrow"] = types.ModuleType("pyarrow")
 
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 
@@ -101,6 +109,24 @@ _ROUTE_KWARGS_THAT_MUST_MATCH = (
 )
 
 
+def _kwarg_probe_gate():  # pragma: no cover - never called
+    return None
+
+
+# attribute -> (PATCH decorator kwargs, POST alias decorator kwargs); in each
+# pair ONLY that attribute differs. Keyed independently of the enforced tuple
+# so dropping an attribute from the tuple turns its probe RED.
+_KWARG_PROBES = {
+    "dependencies": ({"dependencies": [Depends(_kwarg_probe_gate)]}, {}),
+    "response_model": ({"response_model": dict}, {}),
+    "status_code": ({"status_code": 201}, {}),
+    "response_class": (
+        {"response_class": JSONResponse},
+        {"response_class": PlainTextResponse},
+    ),
+}
+
+
 class TestPatchPostAliasCensus:
     def test_every_patch_route_has_same_handler_post_alias_hidden_from_schema(self):
         count, violations = find_unaliased_patch_routes(production_app)
@@ -135,30 +161,111 @@ class TestPatchPostAliasCensus:
         problems = {v["problem"] for v in violations}
         assert problems == {"POST endpoint differs", "POST alias in schema"}
 
-    def test_census_flags_alias_with_different_route_kwargs(self):
-        from fastapi import Depends
+    def test_every_enforced_route_kwarg_has_a_mutation_probe(self):
+        # Adding an attribute to the enforced tuple without a probe must fail.
+        assert set(_KWARG_PROBES) == set(_ROUTE_KWARGS_THAT_MUST_MATCH)
 
-        def gate():  # pragma: no cover - never called
-            return None
+    @pytest.mark.parametrize("attr", sorted(_KWARG_PROBES))
+    def test_census_flags_alias_differing_in_only_this_route_kwarg(self, attr):
+        patch_kwargs, post_kwargs = _KWARG_PROBES[attr]
 
         probe = FastAPI()
 
-        @probe.patch("/things/{thing_id}", dependencies=[Depends(gate)])
-        @probe.post("/things/{thing_id}", include_in_schema=False, status_code=201)
+        @probe.patch("/things/{thing_id}", **patch_kwargs)
+        @probe.post("/things/{thing_id}", include_in_schema=False, **post_kwargs)
         async def patch_thing(thing_id: int):  # pragma: no cover - never called
             return {}
 
         _, violations = find_unaliased_patch_routes(probe)
-        problems = {v["problem"] for v in violations}
-        assert problems == {
-            "POST alias dependencies differs",
-            "POST alias status_code differs",
+        assert violations == [
+            {"path": "/things/{thing_id}", "problem": f"POST alias {attr} differs"}
+        ]
+
+    def test_matching_route_kwargs_are_not_flagged(self):
+        probe = FastAPI()
+
+        @probe.patch("/things/{thing_id}", status_code=201)
+        @probe.post("/things/{thing_id}", include_in_schema=False, status_code=201)
+        async def patch_thing(thing_id: int):  # pragma: no cover - never called
+            return {}
+
+        assert find_unaliased_patch_routes(probe) == (1, [])
+
+
+def _patch_route_contexts(app: FastAPI) -> list:
+    return [
+        ctx
+        for ctx in iter_route_contexts(app.routes)
+        if ctx.path and ctx.methods and "PATCH" in ctx.methods
+    ]
+
+
+class TestAliasRateLimitAndParity:
+    def test_chat_feedback_alias_is_rate_limited_like_the_patch(self):
+        from app.limiter import limiter
+
+        path = "/api/chat/sessions/{session_id}/messages/{message_id}/feedback"
+        by_method = {
+            method: ctx
+            for ctx in iter_route_contexts(production_app.routes)
+            if ctx.path == path and ctx.methods
+            for method in ctx.methods & {"PATCH", "POST"}
         }
+        assert set(by_method) == {"PATCH", "POST"}
+        for method, ctx in by_method.items():
+            endpoint = ctx.endpoint
+            key = f"{endpoint.__module__}.{endpoint.__name__}"
+            assert hasattr(endpoint, "__wrapped__"), (
+                f"{method} {path} endpoint is not limiter-wrapped"
+            )
+            assert key in limiter._route_limits, (
+                f"{method} {path} resolves to {key}, not a limiter registration"
+            )
+
+    def test_every_limited_patch_route_alias_resolves_to_a_limiter_key(self):
+        from app.limiter import limiter
+
+        limited = 0
+        for patch in _patch_route_contexts(production_app):
+            key = f"{patch.endpoint.__module__}.{patch.endpoint.__name__}"
+            if key not in limiter._route_limits and (
+                key not in limiter._dynamic_route_limits
+            ):
+                continue
+            limited += 1
+            (alias,) = [
+                ctx
+                for ctx in iter_route_contexts(production_app.routes)
+                if ctx.path == patch.path and ctx.methods and "POST" in ctx.methods
+            ]
+            alias_key = f"{alias.endpoint.__module__}.{alias.endpoint.__name__}"
+            assert alias_key == key, patch.path
+            assert hasattr(alias.endpoint, "__wrapped__"), patch.path
+        assert limited >= 1, "no limited PATCH route found (vacuous?)"
+
+    def test_unauthenticated_post_matches_patch_status_on_every_patch_route(self):
+        # Lifespan is not started (no ``with``), so no DB/pool is touched; the
+        # auth dependency rejects both requests before any handler body runs.
+        client = TestClient(production_app, raise_server_exceptions=False)
+        client.headers["user-agent"] = ""
+        contexts = _patch_route_contexts(production_app)
+        assert len(contexts) >= 12, f"walked only {len(contexts)} PATCH routes"
+        try:
+            for ctx in contexts:
+                url = re.sub(r"\{[^}]+\}", "1", ctx.path)
+                patch_resp = client.patch(url, json={})
+                post_resp = client.post(url, json={})
+                assert patch_resp.status_code in (401, 403), (url, patch_resp.text)
+                assert post_resp.status_code != 405, url
+                assert post_resp.status_code == patch_resp.status_code, url
+                assert post_resp.json() == patch_resp.json(), url
+        finally:
+            client.close()
 
 
 class TestRolePostAlias:
     @pytest.fixture(autouse=True)
-    def setup(self):
+    def setup(self, tmp_path, monkeypatch):
         from app.api import deps
         from app.api.routes.users import router as users_router
         from app.config import settings
@@ -167,45 +274,49 @@ class TestRolePostAlias:
         from app.security import CSRF_COOKIE_NAME, CSRFManager
 
         self.cookie_name = CSRF_COOKIE_NAME
-        self.tmpdir = tempfile.mkdtemp()
-        db_path = os.path.join(self.tmpdir, "test.db")
+        # monkeypatch restores both settings unconditionally at teardown, even
+        # if a later setup step raises.
+        monkeypatch.setattr(settings, "users_enabled", True)
+        monkeypatch.setattr(settings, "jwt_secret_key", os.environ["JWT_SECRET_KEY"])
+        db_path = str(tmp_path / "test.db")
         _pool_cache.clear()
         self.conn = setup_test_db(db_path)
-        self.superadmin_id = create_user(
-            self.conn, "superadmin", "pass123", "superadmin"
-        )
-        self.admin_id = create_user(self.conn, "admin", "pass123", "admin")
-        self.member_id = create_user(self.conn, "member", "pass123", "member")
+        pool = None
+        self.client = None
+        try:
+            self.superadmin_id = create_user(
+                self.conn, "superadmin", "pass123", "superadmin"
+            )
+            self.admin_id = create_user(self.conn, "admin", "pass123", "admin")
+            self.member_id = create_user(self.conn, "member", "pass123", "member")
 
-        app = FastAPI()
-        app.include_router(users_router)
-        app.add_middleware(MethodOverrideMiddleware)
-        app.state.csrf_manager = CSRFManager(redis_url="", ttl=900)
-        self.csrf_token = app.state.csrf_manager.generate_token()
+            app = FastAPI()
+            app.include_router(users_router)
+            app.add_middleware(MethodOverrideMiddleware)
+            app.state.csrf_manager = CSRFManager(redis_url="", ttl=900)
+            self.csrf_token = app.state.csrf_manager.generate_token()
 
-        pool = SQLiteConnectionPool(db_path, max_size=3)
+            pool = SQLiteConnectionPool(db_path, max_size=3)
 
-        def override_get_db():
-            conn = pool.get_connection()
-            try:
-                yield conn
-            finally:
-                pool.release_connection(conn)
+            def override_get_db():
+                conn = pool.get_connection()
+                try:
+                    yield conn
+                finally:
+                    pool.release_connection(conn)
 
-        app.dependency_overrides[deps.get_db] = override_get_db
+            app.dependency_overrides[deps.get_db] = override_get_db
 
-        self._orig = (settings.users_enabled, settings.jwt_secret_key)
-        settings.users_enabled = True
-        settings.jwt_secret_key = os.environ["JWT_SECRET_KEY"]
-
-        self.client = TestClient(app)
-        self.client.headers["user-agent"] = ""
-        yield
-        self.client.close()
-        _pool_cache.clear()
-        self.conn.close()
-        pool.close_all()
-        settings.users_enabled, settings.jwt_secret_key = self._orig
+            self.client = TestClient(app)
+            self.client.headers["user-agent"] = ""
+            yield
+        finally:
+            if self.client is not None:
+                self.client.close()
+            _pool_cache.clear()
+            self.conn.close()
+            if pool is not None:
+                pool.close_all()
 
     def _post_role(self, token_user, *, csrf=True, extra_headers=None):
         uid, name, role = token_user

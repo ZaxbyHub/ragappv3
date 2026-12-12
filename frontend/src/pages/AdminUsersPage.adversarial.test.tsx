@@ -30,6 +30,7 @@ vi.mock('@/lib/api', () => ({
       { id: 2, username: 'john', full_name: 'John Doe', role: 'member', is_active: true, created_at: '2024-01-02' },
       { id: 3, username: 'jane', full_name: 'Jane Smith', role: 'viewer', is_active: false, created_at: '2024-01-03' },
     ], total: 3 } }),
+    post: vi.fn().mockResolvedValue({ data: {} }),
     patch: vi.fn().mockResolvedValue({ data: {} }),
     delete: vi.fn().mockResolvedValue({ data: {} }),
   },
@@ -262,7 +263,7 @@ describe('AdminUsersPage ADVERSARIAL', () => {
 
     it('should show error toast on role update failure', async () => {
       const api = await import('@/lib/api');
-      vi.mocked(api.default.patch).mockRejectedValueOnce(new Error('403 Forbidden'));
+      vi.mocked(api.default.post).mockRejectedValueOnce(new Error('403 Forbidden'));
 
       await act(async () => { render(<AdminUsersPage />); });
 
@@ -280,6 +281,8 @@ describe('AdminUsersPage ADVERSARIAL', () => {
       await waitFor(() => {
         expect(toast.error).toHaveBeenCalledWith('Failed to update role');
       });
+      expect(api.default.post).toHaveBeenCalledWith('/users/2/role', { role: 'admin' });
+      expect(api.default.patch).not.toHaveBeenCalled();
     });
 
     it('should show error toast on delete failure', async () => {
@@ -423,7 +426,7 @@ describe('AdminUsersPage ADVERSARIAL', () => {
     it('should handle rapid role changes without double-submit corruption', async () => {
       const api = await import('@/lib/api');
       let callCount = 0;
-      vi.mocked(api.default.patch).mockImplementation(() => {
+      vi.mocked(api.default.post).mockImplementation(() => {
         callCount++;
         return Promise.resolve({ data: {} });
       });
@@ -446,6 +449,9 @@ describe('AdminUsersPage ADVERSARIAL', () => {
 
       // The updatingUserId guard should prevent concurrent calls for the same user
       // At minimum, the component should not crash
+      expect(callCount).toBeGreaterThan(0);
+      expect(api.default.post).toHaveBeenCalledWith('/users/2/role', { role: 'admin' });
+      expect(api.default.patch).not.toHaveBeenCalled();
       // #771: table-scoped (below-sm card list duplicates the text)
       expect(inTable().getByText('john')).toBeInTheDocument();
     });
@@ -501,7 +507,7 @@ describe('AdminUsersPage ADVERSARIAL', () => {
       const api = await import('@/lib/api');
       const err: any = new Error('Forbidden');
       err.response = { status: 403 };
-      vi.mocked(api.default.patch).mockRejectedValueOnce(err);
+      vi.mocked(api.default.post).mockRejectedValueOnce(err);
 
       await act(async () => { render(<AdminUsersPage />); });
 
@@ -519,6 +525,8 @@ describe('AdminUsersPage ADVERSARIAL', () => {
       await waitFor(() => {
         expect(toast.error).toHaveBeenCalledWith('Failed to update role');
       });
+      expect(api.default.post).toHaveBeenCalledWith('/users/2/role', { role: 'admin' });
+      expect(api.default.patch).not.toHaveBeenCalled();
     });
 
     it('should handle 500 Internal Server Error on delete', async () => {

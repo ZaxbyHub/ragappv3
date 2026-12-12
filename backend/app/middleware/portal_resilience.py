@@ -14,8 +14,10 @@ bodies with its own HTML page:
    403 before the request reaches the app), so the frontend now sends a
    plain POST to a POST alias registered on the same path as every PATCH
    route (``include_in_schema=False``, same handler; pinned by
-   ``backend/tests/test_portal_post_aliases.py``). This middleware is kept
-   for stale browser tabs and older clients that still send the override.
+   ``backend/tests/test_portal_post_aliases.py``). This middleware is kept,
+   unchanged, for deployments whose proxy passes the override header and for
+   older clients that still send it. It does not help behind the portal,
+   which rejects the override POST before it reaches the app.
 
 2. ``ErrorCodeHeaderMiddleware`` — mirrors the machine-readable error code
    from every non-2xx JSON body (``{"detail": ..., "code": ...}``) into the

@@ -16,6 +16,8 @@ const FORBIDDEN: { label: string; pattern: RegExp }[] = [
   { label: "apiClient.patch(", pattern: /\bapiClient\s*\.\s*patch\s*\(/ },
   { label: "authClient.patch(", pattern: /\bauthClient\s*\.\s*patch\s*\(/ },
   { label: ".patch<...> axios call", pattern: /\.patch\s*</ },
+  { label: ".patch( call on any receiver", pattern: /\.\s*patch\s*[(<]/ },
+  { label: '["patch"] access', pattern: /\[\s*["'`]patch["'`]\s*\]/i },
   { label: 'method: "PATCH" (fetch/axios.request)', pattern: /method\s*:\s*["'`]PATCH["'`]/i },
 ];
 
@@ -50,6 +52,12 @@ describe("no PATCH / method override on the wire", () => {
     expect(findViolations("await authClient.patch('/auth/me', b)")).toContain("authClient.patch(");
     expect(findViolations("client.patch<User>('/x', b)")).toContain(".patch<...> axios call");
     expect(findViolations("fetch(url, { method: 'PATCH', body })")).toContain('method: "PATCH" (fetch/axios.request)');
+    expect(findViolations("await c.patch('/x', b)")).toContain(".patch( call on any receiver");
+    expect(findViolations("axios.patch('/x', b)")).toContain(".patch( call on any receiver");
+    expect(findViolations("instance\n  .patch(url, b)")).toContain(".patch( call on any receiver");
+    expect(findViolations("x['patch']('/x', b)")).toContain('["patch"] access');
+    expect(findViolations('x["PATCH"](u)')).toContain('["patch"] access');
+    expect(findViolations("const next = { ...patch, id }")).toEqual([]);
     expect(findViolations("await apiClient.post('/x', body)")).toEqual([]);
   });
 

@@ -306,7 +306,7 @@ describe('VaultMembersPanel ADVERSARIAL', () => {
   describe('Concurrent permission changes', () => {
     it('should handle rapid permission changes without corruption', async () => {
       const api = await import('@/lib/api');
-      vi.mocked(api.default.patch).mockResolvedValue({ data: {} });
+      vi.mocked(api.default.post).mockResolvedValue({ data: {} });
 
       await act(async () => { render(<VaultMembersPanel vaultId={1} />); });
 
@@ -322,6 +322,14 @@ describe('VaultMembersPanel ADVERSARIAL', () => {
           fireEvent.change(permSelect, { target: { value: i % 2 === 0 ? 'write' : 'admin' } });
         });
       }
+
+      // Changes go out as a plain POST to the member route, never PATCH
+      expect(api.default.post).toHaveBeenCalledWith(
+        '/vaults/1/members/1',
+        { permission: expect.stringMatching(/^(write|admin)$/) },
+        expect.anything(),
+      );
+      expect(api.default.patch).not.toHaveBeenCalled();
 
       // Should not crash
       // #771: table-scoped (below-sm card list duplicates the text)

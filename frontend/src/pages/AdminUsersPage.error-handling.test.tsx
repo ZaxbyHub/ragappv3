@@ -34,6 +34,7 @@ vi.mock('@/lib/api', () => ({
     post: vi.fn(),
     delete: vi.fn(),
     put: vi.fn(),
+    patch: vi.fn(),
   },
   ERROR_CODE_HEADER: 'X-Meridian-Error-Code',
 }));
@@ -348,6 +349,8 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('Cannot change role of superadmin'));
+    expect(api.default.post).toHaveBeenCalledWith('/users/2/role', { role: expect.any(String) }); // this file's Select mock has no <option>s, so the exact role value is covered in the adversarial suite
+    expect(api.default.patch).not.toHaveBeenCalled();
   });
 
   it('handleRoleChange: uses generic fallback when error has no response.detail', async () => {
@@ -388,6 +391,8 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('User is protected'));
+    expect(api.default.post).toHaveBeenCalledWith('/users/2/active', { is_active: false });
+    expect(api.default.patch).not.toHaveBeenCalled();
   });
 
   it('handleActiveToggle: uses generic fallback when error has no response.detail', async () => {
@@ -494,6 +499,8 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('Username already taken'));
+    expect(api.default.post).toHaveBeenCalledWith('/users/2', { full_name: 'Bob Member', role: 'member' });
+    expect(api.default.patch).not.toHaveBeenCalled();
   });
 
   it('handleSaveEdit: uses generic fallback when error has no response.detail', async () => {
@@ -558,6 +565,8 @@ describe('AdminUsersPage error handling', () => {
 
     const toastError = await getToastError();
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith('Password does not meet complexity requirements'));
+    expect(api.default.post).toHaveBeenCalledWith('/users/2/password', { new_password: 'Password123!' });
+    expect(api.default.patch).not.toHaveBeenCalled();
   });
 
   it('handleResetPassword: uses generic fallback when error has no response.detail', async () => {
