@@ -20,13 +20,15 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Any, List, Optional
 
 from app.config import settings
 from app.services.fts_query import (
     FTS_SNIPPET_MAX_COLUMN_BYTES,
-    build_fts_match_query,
+    build_kms_fts_query,
 )
 from app.services.store_utils import DualPoolMixin
 
@@ -39,18 +41,80 @@ _FTS_LIMIT = 8
 # Token window for FTS5 snippet() excerpts (match-centered evidence, C22).
 _SNIPPET_TOKENS = 24
 
+# Both arms select the same bounded projection. The fallback first chooses
+# eight ranked rows using the quorum expression, then runs snippet() on a
+# simple OR of unique terms. Repeating phrases across quorum pairs makes the
+# snippet cost grow sharply on dense indexed bodies.
+_EXCERPT_COLUMNS = """
+    e.id, e.slug, e.title, e.summary, e.tags_json, e.status, e.source_type, e.file_id,
+    substr(e.body, 1, ?) AS body_head,
+    CASE WHEN length(CAST(e.summary AS BLOB)) <= ?
+         THEN snippet(kms_entries_fts, 1, '<mark>', '</mark>', '…', ?)
+    END AS summary_snippet,
+    CASE WHEN length(CAST(e.body AS BLOB)) <= ?
+         THEN snippet(kms_entries_fts, 2, '<mark>', '</mark>', '…', ?)
+    END AS body_snippet
+"""
 
-def build_kms_fts_query(raw_search: str) -> str:
-    """Sanitize a natural-language query into a safe FTS5 prefix-match string.
+_SCOPED_MATCH = """
+    FROM kms_entries_fts
+    JOIN kms_entries e ON kms_entries_fts.rowid = e.id
+    WHERE kms_entries_fts MATCH ?
+      AND e.vault_id = ?
+      AND e.status IN ('draft', 'published')
+    ORDER BY rank
+    LIMIT ?
+"""
 
-    Delegates to the shared tokenizer (:func:`app.services.fts_query.
-    build_fts_match_query`, issue #515): hyphens and punctuation are stripped,
-    alnum/_ tokens are prefix-matched, and the token count is capped. The
-    shared ``\\w+`` regex is Unicode-aware, so CJK and accented query terms
-    survive (an earlier ASCII-only regex silently discarded them). Returns
-    ``""`` when no usable token remains (caller then skips the search).
+_STRICT_QUERY = "SELECT " + _EXCERPT_COLUMNS + _SCOPED_MATCH
+_QUORUM_QUERY = (
+    "WITH eligible AS MATERIALIZED (SELECT e.id, rank AS match_rank "
+    + _SCOPED_MATCH
+    + ") SELECT "
+    + _EXCERPT_COLUMNS
+    + """
+    FROM eligible
+    JOIN kms_entries e ON e.id = eligible.id
+    CROSS JOIN kms_entries_fts
+    WHERE kms_entries_fts.rowid = eligible.id
+      AND kms_entries_fts MATCH ?
+    ORDER BY eligible.match_rank, eligible.id
     """
-    return build_fts_match_query(raw_search or "")
+)
+
+_EXCERPT_PARAMS = (
+    _EXCERPT_CHARS,
+    FTS_SNIPPET_MAX_COLUMN_BYTES,
+    _SNIPPET_TOKENS,
+    FTS_SNIPPET_MAX_COLUMN_BYTES,
+    _SNIPPET_TOKENS,
+)
+
+
+def _quorum_term_key(term: str) -> str:
+    """Conservatively group prefixes the FTS index can match to the same token."""
+    folded = unicodedata.normalize("NFD", term.casefold())
+    without_marks = "".join(char for char in folded if not unicodedata.combining(char))
+    return " ".join(part for part in without_marks.split("_") if part)
+
+
+def _build_kms_quorum_fts_query(fts_query: str) -> str:
+    """Return an OR of independent two-term match groups over capped terms."""
+    terms = tuple(dict.fromkeys(fts_query.split()))
+    if len(terms) <= 2:
+        return ""
+
+    # Terms already contain safe FTS prefix syntax. Keep the original spelling
+    # in MATCH, using the folded form only to reject overlapping pairs.
+    keys = {term: _quorum_term_key(term[:-1]) for term in terms}
+    return " OR ".join(
+        f"({first} AND {second})"
+        for first, second in combinations(terms, 2)
+        if keys[first]
+        and keys[second]
+        and not keys[first].startswith(keys[second])
+        and not keys[second].startswith(keys[first])
+    )
 
 
 def _strip_marks(snippet: str) -> str:
@@ -131,57 +195,48 @@ class KMSRetrievalService(DualPoolMixin):
         finally:
             self._release(conn)
 
+    def _query_rows(
+        self,
+        conn: sqlite3.Connection,
+        fts_query: str,
+        vault_id: int,
+        *,
+        quorum_query: str = "",
+    ) -> list[sqlite3.Row]:
+        """Run one ranked read under the same vault, status and snippet bounds."""
+        # Issue #1002: byte length still measures oversized columns containing
+        # NULs. Skip those snippets and use the summary or bounded body prefix.
+        if not quorum_query:
+            return conn.execute(
+                _STRICT_QUERY, (*_EXCERPT_PARAMS, fts_query, vault_id, _FTS_LIMIT)
+            ).fetchall()
+
+        excerpt_query = " OR ".join(dict.fromkeys(fts_query.split()))
+        return conn.execute(
+            _QUORUM_QUERY,
+            (quorum_query, vault_id, _FTS_LIMIT, *_EXCERPT_PARAMS, excerpt_query),
+        ).fetchall()
+
     def _retrieve_sync(
         self, conn: sqlite3.Connection, fts_query: str, vault_id: int
     ) -> List[KMSEvidence]:
         try:
-            # Issue #1002: snippet() over an unbounded body is a worker-thread
-            # wedge (super-linear in column size AND match density; a 43M-char
-            # body never returns). Every aux call sits behind a lazily-evaluated
-            # CASE guard over BYTE length — length(CAST(col AS BLOB)) — because
-            # plain length() stops at the first NUL byte and a NUL-prefixed
-            # body would otherwise bypass the guard (review F-001). The full
-            # body is never materialized into the result — only a bounded head
-            # window. Over-ceiling rows fall through to the summary-or-head
-            # excerpt below; for entries compiled from ingested files that head
-            # is itself the document head and the full match-centered evidence
-            # still reaches chat answers through the chunked RAG path (manual
-            # oversized entries get only this bounded excerpt — disclosed).
-            rows = conn.execute(
-                """
-                SELECT e.id, e.slug, e.title, e.summary, e.tags_json,
-                       e.status, e.source_type, e.file_id,
-                       substr(e.body, 1, ?) AS body_head,
-                       CASE WHEN length(CAST(e.summary AS BLOB)) <= ?
-                            THEN snippet(kms_entries_fts, 1, '<mark>', '</mark>', '…',
-                                         ?)
-                       END AS summary_snippet,
-                       CASE WHEN length(CAST(e.body AS BLOB)) <= ?
-                            THEN snippet(kms_entries_fts, 2, '<mark>', '</mark>', '…',
-                                         ?)
-                       END AS body_snippet
-                FROM kms_entries_fts
-                JOIN kms_entries e ON kms_entries_fts.rowid = e.id
-                WHERE kms_entries_fts MATCH ?
-                  AND e.vault_id = ?
-                  AND e.status IN ('draft', 'published')
-                ORDER BY rank
-                LIMIT ?
-                """,
-                (
-                    _EXCERPT_CHARS,
-                    FTS_SNIPPET_MAX_COLUMN_BYTES,
-                    _SNIPPET_TOKENS,
-                    FTS_SNIPPET_MAX_COLUMN_BYTES,
-                    _SNIPPET_TOKENS,
-                    fts_query,
-                    vault_id,
-                    _FTS_LIMIT,
-                ),
-            ).fetchall()
+            rows = self._query_rows(conn, fts_query, vault_id)
         except sqlite3.OperationalError as exc:
             logger.debug("KMS FTS search error (query=%r): %s", fts_query, exc)
             return []
+
+        if not rows:
+            fallback_query = _build_kms_quorum_fts_query(fts_query)
+            if not fallback_query:
+                return []
+            try:
+                rows = self._query_rows(
+                    conn, fts_query, vault_id, quorum_query=fallback_query
+                )
+            except sqlite3.OperationalError:
+                logger.debug("KMS FTS fallback search failed", exc_info=True)
+                return []
 
         results: List[KMSEvidence] = []
         for i, row in enumerate(rows):

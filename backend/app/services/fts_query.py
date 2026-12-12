@@ -40,6 +40,15 @@ _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 # search-box query and keeps the MATCH expression cheap.
 MAX_TOKENS = 8
 
+# Stop words shared by KMS chat retrieval and the KMS list/search surface.
+# Keep this focused on common query filler. In particular, AT&T, US, and
+# single-letter content tokens such as x remain searchable.
+KMS_ENGLISH_STOP_WORDS = frozenset(
+    """who what when where why how is are was were be been being
+    the a an of for to in on about by with from as or and but not
+    tell me give please can could would do does did has have had it""".split()
+)
+
 # Generous ceiling on the FTS candidate id list handed to a store search
 # (SEARCH-003, issue #515). It exists ONLY to bound the SQL ``IN (...)``
 # parameter list fed to the post-FTS query; visible filtering, ordering, and
@@ -93,3 +102,29 @@ def build_fts_match_query(
     if stop_words is not None:
         tokens = [t for t in tokens if t not in stop_words]
     return " ".join(f"{token}*" for token in tokens[:max_tokens])
+
+
+def build_kms_fts_query(raw_search: str, max_tokens: int = MAX_TOKENS) -> str:
+    """Build a stopword-aware, safe prefix query for KMS search.
+
+    Uppercase IT remains searchable by itself and alongside substantive terms.
+    A query consisting only of ordinary stop words, such as WHO IS IT, is empty.
+    """
+    raw_search = raw_search or ""
+    if "IT" in raw_search:
+        tokens = _TOKEN_RE.findall(raw_search)
+        if "IT" in tokens and (
+            len(tokens) == 1
+            or any(token.lower() not in KMS_ENGLISH_STOP_WORDS for token in tokens)
+        ):
+            raw_search = " ".join(
+                token for token in tokens if token == "IT" or token.lower() != "it"
+            )
+            return build_fts_match_query(
+                raw_search,
+                max_tokens=max_tokens,
+                stop_words=KMS_ENGLISH_STOP_WORDS - {"it"},
+            )
+    return build_fts_match_query(
+        raw_search, max_tokens=max_tokens, stop_words=KMS_ENGLISH_STOP_WORDS
+    )

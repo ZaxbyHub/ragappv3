@@ -9,7 +9,7 @@ endpoints follow vault access permissions, mirroring the wiki routes.
 import logging
 import sqlite3
 from dataclasses import asdict
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -63,7 +63,7 @@ async def _require_vault_write(evaluate: Callable, user: dict, vault_id: int) ->
 
 
 # ---------------------------------------------------------------------------
-# Request models
+# Request and response models
 # ---------------------------------------------------------------------------
 
 
@@ -86,6 +86,62 @@ class KMSEntryUpdateRequest(BaseModel):
     status: Optional[str] = None
 
 
+class KMSEntryResponse(BaseModel):
+    id: int
+    vault_id: int
+    file_id: int | None
+    slug: str
+    title: str
+    body: str
+    summary: str
+    tags_json: str
+    tags: Any = Field(description="Decoded entry tags, ordinarily an array of strings.")
+    source_type: str
+    status: str
+    created_by: int | None
+    created_at: str | None
+    updated_at: str | None
+    last_compiled_at: str | None
+    body_chars: int | None = Field(
+        description="Full body character count when the response uses the list projection."
+    )
+
+
+class KMSEntryListResponse(BaseModel):
+    entries: list[KMSEntryResponse]
+    total: int
+    page: int
+    per_page: int
+
+
+class KMSEntrySearchResponse(KMSEntryListResponse):
+    query: str
+
+
+class KMSCompileAcceptedResponse(BaseModel):
+    job_id: int
+    status: str
+
+
+class KMSCompileJobResponse(BaseModel):
+    id: int
+    vault_id: int
+    trigger_type: str
+    trigger_id: str | None
+    status: str
+    error: str | None
+    result_json: str
+    created_at: str | None
+    started_at: str | None
+    completed_at: str | None
+    input_json: Any
+    retry_count: int
+
+
+class KMSJobListResponse(BaseModel):
+    jobs: list[KMSCompileJobResponse]
+
+
 _VALID_STATUSES = {"draft", "published", "archived"}
 
 
@@ -102,7 +158,7 @@ def _validate_status(status: Optional[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/kms/entries")
+@router.get("/kms/entries", response_model=KMSEntryListResponse)
 async def list_kms_entries(
     vault_id: int = Query(..., description="Vault ID"),
     status: Optional[str] = Query(None),
@@ -129,7 +185,7 @@ async def list_kms_entries(
     }
 
 
-@router.post("/kms/entries", status_code=201)
+@router.post("/kms/entries", status_code=201, response_model=KMSEntryResponse)
 async def create_kms_entry(
     request: KMSEntryCreateRequest,
     db: sqlite3.Connection = Depends(get_db),
@@ -166,7 +222,7 @@ async def create_kms_entry(
     return _entry_dict(entry)
 
 
-@router.get("/kms/entries/{entry_id}")
+@router.get("/kms/entries/{entry_id}", response_model=KMSEntryResponse)
 async def get_kms_entry(
     entry_id: int,
     db: sqlite3.Connection = Depends(get_db),
@@ -182,7 +238,7 @@ async def get_kms_entry(
     return _entry_dict(entry)
 
 
-@router.put("/kms/entries/{entry_id}")
+@router.put("/kms/entries/{entry_id}", response_model=KMSEntryResponse)
 async def update_kms_entry(
     entry_id: int,
     request: KMSEntryUpdateRequest,
@@ -227,7 +283,7 @@ async def delete_kms_entry(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/kms/search")
+@router.get("/kms/search", response_model=KMSEntrySearchResponse)
 async def search_kms(
     vault_id: int = Query(...),
     q: str = Query(..., min_length=1),
@@ -263,7 +319,11 @@ async def search_kms(
 # ---------------------------------------------------------------------------
 
 
-@router.post("/kms/documents/{file_id}/compile", status_code=202)
+@router.post(
+    "/kms/documents/{file_id}/compile",
+    status_code=202,
+    response_model=KMSCompileAcceptedResponse,
+)
 async def compile_document_kms(
     file_id: int,
     vault_id: int = Query(...),
@@ -294,7 +354,9 @@ async def compile_document_kms(
     return {"job_id": job.id, "status": job.status}
 
 
-@router.post("/kms/recompile", status_code=202)
+@router.post(
+    "/kms/recompile", status_code=202, response_model=KMSCompileAcceptedResponse
+)
 async def recompile_vault_kms(
     vault_id: int = Query(...),
     db: sqlite3.Connection = Depends(get_db),
@@ -320,7 +382,7 @@ async def recompile_vault_kms(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/kms/jobs")
+@router.get("/kms/jobs", response_model=KMSJobListResponse)
 async def list_kms_jobs(
     vault_id: int = Query(...),
     status: Optional[str] = Query(None),
@@ -339,7 +401,7 @@ async def list_kms_jobs(
     return {"jobs": [asdict(j) for j in jobs]}
 
 
-@router.get("/kms/jobs/{job_id}")
+@router.get("/kms/jobs/{job_id}", response_model=KMSCompileJobResponse)
 async def get_kms_job(
     job_id: int,
     vault_id: int = Query(...),
