@@ -368,6 +368,7 @@ def test_ci_job_display_names_parser():
         "Playwright a11y matrix",
         "Playwright a11y gate extensions",
         "Detect docker scope",
+        "Windows grouped stop smoke",
         "CPU operator runbook smoke",
         "Docker build smoke",
         "Native lock install",

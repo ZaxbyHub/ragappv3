@@ -480,6 +480,7 @@ async def healthz(request: Request):
     never a per-request pooled DB read — issue #549 C02):
 
     - a failed startup migration (recorded by lifespan on app.state) blocks readiness;
+    - a positive per-file upload migration error count is reported in "details";
     - a vector store left not-ready by an embedding-model mismatch blocks readiness;
     - a DB pool that recently forced a caller to wait for a connection blocks readiness;
     - an enabled maintenance flag is reported under "warnings" WITHOUT blocking the
@@ -560,14 +561,18 @@ async def healthz(request: Request):
         except Exception as exc:
             logger.debug("healthz maintenance flag read failed (non-blocking): %s", exc)
 
+    content: dict[str, str | list[str] | dict[str, int]] = {
+        "status": "degraded" if issues else "ok",
+    }
+    if warnings:
+        content["warnings"] = warnings
+    migration_errors = getattr(state, "upload_migration_error_count", 0)
+    if migration_errors > 0:
+        content["details"] = {"upload_migration_error_count": migration_errors}
     if issues:
-        content = {"status": "degraded", "issues": issues}
-        if warnings:
-            content["warnings"] = warnings
+        content["issues"] = issues
         return JSONResponse(
             status_code=503,
             content=content,
         )
-    if warnings:
-        return {"status": "ok", "warnings": warnings}
-    return {"status": "ok"}
+    return content
