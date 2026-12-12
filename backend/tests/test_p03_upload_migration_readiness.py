@@ -374,6 +374,75 @@ class TestUploadMigrationFailureIsReadableByHealthz(unittest.TestCase):
             "mention any upload-migration issue (inert getattr default)",
         )
 
+    def test_per_file_error_detail_is_bounded_when_readiness_changes(self):
+        """AC1: a real per-file failure remains visible without failing ready.
+
+        A separate readiness failure must preserve the same bounded migration
+        detail. Neither response may expose the upload name or exception text.
+        """
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.api.routes.health import router as health_router
+        from app.config import settings
+        from app.lifespan import lifespan
+
+        app = FastAPI(lifespan=lifespan)
+        app.include_router(health_router, prefix="/api")
+
+        root = logging.getLogger()
+        saved_handlers = [(h, list(h.filters)) for h in root.handlers]
+        tmp_dir = Path(tempfile.mkdtemp(prefix="ac1-copy-error-"))
+        atexit.register(shutil.rmtree, tmp_dir, True)
+        restore = _pin_lifespan_settings(tmp_dir)
+        source = settings.uploads_dir / "private-ac1-upload.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"temporary upload bytes")
+        private_error = "private-copy-error-detail"
+        try:
+            with (
+                patch(
+                    "app.services.upload_path._lookup_vault_id_for_path",
+                    return_value=7,
+                ),
+                patch(
+                    "app.services.upload_path.shutil.copy2",
+                    side_effect=OSError(private_error),
+                ),
+            ):
+                with TestClient(app) as client:
+                    ready_response = client.get("/api/healthz")
+                    migration_error_count = getattr(
+                        app.state, "upload_migration_error_count", None
+                    )
+                    migration_ok = getattr(
+                        app.state, "upload_migration_ok", None
+                    )
+                    app.state.migrations_ok = False
+                    degraded_response = client.get("/api/healthz")
+        finally:
+            restore()
+            root.handlers = [h for h, _ in saved_handlers]
+            for handler, filters in saved_handlers:
+                handler.filters = list(filters)
+
+        self.assertEqual(ready_response.status_code, 200, ready_response.text)
+        self.assertTrue(migration_ok)
+        self.assertEqual(migration_error_count, 1)
+        for response, expected_status in (
+            (ready_response, 200),
+            (degraded_response, 503),
+        ):
+            with self.subTest(status=expected_status):
+                self.assertEqual(response.status_code, expected_status)
+                body = response.json()
+                self.assertEqual(
+                    body["details"]["upload_migration_error_count"], 1
+                )
+                self.assertNotIn(source.name, response.text)
+                self.assertNotIn(str(source), response.text)
+                self.assertNotIn(private_error, response.text)
+
 
 if __name__ == "__main__":
     unittest.main()

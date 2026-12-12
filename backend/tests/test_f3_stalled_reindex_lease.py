@@ -35,10 +35,14 @@ import asyncio
 import inspect
 import json
 import sqlite3
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+
+import pytest
 
 from app.config import settings
 from app.models.database import SQLiteConnectionPool, run_migrations
+from app.services import background_tasks
 from app.services.background_tasks import BackgroundProcessor
 from app.services.job_lease import JobLease, ensure_jobs_schema
 
@@ -234,10 +238,55 @@ async def test_stalled_running_job_is_flagged_in_reader(tmp_path, monkeypatch):
 
 
 async def test_progressing_job_never_reclaimed(tmp_path, monkeypatch):
-    """C9 (PRESERVING): a progressing job is never reclaimed."""
+    """C9 (PRESERVING): progress renews the original lease."""
+    await _assert_progressing_job_never_reclaimed(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("iteration", range(3))
+async def test_progressing_job_never_reclaimed_under_repeated_load(
+    tmp_path, monkeypatch, iteration
+):
+    await _assert_progressing_job_never_reclaimed(tmp_path / str(iteration), monkeypatch)
+
+
+async def _assert_progressing_job_never_reclaimed(tmp_path, monkeypatch):
+    """Exercise both stall probes with controlled time between file completions."""
+    tmp_path.mkdir(exist_ok=True)
     db_path, conn = _seed(tmp_path, name="f3-c9.db")
     pool = SQLiteConnectionPool(db_path, max_size=4)
     worker = None
+    logical_now = datetime(2020, 1, 1)
+    probe_completed = asyncio.Event()
+    observed_age = None
+    expected_probe = None
+
+    def controlled_strftime(fmt, base, *modifiers):
+        assert fmt == "%Y-%m-%d %H:%M:%f" and base == "now"
+        timestamp = logical_now
+        if modifiers:
+            (offset,) = modifiers
+            timestamp += timedelta(seconds=float(offset.removesuffix(" seconds")))
+        return timestamp.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+    create_connection = pool._create_connection  # noqa: SLF001
+
+    def connect():
+        connection = create_connection()
+        connection.create_function("strftime", -1, controlled_strftime)
+        return connection
+
+    monkeypatch.setattr(pool, "_create_connection", connect)
+    watermark_age = background_tasks._stall_watermark_age_seconds  # noqa: SLF001
+
+    def observe_age(*args):
+        nonlocal observed_age
+        age = watermark_age(*args)
+        if expected_probe is not None and args == expected_probe[: len(args)]:
+            observed_age = age
+            probe_completed.set()
+        return age
+
+    monkeypatch.setattr(background_tasks, "_stall_watermark_age_seconds", observe_age)
     try:
         for i in range(3):
             _insert_file(conn, status="indexed", name=f"f3-progress-{i}.txt")
@@ -249,9 +298,17 @@ async def test_progressing_job_never_reclaimed(tmp_path, monkeypatch):
         completed_files = []
 
         async def progressing_double(existing_id, file_path, vault_id, **kwargs):  # noqa: ARG001
-            # Each file completes after a short await: progress advances
-            # every ~0.3s while the whole run spans ~0.9s.
-            await asyncio.sleep(0.3)
+            nonlocal expected_probe, logical_now
+            # Three 300 ms logical steps exceed the total stall budget. The
+            # durable per-file stamps keep each step inside that budget.
+            watermark = controlled_strftime("%Y-%m-%d %H:%M:%f", "now")
+            logical_now += timedelta(milliseconds=300)
+            now = controlled_strftime("%Y-%m-%d %H:%M:%f", "now")
+            expected_probe = (watermark, now)
+            probe_completed.clear()
+            await processor._janitor_sweep_once()  # noqa: SLF001
+            await asyncio.wait_for(probe_completed.wait(), timeout=10.0)
+            assert observed_age == pytest.approx(0.3)
             completed_files.append(int(existing_id))
             return None
 
@@ -259,9 +316,7 @@ async def test_progressing_job_never_reclaimed(tmp_path, monkeypatch):
             processor.processor, "process_existing_file", progressing_double
         )
         monkeypatch.setattr(settings, "jobs_heartbeat_interval_seconds", 0.2)
-        # Stall budget TIGHTER than the whole run (0.9s) but wider than one
-        # per-file step (0.3s): only a progressing-unaware stall arm could
-        # trip on this; at base the field is absent and nothing changes.
+        # Each file advances the controlled clock by less than this budget.
         _override_setting_if_present(
             monkeypatch, "jobs_stall_timeout_seconds", 0.5
         )
@@ -272,7 +327,6 @@ async def test_progressing_job_never_reclaimed(tmp_path, monkeypatch):
         deadline = loop.time() + 20.0
         final_row = None
         while loop.time() < deadline:
-            await processor._janitor_sweep_once()  # noqa: SLF001
             await asyncio.sleep(0.1)
             final_row = conn.execute(
                 "SELECT status, attempts, lease_generation FROM jobs "
@@ -283,6 +337,11 @@ async def test_progressing_job_never_reclaimed(tmp_path, monkeypatch):
                 "completed",
                 "failed",
                 "cancelled",
+            ):
+                break
+            if final_row is not None and (
+                int(final_row["attempts"]) > 1
+                or (int(final_row["attempts"]) == 1 and final_row["status"] == "pending")
             ):
                 break
 
@@ -311,6 +370,7 @@ async def test_progressing_job_never_reclaimed(tmp_path, monkeypatch):
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
         pool.close_all()
+        conn.close()
 
 
 async def test_dead_worker_reclaim_still_fires(tmp_path):

@@ -944,23 +944,17 @@ async def lifespan(app: FastAPI):
     # The await below genuinely blocks startup until the migration completes,
     # which is what the comment above promises. A failure still must not
     # brick boot (try/except below, unchanged).
+    app.state.upload_migration_error_count = 0
     try:
         from app.services.upload_path import migrate_uploads
 
         logger.info("Checking for upload migration...")
         _migration_started = time.monotonic()
-        await asyncio.to_thread(migrate_uploads, False)
-        # Record the outcome for readiness (#799 AC6): healthz reads this
-        # attribute and reports degraded (503) when a migration FAILED while
-        # the app deliberately continued ("continuing anyway" must stay
-        # observable to the health probe that exists to surface exactly
-        # this degradation). The readiness signal covers that RAISED path
-        # only: a PER-FILE migration error (a copy, a size mismatch, a row
-        # update) is logged at ERROR by the migration helper but is not
-        # reflected in readiness, because the migration result's failure list
-        # also carries benign skips (an unknown vault, an orphaned file, an
-        # existing destination) and the .migrated backups of files that
-        # already migrated -- it cannot be used as a readiness signal.
+        migration = await asyncio.to_thread(migrate_uploads, False)
+        # Publish only the count to the unauthenticated health probe. A
+        # raised migration still degrades readiness (#799 AC6); per-file
+        # errors are advisory (#1237).
+        app.state.upload_migration_error_count = len(migration.errors)
         app.state.upload_migration_ok = True
         logger.info(
             "Upload migration finished in %.1fs",

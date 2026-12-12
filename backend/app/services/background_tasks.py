@@ -333,16 +333,20 @@ LEASE_STALL_REASON = (
 )
 
 
-def _stall_watermark_age_seconds(value: str) -> Optional[float]:
-    """Wall-clock age in seconds of a SQLite/ISO timestamp string.
+def _stall_watermark_age_seconds(value: str, observed_at: str) -> Optional[float]:
+    """Age of a SQLite/ISO progress timestamp at the SQLite observation time.
 
     Accepts both ``YYYY-MM-DD HH:MM:SS`` (SQLite CURRENT_TIMESTAMP) and the
     ISO ``T``-separated form; unparseable input returns None (the watchdog
     treats it as no-signal rather than guessing).
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    parsed = None
+    try:
+        observed = datetime.strptime(observed_at, "%Y-%m-%d %H:%M:%S.%f")
+    except ValueError:
+        return None
+
     # Millisecond stamps carry a fractional suffix (%f); legacy
     # second-granularity rows parse without it.
     for fmt in (
@@ -353,14 +357,10 @@ def _stall_watermark_age_seconds(value: str) -> Optional[float]:
     ):
         try:
             parsed = datetime.strptime(value, fmt)
-            break
         except ValueError:
             continue
-    if parsed is None:
-        return None
-    return (
-        datetime.now(timezone.utc) - parsed.replace(tzinfo=timezone.utc)
-    ).total_seconds()
+        return (observed - parsed).total_seconds()
+    return None
 
 
 @dataclass
@@ -4898,7 +4898,9 @@ class BackgroundProcessor:
                     with self.processor.pool.connection() as conn:
                         return conn.execute(
                             "SELECT status, worker_id, progress_at,"
-                            " started_at, created_at FROM jobs WHERE id = ?",
+                            " started_at, created_at,"
+                            " strftime('%Y-%m-%d %H:%M:%f', 'now') AS observed_at"
+                            " FROM jobs WHERE id = ?",
                             (job_id,),
                         ).fetchone()
 
@@ -4932,7 +4934,11 @@ class BackgroundProcessor:
                 )
                 if watermark is None:
                     continue
-                age = _stall_watermark_age_seconds(str(watermark))
+                # Use the same SQLite time source as the watermark and
+                # janitor cutoff, in the same snapshot as the row.
+                age = _stall_watermark_age_seconds(
+                    str(watermark), str(probe["observed_at"])
+                )
                 if age is None:
                     continue
                 if age >= budget:
