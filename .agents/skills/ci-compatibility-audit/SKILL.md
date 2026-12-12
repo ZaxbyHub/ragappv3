@@ -259,16 +259,20 @@ test commands and `run_bandit.py`; the parity contract covers the
 
 ```bash
 (cd frontend && npm ci --engine-strict && npm run typecheck && npm run typecheck:contracts && npm run lint)
+# The two Frontend-toolchain contract nodes run only in the Frontend CI job
+# after npm ci and Python 3.11 setup. CI fails if either node is skipped.
+# They are intentionally CI-only in this local mirror; a local test run is not
+# evidence that these single-venue checks passed. Inspect this CI step's result:
+# tests/test_issue258_coverage_gate.py::test_ac11_coverage_command_passes
+# tests/test_issue258_build_contracts.py::test_ac8_vite_node_config_project_typechecks
 (cd frontend && npm test -- src/lib/api.test.ts src/lib/api.csrf.test.ts src/lib/api.sse.test.ts src/pages/WikiPage.sse.test.tsx src/stores/useAuthStore.api-base.test.ts)
 (cd frontend && npm run test:a11y && npm test && npm run test:coverage && npm run build)
-(cd frontend && VITE_APP_BASENAME=/knowledgevault VITE_API_URL=/knowledgevault/api npm run build)
-(cd frontend && env -u VITE_API_URL VITE_APP_BASENAME=/meridian npm run build)
-# ^ On Windows/Git Bash, prefix subpath builds with MSYS_NO_PATHCONV=1 —
-#   MSYS rewrites the leading-slash env values into Windows paths before
-#   Node sees them, and the build fails with
-#   "Base path contains unsafe characters: <the rewritten value>" (issue #567).
-#   On PowerShell and on Linux no prefix is needed. The repo justfile handles
-#   this automatically via `just frontend-build-subpath`.
+(cd frontend && MSYS_NO_PATHCONV=1 VITE_APP_BASENAME=/knowledgevault VITE_API_URL=/knowledgevault/api npm run build)
+(cd frontend && MSYS_NO_PATHCONV=1 env -u VITE_API_URL VITE_APP_BASENAME=/meridian npm run build)
+# ^ The prefix is required in Windows Git Bash to prevent MSYS converting
+#   leading-slash env values into Windows paths (issue #567). In PowerShell
+#   and Linux, omit MSYS_NO_PATHCONV=1. The repo justfile handles this via
+#   `just frontend-build-subpath`.
 (
 cd backend && ruff check . && pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/
 )
@@ -303,9 +307,11 @@ python scripts/run_bandit.py
 
 Run these before pushing so a CI-only lint/type failure doesn't cost a
 push → fail → fixup-commit round trip. If `frontend/node_modules` is absent,
-run `npm ci --engine-strict` first.
+run `npm ci --engine-strict` first. This is a local mirror of build and test
+commands, not a requirement to run every conditional CI job on every change;
+explain path-filtered skips and resolve all applicable checks.
 
-For the backend test step, the full `pytest tests/` run takes ~3-5m locally and ~18m on CI Linux. Run your changed-area tests first for fast feedback:
+Backend suite duration varies by machine and runner load; use current CI run timings rather than a fixed estimate. Run changed-area tests first for fast feedback:
 ```bash
 cd backend && pytest -q tests/<file>::<Class>::<test>
 ```
@@ -400,10 +406,7 @@ BOTH discriminator checks pass:
    byte-identical failure on an application-code-free master commit proves
    pre-existence.
 
-Only then run `gh run rerun <run-id> --failed` (a fresh runner) and expect
-green. Never chase the named tests of a moving-set family, and never rerun a
-failure whose set repeated identically — that is a regression wearing a flake
-costume.
+Only then consider `gh run rerun <run-id> --failed` (a fresh runner). Before interpreting it, verify the run and rerun refer to the same PR head SHA; a rerun at a different head is not a same-head comparison. A same-head rerun is diagnostic evidence, not proof that a failure is harmless. Never chase the named tests of a moving-set family, and never rerun a failure whose set repeated identically — that is a regression wearing a flake costume.
 
 ## Output
 

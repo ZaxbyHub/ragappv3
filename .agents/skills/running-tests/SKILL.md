@@ -137,7 +137,7 @@ mirror and the separate Playwright jobs. ESLint warnings fail the lint gate.
 
 ## Quality-contract scripts (repo root)
 
-Run the `ci-compatibility-audit` Quality contracts list from the repository root.
+Run the Quality contracts list in the `Local Mirror Commands` section of `ci-compatibility-audit` from the repository root. Path-filtered jobs are conditional: check which filters match this diff and record why each skipped job is expected; do not infer that every job must run on every PR.
 
 `check_pr_scope_drift.py` diffs against `origin/master` (or `GITHUB_BASE_REF` /
 `PR_SCOPE_DRIFT_BASE`). Locally it needs the branch history, so fetch
@@ -175,8 +175,7 @@ changing anything.
 
 ## Confirming a pre-existing failure
 
-Before calling a failure "pre-existing," prove it on `master` without disturbing
-your working tree. Use a git worktree (safer than `git stash`):
+Before classifying a failure as also present on `master`, reproduce the same failure there without disturbing your working tree. Use a git worktree (safer than `git stash`):
 
 ```bash
 git worktree add /tmp/ragapp-master origin/master
@@ -187,9 +186,8 @@ git worktree add /tmp/ragapp-master origin/master
 git worktree remove /tmp/ragapp-master
 ```
 
-- Fails on `master` too → pre-existing. Note it in the PR body; do not fix unless
-  scoped.
-- Fails only on your branch → you introduced it. Fix before pushing.
+- Fails on `master` too → record the reproduction and the changed-file comparison. Fix it if it is in scope; otherwise route a concrete follow-up per `CONTRIBUTING.md` rather than leaving it undocumented.
+- Fails only on your branch → treat it as introduced and fix before pushing.
 
 **Check your own session history first** — a test you edited earlier this session
 is not "pre-existing."

@@ -27,7 +27,7 @@ Docker checks. Confirm that any path-filtered skip is expected for the diff.
 |-----|--------------------|------------------|
 | **Frontend** | Toolchain install and contract checks, typecheck, lint, API and accessibility smoke, Vitest, coverage, root and subpath builds | `frontend/` |
 | **Backend** | Lockfile checks and install, `ruff check .`, `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` under the CI watchdog, then the watchdog canary | `backend/` |
-| **Quality contracts** | All commands in the Quality contracts section of `ci-compatibility-audit` | repo root |
+| **Quality contracts** | Quality contracts commands in the `Local Mirror Commands` section of `ci-compatibility-audit` | repo root |
 | **SAST (bandit)** | `python scripts/run_bandit.py` compares findings against the committed baseline | repo root |
 
 The Backend job runs `tests/` with xdist and enforces coverage in the same
@@ -49,8 +49,10 @@ tool availability with `ToolSearch` before the first call in a session.
 
 ## Step 1 — Fetch current status
 
-List all check runs for the PR head commit. If every required check is green,
-report success and stop. Otherwise record which of the four jobs is red.
+Read the complete check rollup on the exact PR head, including separate
+Playwright jobs and path-filtered jobs. Use the latest result when a run
+supersedes another run for the same check and head. Apply Step 7 before
+reporting success. Record all failures and unexplained skips.
 
 ## Step 2 — Get the real error before fixing anything
 
@@ -93,7 +95,7 @@ Do not guess the cause from the job name. Read the log.
 | Class | How to tell | Action |
 |---|---|---|
 | **Introduced by this PR** | Failure references a file/area your branch touched | Fix it before merge |
-| **Pre-existing on `master`** | Same check fails on `master`'s latest run, unrelated to your diff | Document in PR body; do not fix unless scoped |
+| **Also present on `master`** | The same failure reproduces on `master`, unrelated to this diff | Do not silently defer it: fix it if in scope, or record the evidence and route a concrete follow-up per `CONTRIBUTING.md`'s follow-up issue guidance. |
 | **Environment / branch drift** | `npm ci` lockfile mismatch, or `check_pr_scope_drift.py` empty diff because base history isn't fetched | Re-sync (rebase onto `master`, refetch `origin/master`) |
 | **C-level hang (GIL-held, silent)** | pytest -v produces zero output for 30+ min, no TimeoutExpired, and the #1021 thread-method crashed-worker signature is ABSENT | GIL-held native hang (bcrypt, sqlite3, fcntl) — the residual class both timeout methods cannot fire on. The #1021 watchdog now bounds it: look for the `WATCHDOG-FIRED` banner (names every pending test), per-PID stack dumps (py-spy, else the SIGUSR2 faulthandler files), and step exit 88 at ≤~47m — the dump settles the attribution on the recurrence. Re-run clears nothing: read the captured stacks. |
 
@@ -144,7 +146,7 @@ cd backend && pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 
 
 If the full suite approaches the Test step deadline, check for:
 - A test in a tight loop calling a slow function (e.g., bcrypt) — see pattern 3 above
-- A transient hosted-runner slowdown. Check recent run durations and rerun the failed job on the same SHA.
+- A transient hosted-runner slowdown. Compare recent run durations; consider a same-head rerun only when the failure signature is not a repeated deterministic failure. Follow the [rerun classification protocol](../ci-compatibility-audit/SKILL.md#classification-protocol-runs-before-the-rerun-decision).
 
 ## Step 5 — Branch drift / rebase
 
@@ -180,9 +182,10 @@ read each commit; giant commits hide intent.
 
 ## Step 7 — Verify all green
 
-Do not declare victory until all four required jobs (Frontend, Backend, Quality
-contracts, SAST) are green. A `skipped` check is acceptable only if it is skipped on
-`master` too (path-filter gate) — confirm that explicitly.
+Confirm the required checks and every applicable CI workflow job on the
+current PR head. Record expected skips for conditional jobs when the path
+filter explains them. Investigate any failure, pending check, or unexplained
+skip before reporting that CI is green.
 
 ## Anti-patterns
 

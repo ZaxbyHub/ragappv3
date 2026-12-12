@@ -84,7 +84,7 @@ npm run build       # tsc && vite build (CI also runs two subpath builds)
 
 ### Quality contracts (from repo root)
 
-Run the full Quality contracts command list in `ci-compatibility-audit`.
+Run the full Quality contracts command list in the `Local Mirror Commands` section of `ci-compatibility-audit`; conditional jobs are only expected when their path filters match. Explain each expected filtered skip and resolve every required/pending check before calling validation complete.
 
 `check_pr_scope_drift.py` flags drift such as auth tests changed without matching
 auth runtime/doc changes, and CI/tooling changes without a contract update — fix
@@ -95,9 +95,9 @@ the underlying drift rather than gaming the diff.
 ```bash
 python scripts/run_bandit.py
 # Fails only on NEW findings vs backend/security/bandit-baseline.json.
-# To accept a new pre-existing finding intentionally, regenerate with
-#   python scripts/run_bandit.py --update-baseline
-# and justify the newly-suppressed finding IDs in the PR.
+# Never accept findings by updating the baseline without maintainer approval.
+# Confirm each finding is real and in scope, fix it where practical, or obtain
+# explicit maintainer approval plus per-ID justification before baseline change.
 ```
 
 For the authoritative, always-current CI-mirror command list, run the
@@ -128,8 +128,8 @@ For the full publication flow — scoped staging, validation per change type,
 review-finding handling, push safety, and PR body template — **load
 `.claude/skills/commit-pr/SKILL.md`** and follow it.
 
-Release-note fragments live in `docs/releases/pending/` when relevant to
-the change.
+There is no mandatory release-note file for each PR. When a change warrants
+a release note, put its fragment in `docs/releases/pending/`.
 
 ## What this repo does NOT have
 
