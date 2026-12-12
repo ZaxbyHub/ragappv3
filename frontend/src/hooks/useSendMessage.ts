@@ -954,6 +954,10 @@ export function useSendMessage(
             // The turn-scoped coalescer above writes the store once per frame
             // (with a timer fallback), bounding reparse frequency independent
             // of token rate while preserving live citation rendering.
+            // Once onFinalContent replaced the text with the repaired answer,
+            // a late chunk must not grow streamedContent: onComplete persists
+            // that mirror, so the saved turn would diverge from what is shown.
+            if (contentFinalized) return;
             streamedContent += chunk;
             scheduleContentFlush();
           },

@@ -221,6 +221,18 @@ describe("useSendMessage first-message streaming across a remount", () => {
       runFrame();
     });
     expect(assistantContent()).toBe("clean text");
+
+    // The persisted turn must match what is shown, not the late chunk.
+    await act(async () => {
+      await handlers!.onComplete();
+    });
+    await waitFor(() => {
+      expect(apiMocks.addChatMessagesBatch).toHaveBeenCalled();
+    });
+    const payload = apiMocks.addChatMessagesBatch.mock.calls.at(-1)?.[1] as Array<
+      Record<string, unknown>
+    >;
+    expect(payload.find((m) => m.role === "assistant")?.content).toBe("clean text");
   });
 
   it("falls back to one 50ms timer write when requestAnimationFrame is unavailable", async () => {
