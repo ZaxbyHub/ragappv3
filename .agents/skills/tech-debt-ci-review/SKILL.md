@@ -61,11 +61,40 @@ Build a map of:
 
 For RAGAPPv3 PR-time checks, run the lightweight `ci-compatibility-audit` first. Use this deeper skill when that first pass finds structural risk or when the user requests a broad CI/debt audit.
 
-RAGAPPv3 current CI anchors:
-- `.github/workflows/ci.yml`
-- frontend: `npm ci --engine-strict`, toolchain graph check, `npm run typecheck`, `npm run lint`, targeted API smoke tests, `npm test`, root build, subpath build
-- backend: install `requirements-ci.txt` and `requirements-dev.txt`, `ruff check .`, `pytest --tb=short -v`, informational coverage
-- quality contracts: `python scripts/check_config_contract.py`, `python scripts/check_pr_scope_drift.py`
+RAGAPPv3 CI is defined in `.github/workflows/ci.yml`. Use
+`ci-compatibility-audit` to enumerate jobs, including Playwright, SAST and
+path-filtered checks. The Frontend job includes typecheck, lint, smoke,
+Vitest, coverage and root and subpath builds. Backend uses the CI lock and
+dev requirements, runs Ruff, and enforces coverage in the full pytest run.
+
+The Quality contracts job currently runs:
+
+- `scripts/check_runtime_contract.py`
+- `scripts/check_config_contract.py`
+- `scripts/check_double_hold_routes.py`
+- `scripts/check_g06_setup_docs.py`
+- `scripts/check_p01_email_docs.py`
+- `scripts/check_settings_consumers.py`
+- `scripts/check_g02_connection_result_type.py`
+- `scripts/check_batch_mock_seq.py`
+- `scripts/check_pr_scope_drift.py`
+- `scripts/check_sast_baseline.py`
+- `scripts/check_secretscan.py`
+- `scripts/check_test_collection_scope.py`
+- `scripts/check_a04_http500_detail_hygiene.py`
+- `scripts/check_b03_upload_migration_timeout.py`
+- `scripts/check_l05_raw_palette.py`
+- `scripts/check_l05_page_headers.py`
+- `scripts/check_l07_a11y_gate_wired.py`
+- `scripts/check_l09_skill_trigger_paths.py`
+- `scripts/check_l09_index_assets.py`
+- `scripts/check_l09_memory_response_fields.py`
+- `scripts/check_n05_draftclaim_nullable.py`
+- `scripts/check_p03_graceful_shutdown.py`
+- `scripts/check_p03_shutdown_envelope.py`
+- `scripts/check_p05_lock_wheel_digests.py`
+- `scripts/check_p05_ci_tool_pins.py`
+- `scripts/check_p05_install_recipes.py`
 
 ### Phase 1 — Parallel exploration
 Use subagents for breadth so the main context stays clean.

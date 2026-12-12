@@ -17,12 +17,32 @@ Frontend job:
 - `cd frontend`
 - `npm ci --engine-strict`
 - frontend toolchain graph check with `node --version`, `npm --version`, `npm ls vite vitest @vitejs/plugin-react jsdom`, `npm exec vite -- --version`, and `npm exec vitest -- --version`
-- `npm run typecheck`
+- Frontend-toolchain contract pytest nodes in the Frontend job (#742)
+- `npm run typecheck` and `npm run typecheck:contracts`
 - `npm run lint`
 - API smoke tests for shared API, CSRF/SSE streaming, wiki SSE UL, and auth API-base behavior
+- `npm run test:a11y`
 - `npm test`
+- `npm run test:coverage`
 - `npm run build`
 - subpath build with `VITE_APP_BASENAME=/knowledgevault` and `VITE_API_URL=/knowledgevault/api` (under Windows Git Bash, prefix with `MSYS_NO_PATHCONV=1` — see the note in Local Mirror Commands)
+
+- second subpath build with `VITE_APP_BASENAME=/meridian` and a derived API URL
+
+Other CI jobs:
+
+| Job | What it verifies |
+| --- | --- |
+| Playwright e2e smoke | Browser smoke on the built app and stub backend |
+| Playwright a11y matrix | Accessibility across routes and viewports |
+| Playwright a11y gate extensions | Focus-outline and accessibility gate extensions |
+| Quality contracts | The repository checks listed in Local Mirror Commands |
+| Detect docker scope | Path filters arm Docker, runbook, Windows stop and native-lock checks |
+| Windows grouped stop smoke | Grouped backend stop harness on Windows |
+| CPU operator runbook smoke | CPU-only runbook checks |
+| Docker build smoke | Build and smoke the images on relevant changes |
+| Native lock install | Locked installs on Windows and macOS |
+| SAST (bandit) | Findings compared with the committed Bandit baseline |
 
 Backend job:
 
@@ -44,8 +64,8 @@ Backend job:
 - `pip install -r requirements-dev.txt`
 - `pip install pytest-xdist==3.8.0`
 - `ruff check .`
-- `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` — **full backend suite (9,866 tests in the recorded 2026-10-28 Backend run; FR-4 made it the full suite)**.
-  Job timeout is **60m** (raised from 30m in PR #215 to accommodate the 3918-test full suite + coverage step on slow CI Linux runners; local baseline is ~3-5m, CI is ~18m, plus coverage runs another ~18m).
+- `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` — full Backend suite with coverage enforced in this invocation. The job
+  has a 60-minute timeout and a 50-minute Test step timeout.
   `--timeout=300` caps per-test hangs at 5 min. `--timeout-method=thread`
   (issue #1021) makes that cap actually fire on the demonstrated hang classes:
   the thread method covers both committed canary wedges — the old POSIX-default
@@ -213,7 +233,17 @@ SAST job:
   newly-suppressed finding IDs in the PR.
 - Regression falsifiability: if the change adds a regression test, was it
   verified falsifiable (revert the fix, confirm the test fails, restore)?
-- For the 60m job timeout: tests with `pytest-timeout=300` per-test are bounded, but the cumulative suite (~36m with coverage) MUST fit. If you add tests that take cumulatively >20m, the job will fail. Profile slow tests with `pytest --durations=20`.
+- Profile slow tests with `pytest --durations=20` and budget for coverage and
+  xdist within the 50-minute Test step ceiling.
+
+## Reproducing Backend watchdog timeouts
+
+On Linux, run the hosted watchdog command from `backend/` when diagnosing
+quiet-window or hard-deadline failures.
+
+```bash
+python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 2700 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/
+```
 
 ## Local Mirror Commands
 
@@ -228,17 +258,20 @@ test commands and `run_bandit.py`; the parity contract covers the
 `check_*.py` contract scripts, not those other commands.
 
 ```bash
-cd frontend && npm ci --engine-strict && npm run typecheck && npm run lint
-cd frontend && npm test -- src/lib/api.test.ts src/lib/api.csrf.test.ts src/lib/api.sse.test.ts src/pages/WikiPage.sse.test.tsx src/stores/useAuthStore.api-base.test.ts
-cd frontend && npm test && npm run build
-cd frontend && VITE_APP_BASENAME=/knowledgevault VITE_API_URL=/knowledgevault/api npm run build
+(cd frontend && npm ci --engine-strict && npm run typecheck && npm run typecheck:contracts && npm run lint)
+(cd frontend && npm test -- src/lib/api.test.ts src/lib/api.csrf.test.ts src/lib/api.sse.test.ts src/pages/WikiPage.sse.test.tsx src/stores/useAuthStore.api-base.test.ts)
+(cd frontend && npm run test:a11y && npm test && npm run test:coverage && npm run build)
+(cd frontend && VITE_APP_BASENAME=/knowledgevault VITE_API_URL=/knowledgevault/api npm run build)
+(cd frontend && env -u VITE_API_URL VITE_APP_BASENAME=/meridian npm run build)
 # ^ On Windows/Git Bash, prefix subpath builds with MSYS_NO_PATHCONV=1 —
 #   MSYS rewrites the leading-slash env values into Windows paths before
 #   Node sees them, and the build fails with
 #   "Base path contains unsafe characters: <the rewritten value>" (issue #567).
 #   On PowerShell and on Linux no prefix is needed. The repo justfile handles
 #   this automatically via `just frontend-build-subpath`.
+(
 cd backend && ruff check . && pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/
+)
 python scripts/check_runtime_contract.py
 python scripts/check_config_contract.py
 python scripts/check_double_hold_routes.py
@@ -280,23 +313,20 @@ Then run the full suite before pushing.
 
 ## Environment caveats (so local results aren't misread)
 
-- **CI's dependency set is reduced — "locally green" ≠ "CI green".** CI installs
-  only `requirements-ci.txt` + `requirements-dev.txt`, which omit `lancedb`,
-  `pyarrow`, `unstructured`, and `sentence-transformers`. A dev machine usually
-  has the *full* `requirements.txt` installed, so a backend test can pass locally
-  yet fail in CI at import (`ModuleNotFoundError`) or behave differently. To
-  validate a backend **test-scope** change (e.g. adding a new test file) faithfully,
-  reproduce the CI env instead of trusting the local run:
+- CI installs `requirements-lock-ci.txt` with hashes and adds
+  `requirements-dev.txt`. The CI lock includes `lancedb` and `pyarrow`. It omits
+  `unstructured` and `sentence-transformers`. Reproduce import-sensitive tests
+  in a Python 3.11 environment with the same dependencies.
+
   ```bash
-  python -m venv /tmp/civenv
-  /tmp/civenv/bin/pip install -r backend/requirements-ci.txt -r backend/requirements-dev.txt
+  python3.11 -m venv /tmp/civenv
+  /tmp/civenv/bin/pip install --require-hashes -r backend/requirements-lock-ci.txt
+  /tmp/civenv/bin/pip install -r backend/requirements-dev.txt
   cd backend && /tmp/civenv/bin/python -m pytest -q tests/<candidate_file>.py
   ```
-  This is also *faster* than the local suite (no multi-GB model/db loads).
-  Corollary: a test only passes under the reduced set because something stubs
-  the missing packages — those per-file `lancedb`/`pyarrow`/`unstructured` stubs
-  are **load-bearing for CI, not dead boilerplate**. Do not "clean them up"
-  without confirming the file still collects under the CI venv.
+
+  Keep stubs needed for omitted dependencies and check collection in the
+  reduced environment before changing test doubles.
 - **`assert_url_safe` (SSRF guard) does real DNS + blocks loopback/private.** It
   calls `socket.getaddrinfo` and rejects loopback/private/link-local hosts unless
   `ALLOW_LOCAL_SERVICES=1`. Putting it on a hot path or in a Pydantic validator

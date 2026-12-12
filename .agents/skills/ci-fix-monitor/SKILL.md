@@ -3,12 +3,7 @@ name: ci-fix-monitor
 description: >
   Monitor and fix CI on an open RAGAPPv3 pull request until every required check
   is green. Load when asked to watch CI, diagnose red checks, or drive a PR to
-  passing. Maps the four real CI jobs (Frontend, Backend, Quality contracts, SAST),
-  enforces diagnose-before-fix, and covers re-push / rebase. This repo has NO
-  dist-check, biome, bun, or per-OS test matrix — ignore that guidance. Updated for
-  PR #215 (issue #209): Backend now runs the full `pytest tests/` suite
-  (3918 tests, ~18m on CI Linux) — NOT the old 3-file subset. Job timeout is
-  60m. pytest-timeout=300 caps per-test hangs.
+  passing. Covers job triage, diagnose-before-fix, and re-push or rebase.
 ---
 
 # CI Fix & Monitor Protocol (RAGAPPv3)
@@ -23,32 +18,23 @@ locally before re-pushing, use `ci-compatibility-audit`.
 
 ## The CI surface (what can go red)
 
-CI is a single PR-triggered workflow (`.github/workflows/ci.yml`, triggered on
-`pull_request` against `master`) with **exactly four required jobs**, all on
-Ubuntu (the path-filtered Native lock install job, issue #801, runs on Windows
-and macOS):
+The PR workflow is `.github/workflows/ci.yml`. Use the check rollup to find
+the failing job and `ci-compatibility-audit` for its current commands, including
+the separate Playwright jobs and conditional native, Windows, runbook and
+Docker checks. Confirm that any path-filtered skip is expected for the diff.
 
 | Job | Steps that can fail | Run locally from |
 |-----|--------------------|------------------|
-| **Frontend** | `npm ci --engine-strict`, toolchain graph check, `npm run typecheck`, `npm run lint` (`--max-warnings 0`), API smoke subset, `npm test`, `npm run build`, two subpath builds | `frontend/` |
-| **Backend** | `ruff check .`, **`pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/`** (the canonical single Test-step invocation under the out-of-process #1021 watchdog `python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 2700 -- ...`; full suite ~9.9k tests with coverage inline; the four-leg hang-class canary step runs after Test) | `backend/` |
-| **Quality contracts** | All twenty-one contract scripts, in CI order: `python scripts/check_runtime_contract.py` (CI/docs inventory parity), `python scripts/check_config_contract.py` (`.env.example`↔Settings key contract), `python scripts/check_double_hold_routes.py` (route double-hold guardrail), `python scripts/check_g06_setup_docs.py --check all` (setup-doc drift, six modes), `python scripts/check_settings_consumers.py` (Settings field consumer wiring), `python scripts/check_batch_mock_seq.py` (batch mock sequencing), `python scripts/check_pr_scope_drift.py` (PR scope drift), `python scripts/check_sast_baseline.py` (bandit baseline structural guard), `python scripts/check_secretscan.py` (`.secretscanignore` globs), `python scripts/check_test_collection_scope.py` (pytest files outside `backend/tests/`), `python scripts/check_a04_http500_detail_hygiene.py` (HTTP-500 detail redaction), `python scripts/check_b03_upload_migration_timeout.py` (upload migration timeout), `python scripts/check_l05_raw_palette.py` (raw palette tokens), `python scripts/check_l05_page_headers.py` (page headers), `python scripts/check_l07_a11y_gate_wired.py` (a11y gate wiring), `python scripts/check_l09_skill_trigger_paths.py` (skill trigger paths), `python scripts/check_l09_index_assets.py` (index assets), `python scripts/check_l09_memory_response_fields.py` (memory response fields), `python scripts/check_n05_draftclaim_nullable.py` (DraftClaim nullable parity), `python scripts/check_p03_graceful_shutdown.py` (the bounded uvicorn grace and the compose stop grace), `python scripts/check_p03_shutdown_envelope.py` (the ONE shutdown-envelope derivation and its force limits) | repo root |
-| **SAST** | `python scripts/run_bandit.py` (bandit baseline gate; fails on new findings vs `backend/security/bandit-baseline.json`) | repo root |
+| **Frontend** | Toolchain install and contract checks, typecheck, lint, API and accessibility smoke, Vitest, coverage, root and subpath builds | `frontend/` |
+| **Backend** | Lockfile checks and install, `ruff check .`, `pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/` under the CI watchdog, then the watchdog canary | `backend/` |
+| **Quality contracts** | All commands in the Quality contracts section of `ci-compatibility-audit` | repo root |
+| **SAST (bandit)** | `python scripts/run_bandit.py` compares findings against the committed baseline | repo root |
 
-> The Backend job runs the **full pytest tests/** suite since PR #215 / FR-4
-> (issue #209). It takes ~18m on CI Linux (5.6x slower than local). A green
-> Backend job DOES prove the changed area passes (as long as the touched
-> test file isn't skipped via markers). Run the changed-area tests too for
-> faster local feedback. Coverage is PART of the single Test invocation
-> (`--cov --cov-report=term-missing` inline) — there is no separate
-> coverage step and never was a split coverage run (#1038 fixed this
-> row's drift).
->
-> The Test step runs under the #1021 out-of-process watchdog: a silent wedge
-> now ends with a `WATCHDOG-FIRED` banner (naming every pending test) and
-> exit 88 by ~47m worst case, before the 50-minute step ceiling — see the
-> triage row below.
->
+The Backend job runs `tests/` with xdist and enforces coverage in the same
+pytest invocation. The Test step uses `ci_backend_watchdog.py` with a 50-minute
+step ceiling. A silent wedge can emit `WATCHDOG-FIRED` and exit 88. See the
+failure-specific triage below.
+
 ## Tool availability
 
 Use the `gh` CLI when available; otherwise use the GitHub MCP tools. Verify MCP
@@ -139,7 +125,7 @@ cd backend && pytest --tb=short -v tests/<file>.py::<Class>::<test>
 For full-suite reproduction (mimics CI, the canonical invocation #1038 pins):
 ```bash
 cd backend && pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/
-# Expect ~18m on CI Linux, ~3-5m locally. If you don't have 3-5m, use a narrower scope.
+# Use a focused selector for the first diagnostic pass.
 ```
 
 #### Common Backend test failure patterns (from PR #215 diagnostic history)
@@ -156,11 +142,9 @@ cd backend && pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 
 
 #### When the suite is too slow for the 50m step timeout
 
-The full suite (~9.9k tests, coverage inline in the single Test invocation —
-there is no separate coverage step) takes ~18m on CI Linux. If the run
-approaches the ceiling, the most likely cause is:
+If the full suite approaches the Test step deadline, check for:
 - A test in a tight loop calling a slow function (e.g., bcrypt) — see pattern 3 above
-- The CI runner is unusually slow (transient) — re-trigger by force-pushing an empty commit
+- A transient hosted-runner slowdown. Check recent run durations and rerun the failed job on the same SHA.
 
 ## Step 5 — Branch drift / rebase
 
