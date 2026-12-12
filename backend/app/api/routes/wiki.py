@@ -29,6 +29,8 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.models.db_lease import (
+    lease_for,
+    scope_active,
     to_thread_on_connection,
 )
 from app.security import csrf_protect
@@ -922,6 +924,8 @@ async def run_wiki_lint(
             detail="Wiki lint scan capacity reached; retry shortly",
         )
     cf_future = None
+    lease = None
+    token = None
     # One admission, exactly one release. The done-callback (worker thread)
     # and the rollback below (loop thread) both route through this
     # release-once guard: its flag flips under a per-admission lock, so the
@@ -949,6 +953,25 @@ async def run_wiki_lint(
         # process for the scan's duration. Dispatch to the dedicated bounded
         # executor above (review PRR-001; the admission bound above now also
         # bounds the pool pinning F-02 called out there).
+        # Issue #1292: the scan writes ``wiki_lint_findings`` through the
+        # request-scoped connection, so it must hold a worker token on that
+        # connection's lease before dispatch. Without it, a cancellation that
+        # unwinds the await below lets ``get_db`` release and requeue a handle
+        # the scan is still writing through.
+        #
+        # Outside a request scope (direct invocation, background callers) there
+        # is nothing to lease and the submit behaves exactly as before; inside a
+        # scope an UNLEASED connection is a wiring error, so it fails closed
+        # rather than looking protected.
+        lease = lease_for(db)
+        if lease is None:
+            if scope_active():
+                raise HTTPException(
+                    status_code=500,
+                    detail="connection lease unavailable for the wiki lint worker",
+                )
+        else:
+            token = lease.begin_worker()
         cf_future = _wiki_lint_executor().submit(
             linter.run_lint, request.vault_id
         )
@@ -961,6 +984,14 @@ async def run_wiki_lint(
             # release when the loop is stopped-but-not-closed at completion
             # time — the callback is accepted but never run before close,
             # permanently leaking the slot on embedded/multi-cycle servers.)
+            #
+            # Issue #1292: settle the connection worker token here, on worker
+            # completion, so a cancellation that unwinds the await above cannot
+            # let get_db release and requeue a handle the scan is still writing
+            # through (wiki_lint_findings). ``end_worker`` is idempotent per
+            # token, so the cancel path below may also reach it safely.
+            if lease is not None and token is not None:
+                lease.end_worker(token)
             _release_once()
 
         cf_future.add_done_callback(_release_when_done)
@@ -976,7 +1007,17 @@ async def run_wiki_lint(
             # already claimed the release. cancel() on a queued future
             # fires its done-callbacks inline, which routes through the
             # same guard — exactly one release either way.
-            cf_future.cancel()
+            #
+            # Issue #1292: a scan that was still QUEUED never started, so its
+            # done-callback does not exist yet; settle the worker token here or
+            # the lease would stay deferred for the rest of the process. A
+            # running scan returns False and settles its own token from the
+            # completion callback.
+            if cf_future.cancel() and lease is not None and token is not None:
+                lease.end_worker(token)
+        elif lease is not None and token is not None:
+            # begin_worker() succeeded but submit() never produced a future.
+            lease.end_worker(token)
         _release_once()
         raise
     findings = await asyncio.wrap_future(cf_future)

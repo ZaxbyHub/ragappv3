@@ -13,6 +13,7 @@ import inspect
 import os
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -175,6 +176,40 @@ def _node_contains(container, target):
         if node is target:
             return True
     return False
+
+
+def assert_offloads_call(testcase, source, needle):
+    """Assert the offload helper actually receives ``needle`` as its work.
+
+    Issue #1292 review: ``assertIn('to_thread', source)`` passes on a comment or
+    an unleased call, so it never proved the SQLite work was handed to the lease
+    helper. This requires a real offload call node whose callable argument
+    contains ``needle`` (e.g. ``conn.execute``).
+    """
+    tree = ast.parse(textwrap.dedent(source))
+    offloads = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == 'to_thread_on_connection')
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'to_thread'
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == 'asyncio'
+            )
+        )
+    ]
+    testcase.assertTrue(offloads, "no request-connection offload call found")
+    callables = []
+    for node in offloads:
+        args = node.args[1:2] if isinstance(node.func, ast.Name) else node.args[0:1]
+        callables.extend(ast.unparse(arg) for arg in args)
+    testcase.assertTrue(
+        any(needle in body for body in callables),
+        f"{needle!r} is not inside an offloaded callable: {callables}",
+    )
 
 
 # =============================================================================
@@ -465,8 +500,7 @@ class TestVaultsDbOperationsUseToThread(unittest.TestCase):
 
         source = get_function_source(vaults, '_fetch_vault_with_counts')
         self.assertIsNotNone(source)
-        self.assertIn('to_thread', source)
-        self.assertIn('conn.execute', source)
+        assert_offloads_call(self, source, 'conn.execute')
 
     def test_fetch_all_vaults_uses_to_thread_for_db(self):
         """_fetch_all_vaults wraps conn.execute in asyncio.to_thread."""
@@ -474,8 +508,7 @@ class TestVaultsDbOperationsUseToThread(unittest.TestCase):
 
         source = get_function_source(vaults, '_fetch_all_vaults')
         self.assertIsNotNone(source)
-        self.assertIn('to_thread', source)
-        self.assertIn('conn.execute', source)
+        assert_offloads_call(self, source, 'conn.execute')
 
     def test_fetch_accessible_vaults_uses_to_thread_for_db(self):
         """_fetch_accessible_vaults wraps conn.execute in asyncio.to_thread."""
@@ -483,8 +516,7 @@ class TestVaultsDbOperationsUseToThread(unittest.TestCase):
 
         source = get_function_source(vaults, '_accessible_vaults_with_total')
         self.assertIsNotNone(source)
-        self.assertIn('to_thread', source)
-        self.assertIn('conn.execute', source)
+        assert_offloads_call(self, source, 'conn.execute')
 
 
 # =============================================================================

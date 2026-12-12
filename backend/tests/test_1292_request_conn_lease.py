@@ -14,6 +14,7 @@ call that the test cancels, reusing the harness shape of
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import sqlite3
 import threading
 import time
@@ -230,12 +231,27 @@ async def test_queued_cancellation_settles_the_token(monkeypatch):
     executor.submit(lambda: (started.set(), blocker.wait(10)))
     assert started.wait(5)
 
+    # Record the submission itself: the review found the old spec slept 0.05s and
+    # *assumed* the work was queued, which made the premise timing-dependent and
+    # let the zero-token assertion pass even if submission never began (B-9).
+    submitted = threading.Event()
+    _real_submit = executor.submit
+
+    def _recording_submit(*args, **kwargs):
+        future = _real_submit(*args, **kwargs)
+        submitted.set()
+        return future
+
+    executor.submit = _recording_submit
+
     register_lease(lease)
     try:
         task = asyncio.ensure_future(
             to_thread_on_connection(lease.conn, lambda: None)
         )
-        await asyncio.sleep(0.05)   # queued, not started
+        assert await _wait_until(submitted.is_set, 5), (
+            "the leased submission never reached the executor"
+        )
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -417,3 +433,117 @@ def test_uninspectable_handle_is_discarded_not_requeued(tmp_path):
     assert replacement is not None
     pool.release_connection(replacement)
     pool.close_all()
+
+
+# ---------------------------------------------------------------------------
+# Route seams that submit on the request connection (review findings H-1, H-2)
+# ---------------------------------------------------------------------------
+
+
+async def test_draft_room_run_store_takes_a_worker_token(monkeypatch):
+    """``draft_room._run_store`` must hold the lease, not run a bare to_thread.
+
+    If ``_run_store`` reverted to ``asyncio.to_thread(func)`` the release below
+    would return the connection while the store call is still running — the
+    exact #1292 race across all 81 Draft Room call sites.
+    """
+    from app.api.routes import draft_room
+
+    fake = _FakePool()
+    conn = object()
+    lease = ConnectionLease(fake, conn)
+    register_lease(lease)
+    started = threading.Event()
+    finish = threading.Event()
+    try:
+        def _store_call():
+            started.set()
+            finish.wait(10)
+            return "ok"
+
+        task = asyncio.ensure_future(draft_room._run_store(conn, _store_call))
+        assert await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, started.wait, 5),
+            timeout=10,
+        ), "the store call never started"
+
+        lease.release_when_idle()          # teardown while the store call runs
+        assert fake.released == [], (
+            "the connection was released while a DraftStore call was live"
+        )
+
+        finish.set()
+        assert await asyncio.wait_for(task, timeout=10) == "ok"
+        assert fake.released == [conn], "the deferred release never ran"
+    finally:
+        finish.set()
+        unregister_lease(conn)
+
+
+async def test_wiki_lint_defers_release_until_the_scan_finishes(monkeypatch):
+    """``run_wiki_lint`` must settle a worker token around its executor submit.
+
+    Cancelling the await must not let teardown release the request connection
+    while the scan is still writing to it (review finding H-2).
+    """
+    from types import SimpleNamespace
+
+    from app.api.routes import wiki
+
+    fake = _FakePool()
+    conn = object()
+    lease = ConnectionLease(fake, conn)
+    register_lease(lease)
+    started = threading.Event()
+    finish = threading.Event()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    class _BlockingLinter:
+        def __init__(self, db, store):
+            self.db = db
+
+        def run_lint(self, vault_id):
+            started.set()
+            finish.wait(10)
+            return []
+
+    async def _noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(wiki, "WikiStore", lambda db: object())
+    monkeypatch.setattr(wiki, "WikiLinter", _BlockingLinter)
+    monkeypatch.setattr(wiki, "_wiki_lint_executor", lambda: executor)
+    monkeypatch.setattr(wiki, "_wiki_lint_try_acquire", lambda: True)
+    monkeypatch.setattr(wiki, "_wiki_lint_release", lambda: None)
+    monkeypatch.setattr(wiki, "_require_vault_write", _noop)
+    monkeypatch.setattr(wiki, "settings", SimpleNamespace(wiki_lint_enabled=True))
+
+    request = SimpleNamespace(vault_id=1)
+    task = asyncio.ensure_future(
+        wiki.run_wiki_lint(request, conn, {"id": 1}, None, "csrf")
+    )
+    try:
+        assert await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, started.wait, 5),
+            timeout=10,
+        ), "the lint scan never started"
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        lease.release_when_idle()          # teardown while the scan runs
+        assert fake.released == [], (
+            "the connection was released while the wiki lint scan was still running"
+        )
+
+        finish.set()
+        for _ in range(100):
+            if fake.released:
+                break
+            await asyncio.sleep(0.02)
+        assert fake.released == [conn], "the deferred release never ran"
+    finally:
+        finish.set()
+        unregister_lease(conn)
+        executor.shutdown(wait=False)

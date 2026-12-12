@@ -187,7 +187,6 @@ async def get_db():
     """
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
-    lease = lease_checkout(pool, conn)
     # Issue #1292: the connection is leased for this request so a worker thread
     # still using it cannot be undercut by the release. The lease is published on
     # a context variable that ``to_thread_on_connection`` reads; teardown releases

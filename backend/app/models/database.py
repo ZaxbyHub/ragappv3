@@ -7020,8 +7020,9 @@ class SQLiteConnectionPool:
     def new_lease(self, conn: sqlite3.Connection) -> ConnectionLease:
         """Create the per-checkout lease that gates this connection's release.
 
-        The caller publishes the lease for its request scope (see
-        ``app.models.db_lease.set_lease``) and releases through
+        The caller publishes the lease for its request scope through
+        ``app.models.db_lease.lease_checkout`` (which calls ``register_lease``)
+        and releases through
         ``ConnectionLease.release_when_idle`` instead of calling
         ``release_connection`` directly, so a worker thread still using the
         connection cannot be undercut by the release (issue #1292).

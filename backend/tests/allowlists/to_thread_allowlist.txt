@@ -1,9 +1,19 @@
 # Issue #1292 reviewed inventory of raw worker submissions in the
-# request path. Every entry is a site that does NOT run on a
+# request path. Every entry is a site that either does NOT run on a
 # request-scoped connection (telemetry, sanitising, storage, service
-# objects with their own lifecycle). Leased sites do not appear here.
+# objects with their own lifecycle), or whose request connection is
+# drained before teardown can start, or that takes and settles its own
+# lease token by hand.
+#
+# The recorded callable is the enforced review anchor: if the submitted
+# callable changes, the entry goes stale and the guard fails, so a
+# reviewed slot cannot be rewritten into different work. The optional
+# ' ; rationale' tail records why the site is safe and is preserved by
+# regeneration.
+#
 # Regenerate with: WRITE_ALLOWLIST=1 pytest
 #   tests/test_1292_request_conn_lease_guard.py
+app/api/deps.py::get_db::0 | callable: release_checkout ; off-loop release settlement only; no SQL is handed to another thread
 app/api/routes/admin.py::get_maintenance::0 | callable: _maintenance_response
 app/api/routes/admin.py::set_maintenance::0 | callable: service.set_flag
 app/api/routes/admin.py::set_maintenance::1 | callable: _maintenance_response
@@ -22,6 +32,7 @@ app/api/routes/canvas.py::restore_canvas_version::0 | callable: store.get_versio
 app/api/routes/canvas.py::restore_canvas_version::1 | callable: store.append_version
 app/api/routes/canvas.py::save_canvas_version::0 | callable: store.append_version
 app/api/routes/chat.py::_reset_turn_stream::0 | callable: _purge_stream_events_sync
+app/api/routes/chat.py::_submit_durable_turn_finalize_future::0 | callable: _finalize_durable_turn_sync ; finalizer checks out its own pool connection and is tracked by the shutdown drain, never the request handle
 app/api/routes/chat.py::add_message::0 | callable: sanitize_chat_messages_content
 app/api/routes/chat.py::add_messages_batch::0 | callable: sanitize_chat_messages_content
 app/api/routes/chat.py::chat::0 | callable: get_telemetry().record_chat_turn
@@ -41,7 +52,6 @@ app/api/routes/documents.py::delete_all_vault_documents::0 | callable: _unlink_d
 app/api/routes/draft_room.py::_compensate_upload_enrollment::0 | callable: lambda: storage.resolve(relpath).unlink(missing_ok=True)
 app/api/routes/draft_room.py::_delete_input_row_best_effort::0 | callable: store.delete_input_row
 app/api/routes/draft_room.py::_preflight_providers::0 | callable: _assert_provider_policy
-app/api/routes/draft_room.py::_run_store::0 | callable: func
 app/api/routes/draft_room.py::upload_draft_input::0 | callable: storage.discard
 app/api/routes/draft_room.py::upload_draft_input::1 | callable: storage.finalize
 app/api/routes/draft_room.py::upload_draft_input::2 | callable: storage.discard
@@ -52,13 +62,18 @@ app/api/routes/memories.py::_perform_memory_search::0 | callable: memory_store.s
 app/api/routes/memories.py::create_memory::0 | callable: memory_store.add_memory
 app/api/routes/quality_reports.py::submit_quality_report::0 | callable: _config_ref
 app/api/routes/settings.py::test_curator_connection::0 | callable: assert_curator_url_safe
-app/api/routes/users.py::delete_user::0 | callable: draft_deletion.commit_purge
-app/api/routes/users.py::delete_user::1 | callable: draft_deletion.restore_purge
-app/api/routes/users.py::delete_user::2 | callable: draft_deletion.restore_purge
-app/api/routes/users.py::delete_user::3 | callable: delete_settled.wait
-app/api/routes/users.py::delete_user::4 | callable: draft_deletion.restore_purge
+app/api/routes/users.py::delete_user::0 | callable: draft_deletion.commit_purge ; purge/commit unit runs inside the critical_shutdown_work drain, which teardown cannot outrun
+app/api/routes/users.py::delete_user::1 | callable: _delete_user_row ; request connection, but the handler waits on delete_settled under critical_shutdown_work before unwinding
+app/api/routes/users.py::delete_user::2 | callable: draft_deletion.restore_purge ; restore_purge is awaited through _drain, so a cancellation is absorbed until it settles
+app/api/routes/users.py::delete_user::3 | callable: draft_deletion.restore_purge ; restore_purge is awaited through _drain, so a cancellation is absorbed until it settles
+app/api/routes/users.py::delete_user::4 | callable: delete_settled.wait ; delete_settled.wait is a drain wait on the event loop, not DB work
+app/api/routes/users.py::delete_user::5 | callable: draft_deletion.restore_purge ; restore_purge is awaited through _drain, so a cancellation is absorbed until it settles
 app/api/routes/vaults.py::_drained_vault_recovery::0 | callable: restore
 app/api/routes/vaults.py::delete_vault::0 | callable: draft_deletion.commit_purge
 app/api/routes/vaults.py::delete_vault::1 | callable: _unlink_document_file
 app/api/routes/vaults.py::delete_vault::2 | callable: shutil.rmtree
 app/api/routes/vaults.py::update_vault::0 | callable: _rename_vault_folder
+app/api/routes/wiki.py::run_wiki_lint::0 | callable: linter.run_lint ; takes its own lease token: begin_worker before submit, end_worker in the future done-callback, so the release defers to worker completion
+app/services/security_audit.py::safe_record_security_event::0 | callable: record_security_event ; runs inside the caller's shielded drain; teardown cannot start until it settles
+app/services/task_drain.py::drain_commit_audit::0 | callable: conn.commit ; drained commit: the await is absorbed until the worker settles
+app/services/task_drain.py::drained_commit::0 | callable: conn.commit ; drained commit: the await is absorbed until the worker settles

@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 115193,
+      "loc": 115221,
       "nosec": 0,
       "skipped_tests": 74
     },
@@ -101,7 +101,7 @@
       "SEVERITY.LOW": 2,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 812,
+      "loc": 811,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -192,7 +192,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4404,
+      "loc": 4414,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -465,7 +465,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1252,
+      "loc": 1270,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -634,7 +634,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 7575,
+      "loc": 7576,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2136,7 +2136,7 @@
   },
   "results": [
     {
-      "code": "484     if not settings.users_enabled:\n485         DEFAULT_TOKEN = \"admin-secret-token\"\n486 \n",
+      "code": "483     if not settings.users_enabled:\n484         DEFAULT_TOKEN = \"admin-secret-token\"\n485 \n",
       "col_offset": 24,
       "end_col_offset": 44,
       "filename": "backend/app/api/deps.py",
@@ -2147,16 +2147,16 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'admin-secret-token'",
-      "line_number": 485,
+      "line_number": 484,
       "line_range": [
-        485
+        484
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "503             \"is_active\": True,\n504             \"must_change_password\": False,\n505         }\n506 \n507     # User authentication enabled - validate JWT token\n508     try:\n509         payload = decode_access_token(token)\n510     except TokenExpiredError:\n511         raise HTTPException(\n512             status_code=401,\n",
+      "code": "502             \"is_active\": True,\n503             \"must_change_password\": False,\n504         }\n505 \n506     # User authentication enabled - validate JWT token\n507     try:\n508         payload = decode_access_token(token)\n509     except TokenExpiredError:\n510         raise HTTPException(\n511             status_code=401,\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/api/deps.py",
@@ -2167,16 +2167,16 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'False'",
-      "line_number": 504,
+      "line_number": 503,
       "line_range": [
+        497,
         498,
         499,
         500,
         501,
         502,
         503,
-        504,
-        505
+        504
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
