@@ -4,8 +4,8 @@
 // stream completes. The pipeline under pin has no completion gate:
 //
 //   chatStream onMessage (lib/api/sessions.ts)
-//     -> useSendMessage's streamedContent mirror + useCoalescedAppend buffer
-//     -> the content-sync effect (useSendMessage.ts)
+//     -> useSendMessage's streamedContent mirror
+//     -> the turn-scoped per-frame coalescer in sendCore (useSendMessage.ts)
 //     -> useChatStore.updateMessage
 //     -> MessageRow -> AssistantMessage (renders the content live)
 //
@@ -116,7 +116,7 @@ async function sendAndStreamOneChunk(): Promise<void> {
   await act(async () => {
     streamHandlers!.onMessage("Visible chunk");
   });
-  // Let the rAF-coalesced append flush and the content-sync effect run.
+  // Let the rAF-coalesced store write run.
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 120));
   });
