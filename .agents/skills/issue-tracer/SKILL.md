@@ -41,10 +41,13 @@ Use these sources in this order.
 
 ## Required Artifacts
 
-Create a trace directory before meaningful investigation:
+Create a trace directory before meaningful investigation. The trace root depends on the agent runner; both roots are gitignored:
+
+- Claude Code: `<trace-root>` is `.claude/issue-traces`, the root the `.claude/agents/issue-tracer.md` subagent writes to.
+- Codex and other runners: `<trace-root>` is `.Codex/issue-traces`.
 
 ```text
-.Codex/issue-traces/<issue-id-or-slug>/
+<trace-root>/<issue-id-or-slug>/
 ├── 01-issue-summary.md
 ├── 02-reproduction.md
 ├── 03-localization-log.md
@@ -57,7 +60,7 @@ Create a trace directory before meaningful investigation:
 └── state.md
 ```
 
-If `.Codex/` is not writable or should not be modified in the project, use `tmp/issue-traces/<issue-id-or-slug>/` and say so.
+If the runner's trace root is not writable or should not be modified in the project, use `tmp/issue-traces/<issue-id-or-slug>/` (also gitignored) and say so.
 
 Always update `state.md` at phase boundaries with current phase, completed gates, active hypothesis, selected fix candidate, unresolved risks, and next action.
 
@@ -265,7 +268,7 @@ Use `references/critic-gate.md`.
    - explicit "unwired functionality" checklist
 5. Send the plan to an independent critic:
    - If running in the main session and the `Agent` tool is available, launch a separate critic subagent with `references/critic-gate.md` and the trace artifacts as context.
-   - If running as a subagent through `.Codex/agents/issue-tracer.md`, do not attempt nested subagent invocation. Codex subagents cannot spawn other subagents. Run the full fallback self-critic pass from `references/critic-gate.md` and disclose this to the user.
+   - If running as a subagent through `.claude/agents/issue-tracer.md`, do not attempt nested subagent invocation. Claude Code subagents cannot spawn other subagents. Run the full fallback self-critic pass from `references/critic-gate.md` and disclose this to the user.
    - If no independent subagent is available in the current environment, run the fallback adversarial critic pass and clearly label it "Fallback self-critic: independent critic unavailable."
 6. The critic must return one of:
    - `APPROVE`

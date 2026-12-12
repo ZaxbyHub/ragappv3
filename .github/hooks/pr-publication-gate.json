@@ -3,9 +3,11 @@
   "hooks": {
     "preToolUse": [
       {
-        "matcher": "*",
-        "command": "python scripts/copilot-pr-publication-gate.py",
-        "timeoutSec": 10
+        "type": "command",
+        "bash": "for py in python3 python; do if command -v \"$py\" >/dev/null 2>&1 && \"$py\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' </dev/null >/dev/null 2>&1; then exec \"$py\" scripts/copilot-pr-publication-gate.py; fi; done; exit 0",
+        "powershell": "foreach ($py in 'python', 'py') { if (Get-Command $py -ErrorAction SilentlyContinue) { $null | & $py -c 'import sys; sys.exit(sys.version_info < (3, 8))' *> $null; if ($LASTEXITCODE -eq 0) { & $py scripts/copilot-pr-publication-gate.py; exit $LASTEXITCODE } } }; exit 0",
+        "cwd": ".",
+        "timeoutSec": 15
       }
     ]
   }

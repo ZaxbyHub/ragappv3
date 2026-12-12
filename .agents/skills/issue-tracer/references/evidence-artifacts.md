@@ -183,20 +183,26 @@ Use these templates to keep the investigation auditable and resumable.
 ## Verdict
 APPROVE / NEEDS_REVISION / BLOCKED
 
-## Blockers
-- [blocker]
+## Evidence Sufficiency
+- [missing evidence or NONE]
 
-## Risks
-- [risk]
+## Plan Correctness
+- [root-cause coverage gap or NONE]
 
-## Missed Edge Cases
-- [edge case]
+## Unwired Functionality
+- [unconnected entry point/caller/config/route/test path or NONE]
+
+## Edge Cases
+- [missed edge case or NONE]
 
 ## Test Gaps
-- [test gap]
+- [test gap or NONE]
 
-## Required Plan Revisions
-- [revision]
+## Scope Risk
+- [overreach/underreach/rollout risk or NONE]
+
+## Required Revisions
+- [required change or NONE]
 ```
 
 ## `07-approved-plan.md`

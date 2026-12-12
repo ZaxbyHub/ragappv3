@@ -17,11 +17,13 @@ Determine which action to take based on the current environment:
 | Condition | Action |
 |---|---|
 | Already in a worktree or feature branch (e.g., invoked via Conductor, or user set up the branch manually) | Skip worktree creation. Verify branch is not `main`/`master`. Proceed to dependency installation. |
-| In a container (`/.dockerenv` exists, or container-specific env vars like `CONTAINER=true` are set) | Skip worktree creation — containers typically lack the multi-directory structure worktrees need. If on `main`/`master`, create a feature branch: `git checkout -b feat/<feature-name>`. Proceed to dependency installation. |
+| In a container (`/.dockerenv` exists, or container-specific env vars like `CONTAINER=true` are set) | Skip worktree creation — containers typically lack the multi-directory structure worktrees need. If on `master`, create a feature branch: `git checkout -b <prefix><feature-name>`. Proceed to dependency installation. |
 | On `main`/`master` in the primary repo | Create a new worktree (see procedure below). |
 | Ambiguous | Run `git worktree list` and `git branch --show-current` to determine which condition applies. |
 
-**Feature name derivation:** Derive `<feature-name>` from the user's argument (feature description or SPEC.md filename). Use kebab-case. If a ticket ID exists (e.g., Linear, Jira), include it: `feat/ENG-123-feature-name`. If ambiguous, ask the user.
+**Feature name derivation:** Derive `<feature-name>` from the user's argument (feature description or SPEC.md filename). Use kebab-case. If a GitHub issue exists, include its number: `<prefix>760-feature-name`. If ambiguous, ask the user.
+
+**Branch prefix:** `<prefix>` follows commit-pr's branch rule (`.agents/skills/commit-pr/SKILL.md`): `claude/` for Claude Code, `codex/` for Codex, unless the user requests another prefix.
 
 After this step, all subsequent phases operate from the feature workspace — specs, evidence, and state files all land here.
 
@@ -30,8 +32,8 @@ After this step, all subsequent phases operate from the feature workspace — sp
 From the main repo directory:
 
 ```bash
-git fetch origin main
-git worktree add ../<feature-name> -b feat/<feature-name> origin/main
+git fetch origin master
+git worktree add ../<feature-name> -b <prefix><feature-name> origin/master
 cd ../<feature-name>
 ```
 

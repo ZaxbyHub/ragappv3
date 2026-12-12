@@ -141,8 +141,8 @@ When the issue is fixed and a PR will be opened or updated, stop using this file
 
 You MUST load and follow these, in precedence order (highest authority first):
 
-1. `.claude/skills/commit-pr/SKILL.md` — the single source of truth
-2. `.agents/skills/commit-pr/SKILL.md` — execution adapter (routes to #1)
+1. `.agents/skills/commit-pr/SKILL.md` — the single source of truth (canonical)
+2. `.claude/skills/commit-pr/SKILL.md` — Claude Code pointer adapter (routes to #1)
 3. `.github/skills/commit-pr/SKILL.md` — Copilot discovery shim (routes to #1)
 
 The `commit-pr` skill is authoritative for:
@@ -150,13 +150,14 @@ The `commit-pr` skill is authoritative for:
 - PR title (`<type>(<scope>): <description>`)
 - PR body (`Closes #`, `## Summary`, `## Test plan`, `## Review follow-up`; when
   the PR closes an issue, also `## Closure evidence` naming the evidence per
-  `docs/ci/closure-evidence-gate.md` — the CI closure-evidence gate checks it)
+  `docs/ci/closure-evidence-gate.md` — the CI `Closure evidence` workflow checks
+  it, in warn mode by default)
 - test plan / validation evidence
 - issue comment
 - draft vs ready state
 - CI closeout
 
-Do not commit, push, open a PR, update a PR body, mark a PR ready, or claim merge readiness unless the `commit-pr` checklist is satisfied. The `pr-publication-gate` hook enforces this; do not work around it. The template in section 4 below is a thinking aid only — the published PR body must follow the `commit-pr` contract.
+Do not commit, push, open a PR, update a PR body, mark a PR ready, or claim merge readiness unless the `commit-pr` checklist is satisfied. The `pr-publication-gate` hook is a best-effort guardrail for the required PR body sections that runs only for Copilot CLI / cloud agent. No CI job checks `## Summary` or `## Test plan`, and the CI `Closure evidence` workflow runs in warn mode by default, so satisfy the commit-pr checklist yourself. Do not work around the hook or the CI checks. The template in section 4 below is a thinking aid only — the published PR body must follow the `commit-pr` contract.
 
 ### 4. Closure & PR-Ready Output
 

@@ -133,7 +133,7 @@ claude
 1. 将 ECC 安装为你的插件（代理、技能、命令、规则）
 2. 添加 Plankton 钩子以实现编写时质量强制执行
 3. 使用 AgentShield 进行安全审计
-4. 在 PR 之前使用 ECC 的 verification-loop 作为最后一道关卡
+4. 在 PR 之前运行最后一道验证关卡：上游 ECC 提供 verification-loop 技能，但本仓库未附带它；在本仓库中请使用 `qa-sweep` 技能
 
 ### 避免钩子冲突
 

@@ -1,6 +1,6 @@
 ---
 name: swarm-pr-review
-description: Run a graph-guided, tool-augmented Swarm PR review using context packing, parallel exploration, triggered plugin micro-lanes, independent reviewer validation, critic challenge, and metrics writeback. Use for deep pull request review with low false-positive tolerance and high recall.
+description: Run an evidence-first, tool-augmented Swarm PR review using context packing, parallel exploration, triggered plugin micro-lanes, independent reviewer validation, critic challenge, and metrics writeback. Use for deep pull request review with low false-positive tolerance and high recall.
 disable-model-invocation: true
 ---
 
@@ -142,7 +142,7 @@ The context pack must include, when available:
   },
   "obligations": [],
   "repo_graph": {
-    "source": ".swarm/repo-graph.json or fallback search",
+    "source": "fallback search (RAGAPPv3 maintains no prebuilt repo graph)",
     "changed_symbols": [],
     "callers": [],
     "callees": [],
@@ -174,8 +174,7 @@ The context pack must include, when available:
 
 - Diff-only review is allowed for quick orientation, but not enough to confirm nontrivial findings.
 - For every changed production file, identify at least one caller, consumer, import path, route entrypoint, or reason none exists.
-- If `.swarm/repo-graph.json` exists, use it to seed impact cones.
-- If no repo graph exists, build a shallow impact cone using imports, exports, symbol search, route registration, CLI registration, or test references.
+- RAGAPPv3 maintains no prebuilt repo graph; build a shallow impact cone using imports, exports, symbol search, route registration, CLI registration, or test references.
 - Pull in relevant `.swarm/evidence/`, `.swarm/state`, `.swarm/knowledge`, or hive/project knowledge entries when present.
 - Historical knowledge may guide candidate generation but cannot confirm a finding by itself.
 - Mark stale, quarantined, or cross-project knowledge as advisory until independently verified in this repo.
@@ -268,7 +267,7 @@ Explorers optimize for recall. Over-reporting is expected. Explorers produce can
 |---|---|---|
 | Lane 1: Correctness and edge cases | Logic errors, null/undefined handling, incorrect operators, async ordering, races, off-by-one, error paths | input domain, nullability, async/await, loop termination, exception behavior, backward compatibility |
 | Lane 2: Security and trust boundaries | Injection, authz/authn bypass, SSRF, path traversal, secret exposure, unsafe deserialization, prompt injection | untrusted input sources, sanitization, credential handling, permission boundary, private network access, output escaping |
-| Lane 3: Dependencies and deployment safety | Import changes, version bumps, lockfile drift, breaking APIs, package scripts, runtime assumptions | lockfile consistency, new transitive deps, Node/Bun/runtime compatibility, platform assumptions, license red flags |
+| Lane 3: Dependencies and deployment safety | Import changes, version bumps, lockfile drift, breaking APIs, package scripts, runtime assumptions | lockfile consistency, new transitive deps, Node/npm and Python 3.11 runtime compatibility, platform assumptions, license red flags |
 | Lane 4: Docs, intent, and drift | PR claims vs implementation, docs mismatch, migration/changelog gaps, stale examples | obligation mapping, changed behavior not documented, docs promising behavior not implemented |
 | Lane 5: Tests and falsifiability | Weak assertions, missing edge tests, flaky patterns, mock leakage, fixture drift | assertion strength, negative paths, isolation, deterministic timing, cross-platform path coverage |
 | Lane 6: Performance and architecture | Complexity regressions, memory leaks, over-coupling, inefficient graph scans, global mutable state | algorithmic deltas, caching, resource lifecycle, state ownership, architectural boundary violations |
@@ -345,7 +344,7 @@ Each micro-lane receives:
 | `url`, `fetch`, `http`, GitHub PR/issue parsing, package fetch | URL sanitization and external fetch | scheme allowlist, credential stripping, private IP / localhost / metadata IP blocking, redirect handling, timeout safe |
 | `git`, branch, checkout, reset, worktree, `.git` | Git safety | branch detection reliable, no unsafe `reset --hard`, .git protected, path normalization cross-platform, worktree state preserved |
 | `shell`, `exec`, command parser, file writes, delete/move/copy | Shell/write authority and path containment | destructive commands gated, dry-run preferred, symlink/path escape blocked, writes scoped, command injection impossible |
-| `test`, `bun`, mocks, fixtures, CI matrix | Test infrastructure | `bun:test` API correct, mock isolation, cross-platform paths, no hidden dependency on test order, fixtures reset |
+| `test`, `vitest`, `pytest`, mocks, fixtures, CI matrix | Test infrastructure | Vitest (`frontend/`) and pytest (`backend/`) APIs used correctly, mock isolation, cross-platform paths, no hidden dependency on test order, fixtures reset |
 | `metrics`, telemetry, logs, serialized traces | Metrics and evidence privacy | no secrets in logs, evidence reproducible, privacy preserved, counts cannot be gamed, metrics schema stable |
 
 Micro-lane output format:
@@ -367,9 +366,8 @@ Use Swarm-native agents and artifacts when available. If exact agent names are u
 | `curator_phase` | before exploration and after synthesis | retrieve relevant lessons; write back confirmed true positives / false positives |
 | `test_engineer` | confirmed/borderline correctness, security, state, schema, or config findings | propose or run falsification probes and regression tests |
 | `prm_scorer` | long or contentious reviews | score whether review trajectory is drifting toward unsupported speculation |
-| `.swarm/repo-graph.json` | all nontrivial code changes | build impact cones and sibling-pattern checks |
 | `.swarm/evidence/` | schema, phase, state, council, and guardrail changes | verify evidence compatibility and serialized provenance |
-| `/swarm metrics` or stored metrics | after synthesis | record review quality and recurring false positives |
+| Runner-provided metrics storage, if any (RAGAPPv3 ships no metrics command) | after synthesis | record review quality and recurring false positives |
 
 Verifier output is advisory until incorporated by the independent reviewer or critic.
 

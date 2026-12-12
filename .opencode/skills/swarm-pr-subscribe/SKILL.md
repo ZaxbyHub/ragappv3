@@ -31,7 +31,7 @@ until the PR is merged or closed.
   `pr_monitor.auto_subscribe_on_pr_create` (default `true`) are set, the
   subscription is created automatically right after `gh pr create` succeeds —
   no command needed. This is the standard path from the commit-pr skill's
-  Step 6a.
+  Step 8 (Open or update the PR).
 - **Manually via command.** `/swarm pr subscribe <pr-url|owner/repo#N|N>`
   subscribes the current session to a PR. Use this when auto-subscribe is
   disabled, when adopting a PR the session did not create, or when the user
@@ -105,7 +105,7 @@ exactly one of:
 The event points at a defect with an unambiguous, bounded remedy: a failing
 check with a reproducible cause, a review comment requesting a specific
 verified change, a mechanical merge conflict. Route the fix through the
-`swarm-pr-feedback` discipline (`../swarm-pr-feedback/SKILL.md`): verify the
+`swarm-pr-feedback` discipline (`../../../.agents/skills/swarm-pr-feedback/SKILL.md`): verify the
 claim against source before editing, fix the confirmed issue, validate the
 branch, push, and report closure (a PR comment or status update) so reviewers
 see the event was handled. Follow the commit-pr skill for any push.

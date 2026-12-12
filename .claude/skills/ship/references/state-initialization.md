@@ -1,6 +1,6 @@
-Use when: Phase 1, Step 3 — creating execution state and activating the ship loop
+Use when: Phase 1, Step 3 — creating the execution state files that Phase 0 recovery reads
 Priority: P0
-Impact: Without state initialization, stop hook cannot recover context after compaction, loop cannot activate
+Impact: Without state initialization, Phase 0 recovery cannot resume the workflow after compaction or in a new session
 
 ---
 
@@ -8,7 +8,7 @@ Impact: Without state initialization, stop hook cannot recover context after com
 
 The ship directory is configurable via `CLAUDE_SHIP_DIR` env var (default: `tmp/ship`). The initialization script respects this env var automatically. Throughout this reference, `tmp/ship/` refers to the resolved directory.
 
-The worktree and feature branch were created in Phase 0, Step 1. Dependency installation and build verification are handled by `/implement` at the start of Phase 2.
+The worktree and feature branch were created in Phase 0, Step 1. Dependency installation and build verification happen at the start of Phase 2, before `/swarm-implement` runs.
 
 ## Run the initialization script
 
@@ -49,7 +49,7 @@ Fill in every value you know from Phase 0 (capability detection, scope calibrati
 
 ```bash
 # DO NOT DO THIS — malformed JSON, missing fields, and wrong YAML
-# are the #1 cause of stop hook failures
+# are the #1 cause of failed Phase 0 recovery
 mkdir -p tmp/ship
 cat > tmp/ship/state.json << 'EOF'
 {
@@ -86,7 +86,7 @@ If either file is missing, check the script's error output and re-run. Do not pr
 
 ### What the script creates
 
-**`tmp/ship/state.json`** — Workflow state so hooks can recover context after compaction:
+**`tmp/ship/state.json`** — Workflow state that Phase 0 recovery reads to resume after compaction:
 
 ```json
 {
@@ -106,7 +106,7 @@ If either file is missing, check the script's error output and re-run. Do not pr
 }
 ```
 
-**`tmp/ship/loop.md`** — Loop control that activates the stop hook:
+**`tmp/ship/loop.md`** — Loop control (marks an active run; no hook in this repository reads it):
 
 ```markdown
 ---
@@ -138,6 +138,6 @@ started_at: "<ISO 8601 timestamp>"
 
 ## What happens after activation
 
-The stop hook is now active. If your context is compacted or you try to exit, the hook blocks exit and re-injects a phase-aware prompt with your current state, keeping you working through all remaining phases. The loop runs until you complete all phases and output `<complete>SHIP COMPLETE</complete>`, or until 20 iterations are reached.
+No settings file in this repository registers a Stop or SessionStart hook, so nothing blocks exit or re-injects a prompt after compaction. You drive each phase yourself until you output `<complete>SHIP COMPLETE</complete>`; if the session ends or context is compacted, Phase 0 recovery resumes from `state.json`.
 
-To cancel the loop manually: `/cancel-ship`
+To cancel manually: delete `tmp/ship/loop.md` (keep `state.json` for inspection).
