@@ -13,7 +13,7 @@
 // cleared).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { mockSettings } from "@/fixtures/settings";
 import {
@@ -175,5 +175,41 @@ describe("SettingsPage failed clear-key (AC8)", () => {
     expect(
       writes.filter(([field, value]) => field === "chat_api_key" && value === ""),
     ).toHaveLength(0);
+  });
+
+  it("a successful clear preserves unsaved edits on other fields (F-001)", async () => {
+    mockUpdateSettings.mockReset().mockResolvedValue({
+      ...mockSettings,
+      chat_api_key: "",
+      chat_api_key_set: false,
+    });
+    renderSettingsPage();
+    await screen.findByRole("tab", { name: /overview/i });
+
+    // An unsaved edit on another field, made before the clear.
+    act(() => {
+      useSettingsStore.getState().updateFormField("retrieval_top_k", 99);
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /models/i }));
+    const clearButton = await screen.findByRole("button", {
+      name: "Clear thinking API key",
+    });
+    fireEvent.click(clearButton);
+
+    // The clear PUTs only the key; the unrelated edit must survive the
+    // post-clear re-init and stay dirty (feedback F-001).
+    await waitFor(() => {
+      expect(mockUpdateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ chat_api_key: "" }),
+      );
+    });
+    await waitFor(() => {
+      expect(useSettingsStore.getState().formData.retrieval_top_k).toBe(99);
+    });
+    expect(
+      useSettingsStore.getState().dirtyFields().has("retrieval_top_k"),
+    ).toBe(true);
+    expect(useSettingsStore.getState().formData.chat_api_key).toBe("");
   });
 });

@@ -3,7 +3,7 @@
 // scopes its getByText to the card and to the header; this pins that no third
 // surface carries an exact "Backend" / "Embeddings" / "Chat" leaf text.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { mockSettings } from "@/fixtures/settings";
 
@@ -68,9 +68,10 @@ import SettingsPage from "@/pages/SettingsPage";
 /** Count elements whose IMMEDIATE text nodes equal `label` (TL's matcher
  *  `content` is the element's own text-node children, not descendants — so a
  *  wrapper around a badge does not match, and the badge itself (svg + text)
- *  does). */
+ *  does). `queryAllByText` so inactive tabs (zero matches) count as 0
+ *  instead of throwing. */
 function leafExactCount(label: string): number {
-  return screen.getAllByText((content) => content.trim() === label).length;
+  return screen.queryAllByText((content) => content.trim() === label).length;
 }
 
 describe("SettingsPage health badge uniqueness (page-wide)", () => {
@@ -104,5 +105,39 @@ describe("SettingsPage health badge uniqueness (page-wide)", () => {
     expect(screen.queryByText("Chat service")).toBeNull();
     // exactly one Last checked on the page
     expect(screen.getAllByText(/Last checked/i)).toHaveLength(1);
+  });
+
+  it("never renders a duplicate badge on any tab, not only the default one (F-011)", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SettingsPage />
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("tab", { name: /overview/i });
+
+    // The page-wide claim must hold in every tab state: the mocked TabsContent
+    // only renders the active panel, so a duplicate planted on another tab
+    // would be invisible to a default-tab-only assertion. Overview is the one
+    // home for health — exactly one per label there, ZERO everywhere else.
+    const tabs = [/overview/i, /models/i, /documents/i, /retrieval/i, /wiki/i, /maintenance/i];
+    for (const name of tabs) {
+      fireEvent.click(screen.getByRole("tab", { name }));
+      const expected = String(name) === "/overview/i" ? 1 : 0;
+      for (const label of ["Backend", "Embeddings", "Chat"]) {
+        expect(
+          leafExactCount(label),
+          `tab ${String(name)} must ${expected === 1 ? "have exactly one" : "have zero"} "${label}"`,
+        ).toBe(expected);
+      }
+    }
+
+    // Overview remains the one home for health.
+    fireEvent.click(screen.getByRole("tab", { name: /overview/i }));
+    expect(leafExactCount("Backend")).toBe(1);
+    expect(leafExactCount("Embeddings")).toBe(1);
+    expect(leafExactCount("Chat")).toBe(1);
   });
 });

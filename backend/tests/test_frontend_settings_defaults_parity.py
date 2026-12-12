@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,58 @@ _LITERAL_FALLBACK = re.compile(
     r"(?P<value>true|false|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
     r"|[A-Za-z_]\w*)\s*,",
 )
+# The same fallback line without restricting the right-hand side: the shape
+# finds every ``settings.<field> ??`` OCCURRENCE and the right-hand side is
+# cut from the line tail by depth (``_fallback_rhs``), so parenthesized or
+# call-argument expressions are recorded in full instead of being skipped
+# (feedback F-002 / Stage B R3 — every occurrence must be compared or
+# explicitly rejected).
+_FALLBACK_SHAPE = re.compile(
+    r"(?m)^\s*(?P<field>[A-Za-z_]\w*)\s*:\s*"
+    r"settings\.(?P=field)\s*\?\?"
+)
+
+
+def _fallback_rhs(tail: str) -> str:
+    """Cut the right-hand side out of the text following a ``??`` operator.
+
+    Returns the substring up to the first statement delimiter (``,`` , ``;``,
+    or a closing bracket at depth 0) so expressions keep their own internal
+    commas and parentheses: ``fn(a, b)`` and ``(0.5)`` come back intact.
+    Commas and brackets inside quoted strings are not delimiters (Stage B
+    R6), and a ``//`` comment outside quotes ends the expression.
+    """
+    depth = 0
+    quote = ""
+    escape = False
+    i = 0
+    while i < len(tail):
+        ch = tail[i]
+        if quote:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            i += 1
+            continue
+        if tail.startswith("//", i):
+            return tail[:i].strip()
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return tail[:i].strip()
+            depth -= 1
+        elif ch in ",;" and depth == 0:
+            return tail[:i].strip()
+        i += 1
+    return tail.strip()
 # A literal is a boolean, a number or a quoted string.  A literal must be
 # followed by a delimiter so that expressions such as ``10 * 1024 * 1024``
 # are never read as the literal ``10``.
@@ -48,9 +101,11 @@ _INLINE_FALLBACK = re.compile(
     r"(?P<value>" + _LITERAL_VALUE + r"|[A-Za-z_]\w*)" + _LITERAL_END,
     re.MULTILINE,
 )
-# The same fallback without the value, used to prove the scan is not blind.
+# Every ``formData.<field> ??`` OCCURRENCE; the right-hand side comes from
+# the line tail via ``_fallback_rhs`` so parenthesized expressions record in
+# full (feedback F-012 / Stage B R3).
 _INLINE_FALLBACK_SHAPE = re.compile(
-    r"formData\.(?P<field>[A-Za-z_]\w*)\s*\?\?",
+    r"formData\.(?P<field>[A-Za-z_]\w*)\s*\?\?"
 )
 # Module level constants a fallback may reference instead of a literal.
 _INLINE_CONSTANT = re.compile(
@@ -80,12 +135,58 @@ def _literal_value(raw: str) -> bool | int | float | str:
     return float(raw) if any(c in raw for c in ".eE") else int(raw)
 
 
+class _NotArith(Exception):
+    """Raised when an expression is not pure numeric arithmetic."""
+
+
+_ARITH_OPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.FloorDiv: lambda a, b: a // b,
+    ast.Mod: lambda a, b: a % b,
+    ast.Pow: lambda a, b: a**b,
+}
+
+
+def _resolve_arithmetic(raw: str) -> Any:
+    """Evaluate a pure numeric arithmetic expression such as ``10 * 1024 * 1024``.
+
+    Returns ``None`` when the expression uses anything beyond numeric
+    literals and the whitelisted operators (no names, no calls). Underscore
+    digit separators (``4_000_000``) are handled by the parser itself.
+    """
+    try:
+        tree = ast.parse(raw, mode="eval")
+    except SyntaxError:
+        return None
+
+    def ev(node: ast.AST) -> int | float:
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _ARITH_OPS:
+            return _ARITH_OPS[type(node.op)](ev(node.left), ev(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in (ast.UAdd, ast.USub):
+            value = ev(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        raise _NotArith
+
+    try:
+        return ev(tree)
+    except (_NotArith, ZeroDivisionError, OverflowError):
+        return None
+
+
 def _resolve_literal(raw: str, constants: dict[str, Any]) -> Any:
     """Resolve a literal, following one level of local constant references.
 
     Returns ``None`` when the token is not a comparable literal (an imported
     constant, a member expression, ...); such a token carries no default the
-    backend could contradict.
+    backend could contradict. Pure numeric arithmetic expressions resolve to
+    their value (feedback F-002).
     """
     if raw in constants:
         return constants[raw]
@@ -98,7 +199,7 @@ def _resolve_literal(raw: str, constants: dict[str, Any]) -> Any:
     try:
         return _literal_value(raw)
     except ValueError:
-        return None
+        return _resolve_arithmetic(raw)
 
 
 def _file_constants(source: str) -> dict[str, Any]:
@@ -121,13 +222,34 @@ def _frontend_literal_fallbacks() -> dict[str, Any]:
     source = FRONTEND_STORE_PATH.read_text(encoding="utf-8")
     match = _FROM_SETTINGS.search(source)
     assert match is not None, "fromSettings(SettingsResponse) mapping was not found"
+    body = match.group("body")
     constants = _file_constants(source)
+    # Occurrence-driven fail-closed scan (feedback F-002 / Stage B R3): every
+    # ``settings.<field> ??`` occurrence is enumerated independently of RHS
+    # shape, the right-hand side is cut from the line tail by depth, and each
+    # occurrence must resolve to a comparable value (or the check fails) and
+    # agree with any earlier occurrence of the same field. Arithmetic and
+    # underscore expressions (``10 * 1024 * 1024``, ``4_000_000``) resolve
+    # through ``_resolve_literal``; they used to be skipped silently.
     fallbacks: dict[str, Any] = {}
-    for item in _LITERAL_FALLBACK.finditer(match.group("body")):
-        value = _resolve_literal(item.group("value"), constants)
+    for item in _FALLBACK_SHAPE.finditer(body):
+        field = item.group("field")
+        line_end = body.find("\n", item.end())
+        tail = body[item.end() :] if line_end == -1 else body[item.end() : line_end]
+        rhs = _fallback_rhs(tail)
+        value = _resolve_literal(rhs, constants)
         if value is None:
-            continue
-        fallbacks[item.group("field")] = value
+            raise AssertionError(
+                "fromSettings fallback not compared against Settings(): "
+                f"{field} ?? {rhs}"
+            )
+        if field in fallbacks and fallbacks[field] != value:
+            raise AssertionError(
+                f"conflicting fromSettings fallbacks for {field}: "
+                f"{fallbacks[field]!r} vs {value!r}"
+            )
+        fallbacks[field] = value
+    assert fallbacks, "fromSettings fallback scan found no occurrences"
     return fallbacks
 
 
@@ -375,13 +497,26 @@ def _frontend_inline_fallbacks() -> tuple[
         source = path.read_text(encoding="utf-8")
         constants = _file_constants(source)
         relative = path.relative_to(REPO_ROOT).as_posix()
+        # Occurrence-driven pass (feedback F-012 / Stage B R3): every
+        # ``formData.<field> ??`` occurrence is recorded as raw, the RHS is
+        # cut from the line tail by depth (parenthesized expressions record
+        # in full), and an occurrence that does not resolve fails the check
+        # instead of vanishing from the comparison.
         for item in _INLINE_FALLBACK_SHAPE.finditer(source):
-            raw.setdefault(item.group("field"), []).append(relative)
-        for item in _INLINE_FALLBACK.finditer(source):
-            value = _resolve_literal(item.group("value"), constants)
+            field = item.group("field")
+            line_end = source.find("\n", item.end())
+            tail = (
+                source[item.end() :] if line_end == -1 else source[item.end() : line_end]
+            )
+            rhs = _fallback_rhs(tail)
+            raw.setdefault(field, []).append(relative)
+            value = _resolve_literal(rhs, constants)
             if value is None:
-                continue
-            literals.setdefault(item.group("field"), []).append((relative, value))
+                raise AssertionError(
+                    "inline component fallback not compared against Settings(): "
+                    f"formData.{field} ?? {rhs} ({relative})"
+                )
+            literals.setdefault(field, []).append((relative, value))
     return literals, raw
 
 
@@ -394,6 +529,7 @@ def _frontend_string_fallbacks() -> tuple[dict[str, Any], dict[str, list[str]]]:
     constants = _file_constants(source)
     fallbacks: dict[str, Any] = {}
     raw: dict[str, list[str]] = {}
+    resolved_values: dict[str, list[Any]] = {}
     for pattern in (_DECODE_STR_SHAPE, _DIRECT_STRING_SHAPE):
         for item in pattern.finditer(body):
             raw.setdefault(item.group("field"), []).append("useSettingsStore.ts")
@@ -402,7 +538,23 @@ def _frontend_string_fallbacks() -> tuple[dict[str, Any], dict[str, list[str]]]:
             value = _resolve_literal(item.group("value"), constants)
             if value is None:
                 continue
-            fallbacks.setdefault(item.group("field"), value)
+            field = item.group("field")
+            resolved_values.setdefault(field, []).append(value)
+            fallbacks.setdefault(field, value)
+    # Fail closed (feedback F-012): every raw occurrence must have been
+    # compared, and all occurrences of one field must agree — setdefault
+    # keeping only the first value used to hide a divergent later default.
+    for field, paths in raw.items():
+        values = resolved_values.get(field, [])
+        if len(values) != len(paths):
+            raise AssertionError(
+                "string fallback occurrences not compared against Settings(): "
+                f"{field} ({len(values)}/{len(paths)} resolved)"
+            )
+        if len(set(values)) > 1:
+            raise AssertionError(
+                f"conflicting string fallbacks for {field}: {values}"
+            )
     return fallbacks, raw
 
 
@@ -500,6 +652,17 @@ def test_from_settings_fallbacks_match_backend_settings() -> None:
     assert not (known_inline & inline_raw.keys()) - inline_literals.keys(), (
         "inline component fallback scan missed known fields: "
         f"{(known_inline & inline_raw.keys()) - inline_literals.keys()}"
+    )
+    # Every occurrence must resolve: one comparable literal must not mask a
+    # second, non-comparable occurrence of the same field (feedback F-012).
+    inline_unresolved = {
+        field: len(paths) - len(inline_literals.get(field, []))
+        for field, paths in inline_raw.items()
+        if len(paths) != len(inline_literals.get(field, []))
+    }
+    assert not inline_unresolved, (
+        "inline component fallback occurrences not compared: "
+        f"{inline_unresolved}"
     )
     inline_mismatches: dict[str, list[tuple[str, Any, Any]]] = {}
     for field, occurrences in inline_literals.items():

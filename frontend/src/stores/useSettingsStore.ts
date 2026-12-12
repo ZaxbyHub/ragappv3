@@ -298,12 +298,16 @@ export interface SettingsState {
   setSaveStatus: (status: "idle" | "success" | "error") => void;
 
   initializeForm: (settings: SettingsResponse) => void;
-  /** Load re-initialization that preserves edits made since the request began. */
+  /** Load re-initialization that preserves edits made since the request began.
+   * Returns false when the response is stale (a save or clear completed while
+   * the load was in flight) and neither the form nor the baseline was
+   * touched — callers must not apply the response to any other representation
+   * either (feedback F-003, Stage B R1). */
   initializeFormAfterLoad: (
     settings: SettingsResponse,
     requestSnapshot: SettingsFormData,
     loadedSnapshot: SettingsFormData,
-  ) => void;
+  ) => boolean;
   /** Post-save re-initialization that preserves edits made while the save
    * request was in flight (UI-031): fields whose live value moved on from
    * ``submitSnapshot`` are re-applied over the server snapshot so they
@@ -941,25 +945,51 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     });
   },
 
-  initializeFormAfterLoad: (settings, requestSnapshot, loadedSnapshot) => {
+  initializeFormAfterLoad: (settings, _requestSnapshot, loadedSnapshot) => {
     const serverSnapshot = fromSettings(settings);
     const live = get().formData;
+    // A save or clear completed while this load was in flight: the response
+    // predates it, so adopting its baseline would resurrect pre-save state
+    // (feedback F-003, stale-GET-after-save). Keep the post-save form.
+    const baselineMoved = (
+      Object.keys(serverSnapshot) as Array<keyof SettingsFormData>
+    ).some((k) => !fieldEquals(get().loadedFormData[k], loadedSnapshot[k]));
+    if (baselineMoved) {
+      set({ loading: false, error: null });
+      return false;
+    }
     const next = { ...serverSnapshot };
     (Object.keys(live) as Array<keyof SettingsFormData>).forEach((k) => {
-      if (
-        !fieldEquals(live[k], requestSnapshot[k]) ||
-        !fieldEquals(requestSnapshot[k], loadedSnapshot[k])
-      ) {
+      // Keep the live value only when it differs from the loaded baseline
+      // captured when the request started: that is exactly a user edit (made
+      // before or during the load) relative to the last known server state.
+      // A value equal to the baseline — an untouched field, or a draft the
+      // user discarded while the load was in flight — adopts the fresh
+      // server value instead of resurrecting stale state (feedback F-003
+      // discard case, FB-001).
+      if (!fieldEquals(live[k], loadedSnapshot[k])) {
         (next as Record<string, unknown>)[k] = live[k];
       }
     });
+    // Re-derive validation against the MERGED form: retained edits keep
+    // their errors, stale errors for reset values clear, and fields whose
+    // validity depends on a retained edit (chunk overlap vs chunk size) are
+    // re-validated too (feedback F-007, Stage B R2).
+    const mergedErrors: SettingsErrors = {};
+    (Object.keys(FIELD_VALIDATORS) as Array<keyof SettingsFormData>).forEach(
+      (field) => {
+        const message = FIELD_VALIDATORS[field]?.(next);
+        if (message) mergedErrors[field] = message;
+      },
+    );
     set({
       formData: next,
       loadedFormData: serverSnapshot,
       loading: false,
       error: null,
-      errors: {},
+      errors: mergedErrors,
     });
+    return true;
   },
 
   initializeFormAfterSave: (settings, submitSnapshot) => {
