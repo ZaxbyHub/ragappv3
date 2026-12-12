@@ -745,6 +745,7 @@ phase3() {
   artifact_verdict_approved "$trace/06-critic-review.md" && rule_ok critic-verdict || rule_bad critic-verdict "06-critic-review.md Verdict section must be exactly APPROVE"
   plan_progress_recorded
   plan_owner_line
+  plan_consult_recorded
   trace_path_safe "$trace/07-approved-plan.md" file && rule_ok approved-plan || rule_bad approved-plan "missing or unsafe"
   # The checkpoint tree may be dirty relative to HEAD at Phase 3 (the fix is
   # not implemented yet), so the plan-critic gate row is bound to the current
@@ -1157,6 +1158,44 @@ plan_progress_recorded() {
   done <<< "$rounds"
   [ -z "$missing" ] && rule_ok plan-progress-recorded || rule_bad plan-progress-recorded "progress: line(s) not copied verbatim under ## Progress in 06a-findings-ledger.md:$missing"
 }
+# plan-consult-recorded: the critic-gate escalation ladder (critic-gate.md,
+# "Escalation ladder" steps 1 and 2) requires ONE step-2 consult as soon as the
+# trace reaches round 6, and on any STALLED round before the next round runs.
+# The orchestrator computes that trigger from 06a-findings-ledger.md, so the
+# consult has to be recorded there under a "## Consult (round N)" section. A
+# trace that ran a round AFTER the trigger with no consult section is precisely
+# the loop the ladder exists to break, so it fails here instead of running
+# another round. Round 6 itself still passes: at that point the consult is the
+# pending next action, not a missed one. A trace with rounds but no
+# 06a-findings-ledger.md predates the protocol, so it gets the same WARN
+# precedent as plan-progress-recorded rather than a retro-fail.
+plan_consult_recorded() {
+  local review="$trace/06-critic-review.md" ledger="$trace/06a-findings-ledger.md"
+  local max stalled
+  [ -f "$review" ] || { rule_ok plan-consult-recorded; return; }
+  read -r max stalled <<< "$(normalize_terminal_cr "$review" | awk '
+    /^## Round [0-9]+/ { r = $3 + 0; if (r > max) max = r; next }
+    r > 0 && tolower($0) ~ /progress:/ && tolower($0) ~ /stalled/ { if (r > stalled) stalled = r }
+    END { print max + 0, stalled + 0 }')"
+  # A round ran after the trigger if the highest round is 7 or later (round 6
+  # was the trigger), or if a STALLED round is followed by a later round.
+  if ! { [ "${max:-0}" -ge 7 ] || { [ "${stalled:-0}" -ge 1 ] && [ "${max:-0}" -gt "${stalled:-0}" ]; }; }; then
+    rule_ok plan-consult-recorded
+    return
+  fi
+  if [ ! -e "$ledger" ] && [ ! -L "$ledger" ]; then
+    echo "WARN plan-consult-recorded: round $max reached but no 06a-findings-ledger.md (trace predates the consult protocol)"
+    return
+  fi
+  trace_path_safe "$ledger" file || { rule_bad plan-consult-recorded "unsafe 06a-findings-ledger.md"; return; }
+  if normalize_terminal_cr "$ledger" | grep -qiE '^##[[:space:]]+Consult([[:space:]]|\(|$)'; then
+    rule_ok plan-consult-recorded
+  else
+    rule_bad plan-consult-recorded "round $max ran with no '## Consult (round N)' section in 06a-findings-ledger.md; the escalation ladder requires one consult at round 6 (critic-gate.md)"
+  fi
+}
+
+
 # plan-owner-line: every "## Round N" of 06-critic-review.md carries a
 # non-empty "OWNER:" line (critic-gate.md findings template: "OWNER: <the one
 # question only the owner can answer>" or "OWNER: None"), so an owner question
