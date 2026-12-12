@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
 from app.api.deps import get_embedding_service, get_rag_engine, require_admin_role
+from app.security import csrf_protect
 from app.services.embeddings import EmbeddingService
 from app.services.rag_engine import RAGEngine
 
@@ -439,6 +440,7 @@ async def heuristic_evaluation(
     request: HeuristicEvaluationRequest,
     embedding_service: EmbeddingService = Depends(get_embedding_service),
     user: dict = Depends(require_admin_role),
+    _csrf_token: str = Depends(csrf_protect),
 ):
     """
     Evaluate RAG pipeline output with lexical-overlap approximation metrics.
@@ -618,6 +620,7 @@ async def live_eval(
     request: LiveEvalRequest,
     rag_engine: RAGEngine = Depends(get_rag_engine),
     user: dict = Depends(require_admin_role),
+    _csrf_token: str = Depends(csrf_protect),
 ):
     """Run a live retrieval benchmark against the RAG pipeline (FR-001).
 
