@@ -120,7 +120,7 @@ the new behavior.
 
 ## 4. What CI runs vs. what you should run
 
-CI (`.github/workflows/ci.yml`) runs the full suite across eleven jobs:
+The CI workflow in `.github/workflows/ci.yml` runs the full test suite and the following platform and quality checks.
 
 - **Frontend job:** the Frontend-toolchain contract nodes step (issue #742: the two issue-258 pytest nodes run here — their single CI venue — with a skip-fails guard), `npm run typecheck`, `npm run typecheck:contracts`, `npm run lint`, API smoke tests, the accessibility smoke (`npm run test:a11y`), full `npm test`, the coverage gate (`npm run test:coverage`), the toolchain-graph print (`node --version`, `npm --version`, `npm ls vite vitest @vitejs/plugin-react jsdom`, and the resolved `vite`/`vitest` versions — it fails the build when the two disagree), and three builds (production plus two subpath variants).
 - **Playwright e2e smoke job:** the `frontend/e2e/` browser smoke suite (`chat-smoke.spec.ts`, `first-run-baseline.m01.spec.ts`, `activity-tray.m04.spec.ts`, `chat-width-budget.a07.spec.ts`, `ui-layout.geometry.spec.ts` — issue #1256 layout geometry, `command-palette-close.geometry.spec.ts` — issue #1254 palette close-button geometry) against the production build with a stub backend (issue #573). The step names its spec files explicitly so new specs never join it implicitly. Locally: `npx playwright test chat-smoke.spec.ts first-run-baseline.m01.spec.ts activity-tray.m04.spec.ts chat-width-budget.a07.spec.ts ui-layout.geometry.spec.ts command-palette-close.geometry.spec.ts` from `frontend/e2e` (a bare `npx playwright test` also runs the a11y matrix below).
