@@ -139,7 +139,7 @@ while True:
     return $fixture
 }
 
-function Invoke-StopCheck {
+function Invoke-OwnedStop {
     param($Fixture)
     Assert-OwnedListener -Port $Fixture.Port -ExpectedPid $Fixture.Child.Id
     # Port zero cannot be a listening socket. Check for any records because
@@ -157,12 +157,18 @@ function Invoke-StopCheck {
         $ErrorActionPreference = 'Stop'
         $watch.Stop()
     }
-    Write-Output $output
-    Assert-StopOutput -Output $output
+    return [pscustomobject]@{ Output = $output; Elapsed = $watch.Elapsed.TotalSeconds }
+}
+
+function Invoke-StopCheck {
+    param($Fixture)
+    $stop = Invoke-OwnedStop $Fixture
+    Write-Output $stop.Output
+    Assert-StopOutput -Output $stop.Output
     if (-not $Fixture.Wrapper.WaitForExit(5000)) {
         throw 'grouped wrapper did not exit after stop script'
     }
-    Assert-StopResult -Sentinel $Fixture.Sentinel -Elapsed $watch.Elapsed.TotalSeconds -ExitCode $Fixture.Wrapper.ExitCode
+    Assert-StopResult -Sentinel $Fixture.Sentinel -Elapsed $stop.Elapsed -ExitCode $Fixture.Wrapper.ExitCode
 }
 
 try {
@@ -185,6 +191,23 @@ try {
     Assert-ExpectedFailure -Expected 'listener ownership mismatch' -Check {
         Assert-OwnedListener -Port $other.Port -ExpectedPid $noDelivery.Child.Id
     }
+    # Restore the shipped stop script and give it the OTHER owned process's
+    # marker. It may force-stop the selected fixture, but must not signal
+    # either fixture as a matched group or disturb the other listener.
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'stop-services.ps1') -Destination (Join-Path $noDelivery.Dir 'stop-services.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $other.Dir '.cache/backend.pid') -Destination (Join-Path $noDelivery.Dir '.cache/backend.pid') -Force
+    $wrongMarker = Invoke-OwnedStop $noDelivery
+    Write-Output $wrongMarker.Output
+    if (-not $wrongMarker.Output.Contains('no grouped-backend marker match') -or
+        -not $wrongMarker.Output.Contains('force-stopped') -or
+        $wrongMarker.Output.Contains('sent graceful CTRL_BREAK') -or
+        -not $noDelivery.Wrapper.WaitForExit(5000) -or
+        (Test-Path -LiteralPath $noDelivery.Sentinel) -or
+        (Test-Path -LiteralPath $other.Sentinel)) {
+        throw 'shipped stop script did not reject the unrelated group marker'
+    }
+    Assert-OwnedListener -Port $other.Port -ExpectedPid $other.Child.Id
+    Write-Output 'Negative control rejected: unrelated group marker'
     Write-Output 'Windows grouped stop smoke passed.'
 } finally {
     $cleanupErrors = [System.Collections.Generic.List[string]]::new()
