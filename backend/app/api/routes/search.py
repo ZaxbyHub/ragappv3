@@ -5,7 +5,6 @@ Semantic (vector) search for document chunks, chunk context expansion, and
 the unified cross-entity discovery endpoint (Issue #515 / PRODUCT-ENH-11).
 """
 
-import asyncio
 import json
 import logging
 import sqlite3
@@ -31,6 +30,9 @@ from app.api.routes.documents import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.services.document_retrieval import (
     _strip_reupload_hash,
     sanitize_wire_filename,
@@ -313,12 +315,12 @@ async def get_chunk_context(
     if file_id_int is None:
         raise HTTPException(status_code=404, detail="Chunk not found")
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT file_name, vault_id FROM files WHERE id = ?",
         (file_id_int,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(db, cursor.fetchone)
     if not row:
         raise HTTPException(status_code=404, detail="Chunk not found")
 
@@ -530,8 +532,8 @@ async def unified_search(
             raise HTTPException(status_code=403, detail="Access denied to vault")
         scope_vaults: List[int] = [vault_id]
     elif user.get("role") in ("admin", "superadmin"):
-        cursor = await asyncio.to_thread(db.execute, "SELECT id FROM vaults ORDER BY id")
-        scope_vaults = [int(row[0]) for row in await asyncio.to_thread(cursor.fetchall)]
+        cursor = await to_thread_on_connection(db, db.execute, "SELECT id FROM vaults ORDER BY id")
+        scope_vaults = [int(row[0]) for row in await to_thread_on_connection(db, cursor.fetchall)]
     else:
         scope_vaults = await get_user_accessible_vault_ids(user, db)
         if not scope_vaults:
@@ -652,8 +654,8 @@ async def unified_search(
             chat_params.append(user.get("id"))
         chat_sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
         chat_params.append(limit)
-        cursor = await asyncio.to_thread(db.execute, chat_sql, chat_params)
-        for row in await asyncio.to_thread(cursor.fetchall):
+        cursor = await to_thread_on_connection(db, db.execute, chat_sql, chat_params)
+        for row in await to_thread_on_connection(db, cursor.fetchall):
             # A NULL title can never satisfy the LIKE, so matched rows
             # always carry a non-empty title.
             results.append(

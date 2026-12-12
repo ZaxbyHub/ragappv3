@@ -19,6 +19,7 @@ from app.api.routes.settings import PERSISTED_FUNCTIONAL_FIELDS
 from app.config import Settings, canonicalize_vector_metric, settings
 from app.middleware.logging import SensitiveFieldFilter
 from app.models.database import SQLiteConnectionPool, get_pool, run_migrations
+from app.models.db_lease import rearm_lease_executor, shutdown_lease_executor
 from app.models.migration_journal import MIGRATION_CONNECT_TIMEOUT_SECONDS
 from app.security import CSRFManager
 from app.services.audit_redaction import run_startup_audit_redaction
@@ -736,6 +737,10 @@ async def validate_fts_index(table) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown events."""
+    # Issue #1292: re-arm the request-connection executor FIRST. Shutdown stops it
+    # permanently, and an early failure below must not leave a later startup (or a
+    # second in-process lifespan) unable to submit request-connection work.
+    rearm_lease_executor()
     # Apply the configured log level to the root logger so application
     # ``logger.info(...)`` calls (e.g. the ``[query]`` retrieval-phase traces)
     # actually emit. Historically ``settings.log_level`` / ``LOG_LEVEL`` was
@@ -1880,6 +1885,36 @@ async def _finalize_turns_and_close_pool(app, remaining=None) -> tuple[bool, boo
         logger.warning(
             "Durable turn finalizer shutdown check failed: %s", type(exc).__name__
         )
+    # Issue #1292: stop accepting request-connection work and drain the lease
+    # executor BEFORE the pool closes, so no worker thread outlives the pool it
+    # borrowed from (Python's ThreadPoolExecutor joins its workers at interpreter
+    # exit, so a stranded one would also block shutdown). The join is bounded by
+    # the remaining aggregate budget: if it does not fit, the pool is left open
+    # rather than closed underneath a running worker.
+    lease_budget = remaining() if remaining is not None else None
+    try:
+        if lease_budget is None:
+            await asyncio.to_thread(shutdown_lease_executor)
+        elif lease_budget > 0:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(shutdown_lease_executor), timeout=lease_budget
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Request-connection executor drain exceeded the aggregate "
+                    "shutdown budget; leaving the pool open for its workers"
+                )
+                return turn_finalizers_drained, pool_closed
+        else:
+            logger.warning(
+                "Request-connection executor drain skipped: aggregate shutdown "
+                "budget exhausted; leaving the pool open for its workers"
+            )
+            return turn_finalizers_drained, pool_closed
+    except Exception:  # noqa: BLE001 — shutdown must not mask the envelope
+        logger.warning("db_lease_executor_shutdown_failed", exc_info=True)
+
     if turn_finalizers_drained:
         close_budget = remaining() if remaining is not None else None
         if close_budget is None:

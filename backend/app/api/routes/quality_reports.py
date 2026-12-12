@@ -30,6 +30,9 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.eval_metrics import citation_validity, fact_coverage
 from app.utils.sqlite_errors import is_unique_violation
@@ -269,14 +272,13 @@ async def _authorize_report_access(
     evaluate: Callable,
 ) -> None:
     """Session 404 -> vault-write 403 -> owner-or-admin 403 (feedback shape)."""
-    import asyncio
 
-    session_result = await asyncio.to_thread(
+    session_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id, user_id FROM chat_sessions WHERE id = ?",
         (session_id,),
     )
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
     if not await evaluate(user, "vault", session_row[1], "write"):
@@ -314,13 +316,13 @@ async def submit_quality_report(
 
     await _authorize_report_access(conn, body.session_id, user, evaluate)
 
-    msg_result = await asyncio.to_thread(
+    msg_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, turn_id, seq, sources FROM chat_messages "
         "WHERE id = ? AND session_id = ?",
         (body.message_id, body.session_id),
     )
-    msg_row = await asyncio.to_thread(msg_result.fetchone)
+    msg_row = await to_thread_on_connection(conn, msg_result.fetchone)
     if msg_row is None:
         raise HTTPException(status_code=404, detail="Message not found in this session")
 
@@ -334,15 +336,15 @@ async def submit_quality_report(
     # pre-SELECT plus unique index close the concurrent window: a racing
     # winner that committed between the SELECT and the INSERT surfaces as
     # IntegrityError, and the recovery rolls back and re-selects the winner.
-    existing_result = await asyncio.to_thread(
+    existing_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT * FROM quality_reports "
         "WHERE message_id = ? AND category = ? ORDER BY id ASC LIMIT 1",
         (body.message_id, body.category),
     )
-    existing_row = await asyncio.to_thread(existing_result.fetchone)
+    existing_row = await to_thread_on_connection(conn, existing_result.fetchone)
     if existing_row is not None:
-        if not await asyncio.to_thread(
+        if not await to_thread_on_connection(conn,
             _merge_note_or_missing,
             conn,
             _row_get(existing_row, "id"),
@@ -350,17 +352,17 @@ async def submit_quality_report(
             user["id"],
         ):
             raise HTTPException(status_code=404, detail="Quality report not found")
-        updated_result = await asyncio.to_thread(
+        updated_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT * FROM quality_reports WHERE id = ?",
             (_row_get(existing_row, "id"),),
         )
-        existing_row = await asyncio.to_thread(updated_result.fetchone)
+        existing_row = await to_thread_on_connection(conn, updated_result.fetchone)
         if existing_row is None:
             raise HTTPException(status_code=404, detail="Quality report not found")
         return _report_row_to_dict(existing_row)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "INSERT INTO quality_reports (session_id, message_id, category, note, "
             "turn_id, seq, config_ref, source_file_hashes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -375,23 +377,23 @@ async def submit_quality_report(
                 file_hashes_json,
             ),
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except sqlite3.IntegrityError as exc:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         if not is_unique_violation(exc):
-            session_result = await asyncio.to_thread(
+            session_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT 1 FROM chat_sessions WHERE id = ?",
                 (body.session_id,),
             )
-            if await asyncio.to_thread(session_result.fetchone) is None:
+            if await to_thread_on_connection(conn, session_result.fetchone) is None:
                 raise HTTPException(status_code=404, detail="Session not found")
-            msg_result = await asyncio.to_thread(
+            msg_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT 1 FROM chat_messages WHERE id = ? AND session_id = ?",
                 (body.message_id, body.session_id),
             )
-            if await asyncio.to_thread(msg_result.fetchone) is None:
+            if await to_thread_on_connection(conn, msg_result.fetchone) is None:
                 raise HTTPException(
                     status_code=404,
                     detail="Message not found in this session",
@@ -399,16 +401,16 @@ async def submit_quality_report(
             raise
         # A concurrent submission of the same identity won the race (unique
         # index). Roll the failed statement back and return the winner.
-        winner_result = await asyncio.to_thread(
+        winner_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT * FROM quality_reports "
             "WHERE message_id = ? AND category = ? ORDER BY id ASC LIMIT 1",
             (body.message_id, body.category),
         )
-        winner_row = await asyncio.to_thread(winner_result.fetchone)
+        winner_row = await to_thread_on_connection(conn, winner_result.fetchone)
         if winner_row is None:
             raise
-        if not await asyncio.to_thread(
+        if not await to_thread_on_connection(conn,
             _merge_note_or_missing,
             conn,
             _row_get(winner_row, "id"),
@@ -416,22 +418,22 @@ async def submit_quality_report(
             user["id"],
         ):
             raise HTTPException(status_code=404, detail="Quality report not found")
-        updated_result = await asyncio.to_thread(
+        updated_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT * FROM quality_reports WHERE id = ?",
             (_row_get(winner_row, "id"),),
         )
-        winner_row = await asyncio.to_thread(updated_result.fetchone)
+        winner_row = await to_thread_on_connection(conn, updated_result.fetchone)
         if winner_row is None:
             raise HTTPException(status_code=404, detail="Quality report not found")
         row = winner_row
     else:
-        row_result = await asyncio.to_thread(
+        row_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT * FROM quality_reports WHERE id = ?",
             (cursor.lastrowid,),
         )
-        row = await asyncio.to_thread(row_result.fetchone)
+        row = await to_thread_on_connection(conn, row_result.fetchone)
     logger.info(
         "Quality report %s submitted (category=%s, session=%s, message=%s)",
         row[0],
@@ -450,15 +452,14 @@ async def list_quality_reports(
     evaluate: Callable = Depends(get_evaluate_policy),
 ):
     """List the quality reports of one chat session (same authz family)."""
-    import asyncio
 
     await _authorize_report_access(conn, session_id, user, evaluate)
-    result = await asyncio.to_thread(
+    result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT * FROM quality_reports WHERE session_id = ? ORDER BY id ASC",
         (session_id,),
     )
-    rows = await asyncio.to_thread(result.fetchall)
+    rows = await to_thread_on_connection(conn, result.fetchall)
     return {"reports": [_report_row_to_dict(row) for row in rows]}
 
 
@@ -473,28 +474,27 @@ async def convert_report_to_eval_case(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """Convert a report into a replayable evaluation case (operator, admin)."""
-    import asyncio
 
-    report_result = await asyncio.to_thread(
+    report_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, session_id, message_id, turn_id, seq, config_ref, "
         "source_file_hashes FROM quality_reports WHERE id = ?",
         (report_id,),
     )
-    report = await asyncio.to_thread(report_result.fetchone)
+    report = await to_thread_on_connection(conn, report_result.fetchone)
     if report is None:
         raise HTTPException(status_code=404, detail="Quality report not found")
 
     # Idempotent convert (issue #800 AC3): one case per report — a retried
     # convert returns the existing case; the unique index plus IntegrityError
     # recovery close the concurrent window the same way submit does.
-    existing_case_result = await asyncio.to_thread(
+    existing_case_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, report_id, query, expected_outcome, provenance "
         "FROM quality_eval_cases WHERE report_id = ? ORDER BY id ASC LIMIT 1",
         (report_id,),
     )
-    existing_case = await asyncio.to_thread(existing_case_result.fetchone)
+    existing_case = await to_thread_on_connection(conn, existing_case_result.fetchone)
     if existing_case is not None:
         return {
             "id": existing_case[0],
@@ -515,33 +515,33 @@ async def convert_report_to_eval_case(
     user_message_id: Optional[int] = None
     user_seq: Optional[int] = None
     if report[3] is not None:
-        query_result = await asyncio.to_thread(
+        query_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT content, id, seq FROM chat_messages "
             "WHERE session_id = ? AND turn_id = ? AND role = 'user' "
             "ORDER BY seq ASC, id ASC LIMIT 1",
             (report[1], report[3]),
         )
-        query_row = await asyncio.to_thread(query_result.fetchone)
+        query_row = await to_thread_on_connection(conn, query_result.fetchone)
         if query_row is not None:
             user_message_id = query_row[1]
             user_seq = query_row[2]
     else:
-        report_seq_result = await asyncio.to_thread(
+        report_seq_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT seq FROM chat_messages WHERE id = ?",
             (report[2],),
         )
-        report_seq_row = await asyncio.to_thread(report_seq_result.fetchone)
+        report_seq_row = await to_thread_on_connection(conn, report_seq_result.fetchone)
         if report_seq_row is not None and report_seq_row[0] is not None:
-            adjacency_result = await asyncio.to_thread(
+            adjacency_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT content, id, seq FROM chat_messages "
                 "WHERE session_id = ? AND role = 'user' AND seq < ? "
                 "ORDER BY seq DESC, id DESC LIMIT 1",
                 (report[1], report_seq_row[0]),
             )
-            candidate = await asyncio.to_thread(adjacency_result.fetchone)
+            candidate = await to_thread_on_connection(conn, adjacency_result.fetchone)
             if candidate is not None:
                 # Refuse unless the candidate is NUMERICALLY adjacent: the
                 # user row must sit at assistant_seq - 1. This is stricter
@@ -569,7 +569,7 @@ async def convert_report_to_eval_case(
         "user_seq": user_seq,
     }
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "INSERT INTO quality_eval_cases (report_id, query, expected_outcome, "
             "provenance) VALUES (?, ?, ?, ?)",
@@ -580,25 +580,25 @@ async def convert_report_to_eval_case(
                 json.dumps(provenance, sort_keys=True),
             ),
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except sqlite3.IntegrityError as exc:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         if not is_unique_violation(exc):
-            report_result = await asyncio.to_thread(
+            report_result = await to_thread_on_connection(conn,
                 conn.execute, "SELECT 1 FROM quality_reports WHERE id = ?", (report_id,)
             )
-            if await asyncio.to_thread(report_result.fetchone) is None:
+            if await to_thread_on_connection(conn, report_result.fetchone) is None:
                 raise HTTPException(status_code=404, detail="Quality report not found")
             raise
         # A concurrent convert of the same report won the race (unique
         # index). Roll back and return the winner's case.
-        winner_case_result = await asyncio.to_thread(
+        winner_case_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, report_id, query, expected_outcome, provenance "
             "FROM quality_eval_cases WHERE report_id = ? ORDER BY id ASC LIMIT 1",
             (report_id,),
         )
-        winner_case = await asyncio.to_thread(winner_case_result.fetchone)
+        winner_case = await to_thread_on_connection(conn, winner_case_result.fetchone)
         if winner_case is None:
             raise
         return {
@@ -609,13 +609,13 @@ async def convert_report_to_eval_case(
             "provenance": json.loads(winner_case[4] or "{}"),
         }
 
-    case_result = await asyncio.to_thread(
+    case_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, report_id, query, expected_outcome, provenance "
         "FROM quality_eval_cases WHERE id = ?",
         (cursor.lastrowid,),
     )
-    case = await asyncio.to_thread(case_result.fetchone)
+    case = await to_thread_on_connection(conn, case_result.fetchone)
     logger.info("Quality report %s converted to eval case %s", report_id, case[0])
     return {
         "id": case[0],
@@ -643,14 +643,13 @@ async def compare_eval_case(
     delta = after - before. Pure, deterministic scoring on the registered
     metric functions — the same semantics the offline harness uses.
     """
-    import asyncio
 
-    case_result = await asyncio.to_thread(
+    case_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, expected_outcome FROM quality_eval_cases WHERE id = ?",
         (case_id,),
     )
-    case = await asyncio.to_thread(case_result.fetchone)
+    case = await to_thread_on_connection(conn, case_result.fetchone)
     if case is None:
         raise HTTPException(status_code=404, detail="Evaluation case not found")
 

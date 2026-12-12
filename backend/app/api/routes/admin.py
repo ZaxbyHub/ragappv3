@@ -16,6 +16,9 @@ from app.api.deps import (
     get_secret_manager,
     get_toggle_manager,
 )
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import admin_scope_fingerprint, csrf_protect, require_scope
 from app.services.maintenance import MaintenanceAudit, MaintenanceService
 from app.services.secret_manager import SecretManager
@@ -126,7 +129,7 @@ async def set_toggle(
         logger.exception("Failed to compute audit HMAC for feature toggle")
         raise HTTPException(status_code=500, detail="Failed to compute audit HMAC")
     try:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _write_toggle_with_audit,
             conn,
             toggle_manager,
