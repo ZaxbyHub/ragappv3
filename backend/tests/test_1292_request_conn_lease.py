@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import logging
 import sqlite3
 import threading
 import time
@@ -432,6 +433,130 @@ def test_uninspectable_handle_is_discarded_not_requeued(tmp_path):
     replacement = pool.get_connection()
     assert replacement is not None
     pool.release_connection(replacement)
+    pool.close_all()
+
+
+# ---------------------------------------------------------------------------
+# Every unprovable handle is discarded, not requeued (AC2, review finding B-2)
+# ---------------------------------------------------------------------------
+
+
+class _RollbackFails:
+    """Dirty handle whose rollback() itself raises."""
+
+    def __init__(self, real):
+        self._real = real
+        self.closed = False
+
+    @property
+    def in_transaction(self):
+        return True
+
+    def rollback(self):
+        raise sqlite3.OperationalError("rollback unavailable")
+
+    def close(self):
+        self.closed = True
+        self._real.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _UninspectableAfterRollback:
+    """First in_transaction read works; the post-rollback read raises."""
+
+    def __init__(self, real):
+        self._real = real
+        self._reads = 0
+        self.closed = False
+
+    @property
+    def in_transaction(self):
+        self._reads += 1
+        if self._reads == 1:
+            return True
+        raise sqlite3.ProgrammingError("cannot inspect a closed connection")
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        self.closed = True
+        self._real.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _StillDirtyAfterRollback:
+    """Rollback succeeds but the handle stays in a transaction."""
+
+    def __init__(self, real):
+        self._real = real
+        self.closed = False
+        self.rolled_back = 0
+
+    @property
+    def in_transaction(self):
+        return True
+
+    def rollback(self):
+        self.rolled_back += 1
+
+    def close(self):
+        self.closed = True
+        self._real.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize(
+    ("proxy_cls", "reason"),
+    [
+        (_RollbackFails, "rollback_failed"),
+        (_UninspectableAfterRollback, "uninspectable_after_rollback"),
+        (_StillDirtyAfterRollback, "still_dirty_after_rollback"),
+    ],
+)
+def test_every_unprovable_handle_is_discarded(tmp_path, caplog, proxy_cls, reason):
+    """Each discard branch must close and never requeue the handle.
+
+    A free pool slot is essential: with the queue full the ``Full`` branch closes
+    the handle anyway, so the test would pass even if the discard were deleted
+    (review finding B-2 / counsel ruling Q-3).
+    """
+    path = str(tmp_path / "discard-branches.db")
+    pool = SQLiteConnectionPool(path, max_size=2)
+    warm = pool.get_connection()
+    warm.execute("CREATE TABLE t (x INTEGER)")
+    warm.commit()
+    pool.release_connection(warm)
+    assert pool._pool.qsize() == 1, "the warm connection should sit in a free queue"
+
+    real = pool.get_connection()          # free space remains (max_size=2)
+    created_before = pool._created_count
+    qsize_after_borrow = pool._pool.qsize()
+    proxy = proxy_cls(real)
+
+    with caplog.at_level(logging.WARNING, logger="app.models.database"):
+        pool.release_connection(proxy)    # type: ignore[arg-type]
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "pool_release_discarded" in m and f"reason={reason}" in m for m in messages
+    ), f"the {reason} discard branch did not run: {messages}"
+    assert proxy.closed, "an unprovable handle was not closed"
+    assert pool._pool.qsize() == qsize_after_borrow, (
+        "an unprovable handle was requeued instead of closed"
+    )
+    assert pool._created_count == created_before - 1, "the pool slot was not freed"
+    survivor = pool.get_connection()
+    try:
+        assert survivor is not None
+    finally:
+        pool.release_connection(survivor)
     pool.close_all()
 
 

@@ -61,6 +61,7 @@ RELEASE_EXCEPTIONS = {
 _REQUEST_CONNECTION_SERVICE_MODULES = (
     APP / "services" / "security_audit.py",
     APP / "services" / "task_drain.py",
+    APP / "services" / "authz_policy.py",
 )
 
 
