@@ -7,13 +7,11 @@ ARE the contract — at base the module does not exist, so this file fails
 collection with ``ModuleNotFoundError`` (the pre-fix RED signature).
 
 Fixture pattern mirrors backend/tests/test_vault_members_routes.py:
-setup_db autouse fixture with TEST_SCHEMA from backend/tests/schema_constants.py,
+setup_db autouse fixture with the production database schema,
 seeded users with hashed_password, token helpers, auth_headers, a TestClient
 with the user-agent "" override, and the _pool_cache clear.
 
-Route-behavior testing: the per-user onboarding state table is created here
-with CREATE TABLE IF NOT EXISTS (the real migration is tested separately by
-the fix's own suite).
+Route-behavior testing uses the production onboarding state and chat tables.
 """
 
 CSRF_TEST_POLICY = "naive"
@@ -23,7 +21,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -34,42 +32,6 @@ from app.services.auth_service import (
     create_access_token,
     hash_password,
 )
-
-# Local supplement: the tables the onboarding routes read/write beyond
-# TEST_SCHEMA. user_onboarding_state is the fix's per-user state table; the
-# chat tables mirror the production DDL (app/models/database.py:860-886) the
-# first_question_asked derivation reads.
-_ONBOARDING_SUPPLEMENT = """
-CREATE TABLE IF NOT EXISTS user_onboarding_state (
-    user_id INTEGER PRIMARY KEY,
-    citation_opened_at TEXT,
-    checklist_dismissed_at TEXT,
-    updated_at TEXT
-);
-CREATE TABLE IF NOT EXISTS chat_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    vault_id INTEGER NOT NULL,
-    user_id INTEGER,
-    title TEXT,
-    forked_from_session_id INTEGER,
-    fork_message_index INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (vault_id) REFERENCES vaults(id)
-);
-CREATE TABLE IF NOT EXISTS chat_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id INTEGER NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
-    content TEXT NOT NULL,
-    sources TEXT,
-    memories TEXT,
-    mode TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages(session_id);
-"""
 
 
 @pytest.fixture(autouse=True)
@@ -86,12 +48,9 @@ def setup_db(monkeypatch):
             pool.close_all()
         _pool_cache.clear()
 
-    # Initialize schema manually with valid SQL
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(TEST_SCHEMA)
-    conn.executescript(_ONBOARDING_SUPPLEMENT)
+    conn = setup_test_db(db_path)
+    # This fixture supplies its own vault in the bootstrap slot.
+    conn.execute("DELETE FROM vaults WHERE id = 1")
     conn.commit()
     conn.close()
 
@@ -121,11 +80,10 @@ def setup_db(monkeypatch):
         "INSERT INTO vaults (id, name, owner_id) VALUES (1, 'Onboarding Vault', 1)"
     )
     # One file row with status 'indexed' in that vault -> upload_indexed for A.
-    # NOT NULL columns of files (TEST_SCHEMA DDL): vault_id, file_path,
-    # file_name (file_size/chunks_failed have defaults).
+    # Production files require a file size.
     conn.execute(
-        "INSERT INTO files (vault_id, file_path, file_name, status) VALUES (?, ?, ?, ?)",
-        (1, "uploads/handbook.pdf", "handbook.pdf", "indexed"),
+        "INSERT INTO files (vault_id, file_path, file_name, file_size, status) VALUES (?, ?, ?, ?, ?)",
+        (1, "uploads/handbook.pdf", "handbook.pdf", 0, "indexed"),
     )
     # One chat session (user_id = A) with a role='user' message ->
     # first_question_asked for A.

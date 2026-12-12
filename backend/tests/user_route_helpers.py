@@ -1,9 +1,8 @@
 """Shared helpers for user-route style backend tests.
 
 The route-test database is built from the PRODUCTION schema (init_db +
-run_migrations) instead of a hand-copied TEST_SCHEMA, so fixture drift from the
-real database shape is impossible by construction (issue #744 AC1/AC2): the
-test DB carries every production table (including security_audit_log and
+run_migrations) instead of a hand-copied TEST_SCHEMA (issue #744 AC1/AC2).
+Before suite-specific setup, the test DB carries every production table (including security_audit_log and
 user_sessions, which the audit-emission and session-revocation assertions in
 test_users_routes.py read back) and declares no vaults foreign keys production
 does not have. The production schema is built ONCE per pytest session into a
