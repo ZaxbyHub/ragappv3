@@ -26,7 +26,7 @@ os.environ["JWT_SECRET_KEY"] = (
 os.environ["USERS_ENABLED"] = "true"
 
 # Now safe to import app modules
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db as setup_production_test_db
 
 from app.services.auth_service import (
     compute_client_fingerprint,
@@ -37,29 +37,7 @@ from app.services.auth_service import (
 
 def setup_test_db(db_path: str) -> sqlite3.Connection:
     """Set up test database with schema and initial users."""
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(TEST_SCHEMA)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_users_locked_until ON users(locked_until)"
-    )
-    # user_sessions table is required by the login endpoint
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS user_sessions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            refresh_token_hash TEXT NOT NULL,
-            expires_at TIMESTAMP NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            last_used_at TIMESTAMP,
-            ip_address TEXT,
-            user_agent TEXT,
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-        )"""
-    )
-    conn.commit()
-    return conn
+    return setup_production_test_db(db_path, include_locked_until_index=True)
 
 
 def create_user(

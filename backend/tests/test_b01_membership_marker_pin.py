@@ -8,7 +8,7 @@ still deletes. This pin covers the route-tombstone leg the redesign added:
   DELETE route must durably block the Default-vault orphan backfill
   (AC1's text is vault-unqualified);
 - the route stays schema-safe on databases without a system_flags table
-  (TEST_SCHEMA has none; the tombstone helper creates it in-transaction).
+  (the tombstone helper creates it in-transaction).
 """
 
 import sqlite3
@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -42,10 +42,11 @@ def env(tmp_path, monkeypatch):
             pool.close_all()
         _pool_cache.clear()
 
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(TEST_SCHEMA)
+    conn = setup_test_db(db_path)
+    # This fixture supplies its own vault in the bootstrap slot.
+    conn.execute("DELETE FROM vaults WHERE id = 1")
+    # Exercise the compatibility path for databases predating system_flags.
+    conn.execute("DROP TABLE IF EXISTS system_flags")
     conn.commit()
 
     pw = hash_password("testpass")

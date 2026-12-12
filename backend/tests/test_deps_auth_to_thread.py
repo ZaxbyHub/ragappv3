@@ -75,18 +75,30 @@ def get_function_source(module, func_name):
 
 
 def count_to_thread_calls(source):
-    """Count the number of asyncio.to_thread calls in source code."""
+    """Count the offloaded SQLite calls in source code.
+
+    Issue #1292: request-connection work now goes through
+    ``to_thread_on_connection`` (which leases the connection and then runs it on a
+    worker thread). Both forms are an offload; the pin here is that the SQLite
+    call is not executed inline on the event loop.
+    """
     if not source:
         return 0
     count = 0
     for line in source.split('\n'):
-        if 'asyncio.to_thread' in line:
+        if 'asyncio.to_thread' in line or 'to_thread_on_connection' in line:
             count += 1
     return count
 
 
 def verify_no_async_in_to_thread(source):
-    """Verify that no async functions are passed to to_thread."""
+    """Verify that no async callable is handed to a request-connection offload.
+
+    Issue #1292: the migrated sites call the Name-form
+    ``to_thread_on_connection(conn, callable, ...)``, whose callable is the
+    SECOND argument. Checking only ``.to_thread`` attributes left that form
+    uninspected, so the pin passed no matter what was passed to the helper.
+    """
     if not source:
         return True, []
     tree = ast.parse(source)
@@ -94,16 +106,58 @@ def verify_no_async_in_to_thread(source):
 
     class ToThreadVisitor(ast.NodeVisitor):
         def visit_Call(self, node):
-            if isinstance(node.func, ast.Attribute):
-                if node.func.attr == 'to_thread':
-                    for arg in node.args:
-                        if isinstance(arg, ast.Lambda):
-                            if isinstance(arg.body, ast.Await):
-                                violations.append(f"async lambda passed to to_thread at line {node.lineno}")
+            callable_args = []
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == 'to_thread_on_connection':
+                # (conn, func, *args) — the callable is the second positional arg
+                callable_args = node.args[1:2]
+            elif isinstance(func, ast.Attribute) and func.attr == 'to_thread':
+                callable_args = node.args[0:1]
+            for arg in callable_args:
+                if isinstance(arg, ast.Lambda):
+                    if isinstance(arg.body, ast.Await):
+                        violations.append(
+                            f"async lambda passed to an offload at line {node.lineno}"
+                        )
+                elif isinstance(arg, (ast.Name, ast.Attribute)):
+                    target = ast.unparse(arg)
+                    if target.startswith('async_') or 'async' in target.lower():
+                        violations.append(
+                            f"suspicious async callable {target!r} at line {node.lineno}"
+                        )
             self.generic_visit(node)
 
     ToThreadVisitor().visit(tree)
     return len(violations) == 0, violations
+
+
+def assert_offloads_db_work(testcase, source, *, detail=''):
+    """Assert ``source`` really offloads DB work, by AST rather than substring.
+
+    A substring match such as ``assertIn('to_thread', source)`` passes on a
+    comment, a docstring, or an unrelated identifier, so it cannot show that the
+    SQLite call left the event loop through the lease helper (issue #1292
+    review). This requires an actual call node.
+    """
+    tree = ast.parse(source)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == 'to_thread_on_connection')
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'to_thread'
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == 'asyncio'
+            )
+        )
+    ]
+    testcase.assertTrue(
+        calls,
+        f"no request-connection offload call in {detail or 'source'}",
+    )
 
 
 def count_to_thread_call_nodes(source):
@@ -121,9 +175,12 @@ def count_to_thread_call_nodes(source):
     class CallVisitor(ast.NodeVisitor):
         def visit_Call(self, node):
             nonlocal count
-            if isinstance(node.func, ast.Attribute) and node.func.attr == 'to_thread':
-                value = node.func.value
-                if (isinstance(value, ast.Name) and value.id == 'asyncio'):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == 'to_thread_on_connection':
+                count += 1
+            elif isinstance(func, ast.Attribute) and func.attr == 'to_thread':
+                value = func.value
+                if isinstance(value, ast.Name) and value.id == 'asyncio':
                     count += 1
             self.generic_visit(node)
 
@@ -150,7 +207,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, '_resolve_active_user')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
         self.assertIn('lambda', source)
 
     def test_get_current_active_user_no_async_in_to_thread(self):
@@ -168,7 +225,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, 'get_effective_vault_permissions')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
         count = count_to_thread_calls(source)
         self.assertGreaterEqual(count, 4, f"Expected at least 4, got {count}")
 
@@ -187,7 +244,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, 'get_user_accessible_vault_ids')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_get_user_accessible_vault_ids_no_async_in_to_thread(self):
         """get_user_accessible_vault_ids does NOT pass async functions to to_thread."""
@@ -204,7 +261,7 @@ class TestDepsSourceInspection(unittest.IsolatedAsyncioTestCase):
 
         source = get_function_source(deps, 'get_user_orgs')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
         self.assertIn('lambda', source)
 
     def test_get_user_orgs_no_async_in_to_thread(self):
@@ -267,7 +324,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'register')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
         count = count_to_thread_calls(source)
         self.assertGreaterEqual(count, 1, f"Expected at least 1, got {count}")
 
@@ -286,7 +343,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'login')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_login_no_async_in_to_thread(self):
         """login does NOT pass async functions to to_thread."""
@@ -303,7 +360,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'refresh')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_refresh_no_async_in_to_thread(self):
         """refresh does NOT pass async functions to to_thread."""
@@ -320,7 +377,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'logout')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_update_me_uses_to_thread(self):
         """update_me endpoint wraps SQLite calls in asyncio.to_thread."""
@@ -328,7 +385,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'update_me')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_change_password_uses_to_thread(self):
         """change_password endpoint wraps SQLite calls in asyncio.to_thread."""
@@ -336,7 +393,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'change_password')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_change_password_no_async_in_to_thread(self):
         """change_password does NOT pass async functions to to_thread."""
@@ -353,7 +410,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'list_sessions')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_list_sessions_no_async_in_to_thread(self):
         """list_sessions does NOT pass async functions to to_thread."""
@@ -370,7 +427,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'revoke_session')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_revoke_session_no_async_in_to_thread(self):
         """revoke_session does NOT pass async functions to to_thread."""
@@ -387,7 +444,7 @@ class TestAuthSourceInspection(unittest.TestCase):
 
         source = get_function_source(auth, 'revoke_all_sessions')
         self.assertIsNotNone(source)
-        self.assertIn('asyncio.to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_revoke_all_sessions_no_async_in_to_thread(self):
         """revoke_all_sessions does NOT pass async functions to to_thread."""
@@ -413,7 +470,7 @@ class TestLambdaPattern(unittest.TestCase):
         source = get_function_source(deps, 'get_user_orgs')
         self.assertIsNotNone(source)
         self.assertIn('lambda', source)
-        self.assertIn('to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_auth_transaction_functions_have_rollback(self):
         """Auth route transaction functions contain rollback logic."""
@@ -444,7 +501,7 @@ class TestLambdaPattern(unittest.TestCase):
 
         source = get_function_source(auth, 'register')
         self.assertIsNotNone(source)
-        self.assertIn('to_thread', source)
+        assert_offloads_db_work(self, source)
 
     def test_login_uses_lambda_pattern(self):
         """login has db operations inside lambdas passed to to_thread."""

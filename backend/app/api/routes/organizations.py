@@ -1,6 +1,5 @@
 """Organization CRUD and member management routes."""
 
-import asyncio
 import hashlib
 import re
 import secrets
@@ -13,6 +12,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.api.deps import UserRole, get_db, require_role
 from app.models.database import transaction_context
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.authz_policy import (
     direct_vault_admin_ids,
@@ -212,7 +214,7 @@ async def list_organizations(
     try:
         user_role = user.get("role", "")
         if user_role in ("superadmin", "admin"):
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(db,
                 conn.execute,
                 """SELECT o.id, o.name, o.description, o.created_at, o.updated_at,
                           COUNT(DISTINCT om.user_id) as member_count,
@@ -224,7 +226,7 @@ async def list_organizations(
                    ORDER BY o.name""",
             )
         else:
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(db,
                 conn.execute,
                 """SELECT o.id, o.name, o.description, o.created_at, o.updated_at,
                           COUNT(DISTINCT om2.user_id) as member_count,
@@ -238,7 +240,7 @@ async def list_organizations(
                    ORDER BY o.name""",
                 (user["id"],),
             )
-        rows = await asyncio.to_thread(cursor.fetchall)
+        rows = await to_thread_on_connection(db, cursor.fetchall)
         organizations = []
         for row in rows:
             organizations.append(
@@ -277,7 +279,7 @@ async def create_organization(
             for attempt in (0, 1):
                 candidate_slug = slug if attempt == 0 else f"{slug}-2"
                 try:
-                    cursor = await asyncio.to_thread(
+                    cursor = await to_thread_on_connection(db,
                         conn.execute,
                         """INSERT INTO organizations (name, description, slug, created_by)
                            VALUES (?, ?, ?, ?)""",
@@ -286,18 +288,18 @@ async def create_organization(
                     org_id = cursor.lastrowid
 
                     # Add creator as owner (same transaction as the org row)
-                    await asyncio.to_thread(
+                    await to_thread_on_connection(db,
                         conn.execute,
                         "INSERT INTO org_members (org_id, user_id, role)"
                         " VALUES (?, ?, 'owner')",
                         (org_id, user["id"]),
                     )
 
-                    await asyncio.to_thread(conn.commit)
+                    await to_thread_on_connection(db, conn.commit)
                     slug = candidate_slug
                     break
                 except sqlite3.IntegrityError:
-                    await asyncio.to_thread(conn.rollback)
+                    await to_thread_on_connection(db, conn.rollback)
                     if attempt == 1:
                         raise
         except sqlite3.IntegrityError:
@@ -307,7 +309,7 @@ async def create_organization(
             )
 
         # Fetch created organization
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT o.id, o.name, o.description, o.slug, o.created_at, o.updated_at,
                       COUNT(DISTINCT om.user_id) as member_count,
@@ -319,7 +321,7 @@ async def create_organization(
                GROUP BY o.id""",
             (org_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(db, cursor.fetchone)
         return {
             "id": row[0],
             "name": row[1],
@@ -345,28 +347,28 @@ async def get_organization(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists first (before revealing membership info)
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check user is member
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (org_id, user["id"]),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(
                 status_code=403,
                 detail="Access denied: not a member of this organization",
             )
 
         # Fetch organization details
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT o.id, o.name, o.description, o.slug, o.created_at, o.updated_at,
                       COUNT(DISTINCT om.user_id) as member_count,
@@ -378,7 +380,7 @@ async def get_organization(
                GROUP BY o.id""",
             (org_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(db, cursor.fetchone)
 
         org = {
             "id": row[0],
@@ -392,7 +394,7 @@ async def get_organization(
         }
 
         # Fetch members
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT u.id, u.username, u.full_name, om.role, om.joined_at
                FROM org_members om JOIN users u ON om.user_id = u.id
@@ -400,7 +402,7 @@ async def get_organization(
             (org_id,),
         )
         members = []
-        for member_row in await asyncio.to_thread(cursor.fetchall):
+        for member_row in await to_thread_on_connection(db, cursor.fetchall):
             members.append(
                 {
                     "id": member_row[0],
@@ -431,21 +433,21 @@ async def update_organization(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check user is admin or owner
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?",
             (org_id, user["id"]),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(db, cursor.fetchone)
         if not row or row[0] not in ("owner", "admin"):
             raise HTTPException(
                 status_code=403,
@@ -540,7 +542,7 @@ async def update_organization(
                     "vault_count": row[7] or 0,
                 }
 
-        return await asyncio.to_thread(_update_organization)
+        return await to_thread_on_connection(db, _update_organization)
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
         # the dependency releases it (#798 AC4)
@@ -556,30 +558,30 @@ async def list_org_members(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check user is member (or superadmin/admin who can see all)
         user_role = user.get("role", "")
         if user_role not in ("superadmin", "admin"):
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(db,
                 conn.execute,
                 "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
                 (org_id, user["id"]),
             )
-            if not await asyncio.to_thread(cursor.fetchone):
+            if not await to_thread_on_connection(db, cursor.fetchone):
                 raise HTTPException(
                     status_code=403,
                     detail="Access denied: not a member of this organization",
                 )
 
         # Fetch members
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT u.id, u.username, u.full_name, om.role, om.joined_at
                FROM org_members om JOIN users u ON om.user_id = u.id
@@ -587,7 +589,7 @@ async def list_org_members(
             (org_id,),
         )
         members = []
-        for row in await asyncio.to_thread(cursor.fetchall):
+        for row in await to_thread_on_connection(db, cursor.fetchall):
             members.append(
                 {
                     "user_id": row[0],
@@ -615,28 +617,28 @@ async def add_org_member(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
         # Check target user exists and is active
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id, username, full_name FROM users WHERE id = ? AND is_active = 1",
             (req.user_id,),
         )
-        target_user = await asyncio.to_thread(cursor.fetchone)
+        target_user = await to_thread_on_connection(db, cursor.fetchone)
         if not target_user:
             raise HTTPException(
                 status_code=404,
@@ -646,12 +648,12 @@ async def add_org_member(
         # Only org owners can add other owners
         if req.role == "owner":
             # Check if caller is actually an owner (not just admin)
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(db,
                 conn.execute,
                 "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?",
                 (org_id, user["id"]),
             )
-            caller_role_row = await asyncio.to_thread(cursor.fetchone)
+            caller_role_row = await to_thread_on_connection(db, cursor.fetchone)
             if not caller_role_row or caller_role_row[0] != "owner":
                 raise HTTPException(
                     status_code=403,
@@ -659,12 +661,12 @@ async def add_org_member(
                 )
 
         # Check not already member
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (org_id, req.user_id),
         )
-        if await asyncio.to_thread(cursor.fetchone):
+        if await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(
                 status_code=409,
                 detail="User is already a member of this organization",
@@ -731,7 +733,7 @@ async def add_org_member(
                     "joined_at": row[4],
                 }
 
-        return await asyncio.to_thread(_add_member)
+        return await to_thread_on_connection(db, _add_member)
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
         # the dependency releases it (#798 AC4)
@@ -786,16 +788,16 @@ async def create_org_invite(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
@@ -804,7 +806,7 @@ async def create_org_invite(
         # Fail closed at creation time for identifiers that could never be
         # redeemed (issue #560 C24, #721 AC8): the shared helper applies the
         # exact checks resend re-asserts.
-        await asyncio.to_thread(_assert_invite_redeemable, conn, req.email)
+        await to_thread_on_connection(db, _assert_invite_redeemable, conn, req.email)
 
         # Issue #1043 residual 1: the invite INSERT above committed on
         # autocommit reads — a caller demoted between the outer privilege
@@ -845,7 +847,7 @@ async def create_org_invite(
                     "token": raw_token,
                 }
 
-        return await asyncio.to_thread(_create_invite)
+        return await to_thread_on_connection(db, _create_invite)
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
         # the dependency releases it (#798 AC4)
@@ -863,29 +865,29 @@ async def resend_org_invite(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
         # Fetch existing invite
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT id, email, role, revoked_at, accepted_at
                FROM org_invites WHERE id = ? AND org_id = ?""",
             (invite_id, org_id),
         )
-        invite = await asyncio.to_thread(cursor.fetchone)
+        invite = await to_thread_on_connection(db, cursor.fetchone)
         if not invite:
             raise HTTPException(status_code=404, detail="Invite not found")
 
@@ -898,7 +900,7 @@ async def resend_org_invite(
         # Re-assert the same redeemability checks creation applies (issue #721
         # AC8): an invite whose invitee has since become unable to redeem it
         # (e.g. global role dropped below member) must not be re-minted.
-        await asyncio.to_thread(_assert_invite_redeemable, conn, invite[1])
+        await to_thread_on_connection(db, _assert_invite_redeemable, conn, invite[1])
 
         # Issue #1043 residual 1: the token re-mint UPDATE committed on
         # autocommit reads — a caller demoted after the outer check still
@@ -944,7 +946,7 @@ async def resend_org_invite(
                     "token": raw_token,
                 }
 
-        return await asyncio.to_thread(_resend_invite)
+        return await to_thread_on_connection(db, _resend_invite)
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
         # the dependency releases it (#798 AC4)
@@ -962,28 +964,28 @@ async def revoke_org_invite(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
         # Fetch existing invite
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id, revoked_at FROM org_invites WHERE id = ? AND org_id = ?",
             (invite_id, org_id),
         )
-        invite = await asyncio.to_thread(cursor.fetchone)
+        invite = await to_thread_on_connection(db, cursor.fetchone)
         if not invite:
             raise HTTPException(status_code=404, detail="Invite not found")
 
@@ -1018,7 +1020,7 @@ async def revoke_org_invite(
                 )
                 return {"message": "Invite revoked", "invite_id": invite_id}
 
-        return await asyncio.to_thread(_revoke_invite)
+        return await to_thread_on_connection(db, _revoke_invite)
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
         # the dependency releases it (#798 AC4)
@@ -1034,22 +1036,22 @@ async def list_org_invites(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT id, org_id, email, token_hash, role, expires_at, created_at,
                       created_by_user_id, accepted_at, accepted_by_user_id, revoked_at
@@ -1058,7 +1060,7 @@ async def list_org_invites(
             (org_id,),
         )
         invites = []
-        for row in await asyncio.to_thread(cursor.fetchall):
+        for row in await to_thread_on_connection(db, cursor.fetchall):
             invite = _org_invite_row(row)
             invites.append(
                 {
@@ -1093,14 +1095,14 @@ async def accept_org_invite(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Look up invite by token hash
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT id, org_id, email, role, expires_at, revoked_at,
                       accepted_at, accepted_by_user_id
                FROM org_invites WHERE token_hash = ?""",
             (token_hash,),
         )
-        invite = await asyncio.to_thread(cursor.fetchone)
+        invite = await to_thread_on_connection(db, cursor.fetchone)
         if not invite:
             raise HTTPException(status_code=400, detail="Invalid or expired invite")
 
@@ -1115,12 +1117,12 @@ async def accept_org_invite(
         # SECURITY: invite email must match authenticated user's username
         # (users table has no email column, so we match against username;
         # usernames are unique and case-insensitive, providing equivalent security)
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT username FROM users WHERE id = ?",
             (user["id"],),
         )
-        user_row = await asyncio.to_thread(cursor.fetchone)
+        user_row = await to_thread_on_connection(db, cursor.fetchone)
         if not user_row or user_row[0].lower() != invite_email.lower():
             raise HTTPException(
                 status_code=403,
@@ -1131,12 +1133,12 @@ async def accept_org_invite(
 
         # Check if already a member (fast-path to avoid the atomic block for the
         # common case; the authoritative guard is the transactional INSERT below).
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (org_id, user["id"]),
         )
-        if await asyncio.to_thread(cursor.fetchone):
+        if await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(
                 status_code=409,
                 detail="You are already a member of this organization",
@@ -1147,7 +1149,7 @@ async def accept_org_invite(
         # BEGIN IMMEDIATE takes the write lock; the invite's token/revoked/
         # accepted state is then re-read under it (issue #1219) before the INSERT.
         try:
-            await asyncio.to_thread(conn.execute, "BEGIN IMMEDIATE")
+            await to_thread_on_connection(db, conn.execute, "BEGIN IMMEDIATE")
             try:
                 # Issue #1219: revoked_at/accepted_at were last read on an
                 # autocommit connection BEFORE this transaction opened, so a
@@ -1158,23 +1160,23 @@ async def accept_org_invite(
                 # state cannot be enumerated. Matching token_hash also makes a
                 # resend that re-minted the token in the window invalidate
                 # this (old) token.
-                current = await asyncio.to_thread(
+                current = await to_thread_on_connection(db,
                     conn.execute,
                     "SELECT revoked_at, accepted_at FROM org_invites "
                     "WHERE id = ? AND token_hash = ?",
                     (invite_id, token_hash),
                 )
-                row = await asyncio.to_thread(current.fetchone)
+                row = await to_thread_on_connection(db, current.fetchone)
                 if not row or row[0] or row[1]:
                     # Roll back BEFORE raising so the transaction is closed
                     # before HTTPException propagates (mirrors the
                     # IntegrityError branch below).
-                    await asyncio.to_thread(conn.rollback)
+                    await to_thread_on_connection(db, conn.rollback)
                     raise HTTPException(
                         status_code=400, detail="Invalid or expired invite"
                     )
 
-                await asyncio.to_thread(
+                await to_thread_on_connection(db,
                     conn.execute,
                     "INSERT INTO org_members (org_id, user_id, role) VALUES (?, ?, ?)",
                     (org_id, user["id"], role),
@@ -1183,34 +1185,34 @@ async def accept_org_invite(
                 if "UNIQUE constraint failed" in str(e):
                     # Roll back BEFORE raising so the transaction is closed before
                     # HTTPException propagates past the outer sqlite3.Error handler.
-                    await asyncio.to_thread(conn.rollback)
+                    await to_thread_on_connection(db, conn.rollback)
                     raise HTTPException(
                         status_code=409,
                         detail="You are already a member of this organization",
                     )
                 raise
 
-            await asyncio.to_thread(
+            await to_thread_on_connection(db,
                 conn.execute,
                 """UPDATE org_invites
                    SET accepted_at = ?, accepted_by_user_id = ?
                    WHERE id = ?""",
                 (now, user["id"], invite_id),
             )
-            await asyncio.to_thread(conn.commit)
+            await to_thread_on_connection(db, conn.commit)
         except sqlite3.Error:
-            await asyncio.to_thread(conn.rollback)
+            await to_thread_on_connection(db, conn.rollback)
             raise
 
         # Fetch membership details
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT u.id, u.username, u.full_name, om.role, om.joined_at
                FROM org_members om JOIN users u ON om.user_id = u.id
                WHERE om.org_id = ? AND om.user_id = ?""",
             (org_id, user["id"]),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(db, cursor.fetchone)
         return {
             "user_id": row[0],
             "username": row[1],
@@ -1237,28 +1239,28 @@ async def update_org_member_role(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
         # Fetch target member's current role
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?",
             (org_id, member_user_id),
         )
-        target_row = await asyncio.to_thread(cursor.fetchone)
+        target_row = await to_thread_on_connection(db, cursor.fetchone)
         if not target_row:
             raise HTTPException(status_code=404, detail="Member not found")
         if target_row[0] == "owner":
@@ -1329,7 +1331,7 @@ async def update_org_member_role(
                     )
                 return row
 
-        row = await asyncio.to_thread(_update_member_role)
+        row = await to_thread_on_connection(db, _update_member_role)
 
         return {
             "user_id": row[0],
@@ -1355,28 +1357,28 @@ async def remove_org_member(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check caller is admin or owner
-        if not await asyncio.to_thread(_is_org_admin_or_owner, conn, org_id, user["id"]):
+        if not await to_thread_on_connection(db, _is_org_admin_or_owner, conn, org_id, user["id"]):
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
         # Check target member exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?",
             (org_id, member_user_id),
         )
-        target_row = await asyncio.to_thread(cursor.fetchone)
+        target_row = await to_thread_on_connection(db, cursor.fetchone)
         if not target_row:
             raise HTTPException(
                 status_code=404,
@@ -1468,7 +1470,7 @@ async def remove_org_member(
                         ),
                     )
 
-        await asyncio.to_thread(_remove_member)
+        await to_thread_on_connection(db, _remove_member)
 
         return {
             "message": "Member removed",
@@ -1495,21 +1497,21 @@ async def transfer_ownership(
     """Transfer organization ownership to another member (current owner or superadmin only)."""
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         if user.get("role") != "superadmin":
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(db,
                 conn.execute,
                 "SELECT role FROM org_members WHERE org_id = ? AND user_id = ?",
                 (org_id, user["id"]),
             )
-            row = await asyncio.to_thread(cursor.fetchone)
+            row = await to_thread_on_connection(db, cursor.fetchone)
             if not row or row[0] != "owner":
                 raise HTTPException(
                     status_code=403,
@@ -1519,14 +1521,14 @@ async def transfer_ownership(
         if req.new_owner_user_id == user.get("id"):
             raise HTTPException(status_code=400, detail="Cannot transfer ownership to yourself")
 
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             """SELECT u.id FROM users u
                JOIN org_members om ON u.id = om.user_id
                WHERE u.id = ? AND om.org_id = ? AND u.is_active = 1""",
             (req.new_owner_user_id, org_id),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(
                 status_code=400,
                 detail="New owner must be an active member of the organization",
@@ -1581,7 +1583,7 @@ async def transfer_ownership(
                     )
 
         try:
-            await asyncio.to_thread(_transfer_ownership)
+            await to_thread_on_connection(db, _transfer_ownership)
         except sqlite3.Error:
             raise HTTPException(status_code=500, detail="Failed to transfer ownership")
 
@@ -1606,12 +1608,12 @@ async def delete_organization(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check organization exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT 1 FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Delete organization (FK cascades handle org_members, groups, group_members,
@@ -1643,7 +1645,7 @@ async def delete_organization(
                         ),
                     )
 
-        await asyncio.to_thread(_delete_organization)
+        await to_thread_on_connection(db, _delete_organization)
 
         return {
             "message": "Organization deleted",
@@ -1691,16 +1693,16 @@ async def set_prompt_override(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check org exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Authz: caller must be org admin or owner (superadmin bypasses this check)
-        if user.get("role") != "superadmin" and not await asyncio.to_thread(
+        if user.get("role") != "superadmin" and not await to_thread_on_connection(db,
             _is_org_admin_or_owner, conn, org_id, user["id"]
         ):
             raise HTTPException(
@@ -1733,12 +1735,12 @@ async def set_prompt_override(
                 except ValueError as e:
                     raise HTTPException(status_code=404, detail=str(e))
 
-        await asyncio.to_thread(_set_override)
+        await to_thread_on_connection(db, _set_override)
 
         store = PromptVersionStore(conn)
         # Return the effective version
-        effective = await asyncio.to_thread(store.resolve_for_org, org_id)
-        is_override = (await asyncio.to_thread(store.get_for_org, org_id)) is not None
+        effective = await to_thread_on_connection(db, store.resolve_for_org, org_id)
+        is_override = (await to_thread_on_connection(db, store.get_for_org, org_id)) is not None
 
         return PromptOverrideResponse(
             version=effective.version,
@@ -1766,16 +1768,16 @@ async def clear_prompt_override(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check org exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Authz: caller must be org admin or owner (superadmin bypasses this check)
-        if user.get("role") != "superadmin" and not await asyncio.to_thread(
+        if user.get("role") != "superadmin" and not await to_thread_on_connection(db,
             _is_org_admin_or_owner, conn, org_id, user["id"]
         ):
             raise HTTPException(
@@ -1798,11 +1800,11 @@ async def clear_prompt_override(
                     )
                 PromptVersionStore(conn).clear_org_override(org_id, commit=False)
 
-        await asyncio.to_thread(_clear_override)
+        await to_thread_on_connection(db, _clear_override)
 
         store = PromptVersionStore(conn)
         # Return the effective version (now the global active)
-        effective = await asyncio.to_thread(store.resolve_for_org, org_id)
+        effective = await to_thread_on_connection(db, store.resolve_for_org, org_id)
         if effective is None:
             raise HTTPException(
                 status_code=404,
@@ -1832,23 +1834,23 @@ async def get_prompt_override(
     conn = db  # request-scoped Depends(get_db) connection (#798 AC4)
     try:
         # Check org exists
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(db, cursor.fetchone):
             raise HTTPException(status_code=404, detail="Organization not found")
 
         # Check user is member of org (or superadmin/admin who can see all)
         user_role = user.get("role", "")
         if user_role not in ("superadmin", "admin"):
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(db,
                 conn.execute,
                 "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
                 (org_id, user["id"]),
             )
-            if not await asyncio.to_thread(cursor.fetchone):
+            if not await to_thread_on_connection(db, cursor.fetchone):
                 raise HTTPException(
                     status_code=403,
                     detail="Access denied: not a member of this organization",
@@ -1857,8 +1859,8 @@ async def get_prompt_override(
         from app.services.prompt_store import PromptVersionStore
 
         store = PromptVersionStore(conn)
-        is_override = (await asyncio.to_thread(store.get_for_org, org_id)) is not None
-        effective = await asyncio.to_thread(store.resolve_for_org, org_id)
+        is_override = (await to_thread_on_connection(db, store.get_for_org, org_id)) is not None
+        effective = await to_thread_on_connection(db, store.resolve_for_org, org_id)
         if effective is None:
             raise HTTPException(
                 status_code=404,

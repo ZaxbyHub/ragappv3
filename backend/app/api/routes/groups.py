@@ -1,6 +1,5 @@
 """Groups management routes (admin panel)."""
 
-import asyncio
 import sqlite3
 from collections.abc import Callable
 from typing import List, Optional
@@ -17,6 +16,9 @@ from app.api.deps import (
     resolve_granted_by,
 )
 from app.models.database import transaction_context
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.authz_policy import (
     direct_vault_admin_ids,
@@ -234,12 +236,12 @@ async def list_groups(
     user_org_ids = []
     if user_role != "superadmin":
         # Get the user's org memberships
-        org_cursor = await asyncio.to_thread(
+        org_cursor = await to_thread_on_connection(db,
             db.execute,
             "SELECT org_id FROM org_members WHERE user_id = ?",
             (user_id,),
         )
-        user_org_rows = await asyncio.to_thread(org_cursor.fetchall)
+        user_org_rows = await to_thread_on_connection(db, org_cursor.fetchall)
         user_org_ids = [row[0] for row in user_org_rows]
 
     # Build WHERE clause for search and org filtering
@@ -262,17 +264,17 @@ async def list_groups(
 
     # Get total count with search filter
     total_query = f"SELECT COUNT(*) FROM groups g {where_clause}"
-    total_cursor = await asyncio.to_thread(
+    total_cursor = await to_thread_on_connection(db,
         db.execute,
         total_query,
         tuple(params),
     )
-    total_row = await asyncio.to_thread(total_cursor.fetchone)
+    total_row = await to_thread_on_connection(db, total_cursor.fetchone)
     total = total_row[0]
 
     # Fetch groups with search filter
     query_params = params + [per_page, skip]
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         f"""
         SELECT
@@ -290,7 +292,7 @@ async def list_groups(
         """,
         tuple(query_params),
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(db, cursor.fetchall)
 
     groups = [
         GroupResponse(
@@ -348,30 +350,30 @@ async def create_group(
         )
 
     # Check that org_id exists
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id FROM organizations WHERE id = ?",
         (target_org_id,),
     )
-    org_row = await asyncio.to_thread(cursor.fetchone)
+    org_row = await to_thread_on_connection(db, cursor.fetchone)
     if not org_row:
         raise HTTPException(status_code=404, detail="Organization not found")
 
     # Verify user is superadmin or member of the target org
     if user_role != "superadmin":
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             db.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (target_org_id, user_id),
         )
-        membership = await asyncio.to_thread(cursor.fetchone)
+        membership = await to_thread_on_connection(db, cursor.fetchone)
         if not membership:
             raise HTTPException(
                 status_code=403,
                 detail="You must be a member of the organization to create groups",
             )
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         INSERT INTO groups (org_id, name, description)
@@ -380,10 +382,10 @@ async def create_group(
         (target_org_id, request.name, request.description),
     )
     group_id = cursor.lastrowid
-    await asyncio.to_thread(db.commit)
+    await to_thread_on_connection(db, db.commit)
 
     # Fetch the created group with organization name
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT
@@ -399,7 +401,7 @@ async def create_group(
         """,
         (group_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(db, cursor.fetchone)
 
     if not row:
         raise HTTPException(status_code=404, detail="Group not found after creation")
@@ -427,7 +429,7 @@ async def get_group(
 
     Requires admin role.
     """
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT
@@ -443,7 +445,7 @@ async def get_group(
         """,
         (group_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(db, cursor.fetchone)
 
     if not row:
         raise HTTPException(status_code=404, detail="Group not found")
@@ -477,12 +479,12 @@ async def update_group(
     User must be a member of the group's organization (or superadmin).
     """
     # Verify group exists and get its org_id
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id, org_id FROM groups WHERE id = ?",
         (group_id,),
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
@@ -495,12 +497,12 @@ async def update_group(
     user_role = user.get("role", "")
     user_id = user.get("id")
     if user_role != "superadmin":
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             db.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (group_org_id, user_id),
         )
-        membership = await asyncio.to_thread(cursor.fetchone)
+        membership = await to_thread_on_connection(db, cursor.fetchone)
         if not membership:
             raise HTTPException(
                 status_code=403,
@@ -521,7 +523,7 @@ async def update_group(
 
     if not updates:
         # No updates requested, just return current group
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             db.execute,
             """
             SELECT
@@ -537,7 +539,7 @@ async def update_group(
             """,
             (group_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(db, cursor.fetchone)
 
         if not row:
             raise HTTPException(status_code=404, detail="Group not found")
@@ -553,7 +555,7 @@ async def update_group(
 
     params.append(group_id)
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         f"""
         UPDATE groups
@@ -566,10 +568,10 @@ async def update_group(
     if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Group not found")
 
-    await asyncio.to_thread(db.commit)
+    await to_thread_on_connection(db, db.commit)
 
     # Fetch updated group
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT
@@ -585,7 +587,7 @@ async def update_group(
         """,
         (group_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(db, cursor.fetchone)
 
     if not row:
         raise HTTPException(status_code=404, detail="Group not found after update")
@@ -615,12 +617,12 @@ async def delete_group(
     Cascades to delete group_members and vault_group_access entries.
     """
     # Verify group exists and get its org_id
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id, org_id FROM groups WHERE id = ?",
         (group_id,),
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
@@ -633,12 +635,12 @@ async def delete_group(
     user_role = user.get("role", "")
     user_id = user.get("id")
     if user_role != "superadmin":
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             db.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (group_org_id, user_id),
         )
-        membership = await asyncio.to_thread(cursor.fetchone)
+        membership = await to_thread_on_connection(db, cursor.fetchone)
         if not membership:
             raise HTTPException(
                 status_code=403,
@@ -677,7 +679,7 @@ async def delete_group(
                     ),
                 )
 
-    await asyncio.to_thread(_delete_group)
+    await to_thread_on_connection(db, _delete_group)
 
 
 @router.get("/{group_id}/members", response_model=List[GroupMemberResponse])
@@ -694,19 +696,19 @@ async def get_group_members(
     Requires admin role.
     """
     # Verify group exists
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id FROM groups WHERE id = ?",
         (group_id,),
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
     if not await evaluate(user, "group", group_id, "read"):
         raise HTTPException(status_code=403, detail="No access to this group")
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT u.id, u.username, u.full_name
@@ -717,7 +719,7 @@ async def get_group_members(
         """,
         (group_id,),
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(db, cursor.fetchall)
 
     return [
         GroupMemberResponse(
@@ -740,10 +742,10 @@ async def get_eligible_members(
 
     These are the only users who can be validly added as group members.
     """
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute, "SELECT id, org_id FROM groups WHERE id = ?", (group_id,)
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
@@ -752,7 +754,7 @@ async def get_eligible_members(
 
     org_id = group_row[1]
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """SELECT u.id, u.username, u.full_name
            FROM users u
@@ -761,7 +763,7 @@ async def get_eligible_members(
            ORDER BY u.username""",
         (org_id,),
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(db, cursor.fetchall)
 
     return [
         GroupMemberResponse(id=row[0], username=row[1], full_name=row[2] or "")
@@ -785,12 +787,12 @@ async def update_group_members(
     Requires admin role.
     """
     # Verify group exists and get its org_id
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id, org_id FROM groups WHERE id = ?",
         (group_id,),
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
@@ -803,12 +805,12 @@ async def update_group_members(
     user_role = user.get("role", "")
     user_id = user.get("id")
     if user_role != "superadmin":
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             db.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (group_org_id, user_id),
         )
-        membership = await asyncio.to_thread(cursor.fetchone)
+        membership = await to_thread_on_connection(db, cursor.fetchone)
         if not membership:
             raise HTTPException(
                 status_code=403,
@@ -882,10 +884,10 @@ async def update_group_members(
                     ),
                 )
 
-    await asyncio.to_thread(_update_members)
+    await to_thread_on_connection(db, _update_members)
 
     # Fetch and return updated members
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT u.id, u.username, u.full_name
@@ -896,7 +898,7 @@ async def update_group_members(
         """,
         (group_id,),
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(db, cursor.fetchall)
 
     return [
         GroupMemberResponse(
@@ -922,19 +924,19 @@ async def get_group_vaults(
     Requires admin role.
     """
     # Verify group exists
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id FROM groups WHERE id = ?",
         (group_id,),
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
     if not await evaluate(user, "group", group_id, "read"):
         raise HTTPException(status_code=403, detail="No access to this group")
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT v.id, v.name, v.org_id, COALESCE(vga.permission, 'read')
@@ -945,7 +947,7 @@ async def get_group_vaults(
         """,
         (group_id,),
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(db, cursor.fetchall)
 
     return [
         GroupVaultResponse(
@@ -975,12 +977,12 @@ async def update_group_vaults(
     Requires admin role.
     """
     # Verify group exists and get its org_id
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         "SELECT id, org_id FROM groups WHERE id = ?",
         (group_id,),
     )
-    group_row = await asyncio.to_thread(cursor.fetchone)
+    group_row = await to_thread_on_connection(db, cursor.fetchone)
     if not group_row:
         raise HTTPException(status_code=404, detail="Group not found")
 
@@ -993,12 +995,12 @@ async def update_group_vaults(
     user_role = user.get("role", "")
     user_id = user.get("id")
     if user_role != "superadmin":
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(db,
             db.execute,
             "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
             (group_org_id, user_id),
         )
-        membership = await asyncio.to_thread(cursor.fetchone)
+        membership = await to_thread_on_connection(db, cursor.fetchone)
         if not membership:
             raise HTTPException(
                 status_code=403,
@@ -1118,10 +1120,10 @@ async def update_group_vaults(
                     ),
                 )
 
-    await asyncio.to_thread(_update_vaults)
+    await to_thread_on_connection(db, _update_vaults)
 
     # Fetch and return updated vaults with permissions
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(db,
         db.execute,
         """
         SELECT v.id, v.name, v.org_id, COALESCE(vga.permission, 'read')
@@ -1132,7 +1134,7 @@ async def update_group_vaults(
         """,
         (group_id,),
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(db, cursor.fetchall)
 
     return [
         GroupVaultResponse(

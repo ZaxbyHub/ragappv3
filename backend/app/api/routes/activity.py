@@ -59,7 +59,6 @@ static text — the vault set is bound as one JSON array consumed through
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import sqlite3
@@ -70,6 +69,9 @@ from pydantic import BaseModel
 
 from app.api.deps import get_current_active_user, get_db, get_user_accessible_vault_ids
 from app.config import settings
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.services.job_lease import ensure_jobs_schema, redact_legacy_error_text
 
 router = APIRouter(prefix="/activity", tags=["activity"])
@@ -641,7 +643,7 @@ async def list_activity_jobs(
             limit=limit,
         )
 
-    rows, windows = await asyncio.to_thread(_collect)
+    rows, windows = await to_thread_on_connection(db, _collect)
 
 
     token = _canonical_token(windows)

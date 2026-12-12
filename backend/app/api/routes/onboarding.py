@@ -24,7 +24,6 @@ client-only heuristics:
 user explicitly dismissed it.
 """
 
-import asyncio
 import logging
 import sqlite3
 from datetime import datetime, timezone
@@ -34,6 +33,9 @@ from pydantic import BaseModel
 
 from app.api.deps import get_current_active_user, get_db
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 
 logger = logging.getLogger(__name__)
@@ -65,20 +67,20 @@ async def get_onboarding_milestones(
 ) -> OnboardingMilestones:
     user_id = user["id"]
 
-    vault_row = await asyncio.to_thread(
+    vault_row = await to_thread_on_connection(conn,
         _fetch_one,
         conn,
         "SELECT 1 FROM vaults WHERE owner_id = ? LIMIT 1",
         (user_id,),
     )
-    upload_row = await asyncio.to_thread(
+    upload_row = await to_thread_on_connection(conn,
         _fetch_one,
         conn,
         "SELECT 1 FROM files f JOIN vaults v ON f.vault_id = v.id "
         "WHERE v.owner_id = ? AND f.status = 'indexed' LIMIT 1",
         (user_id,),
     )
-    question_row = await asyncio.to_thread(
+    question_row = await to_thread_on_connection(conn,
         _fetch_one,
         conn,
         "SELECT 1 FROM chat_messages cm JOIN chat_sessions cs "
@@ -86,7 +88,7 @@ async def get_onboarding_milestones(
         "WHERE cs.user_id = ? AND cm.role = 'user' LIMIT 1",
         (user_id,),
     )
-    state_row = await asyncio.to_thread(
+    state_row = await to_thread_on_connection(conn,
         _fetch_one,
         conn,
         "SELECT citation_opened_at, checklist_dismissed_at "
@@ -163,7 +165,7 @@ async def mark_citation_opened(
     _csrf: str = Depends(csrf_protect),
 ) -> OnboardingWriteAck:
     try:
-        await asyncio.to_thread(_record_citation_opened, conn, user["id"])
+        await to_thread_on_connection(conn, _record_citation_opened, conn, user["id"])
     except sqlite3.Error:
         logger.exception(
             "Failed to record citation-opened milestone for user %s", user["id"]
@@ -181,7 +183,7 @@ async def dismiss_checklist(
     _csrf: str = Depends(csrf_protect),
 ) -> OnboardingWriteAck:
     try:
-        await asyncio.to_thread(_record_dismissal, conn, user["id"])
+        await to_thread_on_connection(conn, _record_dismissal, conn, user["id"])
     except sqlite3.Error:
         logger.exception(
             "Failed to record checklist dismissal for user %s", user["id"]
