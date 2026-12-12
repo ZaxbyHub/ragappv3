@@ -21,10 +21,9 @@ RAGAPPv3 has two test ecosystems:
 - **Frontend** — Vitest + React Testing Library + jsdom, under `frontend/src/`.
   Run from `frontend/`. `npm test` = `vitest run`.
 
-There is no Bun, no `bun:test`, no `test_runner` tool, and no per-OS test
-matrix — every test job is Ubuntu-only (`.github/workflows/ci.yml`). The one
-Windows/macOS job, Native lock install (issue #801), installs the locks and
-runs no tests.
+The core test jobs run on Ubuntu. Windows grouped stop smoke runs on
+Windows, and Native lock install checks Windows and macOS on relevant
+changes. The job inventory is in `ci-compatibility-audit`.
 
 ---
 
@@ -79,17 +78,17 @@ marker or flag needed.
 
 ### CI-equivalent backend run
 
-CI runs **only a narrow targeted subset**, plus `ruff`:
+CI runs Ruff and the full backend `tests/` suite with xdist and an inline
+coverage gate. Use the watchdog command in `ci-compatibility-audit` to mirror
+hosted timeout behavior.
 
 ```bash
-# from backend/  — exact CI test invocation
+# from backend/
 ruff check .
-pytest --tb=short -v tests/test_path_prefix.py tests/test_auth_routes.py tests/test_main_catchall.py
+pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing tests/
 ```
 
-CI does **not** run the whole backend suite. That means a green CI does not
-prove your changed area is tested — **always also run the tests for the area you
-touched locally** (e.g. `pytest -q tests/test_tags_routes.py`).
+Run the tests around your change first for fast feedback.
 
 ---
 
@@ -116,33 +115,29 @@ npm run test:watch
 
 ### CI-equivalent frontend run
 
-The frontend job runs, in order: typecheck, lint, an API smoke subset, the full
-test run, then several builds. Reproduce locally before pushing:
+After installing dependencies, CI checks the toolchain and runs its two
+Frontend-toolchain pytest contract nodes. From `frontend/` the npm checks are:
 
 ```bash
-# from frontend/
 npm run typecheck
-npm run lint          # eslint src --max-warnings 0  (zero-warning gate)
-# CI's API smoke subset (runs before the full suite):
+npm run typecheck:contracts
+npm run lint
 npm test -- src/lib/api.test.ts src/lib/api.csrf.test.ts src/lib/api.sse.test.ts src/pages/WikiPage.sse.test.tsx src/stores/useAuthStore.api-base.test.ts
-npm test              # full vitest run
-npm run build         # tsc && vite build
+npm run test:a11y
+npm test
+npm run test:coverage
+npm run build
 ```
 
-`npm run lint` is a hard zero-warning gate (`--max-warnings 0`) — a single
-eslint warning fails CI. `npm run build` runs `tsc` first, so a type error
-fails the build too.
+CI also builds for `/knowledgevault` with an explicit API URL and for
+`/meridian` with a derived API URL. Use `ci-compatibility-audit` for the full
+mirror and the separate Playwright jobs. ESLint warnings fail the lint gate.
 
 ---
 
 ## Quality-contract scripts (repo root)
 
-The **Quality contracts** CI job runs two scripts from the repo root:
-
-```bash
-python scripts/check_config_contract.py     # env/config contract across surfaces
-python scripts/check_pr_scope_drift.py       # flags auth-test drift, CI-tooling drift
-```
+Run the Quality contracts list in the `Local Mirror Commands` section of `ci-compatibility-audit` from the repository root. Path-filtered jobs are conditional: check which filters match this diff and record why each skipped job is expected; do not infer that every job must run on every PR.
 
 `check_pr_scope_drift.py` diffs against `origin/master` (or `GITHUB_BASE_REF` /
 `PR_SCOPE_DRIFT_BASE`). Locally it needs the branch history, so fetch
@@ -152,8 +147,8 @@ python scripts/check_pr_scope_drift.py       # flags auth-test drift, CI-tooling
 
 ## Reading CI failure logs
 
-CI is a single PR-triggered workflow with four jobs: **Frontend**,
-**Backend**, **Quality contracts**, **SAST**. When one is red:
+Find the failing job in the PR check rollup. The current job inventory and
+path filters are in `ci-compatibility-audit`.
 
 ```bash
 # List checks for the PR and find the failing job
@@ -180,8 +175,7 @@ changing anything.
 
 ## Confirming a pre-existing failure
 
-Before calling a failure "pre-existing," prove it on `master` without disturbing
-your working tree. Use a git worktree (safer than `git stash`):
+Before classifying a failure as also present on `master`, reproduce the same failure there without disturbing your working tree. Use a git worktree (safer than `git stash`):
 
 ```bash
 git worktree add /tmp/ragapp-master origin/master
@@ -192,9 +186,8 @@ git worktree add /tmp/ragapp-master origin/master
 git worktree remove /tmp/ragapp-master
 ```
 
-- Fails on `master` too → pre-existing. Note it in the PR body; do not fix unless
-  scoped.
-- Fails only on your branch → you introduced it. Fix before pushing.
+- Fails on `master` too → record the reproduction and the changed-file comparison. Fix it if it is in scope; otherwise route a concrete follow-up per `CONTRIBUTING.md` rather than leaving it undocumented.
+- Fails only on your branch → treat it as introduced and fix before pushing.
 
 **Check your own session history first** — a test you edited earlier this session
 is not "pre-existing."
@@ -245,7 +238,7 @@ buffer small.
 
 ## Before you push
 
-1. Backend touched → `ruff check .` + the CI subset + your changed-area tests, from `backend/`.
+1. Backend touched → Run `ruff check .` and your changed-area tests from `backend/`. Use the full CI-mirror suite before publishing.
 2. Frontend touched → `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`, from `frontend/`.
-3. Config/CI/contract surfaces touched → both `scripts/check_*.py` from repo root.
+3. Config/CI/contract surfaces touched → Run the Quality contracts scripts from the repo root.
 4. Run `ci-compatibility-audit` for the authoritative CI-mirror command list.

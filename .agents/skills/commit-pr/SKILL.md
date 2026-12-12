@@ -48,6 +48,9 @@ and the current change touches them.
 
 4. Validate according to the change.
    - Always run `git diff --check`; CRLF normalization warnings are non-blocking.
+   - Before pushing or opening a PR, run `ci-compatibility-audit`, including
+     `ruff check .` from `backend/` and the Quality contracts
+     `scripts/check_*.py` commands from the repository root.
    - For backend code, run targeted `python -m pytest ...` and `python -m py_compile ...` for touched Python files.
    - For broader backend changes, run the relevant backend pytest module set from `backend/`.
    - For frontend code, run targeted `npm test -- <test files>` from `frontend/`.
