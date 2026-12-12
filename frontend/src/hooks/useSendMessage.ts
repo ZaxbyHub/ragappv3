@@ -30,7 +30,6 @@ import type { UsedMemory } from "@/lib/api";
 // Issue #1078: direct core-module import (not the barrel) so the status
 // read below is not hostage to barrel mocks in the test suites.
 import { httpStatusOf } from "@/lib/api/core";
-import useCoalescedAppend from "./useCoalescedAppend";
 
 // Inline composer cap. The backend imposes no message-length contract
 // (ChatMessage.content is an unbounded str), so this is a frontend guard
@@ -272,13 +271,6 @@ export function useSendMessage(
   // Checked after every await — when it no longer matches, the send was
   // cancelled and must not start the stream or append any message.
   const sendGenRef = useRef(0);
-
-  // Coalescing hook for streaming content chunks — reduces store write frequency
-  const { append, flush, reset, content } = useCoalescedAppend();
-
-  // Ref to track the current streaming assistant message ID so the useEffect
-  // can update it even after the closure that created it has returned.
-  const assistantMessageIdRef = useRef<string | null>(null);
 
   // Lifecycle persistence is owned by this hook so navigation aborts can
   // continue discarding old-session work through the shared store path.
@@ -530,14 +522,52 @@ export function useSendMessage(
       let streamedWikiRefs: WikiReference[] = [];
       // Accumulate KMS refs from the SSE stream so they can be persisted with the message.
       let streamedKmsRefs: KMSReference[] = [];
-      // Mirror of the coalesced hook's accumulated content, updated
-      // synchronously alongside append(). useCoalescedAppend's flush()
-      // writes to React state, and the store sync happens in a useEffect —
-      // both deferred to the next render. onComplete/onError need the FULL
-      // content immediately (to persist to the backend or update the store
-      // without waiting a render), so they read this synchronous mirror
-      // instead of relying on the effect having already run.
+      // Synchronous accumulator of the streamed answer. onComplete/onError
+      // and the persist paths need the FULL content immediately, so they read
+      // this mirror rather than the (frame-coalesced) store row.
       let streamedContent = "";
+      // Turn-scoped store coalescer (UI-PERF-2). It lives in this closure —
+      // not in a per-instance React hook — because the first message of a new
+      // chat navigates to /chat/:id mid-turn and PageShell remounts this hook
+      // (see #685 notes above): a hook-owned coalescer dies with the old
+      // instance and the answer would only appear at onComplete. The store is
+      // global, so writing to it from the closure survives the remount.
+      // `contentFinalized` is set by onFinalContent so a pending frame can
+      // never overwrite the repaired text.
+      let contentFinalized = false;
+      let flushRaf: number | null = null;
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      const cancelScheduledContentFlush = () => {
+        if (flushRaf !== null) {
+          cancelAnimationFrame(flushRaf);
+          flushRaf = null;
+        }
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+      };
+      // Drain: write the full accumulated content now (skipped once
+      // onFinalContent finalized the message).
+      const flushStreamedContent = () => {
+        cancelScheduledContentFlush();
+        if (contentFinalized) return;
+        updateMessage(assistantMessageId, { content: streamedContent });
+      };
+      const scheduleContentFlush = () => {
+        if (flushRaf !== null || flushTimer !== null) return;
+        if (typeof requestAnimationFrame !== "undefined") {
+          flushRaf = requestAnimationFrame(() => {
+            flushRaf = null;
+            flushStreamedContent();
+          });
+        } else {
+          flushTimer = setTimeout(() => {
+            flushTimer = null;
+            flushStreamedContent();
+          }, 50);
+        }
+      };
       // Issue #554: accumulate provider reasoning deltas for this turn.
       // Reasoning is transient display state — it becomes a typed
       // "reasoning" part at completion and is never persisted to the
@@ -572,12 +602,6 @@ export function useSendMessage(
       // requested mode so the badge shows immediately. The "mode" SSE event
       // below overwrites this if the server applied a fallback.
       updateMessage(assistantMessageId, { mode: effectiveMode });
-
-      // Reset coalescing buffer and track the assistant message ID for the stream.
-      // The useEffect syncs coalesced content → store via updateMessage.
-      reset();
-      flush();
-      assistantMessageIdRef.current = assistantMessageId;
 
       // Persist a turn durably (issue #507): one ordered, all-or-nothing batch
       // per turn. status "complete" on success, "interrupted" for a partially
@@ -927,11 +951,11 @@ export function useSendMessage(
             // without this, every token chunk updates the store, re-renders
             // MarkdownMessage, and re-runs the full remark/rehype parse of
             // the entire accumulated content (O(n²) in message length).
-            // useCoalescedAppend batches appends to once per frame (with a
-            // timer fallback), bounding reparse frequency independent of
-            // token rate while preserving live citation rendering.
+            // The turn-scoped coalescer above writes the store once per frame
+            // (with a timer fallback), bounding reparse frequency independent
+            // of token rate while preserving live citation rendering.
             streamedContent += chunk;
-            append(chunk);
+            scheduleContentFlush();
           },
           onSources: (sources) => {
             updateMessage(assistantMessageId, { sources });
@@ -982,15 +1006,10 @@ export function useSendMessage(
             // the hallucinated [S#] chip is removed from the rendered message
             // and from what onComplete persists. The replace SUPERSEDES all
             // buffered streaming tokens, so cancel any pending coalesced flush
-            // and clear its buffer — otherwise the pending flush would later
-            // fire (its `content` state still holding the stale, citation-dirty
-            // accumulated text) and the sync-effect below would overwrite this
-            // cleaned content with it, re-injecting the stripped citations and
-            // duplicating text. Nulling the ref also stops that same effect
-            // from firing again for this message once reset() clears content
-            // back to "".
-            reset();
-            assistantMessageIdRef.current = null;
+            // and mark the content finalized — otherwise a later flush would
+            // overwrite this cleaned content with stale, citation-dirty text.
+            cancelScheduledContentFlush();
+            contentFinalized = true;
             streamedContent = content;
             updateMessage(assistantMessageId, { content });
           },
@@ -1027,18 +1046,10 @@ export function useSendMessage(
             // and makes this callback a no-op.
             if (sendGenRef.current !== gen || activeStreamToken !== streamToken) return;
             activeStreamToken = null;
-            // Flush any buffered streaming content before reading store state
-            // (UI-PERF-2): rAF-batched appends may not have fired yet, so
-            // synchronously drain the buffer to avoid losing the partial tail.
-            // flush() only updates the hook's own React state — the sync to
-            // the store happens in a useEffect on the next render, which is
-            // too late for the synchronous updateMessage below. Write the
-            // synchronous streamedContent mirror directly instead (skipped
-            // if onFinalContent already finalized this message).
-            flush();
-            if (assistantMessageIdRef.current !== null) {
-              updateMessage(assistantMessageId, { content: streamedContent });
-            }
+            // Write the full streamed content now (UI-PERF-2): a per-frame
+            // store write may still be pending, and the partial tail must not
+            // be lost (skipped if onFinalContent already finalized this message).
+            flushStreamedContent();
             console.error("Chat stream error:", error);
             const isAbort =
               error.name === "AbortError" || /aborted|abort/i.test(error.message);
@@ -1129,10 +1140,7 @@ export function useSendMessage(
             // (UI-PERF-2): rAF-batched appends may not have fired yet when the
             // stream completes, so synchronously drain the buffer to avoid
             // persisting truncated content (the tail would be lost otherwise).
-            flush();
-            if (assistantMessageIdRef.current !== null) {
-              updateMessage(assistantMessageId, { content: streamedContent });
-            }
+            flushStreamedContent();
             // The done event delivered the final sources — the streaming-only
             // candidate preview is obsolete.
             const completedContent =
@@ -1234,9 +1242,6 @@ export function useSendMessage(
       replaceMessageId,
       setStreamingMessageId,
       setCurrentStage,
-      append,
-      flush,
-      reset,
       activeVaultId,
       refreshHistory,
       onSessionCreated,
@@ -1406,16 +1411,6 @@ export function useSendMessage(
     },
     [setInput, setInputError]
   );
-
-  // Sync coalesced streaming content to the chat store.
-  // The coalescing hook batches rapid SSE chunks; this effect writes the
-  // accumulated content to the store via updateMessage (not appendToMessage)
-  // to avoid double-appending the accumulated content.
-  useEffect(() => {
-    const messageId = assistantMessageIdRef.current;
-    if (messageId === null) return;
-    updateMessage(messageId, { content });
-  }, [content, updateMessage]);
 
   useEffect(() => {
     const handlePagehide = () => {
