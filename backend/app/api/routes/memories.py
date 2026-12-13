@@ -532,7 +532,10 @@ def _memory_published_to_wiki(
     row = conn.execute(
         """
         SELECT
-            EXISTS (SELECT 1 FROM wiki_claim_sources WHERE memory_id = ?)
+            EXISTS (
+                SELECT 1 FROM wiki_memory_promotions WHERE memory_id = ? AND page_id IS NOT NULL
+            )
+            OR EXISTS (SELECT 1 FROM wiki_claim_sources WHERE memory_id = ?)
             OR EXISTS (
                 SELECT 1 FROM wiki_activity_log a
                 JOIN wiki_pages p ON p.id = a.target_id AND p.vault_id = a.vault_id
@@ -545,7 +548,7 @@ def _memory_published_to_wiki(
                 WHERE markdown = ? AND (? IS NULL OR vault_id = ?)
             )
         """,
-        (memory_id, memory_id, content, vault_id, vault_id),
+        (memory_id, memory_id, memory_id, content, vault_id, vault_id),
     ).fetchone()
     return bool(row and row[0])
 
@@ -1131,12 +1134,36 @@ async def update_memory(
                 # saves keep sole-source claims active. The helper no longer
                 # commits (DD-C009 / #108); our transaction commits it with
                 # the content change or rolls both back.
-                if (content_changed or leaves_vault) and memory_vault_id is not None:
+                moves_to_another_vault = (
+                    scope_change
+                    and target_vault_id is not None
+                    and target_vault_id != memory_vault_id
+                )
+                if content_changed or leaves_vault or moves_to_another_vault:
                     from app.services.wiki_store import WikiStore as _WikiStore
 
-                    await to_thread_on_connection(conn,
-                        lambda: _WikiStore(conn).mark_claims_stale_by_memory(memory_id, memory_vault_id)
-                    )
+                    store = _WikiStore(conn)
+                    claim_vaults = set()
+                    if memory_vault_id is not None:
+                        claim_vaults.add(memory_vault_id)
+                    elif content_changed:
+                        promotion = await to_thread_on_connection(
+                            conn, store.get_memory_promotion, memory_id
+                        )
+                        if promotion is not None and promotion["page_id"] is not None:
+                            claim_vaults.add(promotion["vault_id"])
+                    if moves_to_another_vault:
+                        claim_vaults.update(await to_thread_on_connection(
+                            conn,
+                            store.detach_memory_promotions,
+                            memory_id,
+                            memory_vault_id,
+                            keep_vault_id=target_vault_id,
+                        ))
+                    for claim_vault in claim_vaults:
+                        await to_thread_on_connection(
+                            conn, store.mark_claims_stale_by_memory, memory_id, claim_vault
+                        )
         except HTTPException:
             raise
         except Exception:
@@ -1278,12 +1305,18 @@ async def delete_memory(
                     "admin",
                     "No admin access to this vault",
                 )
-            memory_vault_id = fresh[0]
-            if memory_vault_id is not None:
-                from app.services.wiki_store import WikiStore as _WikiStore
+            from app.services.wiki_store import WikiStore as _WikiStore
 
-                await to_thread_on_connection(conn,
-                    lambda: _WikiStore(conn).mark_claims_stale_by_memory(memory_id, memory_vault_id)
+            store = _WikiStore(conn)
+            memory_vault_id = fresh[0]
+            claim_vaults = await to_thread_on_connection(
+                conn, store.detach_memory_promotions, memory_id, memory_vault_id
+            )
+            if memory_vault_id is not None:
+                claim_vaults.add(memory_vault_id)
+            for source_vault_id in claim_vaults:
+                await to_thread_on_connection(
+                    conn, store.mark_claims_stale_by_memory, memory_id, source_vault_id
                 )
             cursor = await to_thread_on_connection(conn,
                 conn.execute, "DELETE FROM memories WHERE id = ?", (memory_id,)
