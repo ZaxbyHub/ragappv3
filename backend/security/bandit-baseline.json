@@ -2354,7 +2354,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "794                             purge_expired_denied_tokens(db)\n795                 except Exception:\n796                     # Best-effort: deny only \u2014 do not fail logout if token decode fails\n797                     pass\n798         if refresh_token:\n",
+      "code": "794                             purge_expired_denied_tokens(db)\n795                 except Exception:\n796                     # Best-effort: deny only — do not fail logout if token decode fails\n797                     pass\n798         if refresh_token:\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/api/routes/auth.py",
@@ -2529,7 +2529,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1199             conn.execute,\n1200             f\"SELECT COUNT(*) FROM files WHERE vault_id = ?{_extra_clause()}\",\n1201             (vault_id, *extra_params),\n",
+      "code": "1202             conn.execute,\n1203             f\"SELECT COUNT(*) FROM files WHERE vault_id = ?{_extra_clause()}\",\n1204             (vault_id, *extra_params),\n",
       "col_offset": 12,
       "end_col_offset": 77,
       "filename": "backend/app/api/routes/documents.py",
@@ -2540,16 +2540,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1200,
+      "line_number": 1203,
       "line_range": [
-        1200
+        1203
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1206             conn.execute,\n1207             f\"\"\"\n1208             SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1209                    created_at, processed_at, error_message, phase, phase_message,\n1210                    progress_percent, processed_units, total_units, unit_label,\n1211                    phase_started_at, processing_started_at, enrichment_status,\n1212                    enrichment_error, enrichment_enabled, vault_id, folder_id,\n1213                    partial_embeddings, extraction_diagnostics,\n1214                    (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1215                    (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1216                     FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1217             FROM files\n1218             WHERE vault_id = ?{_extra_clause()}\n1219             {order_clause}\n1220             LIMIT ? OFFSET ?\n1221             \"\"\",\n1222             (vault_id, *extra_params, per_page, offset),\n",
+      "code": "1209             conn.execute,\n1210             f\"\"\"\n1211             SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1212                    created_at, processed_at, error_message, phase, phase_message,\n1213                    progress_percent, processed_units, total_units, unit_label,\n1214                    phase_started_at, processing_started_at, enrichment_status,\n1215                    enrichment_error, enrichment_enabled, vault_id, folder_id,\n1216                    partial_embeddings, extraction_diagnostics,\n1217                    (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1218                    (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1219                     FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1220             FROM files\n1221             WHERE vault_id = ?{_extra_clause()}\n1222             {order_clause}\n1223             LIMIT ? OFFSET ?\n1224             \"\"\",\n1225             (vault_id, *extra_params, per_page, offset),\n",
       "col_offset": 12,
       "end_col_offset": 15,
       "filename": "backend/app/api/routes/documents.py",
@@ -2560,11 +2560,8 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1207,
+      "line_number": 1210,
       "line_range": [
-        1207,
-        1208,
-        1209,
         1210,
         1211,
         1212,
@@ -2576,14 +2573,17 @@
         1218,
         1219,
         1220,
-        1221
+        1221,
+        1222,
+        1223,
+        1224
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1233                 conn.execute,\n1234                 f\"SELECT COUNT(*) FROM files WHERE vault_id IN ({placeholders}){_extra_clause()}\",\n1235                 (*accessible_vaults, *extra_params),\n",
+      "code": "1236                 conn.execute,\n1237                 f\"SELECT COUNT(*) FROM files WHERE vault_id IN ({placeholders}){_extra_clause()}\",\n1238                 (*accessible_vaults, *extra_params),\n",
       "col_offset": 16,
       "end_col_offset": 97,
       "filename": "backend/app/api/routes/documents.py",
@@ -2594,16 +2594,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1234,
+      "line_number": 1237,
       "line_range": [
-        1234
+        1237
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1240                 conn.execute,\n1241                 f\"\"\"\n1242                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1243                        created_at, processed_at, error_message, phase, phase_message,\n1244                        progress_percent, processed_units, total_units, unit_label,\n1245                        phase_started_at, processing_started_at, enrichment_status,\n1246                        enrichment_error, enrichment_enabled, vault_id, folder_id,\n1247                    partial_embeddings, extraction_diagnostics,\n1248                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1249                        (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1250                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1251                 FROM files\n1252                 WHERE vault_id IN ({placeholders}){_extra_clause()}\n1253                 {order_clause}\n1254                 LIMIT ? OFFSET ?\n1255                 \"\"\",\n1256                 (*accessible_vaults, *extra_params, per_page, offset),\n",
+      "code": "1243                 conn.execute,\n1244                 f\"\"\"\n1245                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1246                        created_at, processed_at, error_message, phase, phase_message,\n1247                        progress_percent, processed_units, total_units, unit_label,\n1248                        phase_started_at, processing_started_at, enrichment_status,\n1249                        enrichment_error, enrichment_enabled, vault_id, folder_id,\n1250                    partial_embeddings, extraction_diagnostics,\n1251                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1252                        (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1253                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1254                 FROM files\n1255                 WHERE vault_id IN ({placeholders}){_extra_clause()}\n1256                 {order_clause}\n1257                 LIMIT ? OFFSET ?\n1258                 \"\"\",\n1259                 (*accessible_vaults, *extra_params, per_page, offset),\n",
       "col_offset": 16,
       "end_col_offset": 19,
       "filename": "backend/app/api/routes/documents.py",
@@ -2614,11 +2614,8 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1241,
+      "line_number": 1244,
       "line_range": [
-        1241,
-        1242,
-        1243,
         1244,
         1245,
         1246,
@@ -2630,14 +2627,17 @@
         1252,
         1253,
         1254,
-        1255
+        1255,
+        1256,
+        1257,
+        1258
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1262                 conn.execute,\n1263                 f\"SELECT COUNT(*) FROM files{base_where}\",\n1264                 extra_params,\n",
+      "code": "1265                 conn.execute,\n1266                 f\"SELECT COUNT(*) FROM files{base_where}\",\n1267                 extra_params,\n",
       "col_offset": 16,
       "end_col_offset": 57,
       "filename": "backend/app/api/routes/documents.py",
@@ -2648,16 +2648,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1263,
+      "line_number": 1266,
       "line_range": [
-        1263
+        1266
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1268                 conn.execute,\n1269                 f\"\"\"\n1270                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1271                        created_at, processed_at, error_message, phase, phase_message,\n1272                        progress_percent, processed_units, total_units, unit_label,\n1273                        phase_started_at, processing_started_at, enrichment_status,\n1274                        enrichment_error, enrichment_enabled, vault_id, folder_id,\n1275                    partial_embeddings, extraction_diagnostics,\n1276                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1277                        (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1278                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1279                 FROM files{base_where}\n1280                 {order_clause}\n1281                 LIMIT ? OFFSET ?\n1282                 \"\"\",\n1283                 (*extra_params, per_page, offset),\n",
+      "code": "1271                 conn.execute,\n1272                 f\"\"\"\n1273                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1274                        created_at, processed_at, error_message, phase, phase_message,\n1275                        progress_percent, processed_units, total_units, unit_label,\n1276                        phase_started_at, processing_started_at, enrichment_status,\n1277                        enrichment_error, enrichment_enabled, vault_id, folder_id,\n1278                    partial_embeddings, extraction_diagnostics,\n1279                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1280                        (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1281                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1282                 FROM files{base_where}\n1283                 {order_clause}\n1284                 LIMIT ? OFFSET ?\n1285                 \"\"\",\n1286                 (*extra_params, per_page, offset),\n",
       "col_offset": 16,
       "end_col_offset": 19,
       "filename": "backend/app/api/routes/documents.py",
@@ -2668,11 +2668,8 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1269,
+      "line_number": 1272,
       "line_range": [
-        1269,
-        1270,
-        1271,
         1272,
         1273,
         1274,
@@ -2683,14 +2680,17 @@
         1279,
         1280,
         1281,
-        1282
+        1282,
+        1283,
+        1284,
+        1285
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1428             lease_status_sql = (\n1429                 \"SELECT json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,\"\n1430                 \" status FROM jobs WHERE queue = ? AND\"\n1431                 \" json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') IN (\"\n1432                 + placeholders\n1433                 + \") ORDER BY id ASC\"\n",
+      "code": "1431             lease_status_sql = (\n1432                 \"SELECT json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') AS trigger_id,\"\n1433                 \" status FROM jobs WHERE queue = ? AND\"\n1434                 \" json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id') IN (\"\n1435                 + placeholders\n1436                 + \") ORDER BY id ASC\"\n",
       "col_offset": 16,
       "end_col_offset": 110,
       "filename": "backend/app/api/routes/documents.py",
@@ -2701,19 +2701,19 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1429,
+      "line_number": 1432,
       "line_range": [
-        1429,
-        1430,
-        1431,
-        1432
+        1432,
+        1433,
+        1434,
+        1435
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1510         conn.execute,\n1511         f\"\"\"\n1512         SELECT id, file_name AS filename, vault_id, status, chunk_count, phase,\n1513                progress_percent, wiki_pending, error_message,\n1514                partial_embeddings, extraction_diagnostics\n1515         FROM files WHERE id IN ({placeholders})\n1516         \"\"\",\n1517         tuple(deduped),\n",
+      "code": "1513         conn.execute,\n1514         f\"\"\"\n1515         SELECT id, file_name AS filename, vault_id, status, chunk_count, phase,\n1516                progress_percent, wiki_pending, error_message,\n1517                partial_embeddings, extraction_diagnostics\n1518         FROM files WHERE id IN ({placeholders})\n1519         \"\"\",\n1520         tuple(deduped),\n",
       "col_offset": 8,
       "end_col_offset": 11,
       "filename": "backend/app/api/routes/documents.py",
@@ -2724,21 +2724,21 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1511,
+      "line_number": 1514,
       "line_range": [
-        1511,
-        1512,
-        1513,
         1514,
         1515,
-        1516
+        1516,
+        1517,
+        1518,
+        1519
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2146 \n2147     ranked_sql = f\"\"\"\n2148     WITH raw_matches AS (\n2149         SELECT f.id, f.file_name, f.vault_id, f.status,\n2150                substr(f.parsed_text, 1, 600) AS parsed_text,\n2151                bm25(files_content_fts) AS rank,\n2152                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}\n2153                     THEN snippet(files_content_fts, 0, ?1, ?2, '\u2026',\n2154                                  {_SNIPPET_TOKENS})\n2155                END AS excerpt_structured_raw,\n2156                1 AS type_priority\n2157         FROM files_content_fts\n2158         JOIN files f ON f.id = files_content_fts.rowid\n2159         WHERE files_content_fts MATCH ?\n2160           AND {vault_clause_body}\n2161         UNION ALL\n2162         SELECT f.id, f.file_name, f.vault_id, f.status,\n2163                substr(f.parsed_text, 1, 600) AS parsed_text,\n2164                bm25(files_search_fts) AS rank,\n2165                {_meta_protocol_expr} AS excerpt_structured_raw,\n2166                2 AS type_priority\n2167         FROM files_search_fts\n2168         JOIN files f ON f.id = files_search_fts.rowid\n2169         WHERE files_search_fts MATCH ?\n2170           AND {vault_clause_meta}\n2171         UNION ALL\n2172         SELECT f.id, f.file_name, f.vault_id, f.status,\n2173                substr(f.parsed_text, 1, 600) AS parsed_text,\n2174                0.0 AS rank,\n2175                NULL AS excerpt_structured_raw,\n2176                3 AS type_priority\n2177         FROM files f\n2178         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\'\n2179           AND {vault_clause_name}\n2180     ),\n2181     ranked AS (\n2182         SELECT id, file_name, vault_id, status, rank,\n2183                excerpt_structured_raw, parsed_text, type_priority,\n2184                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn\n2185         FROM raw_matches\n2186     ),\n2187     deduped AS (\n2188         SELECT id, file_name, vault_id, status, rank,\n2189                excerpt_structured_raw, parsed_text, type_priority\n2190         FROM ranked WHERE rn = 1\n2191     ),\n2192     full_count AS (\n2193         SELECT COUNT(*) AS n FROM deduped\n2194     )\n2195     SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,\n2196            d.excerpt_structured_raw,\n2197            d.parsed_text, d.type_priority, fc.n AS total_count\n2198     FROM deduped d, full_count fc\n2199     ORDER BY d.type_priority ASC, d.rank ASC\n2200     LIMIT ? OFFSET ?\n2201     \"\"\"\n2202 \n",
+      "code": "2149 \n2150     ranked_sql = f\"\"\"\n2151     WITH raw_matches AS (\n2152         SELECT f.id, f.file_name, f.vault_id, f.status,\n2153                substr(f.parsed_text, 1, 600) AS parsed_text,\n2154                bm25(files_content_fts) AS rank,\n2155                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}\n2156                     THEN snippet(files_content_fts, 0, ?1, ?2, '…',\n2157                                  {_SNIPPET_TOKENS})\n2158                END AS excerpt_structured_raw,\n2159                1 AS type_priority\n2160         FROM files_content_fts\n2161         JOIN files f ON f.id = files_content_fts.rowid\n2162         WHERE files_content_fts MATCH ?\n2163           AND {vault_clause_body}\n2164         UNION ALL\n2165         SELECT f.id, f.file_name, f.vault_id, f.status,\n2166                substr(f.parsed_text, 1, 600) AS parsed_text,\n2167                bm25(files_search_fts) AS rank,\n2168                {_meta_protocol_expr} AS excerpt_structured_raw,\n2169                2 AS type_priority\n2170         FROM files_search_fts\n2171         JOIN files f ON f.id = files_search_fts.rowid\n2172         WHERE files_search_fts MATCH ?\n2173           AND {vault_clause_meta}\n2174         UNION ALL\n2175         SELECT f.id, f.file_name, f.vault_id, f.status,\n2176                substr(f.parsed_text, 1, 600) AS parsed_text,\n2177                0.0 AS rank,\n2178                NULL AS excerpt_structured_raw,\n2179                3 AS type_priority\n2180         FROM files f\n2181         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\'\n2182           AND {vault_clause_name}\n2183     ),\n2184     ranked AS (\n2185         SELECT id, file_name, vault_id, status, rank,\n2186                excerpt_structured_raw, parsed_text, type_priority,\n2187                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn\n2188         FROM raw_matches\n2189     ),\n2190     deduped AS (\n2191         SELECT id, file_name, vault_id, status, rank,\n2192                excerpt_structured_raw, parsed_text, type_priority\n2193         FROM ranked WHERE rn = 1\n2194     ),\n2195     full_count AS (\n2196         SELECT COUNT(*) AS n FROM deduped\n2197     )\n2198     SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,\n2199            d.excerpt_structured_raw,\n2200            d.parsed_text, d.type_priority, fc.n AS total_count\n2201     FROM deduped d, full_count fc\n2202     ORDER BY d.type_priority ASC, d.rank ASC\n2203     LIMIT ? OFFSET ?\n2204     \"\"\"\n2205 \n",
       "col_offset": 17,
       "end_col_offset": 7,
       "filename": "backend/app/api/routes/documents.py",
@@ -2749,11 +2749,8 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2147,
+      "line_number": 2150,
       "line_range": [
-        2147,
-        2148,
-        2149,
         2150,
         2151,
         2152,
@@ -2805,14 +2802,17 @@
         2198,
         2199,
         2200,
-        2201
+        2201,
+        2202,
+        2203,
+        2204
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2226         # matches exist). Single cheap count over the deduped CTE.\n2227         count_only_sql = f\"\"\"\n2228         WITH raw_matches AS (\n2229             SELECT f.id FROM files_content_fts\n2230             JOIN files f ON f.id = files_content_fts.rowid\n2231             WHERE files_content_fts MATCH ? AND {vault_clause_body}\n2232             UNION\n2233             SELECT f.id FROM files_search_fts\n2234             JOIN files f ON f.id = files_search_fts.rowid\n2235             WHERE files_search_fts MATCH ? AND {vault_clause_meta}\n2236             UNION\n2237             SELECT f.id FROM files f\n2238             WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\' AND {vault_clause_name}\n2239         )\n2240         SELECT COUNT(*) FROM raw_matches\n2241         \"\"\"\n2242         count_cursor = await to_thread_on_connection(conn,\n",
+      "code": "2229         # matches exist). Single cheap count over the deduped CTE.\n2230         count_only_sql = f\"\"\"\n2231         WITH raw_matches AS (\n2232             SELECT f.id FROM files_content_fts\n2233             JOIN files f ON f.id = files_content_fts.rowid\n2234             WHERE files_content_fts MATCH ? AND {vault_clause_body}\n2235             UNION\n2236             SELECT f.id FROM files_search_fts\n2237             JOIN files f ON f.id = files_search_fts.rowid\n2238             WHERE files_search_fts MATCH ? AND {vault_clause_meta}\n2239             UNION\n2240             SELECT f.id FROM files f\n2241             WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\' AND {vault_clause_name}\n2242         )\n2243         SELECT COUNT(*) FROM raw_matches\n2244         \"\"\"\n2245         count_cursor = await to_thread_on_connection(conn,\n",
       "col_offset": 25,
       "end_col_offset": 11,
       "filename": "backend/app/api/routes/documents.py",
@@ -2823,11 +2823,8 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2227,
+      "line_number": 2230,
       "line_range": [
-        2227,
-        2228,
-        2229,
         2230,
         2231,
         2232,
@@ -2839,14 +2836,17 @@
         2238,
         2239,
         2240,
-        2241
+        2241,
+        2242,
+        2243,
+        2244
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2325         conn.execute,\n2326         f\"SELECT COUNT(*) as total_files FROM files {vault_filter_sql}\".strip(),\n2327         vault_filter_params,\n",
+      "code": "2328         conn.execute,\n2329         f\"SELECT COUNT(*) as total_files FROM files {vault_filter_sql}\".strip(),\n2330         vault_filter_params,\n",
       "col_offset": 8,
       "end_col_offset": 71,
       "filename": "backend/app/api/routes/documents.py",
@@ -2857,16 +2857,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2326,
+      "line_number": 2329,
       "line_range": [
-        2326
+        2329
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2334         conn.execute,\n2335         f\"SELECT COALESCE(SUM(chunk_count), 0) as total_chunks FROM files {vault_filter_sql}\".strip(),\n2336         vault_filter_params,\n",
+      "code": "2337         conn.execute,\n2338         f\"SELECT COALESCE(SUM(chunk_count), 0) as total_chunks FROM files {vault_filter_sql}\".strip(),\n2339         vault_filter_params,\n",
       "col_offset": 8,
       "end_col_offset": 93,
       "filename": "backend/app/api/routes/documents.py",
@@ -2877,16 +2877,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2335,
+      "line_number": 2338,
       "line_range": [
-        2335
+        2338
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2344             conn.execute,\n2345             f\"SELECT COALESCE(SUM(file_size), 0) as total_size FROM files {vault_filter_sql}\".strip(),\n2346             vault_filter_params,\n",
+      "code": "2347             conn.execute,\n2348             f\"SELECT COALESCE(SUM(file_size), 0) as total_size FROM files {vault_filter_sql}\".strip(),\n2349             vault_filter_params,\n",
       "col_offset": 12,
       "end_col_offset": 93,
       "filename": "backend/app/api/routes/documents.py",
@@ -2897,16 +2897,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2345,
+      "line_number": 2348,
       "line_range": [
-        2345
+        2348
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2355         conn.execute,\n2356         f\"SELECT status, COUNT(*) as count FROM files {vault_filter_sql} GROUP BY status\".strip(),\n2357         vault_filter_params,\n",
+      "code": "2358         conn.execute,\n2359         f\"SELECT status, COUNT(*) as count FROM files {vault_filter_sql} GROUP BY status\".strip(),\n2360         vault_filter_params,\n",
       "col_offset": 8,
       "end_col_offset": 89,
       "filename": "backend/app/api/routes/documents.py",
@@ -2917,9 +2917,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2356,
+      "line_number": 2359,
       "line_range": [
-        2356
+        2359
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -3430,7 +3430,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "65                     setattr(record, field, \"[redacted]\")\n66                 except Exception:  # pragma: no cover \u2014 defensive\n67                     pass\n68         return True\n",
+      "code": "65                     setattr(record, field, \"[redacted]\")\n66                 except Exception:  # pragma: no cover — defensive\n67                     pass\n68         return True\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/middleware/logging.py",
@@ -3610,7 +3610,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "3339                 cursor = conn.execute(\n3340                     \"UPDATE files SET enrichment_status = (\"\n3341                     + est.aggregate_status_case_sql()\n3342                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
+      "code": "3415                 cursor = conn.execute(\n3416                     \"UPDATE files SET enrichment_status = (\"\n3417                     + est.aggregate_status_case_sql()\n3418                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
       "col_offset": 20,
       "end_col_offset": 60,
       "filename": "backend/app/services/background_tasks.py",
@@ -3621,10 +3621,10 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 3340,
+      "line_number": 3416,
       "line_range": [
-        3340,
-        3341
+        3416,
+        3417
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -4033,7 +4033,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1948             token_pack_stats: Dict[str, int] = {\n1949                 \"token_pack_included\": 0,\n1950                 \"token_pack_skipped\": 0,\n1951                 \"token_pack_truncated\": 0,\n1952             }\n1953             # ------------------------------------------------------------------\n1954             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
+      "code": "1948             token_pack_stats: Dict[str, int] = {\n1949                 \"token_pack_included\": 0,\n1950                 \"token_pack_skipped\": 0,\n1951                 \"token_pack_truncated\": 0,\n1952             }\n1953             # ------------------------------------------------------------------\n1954             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n",
       "col_offset": 16,
       "end_col_offset": 37,
       "filename": "backend/app/services/rag_engine.py",
@@ -4057,7 +4057,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1949                 \"token_pack_included\": 0,\n1950                 \"token_pack_skipped\": 0,\n1951                 \"token_pack_truncated\": 0,\n1952             }\n1953             # ------------------------------------------------------------------\n1954             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n1955             # retrievals for each sub-query and RRF-fuse the results before\n",
+      "code": "1949                 \"token_pack_included\": 0,\n1950                 \"token_pack_skipped\": 0,\n1951                 \"token_pack_truncated\": 0,\n1952             }\n1953             # ------------------------------------------------------------------\n1954             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n1955             # retrievals for each sub-query and RRF-fuse the results before\n",
       "col_offset": 16,
       "end_col_offset": 36,
       "filename": "backend/app/services/rag_engine.py",
@@ -4081,7 +4081,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1950                 \"token_pack_skipped\": 0,\n1951                 \"token_pack_truncated\": 0,\n1952             }\n1953             # ------------------------------------------------------------------\n1954             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n1955             # retrievals for each sub-query and RRF-fuse the results before\n1956             # feeding the fused, deduplicated set into distillation.\n",
+      "code": "1950                 \"token_pack_skipped\": 0,\n1951                 \"token_pack_truncated\": 0,\n1952             }\n1953             # ------------------------------------------------------------------\n1954             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n1955             # retrievals for each sub-query and RRF-fuse the results before\n1956             # feeding the fused, deduplicated set into distillation.\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4201,7 +4201,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2149                             \"token_pack_included\": 0,\n2150                             \"token_pack_skipped\": 0,\n2151                             \"token_pack_truncated\": 0,\n2152                         }\n2153 \n2154             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2155             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
+      "code": "2149                             \"token_pack_included\": 0,\n2150                             \"token_pack_skipped\": 0,\n2151                             \"token_pack_truncated\": 0,\n2152                         }\n2153 \n2154             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2155             # Only chunks from fully-indexed files are returned — pending/processing files are hidden.\n",
       "col_offset": 28,
       "end_col_offset": 48,
       "filename": "backend/app/services/rag_engine.py",
@@ -4225,7 +4225,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2150                             \"token_pack_skipped\": 0,\n2151                             \"token_pack_truncated\": 0,\n2152                         }\n2153 \n2154             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2155             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2156             indexed_file_ids: Optional[Set[str]] = None\n",
+      "code": "2150                             \"token_pack_skipped\": 0,\n2151                             \"token_pack_truncated\": 0,\n2152                         }\n2153 \n2154             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2155             # Only chunks from fully-indexed files are returned — pending/processing files are hidden.\n2156             indexed_file_ids: Optional[Set[str]] = None\n",
       "col_offset": 28,
       "end_col_offset": 50,
       "filename": "backend/app/services/rag_engine.py",
@@ -4903,7 +4903,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "30     # Add jitter: \u00b125% of base delay\n31     jitter = base_delay_ms * 0.25 * (random.random() * 2 - 1)\n32     return (base_delay_ms + jitter) / 1000.0\n",
+      "code": "30     # Add jitter: ±25% of base delay\n31     jitter = base_delay_ms * 0.25 * (random.random() * 2 - 1)\n32     return (base_delay_ms + jitter) / 1000.0\n",
       "col_offset": 37,
       "end_col_offset": 52,
       "filename": "backend/app/utils/retry.py",

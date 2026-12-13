@@ -23,6 +23,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useActivityJobs } from "@/hooks/useJobStatus";
 import type { ActivityJobRow } from "@/hooks/useJobStatus";
+import { UploadActivityTimeline } from "./UploadActivityTimeline";
 import { cancelDocumentIngest } from "@/lib/api";
 import {
   cancelDraftJob,
@@ -39,6 +40,21 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
+
+function completedUploadGroups(rows: ActivityJobRow[]) {
+  const groups = new Map<string, ActivityJobRow[]>();
+  for (const row of rows) {
+    const key = row.upload?.upload_group_key;
+    if (!key) continue;
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  for (const [key, group] of groups) {
+    if (group.some((row) => !row.terminal || (row.upload?.upload_group?.active_count ?? 0) > 0)) groups.delete(key);
+  }
+  return groups;
+}
 
 function rowPhaseTone(row: ActivityJobRow): string {
   if (row.status === "failed") {
@@ -136,6 +152,7 @@ export function ActivityTray() {
   // neither changed nor persisted. `=== true` tolerates partial store mocks.
   const behindSheet = useChatShellStore((s) => s.evidenceSheetOpen) === true;
   const activeCount = rows.filter((r) => !r.terminal).length;
+  const completedGroups = completedUploadGroups(rows);
   // Row-keyed in-flight marker: the clicked action's button is disabled
   // until its request settles, so a double-click cannot double-POST
   // (PRR-006 / review F-005c).
@@ -519,7 +536,7 @@ export function ActivityTray() {
                 : "max-h-[clamp(0px,calc(100dvh-max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] md:max-h-[clamp(0px,calc(100dvh-max(13.5rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] overflow-y-auto px-3 py-2"
             }
           >
-            {rows.map((row) => {
+            {rows.filter((row) => !completedGroups.has(row.upload?.upload_group_key ?? "")).map((row) => {
               const denied = deniedCancelKeysRef.current.has(row.key);
               const cancellable = row.cancellable && !denied;
               const retryable = row.retryable && !denied;
@@ -591,6 +608,29 @@ export function ActivityTray() {
                       )}
                     </span>
                   </div>
+                  {row.upload && <UploadActivityTimeline details={row.upload} documentId={row.fileId} />}
+                </li>
+              );
+            })}
+            {[...completedGroups].map(([key, group]) => {
+              const totals = group[0].upload?.upload_group;
+              const failures = totals?.unresolved_failure_count ?? group.filter((row) => row.status === "failed" || row.status === "error").length;
+              const label = `Completed upload · ${totals?.total_count ?? group.length} files`;
+              return (
+                <li key={key} className="border-b py-2 last:border-b-0">
+                  <p className="text-xs">{failures} unresolved {failures === 1 ? "failure" : "failures"}</p>
+                  <details className="text-xs">
+                    <summary className="cursor-pointer" aria-label={`${label}, includes ${group[0].title}`}>{label}</summary>
+                    {totals?.partial && <p>Showing {group.length} files in this group.</p>}
+                    <ul aria-label="Upload outcomes" className="pl-3">
+                      {group.map((row) => (
+                        <li key={row.key} className="py-1">
+                          <p>{row.title} · {row.phase}</p>
+                          {row.upload && <UploadActivityTimeline details={row.upload} documentId={row.fileId} />}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
                 </li>
               );
             })}

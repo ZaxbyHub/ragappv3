@@ -15,11 +15,14 @@ from app.api.deps import (
     get_maintenance_service,
     get_secret_manager,
     get_toggle_manager,
+    require_admin_role,
 )
+from app.config import settings
 from app.models.db_lease import (
     to_thread_on_connection,
 )
 from app.security import admin_scope_fingerprint, csrf_protect, require_scope
+from app.services.background_tasks import MAX_VECTOR_DELETE_ATTEMPTS
 from app.services.maintenance import MaintenanceAudit, MaintenanceService
 from app.services.secret_manager import SecretManager
 from app.services.toggle_manager import ToggleManager
@@ -44,6 +47,143 @@ class MaintenanceResponse(BaseModel):
     reason: str
     version: int
     updated_at: str | None
+
+
+class StuckVectorDelete(BaseModel):
+    file_id: int
+    vault_id: int | None
+    attempts: int
+
+
+class StuckLeaseJob(BaseModel):
+    id: int
+    queue: str
+    attempts: int
+
+
+class StuckLeaseQueue(BaseModel):
+    queue: str
+    count: int
+    items: list[StuckLeaseJob]
+
+
+class StuckDraftJob(BaseModel):
+    id: int
+    draft_id: int
+    vault_id: int
+    job_type: str
+    attempts: int
+
+
+class StuckStatesResponse(BaseModel):
+    last_refreshed_at: str
+    jobs_max_attempts: int
+    vector_delete_count: int
+    vector_deletes: list[StuckVectorDelete]
+    lease_job_count: int
+    lease_jobs_by_queue: list[StuckLeaseQueue]
+    draft_job_count: int
+    draft_jobs: list[StuckDraftJob]
+
+
+STUCK_STATE_ITEM_LIMIT = 100
+
+
+def _read_stuck_states(conn: sqlite3.Connection) -> StuckStatesResponse:
+    """Read bounded operator diagnostics without exposing paths or error text."""
+    refreshed_at = conn.execute("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')").fetchone()[0]
+    attempts_cap = settings.jobs_max_attempts
+
+    vector_delete_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM vector_delete_pending WHERE attempts >= ?",
+            (MAX_VECTOR_DELETE_ATTEMPTS,),
+        ).fetchone()[0]
+    )
+    vector_delete_rows = conn.execute(
+        "SELECT file_id, vault_id, attempts FROM vector_delete_pending "
+        "WHERE attempts >= ? ORDER BY attempts DESC, id DESC LIMIT ?",
+        (MAX_VECTOR_DELETE_ATTEMPTS, STUCK_STATE_ITEM_LIMIT),
+    ).fetchall()
+
+    lease_counts = conn.execute(
+        "SELECT queue, COUNT(*) AS item_count FROM jobs "
+        "WHERE status = 'failed' AND worker_id IS NULL AND heartbeat_at IS NULL "
+        "AND attempts >= ? AND error IS NOT 'lease_disabled_rollback' "
+        "GROUP BY queue ORDER BY queue",
+        (attempts_cap,),
+    ).fetchall()
+    lease_rows = conn.execute(
+        "SELECT id, queue, attempts FROM jobs "
+        "WHERE status = 'failed' AND worker_id IS NULL AND heartbeat_at IS NULL "
+        "AND attempts >= ? AND error IS NOT 'lease_disabled_rollback' "
+        "ORDER BY completed_at DESC, id DESC LIMIT ?",
+        (attempts_cap, STUCK_STATE_ITEM_LIMIT),
+    ).fetchall()
+
+    draft_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM draft_jobs WHERE status = 'failed' "
+            "AND worker_id IS NULL AND heartbeat_at IS NULL AND attempts >= ?",
+            (attempts_cap,),
+        ).fetchone()[0]
+    )
+    draft_rows = conn.execute(
+        "SELECT id, draft_id, vault_id, job_type, attempts FROM draft_jobs "
+        "WHERE status = 'failed' AND worker_id IS NULL AND heartbeat_at IS NULL "
+        "AND attempts >= ? ORDER BY completed_at DESC, id DESC LIMIT ?",
+        (attempts_cap, STUCK_STATE_ITEM_LIMIT),
+    ).fetchall()
+
+    grouped_jobs: dict[str, list[StuckLeaseJob]] = {}
+    for row in lease_rows:
+        grouped_jobs.setdefault(str(row["queue"]), []).append(
+            StuckLeaseJob(id=int(row["id"]), queue=str(row["queue"]), attempts=int(row["attempts"]))
+        )
+    queue_items = [
+        StuckLeaseQueue(
+            queue=str(row["queue"]),
+            count=int(row["item_count"]),
+            items=grouped_jobs.get(str(row["queue"]), []),
+        )
+        for row in lease_counts
+    ]
+
+    return StuckStatesResponse(
+        last_refreshed_at=str(refreshed_at),
+        jobs_max_attempts=attempts_cap,
+        vector_delete_count=vector_delete_count,
+        vector_deletes=[
+            StuckVectorDelete(
+                file_id=int(row["file_id"]),
+                vault_id=int(row["vault_id"]) if row["vault_id"] is not None else None,
+                attempts=int(row["attempts"]),
+            )
+            for row in vector_delete_rows
+        ],
+        lease_job_count=sum(int(row["item_count"]) for row in lease_counts),
+        lease_jobs_by_queue=queue_items,
+        draft_job_count=draft_count,
+        draft_jobs=[
+            StuckDraftJob(
+                id=int(row["id"]),
+                draft_id=int(row["draft_id"]),
+                vault_id=int(row["vault_id"]),
+                job_type=str(row["job_type"]),
+                attempts=int(row["attempts"]),
+            )
+            for row in draft_rows
+        ],
+    )
+
+
+@router.get("/stuck-states", response_model=StuckStatesResponse)
+async def get_stuck_states(
+    conn: sqlite3.Connection = Depends(get_db),
+    _admin: dict = Depends(require_admin_role),
+) -> StuckStatesResponse:
+    """Return current capped-work diagnostics for administrators."""
+    return await to_thread_on_connection(conn, _read_stuck_states, conn)
 
 
 def _compute_hmac(key: bytes, feature: str, enabled: bool, user_id: str | None, ip: str | None) -> tuple[str, str]:
