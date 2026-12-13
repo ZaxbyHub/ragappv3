@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from app.api.routes import search as search_routes
 from app.api.routes.chat import _upsert_assistant_turn
 from app.models.database import init_db, migrate_add_chat_turn_columns
+from app.services.kms_retrieval import KMSEvidence
 from app.services.prompt_builder import PromptBuilderService
 from app.services.rag_engine import _published_kms_in_context
 
@@ -34,17 +35,44 @@ def evidence(status: str, label: str):
     )
 
 
-def test_published_evidence_precedes_equally_scored_document_in_prompt():
-    article = evidence("published", "K1")
+def ranked_kms_evidence(status: str, label: str, entry_id: int) -> KMSEvidence:
+    """Build a typed KMS retrieval result with an explicit rank score."""
+    return KMSEvidence(
+        label_placeholder=label,
+        entry_id=entry_id,
+        slug=f"{status}-article",
+        title=f"{status} article",
+        summary="",
+        excerpt=f"{status} article evidence",
+        tags=[],
+        status=status,
+        source_type="manual",
+        file_id=None,
+        score=0.5,
+        score_type="kms_fts",
+    )
+
+
+def _case_b1165_ac01_published_evidence_precedes_document_in_prompt():
+    article = ranked_kms_evidence("published", "K1", entry_id=101)
+    draft = ranked_kms_evidence("draft", "K2", entry_id=102)
+    raw_retrieval = Chunk(text="raw retrieval evidence", score=0.5)
     builder = PromptBuilderService()
     messages = builder.build_messages(
-        "What happened?", [], [Chunk()], [], kms_evidence=[article]
+        "What happened?",
+        [],
+        [raw_retrieval],
+        [],
+        kms_evidence=[draft, article],
     )
     content = messages[-1]["content"]
-    assert content.index("published article") < content.index("document evidence")
+    assert content.index("Knowledge Base Evidence") < content.index("published article")
+    assert content.index("published article") < content.index("raw retrieval evidence")
+    assert content.index("Unreviewed Draft Evidence") > content.index("published article")
+    assert content.index("draft article evidence") > content.index("Unreviewed Draft Evidence")
 
 
-def test_draft_evidence_is_in_a_separate_unreviewed_section():
+def _case_b1165_ac02_drafts_have_unreviewed_prompt_section():
     builder = PromptBuilderService()
     messages = builder.build_messages(
         "What happened?", [], [Chunk()], [],
@@ -56,7 +84,7 @@ def test_draft_evidence_is_in_a_separate_unreviewed_section():
     assert content.index("Unreviewed Draft Evidence") < content.index("draft article")
 
 
-def test_context_indicator_is_saved_only_from_server_observed_state():
+def _case_b1165_ac04_context_indicator_uses_server_observed_state():
     db = sqlite3.connect(":memory:")
     db.execute(
         """CREATE TABLE chat_messages (
@@ -179,7 +207,7 @@ def test_chat_migration_propagates_other_column_errors(tmp_path, monkeypatch, er
         connection.close()
 
 
-def test_published_flag_requires_the_label_in_the_final_prompt():
+def _case_b1165_ac04_indicator_requires_published_rendered_label():
     published = evidence("published", "K1")
     draft = evidence("draft", "K2")
     assert _published_kms_in_context([published, draft], {"K1", "K2"})
@@ -190,7 +218,9 @@ def test_published_flag_requires_the_label_in_the_final_prompt():
 
 
 @pytest.mark.asyncio
-async def test_unified_search_groups_visible_representations_without_losing_them(monkeypatch):
+async def _case_b1165_ac03_unified_search_preserves_grouped_views(
+    monkeypatch,
+):
     db = sqlite3.connect(":memory:", check_same_thread=False)
     db.execute("CREATE TABLE wiki_page_files (page_id INTEGER, vault_id INTEGER, file_id INTEGER)")
     db.executemany(

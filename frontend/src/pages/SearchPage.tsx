@@ -256,7 +256,10 @@ export default function SearchPage() {
                 ).map((item) => (
                   <div key={`${item.type}:${item.id}`} className="mt-3 border-l-2 pl-3">
                     <Badge variant="outline">{TYPE_LABELS[item.type]}</Badge>
-                    <Link to={item.url_hint} className="ml-2 text-sm font-medium hover:underline">
+                    <Link
+                      to={item.url_hint}
+                      className="ml-2 text-sm font-medium hover:underline focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring rounded-sm break-words"
+                    >
                       {item.title}
                     </Link>
                     {item.snippet && (

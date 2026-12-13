@@ -581,13 +581,17 @@ describe("AssistantMessage - Hover Actions", () => {
   });
 });
 
-it("shows verified article evidence only for a positive server signal", () => {
+it("shows published article context only for a positive server signal", () => {
   const { rerender } = render(<AssistantMessage message={createMessage()} />);
-  expect(screen.queryByText("Verified article in context")).not.toBeInTheDocument();
+  expect(
+    screen.queryByText("Published article in context")
+  ).not.toBeInTheDocument();
 
   rerender(<AssistantMessage message={createMessage({ publishedKmsInContext: true })} />);
-  expect(screen.getByText("Verified article in context")).toBeInTheDocument();
+  expect(screen.getByText("Published article in context")).toHaveAttribute("role", "status");
 
   rerender(<AssistantMessage message={createMessage({ publishedKmsInContext: false })} />);
-  expect(screen.queryByText("Verified article in context")).not.toBeInTheDocument();
+  expect(
+    screen.queryByText("Published article in context")
+  ).not.toBeInTheDocument();
 });

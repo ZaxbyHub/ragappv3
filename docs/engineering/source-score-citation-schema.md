@@ -108,6 +108,24 @@ Retrieval relevance (`score`/`score_type`), textual support
 - Lexical overlap scores are support measurements, not probabilities of
   correctness.
 
+## Published article context (`published_kms_in_context`)
+
+The streaming `done` payload and non-stream chat response can report whether
+at least one published knowledge-base article reached the final model context
+after prompt trimming. This field describes context availability. Citation
+fields describe whether the answer cited that evidence.
+
+| Value | Meaning |
+| --- | --- |
+| `true` | At least one published article was present in the final context. |
+| `false` | Context capture succeeded and contained no published article. |
+| `null` or absent | Context capture was unavailable, or the response came from an older server. |
+
+Completed server-owned durable turns retain the signal in session history and
+forks. Older, interrupted, and client-saved messages without server-recorded
+context may have an unknown value. The client cannot set the flag through
+chat message writes.
+
 ## Citation enforcement (`citation_enforcement`)
 
 Present when the request's `citation_mode` is `"required"`:

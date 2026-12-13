@@ -26,6 +26,7 @@ vi.mock("@/lib/api", () => ({
 type StreamHandlers = {
   onMessage: (chunk: string) => void;
   onEvidenceCandidates?: (candidates: Source[]) => void;
+  onPublishedKmsInContext?: (included: boolean) => void;
   onError: (error: Error) => void;
   onComplete: () => Promise<void> | void;
 };
@@ -220,5 +221,50 @@ describe("useSendMessage — evidence candidates", () => {
     ).find((m) => m.role === "assistant");
     expect(assistantPayload).toBeDefined();
     expect(Object.keys(assistantPayload!)).not.toContain("candidateSources");
+  });
+
+  it("updates the active message from the published KMS callback and ignores stale flags", async () => {
+    const { captured } = installCapturingStreamMock();
+    const refreshHistory = vi.fn().mockResolvedValue(undefined);
+    const originalUpdate = useChatStore.getState().updateMessage;
+    const updateMessage = vi.fn(originalUpdate);
+    useChatStore.setState({
+      activeChatId: "42",
+      activeSessionVaultId: 7,
+      input: "one",
+      updateMessage,
+    });
+
+    try {
+      const { result } = renderHook(() => useSendMessage(7, refreshHistory));
+      await act(async () => {
+        await result.current.handleSend();
+      });
+      const firstId = useChatStore.getState().streamingMessageId;
+      expect(firstId).toBeTruthy();
+
+      await act(async () => {
+        captured[0].onPublishedKmsInContext?.(true);
+      });
+      expect(useChatStore.getState().messagesById[firstId!]?.publishedKmsInContext).toBe(true);
+
+      await act(async () => {
+        result.current.handleStop();
+      });
+      useChatStore.setState({ input: "two" });
+      await act(async () => {
+        await result.current.handleSend();
+      });
+      const secondId = useChatStore.getState().streamingMessageId;
+      expect(secondId).toBeTruthy();
+
+      await act(async () => {
+        captured[0].onPublishedKmsInContext?.(false);
+      });
+      expect(updateMessage).not.toHaveBeenCalledWith(firstId, { publishedKmsInContext: false });
+      expect(useChatStore.getState().messagesById[secondId!]?.publishedKmsInContext).toBeUndefined();
+    } finally {
+      useChatStore.setState({ updateMessage: originalUpdate });
+    }
   });
 });

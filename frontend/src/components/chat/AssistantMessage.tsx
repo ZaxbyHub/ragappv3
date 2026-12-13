@@ -407,8 +407,8 @@ export function AssistantMessage({
 
         {/* Markdown body */}
         {message.publishedKmsInContext === true && (
-          <div className="mb-2 text-xs font-medium text-success" aria-label="Verified article in context">
-            Verified article in context
+          <div role="status" className="mb-2 text-xs font-medium text-success">
+            Published article in context
           </div>
         )}
         <div ref={markdownRef}>
