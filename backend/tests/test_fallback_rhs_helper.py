@@ -130,3 +130,31 @@ def test_seed_values_beyond_float64_range_are_rejected() -> None:
         is None
     )
     assert _resolve_seed_value("99999999999999999999", {}) is None
+
+
+def test_frontend_sources_covers_all_js_ts_extensions(monkeypatch, tmp_path) -> None:
+    # r2 UI-005: source enumeration includes js/jsx/mts/cts and excludes
+    # test/spec-infix names. On the current tree no such production files
+    # exist, so pin the behavior against a synthetic root (Stage B
+    # test-engineer r2: a nonempty assertion alone cannot discriminate).
+    import test_frontend_settings_defaults_parity as parity
+
+    root = tmp_path / "frontend-src"
+    root.mkdir()
+    for name in (
+        "a.ts",
+        "b.tsx",
+        "c.js",
+        "d.jsx",
+        "e.mts",
+        "f.cts",
+        "g.test.ts",
+        "h.spec.tsx",
+        "i.test.js",
+        "j.spec.mts",
+    ):
+        (root / name).write_text("export {};\n", encoding="utf-8")
+    monkeypatch.setattr(parity, "FRONTEND_SRC", root)
+
+    found = [p.name for p in parity._frontend_sources()]
+    assert found == ["a.ts", "b.tsx", "c.js", "d.jsx", "e.mts", "f.cts"]
