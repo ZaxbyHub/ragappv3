@@ -95,7 +95,9 @@ class KMSEntryResponse(BaseModel):
     body: str
     summary: str
     tags_json: str
-    tags: Any = Field(description="Decoded entry tags, ordinarily an array of strings.")
+    tags: list[Any] | dict[str, Any] | str | bool | int | float | None = Field(
+        description="Decoded entry tags. Current writes use an array of strings."
+    )
     source_type: str
     status: str
     created_by: int | None
@@ -134,7 +136,9 @@ class KMSCompileJobResponse(BaseModel):
     created_at: str | None
     started_at: str | None
     completed_at: str | None
-    input_json: Any
+    input_json: str | dict[str, Any] | list[Any] | bool | int | float | None = Field(
+        description="Serialized job input or a decoded value from an existing lease payload."
+    )
     retry_count: int
 
 

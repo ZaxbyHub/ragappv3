@@ -7,8 +7,7 @@ syntax: ordinary input like ``Model-X`` (hyphen = FTS5 column-filter syntax),
 WikiStore, silently swallowed to ``[]`` by KMSStore. This module turns any
 string into a safe prefix-match query instead.
 
-The recipe mirrors ``kms_retrieval.build_kms_fts_query`` (proven in production
-and pinned by ``test_kms_retrieval.py``):
+The shared recipe (pinned by ``test_kms_retrieval.py``) is:
 
 1. lowercase the input;
 2. hyphens become spaces (FTS5 reads ``-`` as an operator, and the default
@@ -22,9 +21,8 @@ and pinned by ``test_kms_retrieval.py``):
 Punctuation-only ASCII input tokenizes to ``""`` — callers treat that as "no
 searchable tokens" and skip the FTS leg entirely.
 
-This module is importable standalone (stdlib only): route-level helpers such
-as ``documents._build_files_fts_query`` and ``kms_retrieval.build_kms_fts_query``
-re-point here for tokenizer convergence without importing each other's modules.
+This module is importable standalone (stdlib only). The KMS wrapper and the
+document search route use the shared tokenizer with their own stop-word policy.
 """
 
 import re
@@ -36,8 +34,7 @@ from typing import AbstractSet, Optional
 # here because the property is load-bearing for this helper.
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
-# Mirror build_kms_fts_query's proven cap: 8 prefix tokens is plenty for a
-# search-box query and keeps the MATCH expression cheap.
+# Cap the number of prefix terms in a MATCH expression.
 MAX_TOKENS = 8
 
 # Stop words shared by KMS chat retrieval and the KMS list/search surface.
@@ -46,8 +43,10 @@ MAX_TOKENS = 8
 KMS_ENGLISH_STOP_WORDS = frozenset(
     """who what when where why how is are was were be been being
     the a an of for to in on about by with from as or and but not
-    tell me give please can could would do does did has have had it""".split()
+    tell me give please can could would do does did has have had it
+    i my you your we should this that will""".split()
 )
+_IT_ACRONYM = "IT"
 
 # Generous ceiling on the FTS candidate id list handed to a store search
 # (SEARCH-003, issue #515). It exists ONLY to bound the SQL ``IN (...)``
@@ -111,14 +110,16 @@ def build_kms_fts_query(raw_search: str, max_tokens: int = MAX_TOKENS) -> str:
     A query consisting only of ordinary stop words, such as WHO IS IT, is empty.
     """
     raw_search = raw_search or ""
-    if "IT" in raw_search:
+    if _IT_ACRONYM in raw_search:
         tokens = _TOKEN_RE.findall(raw_search)
-        if "IT" in tokens and (
+        if _IT_ACRONYM in tokens and (
             len(tokens) == 1
             or any(token.lower() not in KMS_ENGLISH_STOP_WORDS for token in tokens)
         ):
             raw_search = " ".join(
-                token for token in tokens if token == "IT" or token.lower() != "it"
+                token
+                for token in tokens
+                if token == _IT_ACRONYM or token.lower() != "it"
             )
             return build_fts_match_query(
                 raw_search,

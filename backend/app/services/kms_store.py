@@ -277,7 +277,7 @@ class KMSStore:
             "created_at, updated_at, last_compiled_at"
         )
         if search:
-            ids = self._fts_entry_ids(search, vault_id)
+            ids = self._fts_entry_ids(search, vault_id, status=status, tag=tag)
             if not ids:
                 return []
             placeholders = ",".join("?" * len(ids))
@@ -308,7 +308,7 @@ class KMSStore:
     ) -> int:
         params: list[Any] = []
         if search:
-            ids = self._fts_entry_ids(search, vault_id)
+            ids = self._fts_entry_ids(search, vault_id, status=status, tag=tag)
             if not ids:
                 return 0
             placeholders = ",".join("?" * len(ids))
@@ -424,11 +424,18 @@ class KMSStore:
         self._db.commit()
         return self.get_entry(cur.lastrowid)  # type: ignore[return-value]
 
-    def _fts_entry_ids(self, query: str, vault_id: int) -> list[int]:
+    def _fts_entry_ids(
+        self,
+        query: str,
+        vault_id: int,
+        *,
+        status: Optional[str],
+        tag: Optional[str],
+    ) -> list[int]:
         """Return vault-scoped, strictly AND-matched FTS ids.
 
-        The vault predicate is applied before the candidate cap so matches in
-        other vaults cannot crowd this vault out of the candidate set.
+        Apply vault and explicit list filters before the candidate cap.
+        The list and count queries recheck filters after selecting candidates.
         """
         fts_query = build_kms_fts_query(query)
         if not fts_query:
@@ -440,10 +447,26 @@ class KMSStore:
                 FROM kms_entries_fts
                 JOIN kms_entries e ON e.id = kms_entries_fts.rowid
                 WHERE kms_entries_fts MATCH ? AND e.vault_id = ?
+                  AND (? IS NULL OR e.status = ?)
+                  AND (
+                      ? IS NULL OR EXISTS (
+                          SELECT 1 FROM json_each(
+                              CASE WHEN json_valid(e.tags_json) THEN e.tags_json ELSE '[]' END
+                          ) WHERE value = ?
+                      )
+                  )
                 ORDER BY rank
                 LIMIT ?
                 """,
-                (fts_query, vault_id, FTS_CANDIDATE_CAP),
+                (
+                    fts_query,
+                    vault_id,
+                    status or None,
+                    status,
+                    tag or None,
+                    tag,
+                    FTS_CANDIDATE_CAP,
+                ),
             ).fetchall()
         except sqlite3.OperationalError:
             # Malformed FTS5 query (unbalanced quotes etc.) — treat as no match.

@@ -45,7 +45,8 @@ _SNIPPET_TOKENS = 24
 # eight ranked rows using the quorum expression, then runs snippet() on a
 # simple OR of unique terms. Repeating phrases across quorum pairs makes the
 # snippet cost grow sharply on dense indexed bodies.
-_EXCERPT_COLUMNS = """
+_STRICT_QUERY = """
+    SELECT
     e.id, e.slug, e.title, e.summary, e.tags_json, e.status, e.source_type, e.file_id,
     substr(e.body, 1, ?) AS body_head,
     CASE WHEN length(CAST(e.summary AS BLOB)) <= ?
@@ -54,9 +55,6 @@ _EXCERPT_COLUMNS = """
     CASE WHEN length(CAST(e.body AS BLOB)) <= ?
          THEN snippet(kms_entries_fts, 2, '<mark>', '</mark>', '…', ?)
     END AS body_snippet
-"""
-
-_SCOPED_MATCH = """
     FROM kms_entries_fts
     JOIN kms_entries e ON kms_entries_fts.rowid = e.id
     WHERE kms_entries_fts MATCH ?
@@ -66,21 +64,33 @@ _SCOPED_MATCH = """
     LIMIT ?
 """
 
-_STRICT_QUERY = "SELECT " + _EXCERPT_COLUMNS + _SCOPED_MATCH
-_QUORUM_QUERY = (
-    "WITH eligible AS MATERIALIZED (SELECT e.id, rank AS match_rank "
-    + _SCOPED_MATCH
-    + ") SELECT "
-    + _EXCERPT_COLUMNS
-    + """
+_QUORUM_QUERY = """
+    WITH eligible AS MATERIALIZED (
+        SELECT e.id, rank AS match_rank
+        FROM kms_entries_fts
+        JOIN kms_entries e ON kms_entries_fts.rowid = e.id
+        WHERE kms_entries_fts MATCH ?
+          AND e.vault_id = ?
+          AND e.status IN ('draft', 'published')
+        ORDER BY rank
+        LIMIT ?
+    )
+    SELECT
+    e.id, e.slug, e.title, e.summary, e.tags_json, e.status, e.source_type, e.file_id,
+    substr(e.body, 1, ?) AS body_head,
+    CASE WHEN length(CAST(e.summary AS BLOB)) <= ?
+         THEN snippet(kms_entries_fts, 1, '<mark>', '</mark>', '…', ?)
+    END AS summary_snippet,
+    CASE WHEN length(CAST(e.body AS BLOB)) <= ?
+         THEN snippet(kms_entries_fts, 2, '<mark>', '</mark>', '…', ?)
+    END AS body_snippet
     FROM eligible
     JOIN kms_entries e ON e.id = eligible.id
     CROSS JOIN kms_entries_fts
     WHERE kms_entries_fts.rowid = eligible.id
       AND kms_entries_fts MATCH ?
     ORDER BY eligible.match_rank, eligible.id
-    """
-)
+"""
 
 _EXCERPT_PARAMS = (
     _EXCERPT_CHARS,
@@ -105,13 +115,14 @@ def _build_kms_quorum_fts_query(fts_query: str) -> str:
         return ""
 
     # Terms already contain safe FTS prefix syntax. Keep the original spelling
-    # in MATCH, using the folded form only to reject overlapping pairs.
+    # in MATCH. Short prefixes stay eligible for strict search, where another
+    # required term constrains them, but cannot count as relaxed votes.
     keys = {term: _quorum_term_key(term[:-1]) for term in terms}
     return " OR ".join(
         f"({first} AND {second})"
         for first, second in combinations(terms, 2)
-        if keys[first]
-        and keys[second]
+        if len(keys[first]) >= 2
+        and len(keys[second]) >= 2
         and not keys[first].startswith(keys[second])
         and not keys[second].startswith(keys[first])
     )
