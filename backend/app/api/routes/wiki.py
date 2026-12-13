@@ -39,7 +39,7 @@ from app.services.admission import (
     AdmissionRejected,
     get_admission_controller,
 )
-from app.services.wiki_compiler import WikiCompiler
+from app.services.wiki_compiler import MemoryAlreadyPromotedError, WikiCompiler
 from app.services.wiki_events import get_wiki_event_bus
 from app.services.wiki_linter import WikiLinter
 from app.services.wiki_store import WikiStore
@@ -378,7 +378,7 @@ async def get_wiki_page(
         if exc.status_code == 403:
             raise HTTPException(status_code=404, detail="Wiki page not found")
         raise
-    return _page_dict(page)
+    return {**_page_dict(page), "source_memory_missing": store.page_source_memory_missing(page_id)}
 
 
 @router.put("/wiki/pages/{page_id}")
@@ -433,6 +433,7 @@ async def update_wiki_page(
         raise HTTPException(status_code=400, detail=str(e))
     result = _page_dict(updated)
     result["version"] = updated.version if updated else None
+    result["source_memory_missing"] = store.page_source_memory_missing(page_id)
     return result
 
 
@@ -1082,6 +1083,14 @@ async def promote_memory_to_wiki(
                 status_code=503,
                 detail="Wiki promotion capacity is saturated; retry shortly",
             ) from exc
+    except MemoryAlreadyPromotedError as exc:
+        detail = {"message": "Memory has already been promoted"}
+        if exc.vault_id == request.vault_id:
+            if exc.page_deleted:
+                detail["message"] = "The promoted Wiki page was deleted. This memory cannot be promoted again."
+            elif exc.page_id is not None:
+                detail["page_id"] = exc.page_id
+        raise HTTPException(status_code=409, detail=detail) from exc
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:
@@ -1516,65 +1525,81 @@ async def get_memory_wiki_status(
     db.row_factory = sqlite3.Row
     store = WikiStore(db)
 
-    # Collect memory jobs (trigger_id filtered + bounded in SQL — F-012).
-    # trigger_type can be either "memory" or "manual", so keep that check in Python
-    # over the already-bounded result set.
-    jobs = store.list_jobs(vault_id, trigger_id=f"memory:{memory_id}", limit=50)
-    mem_jobs = [j for j in jobs if j.trigger_type in ("memory", "manual")]
-    latest_job = mem_jobs[0] if mem_jobs else None
+    return await to_thread_on_connection(
+        db, _memory_wiki_status_payload, db, store, memory_id, vault_id,
+        is_admin=user.get("role") in ("superadmin", "admin"),
+    )
 
-    # Claims sourced from this memory
-    claims_rows = db.execute(
-        """SELECT wc.id, wc.status, wc.page_id, wc.claim_text
-           FROM wiki_claims wc
-           JOIN wiki_claim_sources wcs ON wcs.claim_id = wc.id
-           WHERE wcs.memory_id = ? AND wc.vault_id = ?""",
-        (memory_id, vault_id),
-    ).fetchall()
 
-    claims_data = [dict(r) for r in claims_rows]
-    active_claims = sum(1 for c in claims_data if c["status"] == "active")
-    stale_claims = sum(1 for c in claims_data if c["status"] == "superseded")
-
-    # Linked pages
-    page_ids = {c["page_id"] for c in claims_data if c["page_id"]}
-    linked_pages = []
-    for pid in page_ids:
-        row = db.execute(
-            "SELECT id, slug, title, page_type, status FROM wiki_pages WHERE id = ? AND vault_id = ?",
-            (pid, vault_id),
-        ).fetchone()
-        if row:
-            linked_pages.append(dict(row))
-
-    # Semantic status
-    if latest_job and latest_job.status == "running":
-        wiki_status = "promoting"
-    elif stale_claims > 0 and active_claims == 0:
-        wiki_status = "stale"
-    elif active_claims > 0:
-        wiki_status = "promoted"
-    elif len(claims_data) > 0:
-        wiki_status = "promoted"
-    else:
-        wiki_status = "not_promoted"
-
-    return {
-        "memory_id": memory_id,
-        "wiki_status": wiki_status,
-        "claims_count": len(claims_data),
-        "active_claims": active_claims,
-        "stale_claims": stale_claims,
-        "linked_pages": linked_pages,
-        "latest_job": _as_dict(latest_job) if latest_job else None,
-        "job_count": len(mem_jobs),
-    }
+def _eligible_wiki_memory(db, memory_id: int, vault_id: int, *, is_admin: bool):
+    if not 0 < memory_id <= 2**63 - 1:
+        return None
+    memory = db.execute(
+        "SELECT scope, vault_id FROM memories WHERE id = ?", (memory_id,)
+    ).fetchone()
+    if memory is None or memory["scope"] == "personal":
+        return None
+    memory_vault_id = memory["vault_id"]
+    if memory_vault_id is None:
+        return memory if is_admin else None
+    return memory if memory_vault_id == vault_id else None
 
 
 def _memory_wiki_status_payload(
-    db: sqlite3.Connection, store: WikiStore, memory_id: int, vault_id: int
+    db: sqlite3.Connection, store: WikiStore, memory_id: int, vault_id: int,
+    *, is_admin: bool,
 ) -> dict:
-    """Return the wiki-status payload for a single memory (helper for batch)."""
+    """Resolve authorized direct promotion state for both status routes."""
+    result = {
+        "memory_id": memory_id,
+        "wiki_status": "not_promoted",
+        "claims_count": 0,
+        "active_claims": 0,
+        "stale_claims": 0,
+        "linked_pages": [],
+        "latest_job": None,
+        "job_count": 0,
+        "promotion_needs_review": False,
+    }
+    memory = _eligible_wiki_memory(db, memory_id, vault_id, is_admin=is_admin)
+    if memory is None:
+        return result
+
+    association = store.get_memory_promotion(memory_id)
+    needs_review = False
+    if association is None:
+        candidate, needs_review = store.resolve_memory_promotion(
+            memory_id, memory["vault_id"], repair=False
+        )
+        if candidate is not None and candidate["vault_id"] == vault_id:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise HTTPException(
+                    status_code=503,
+                    detail="Wiki promotion status is busy; retry shortly",
+                    headers={"Retry-After": "1"},
+                ) from exc
+            try:
+                fresh = _eligible_wiki_memory(db, memory_id, vault_id, is_admin=is_admin)
+                if fresh is None:
+                    db.rollback()
+                    return result
+                current, needs_review = store.resolve_memory_promotion(
+                    memory_id, fresh["vault_id"], repair=False
+                )
+                if current is not None and current["vault_id"] == vault_id:
+                    association, needs_review = store.resolve_memory_promotion(
+                        memory_id, fresh["vault_id"]
+                    )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
     jobs = store.list_jobs(vault_id, trigger_id=f"memory:{memory_id}", limit=50)
     mem_jobs = [j for j in jobs if j.trigger_type in ("memory", "manual")]
     latest_job = mem_jobs[0] if mem_jobs else None
@@ -1591,29 +1616,27 @@ def _memory_wiki_status_payload(
     active_claims = sum(1 for c in claims_data if c["status"] == "active")
     stale_claims = sum(1 for c in claims_data if c["status"] == "superseded")
 
-    page_ids = {c["page_id"] for c in claims_data if c["page_id"]}
     linked_pages = []
-    for pid in page_ids:
-        row = db.execute(
-            "SELECT id, slug, title, page_type, status FROM wiki_pages WHERE id = ? AND vault_id = ?",
-            (pid, vault_id),
-        ).fetchone()
-        if row:
-            linked_pages.append(dict(row))
+    if association is not None and association["vault_id"] == vault_id:
+        page_id = association["page_id"]
+        if page_id is None:
+            needs_review = True
+        else:
+            row = db.execute(
+                "SELECT id, slug, title, page_type, status FROM wiki_pages WHERE id = ? AND vault_id = ?",
+                (page_id, vault_id),
+            ).fetchone()
+            if row is not None:
+                linked_pages.append(dict(row))
 
+    wiki_status = "not_promoted"
     if latest_job and latest_job.status == "running":
         wiki_status = "promoting"
-    elif stale_claims > 0 and active_claims == 0:
-        wiki_status = "stale"
-    elif active_claims > 0:
-        wiki_status = "promoted"
-    elif len(claims_data) > 0:
-        wiki_status = "promoted"
-    else:
-        wiki_status = "not_promoted"
+    elif linked_pages:
+        wiki_status = "stale" if stale_claims > 0 and active_claims == 0 else "promoted"
 
     return {
-        "memory_id": memory_id,
+        **result,
         "wiki_status": wiki_status,
         "claims_count": len(claims_data),
         "active_claims": active_claims,
@@ -1621,6 +1644,7 @@ def _memory_wiki_status_payload(
         "linked_pages": linked_pages,
         "latest_job": _as_dict(latest_job) if latest_job else None,
         "job_count": len(mem_jobs),
+        "promotion_needs_review": needs_review,
     }
 
 
@@ -1645,12 +1669,17 @@ async def batch_memory_wiki_status(
     db.row_factory = sqlite3.Row
     store = WikiStore(db)
     memory_ids = body.get("memory_ids") or []
-    # Cap the batch size to avoid an unbounded request.
-    bounded = memory_ids[:200]
-    result: dict[str, dict] = {}
-    for mid in bounded:
-        result[str(mid)] = _memory_wiki_status_payload(db, store, mid, vault_id)
-    return {"statuses": result}
+    is_admin = user.get("role") in ("superadmin", "admin")
+
+    def load_statuses() -> dict[str, dict]:
+        # A legacy repair can wait for a SQLite write lock. Keep the
+        # connection's reads and any repair transactions on its worker.
+        return {
+            str(mid): _memory_wiki_status_payload(db, store, mid, vault_id, is_admin=is_admin)
+            for mid in memory_ids[:200]
+        }
+
+    return {"statuses": await to_thread_on_connection(db, load_statuses)}
 
 
 # ---------------------------------------------------------------------------

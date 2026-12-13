@@ -1172,6 +1172,21 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
     UNIQUE(vault_id, slug)
 );
 
+
+CREATE TABLE IF NOT EXISTS wiki_memory_promotions (
+    id INTEGER PRIMARY KEY,
+    memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    page_id INTEGER REFERENCES wiki_pages(id) ON DELETE SET NULL,
+    detached_memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    vault_id INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_memory
+    ON wiki_memory_promotions(memory_id) WHERE memory_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_detached
+    ON wiki_memory_promotions(detached_memory_id, page_id) WHERE detached_memory_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wiki_memory_promotions_page
+    ON wiki_memory_promotions(page_id);
+
 CREATE TABLE IF NOT EXISTS wiki_entities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     vault_id INTEGER NOT NULL,
@@ -1404,6 +1419,14 @@ CREATE TABLE IF NOT EXISTS wiki_activity_log (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_vault ON wiki_activity_log(vault_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_page_created_target
+    ON wiki_activity_log(vault_id, target_id)
+    WHERE action = 'page_created' AND target_type = 'page';
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_source_memory
+    ON wiki_activity_log(json_extract(
+        CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.source_memory_id'
+    ))
+    WHERE action = 'page_created' AND target_type = 'page';
 
 -- ============================================================
 -- KMS / Knowledge Management tables (user-curated documentation)
@@ -2047,6 +2070,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_wiki_supporting_tables(sqlite_path)
     migrate_add_wiki_claims_normalized_text(sqlite_path)
     migrate_add_wiki_claims_unique_claim_text(sqlite_path)
+    migrate_add_wiki_memory_promotions(sqlite_path)
     # Issue #721: purge orphaned group_members rows BEFORE the Default-vault
     # orphan backfill below, so the backfill's has-access predicate never
     # counts an orphaned group grant as access.
@@ -6465,6 +6489,38 @@ def migrate_add_wiki_supporting_tables(sqlite_path: str) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_vault ON wiki_activity_log(vault_id, created_at DESC);
         """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate_add_wiki_memory_promotions(sqlite_path: str) -> None:
+    """Add durable promotion identities without altering existing records."""
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        conn.executescript("""
+CREATE TABLE IF NOT EXISTS wiki_memory_promotions (
+    id INTEGER PRIMARY KEY,
+    memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    page_id INTEGER REFERENCES wiki_pages(id) ON DELETE SET NULL,
+    detached_memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    vault_id INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_memory
+    ON wiki_memory_promotions(memory_id) WHERE memory_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_detached
+    ON wiki_memory_promotions(detached_memory_id, page_id) WHERE detached_memory_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wiki_memory_promotions_page
+    ON wiki_memory_promotions(page_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_page_created_target
+    ON wiki_activity_log(vault_id, target_id)
+    WHERE action = 'page_created' AND target_type = 'page';
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_source_memory
+    ON wiki_activity_log(json_extract(
+        CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.source_memory_id'
+    ))
+    WHERE action = 'page_created' AND target_type = 'page';
+""")
         conn.commit()
     finally:
         conn.close()

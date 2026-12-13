@@ -67,6 +67,7 @@ export interface WikiPage {
   slug: string;
   title: string;
   page_type: "entity" | "procedure" | "system" | "acronym" | "qa" | "contradiction" | "open_question" | "overview" | "manual";
+  source_memory_missing?: boolean;
   markdown: string;
   summary: string;
   status: "draft" | "verified" | "stale" | "needs_review" | "archived";
@@ -126,6 +127,7 @@ export interface DocumentWikiStatus {
 export interface MemoryWikiStatus {
   memory_id: number;
   wiki_status: "not_promoted" | "promoted" | "stale" | "promoting";
+  promotion_needs_review?: boolean;
   claims_count: number;
   active_claims: number;
   stale_claims: number;
