@@ -259,6 +259,9 @@ export async function parseSSEStream(
             if (Array.isArray(parsed.kms_used) && parsed.kms_used.length > 0) {
               callbacks.onKMS?.(parsed.kms_used as KMSReference[]);
             }
+            if (parsed.published_kms_in_context === true || parsed.published_kms_in_context === false) {
+              callbacks.onPublishedKmsInContext?.(parsed.published_kms_in_context);
+            }
             if (parsed.citation_validation && typeof parsed.citation_validation === "object") {
               callbacks.onCitationValidation?.(parsed.citation_validation as CitationValidationDebug);
             }

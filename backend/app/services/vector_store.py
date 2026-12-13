@@ -1832,7 +1832,7 @@ class VectorStore:
                 return results, 'empty'
             except Exception as e:
                 logger.warning(
-                    f"FTS search failed for scale {scale} (falling back to dense-only): {type(e).__name__}: {e}"
+                    f"FTS search failed for scale {scale}: {type(e).__name__}: {e}"
                 )
                 with _fts_lock:
                     self._fts_exceptions += 1
@@ -1844,14 +1844,14 @@ class VectorStore:
         # Run the dense (ANN) and BM25 FTS arms concurrently — independent
         # LanceDB queries feeding an order-insensitive RRF fusion. Use
         # return_exceptions=True (consistent with the multi-scale path) so a
-        # transient dense failure degrades to FTS-only results instead of
+        # transient dense failure still permits a weighted FTS arm instead of
         # aborting the whole hybrid search; _run_fts already self-handles errors.
         dense_raw, fts_pair = await asyncio.gather(
             _run_dense(), _run_fts(), return_exceptions=True
         )
         if isinstance(dense_raw, BaseException):
             logger.warning(
-                f"Dense search failed for scale {scale} (using FTS-only): "
+                f"Dense search failed for scale {scale}: "
                 f"{type(dense_raw).__name__}: {dense_raw}"
             )
             dense_results = []
@@ -2128,7 +2128,7 @@ class VectorStore:
                         return results, 'ok'
                     return results, 'empty'
                 except Exception as e:
-                    logger.warning(f"FTS search failed (falling back to dense-only): {type(e).__name__}: {e}")
+                    logger.warning(f"FTS search failed: {type(e).__name__}: {e}")
                     with _fts_lock:
                         self._fts_exceptions += 1
                         _buffer = _request_fts_buffer.get()
@@ -2139,14 +2139,14 @@ class VectorStore:
             # Run the dense (ANN) and BM25 FTS arms concurrently — independent
             # LanceDB queries feeding an order-insensitive RRF fusion. Use
             # return_exceptions=True (consistent with the multi-scale path) so a
-            # transient dense failure degrades to FTS-only results instead of
+            # transient dense failure still permits a weighted FTS arm instead of
             # aborting the whole hybrid search; _run_fts already self-handles errors.
             dense_raw, fts_pair = await asyncio.gather(
                 _run_dense(), _run_fts(), return_exceptions=True
             )
             if isinstance(dense_raw, BaseException):
                 logger.warning(
-                    f"Dense search failed (using FTS-only): "
+                    f"Dense search failed: "
                     f"{type(dense_raw).__name__}: {dense_raw}"
                 )
                 dense_results = []

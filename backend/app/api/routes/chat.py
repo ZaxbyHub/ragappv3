@@ -844,6 +844,7 @@ class ChatResponse(BaseModel):
     memories_used: List[UsedMemory] = Field(default_factory=list)
     wiki_used: List[Dict[str, Any]] = Field(default_factory=list)
     kms_used: List[Dict[str, Any]] = Field(default_factory=list)
+    published_kms_in_context: Optional[bool] = None
     answer_contract: Optional[Dict[str, Any]] = None
     llm_metrics: Optional[Dict[str, Any]] = None
     # Issue #510 honesty fields (parity with the streaming done payload).
@@ -1534,6 +1535,21 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
     )
     mode = payload.get("mode")
     runner_id = payload.get("runner_id")
+    has_published_kms_column = any(
+        row[1] == "published_kms_in_context"
+        for row in conn.execute("PRAGMA table_info(chat_messages)")
+    )
+
+    def save_published_kms_context(message_id: int) -> None:
+        if has_published_kms_column:
+            conn.execute(
+                "UPDATE chat_messages SET published_kms_in_context = ? WHERE id = ?",
+                (
+                    None if payload.get("published_kms_in_context") is None
+                    else int(payload["published_kms_in_context"] is True),
+                    message_id,
+                ),
+            )
 
     existing = conn.execute(
         "SELECT id FROM chat_messages "
@@ -1554,6 +1570,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                 currency_json, enforcement_json, runner_id, existing[0],
             ),
         )
+        save_published_kms_context(existing[0])
         return
 
     try:
@@ -1577,6 +1594,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                 runner_id, new_id,
             ),
         )
+        save_published_kms_context(new_id)
     except sqlite3.IntegrityError as exc:
         if not is_unique_violation(exc):
             raise
@@ -1604,6 +1622,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                 currency_json, enforcement_json, runner_id, existing[0],
             ),
         )
+        save_published_kms_context(existing[0])
 
 
 def _finalize_durable_turn_sync(db_pool, turn_state: Dict[str, Any], status: str) -> bool:
@@ -1796,6 +1815,7 @@ def stream_chat_response(
         personal_memory_labels: List[str] = []
         wiki_used: List[Dict[str, Any]] = []
         kms_used: List[Dict[str, Any]] = []
+        published_kms_in_context = None
         answer_contract = None
         llm_metrics = None
         # Default to "distance" so the frontend always has a well-defined
@@ -1931,6 +1951,7 @@ def stream_chat_response(
                         )
                         wiki_used = chunk.get("wiki_used", [])
                         kms_used = chunk.get("kms_used", [])
+                        published_kms_in_context = chunk.get("published_kms_in_context")
                         score_type = chunk.get("score_type", score_type)
                         # SC-015/SC-017: extract A/B metadata from done chunk
                         ab_experiment_id = chunk.get("ab_experiment_id")
@@ -1956,6 +1977,7 @@ def stream_chat_response(
                             "memories": memories_used,
                             "wiki_refs": wiki_used,
                             "kms_refs": kms_used,
+                            "published_kms_in_context": published_kms_in_context,
                             "citation_confidence": citation_confidence,
                             "unverifiable_claims": unverifiable_claims,
                             "currency_warnings": currency_warnings,
@@ -2071,6 +2093,7 @@ def stream_chat_response(
             "memories_used": memories_used,
             "wiki_used": wiki_used,
             "kms_used": kms_used,
+            "published_kms_in_context": published_kms_in_context,
             "score_type": score_type,
         }
         if answer_contract is not None:
@@ -2609,6 +2632,7 @@ async def non_stream_chat_response(
     personal_memory_labels: List[str] = []
     wiki_used: List[Dict[str, Any]] = []
     kms_used: List[Dict[str, Any]] = []
+    published_kms_in_context = None
     score_type = "distance"
     # SC-015/SC-017: A/B experiment tagging
     ab_experiment_id: Optional[int] = None
@@ -2662,6 +2686,7 @@ async def non_stream_chat_response(
                 personal_memory_labels = list(chunk.get("personal_memory_labels") or [])
                 wiki_used = chunk.get("wiki_used", [])
                 kms_used = chunk.get("kms_used", [])
+                published_kms_in_context = chunk.get("published_kms_in_context")
                 score_type = chunk.get("score_type", score_type)
                 # SC-015/SC-017: extract A/B metadata from done chunk
                 ab_experiment_id = chunk.get("ab_experiment_id")
@@ -2743,6 +2768,7 @@ async def non_stream_chat_response(
         memories_used=[UsedMemory(**m) for m in memories_used] if memories_used else [],
         wiki_used=wiki_used,
         kms_used=kms_used,
+        published_kms_in_context=published_kms_in_context,
         score_type=score_type,
         prompt_version=prompt_version,
         ab_experiment_id=ab_experiment_id,
@@ -3301,6 +3327,17 @@ async def get_session(
         entry["citation_enforcement"] = _safe_json_loads(tenf)
         turn_info_by_id[tid] = entry
 
+    if "published_kms_in_context" in col_names:
+        context_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, published_kms_in_context FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(conn, context_result.fetchall):
+            turn_info_by_id.setdefault(message_id, {})["published_kms_in_context"] = (
+                None if value is None else value == 1
+            )
+
     # Parse messages with JSON sources, memories, wiki_refs, and kms_refs.
     messages = []
     for msg_row in message_rows:
@@ -3564,6 +3601,17 @@ async def fork_session(
         source_kms_rows = await to_thread_on_connection(conn, source_kms_result.fetchall)
         source_kms_refs = [r[0] for r in source_kms_rows[: len(forked_rows)]]
 
+    source_published_context: List[Optional[int]] = []
+    if "published_kms_in_context" in fork_col_names:
+        source_context_result = await to_thread_on_connection(
+            conn, conn.execute,
+            f"SELECT published_kms_in_context FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is a fixed literal
+            anchor_params,
+        )
+        source_published_context = [
+            row[0] for row in await to_thread_on_connection(conn, source_context_result.fetchall)
+        ][: len(forked_rows)]
+
     # Side-fetch durable turn-lifecycle fields (issue #507, extended by
     # issue #510 AC-17/UI-004) in row order so the fork preserves turn
     # linkage, terminal status, assessment evidence, and the honesty fields.
@@ -3700,6 +3748,16 @@ async def fork_session(
         )
         new_id_rows_turn = await to_thread_on_connection(conn, new_id_result_turn.fetchall)
         for pos, (new_id,) in enumerate(new_id_rows_turn, start=1):
+            if pos - 1 < len(source_published_context):
+                await to_thread_on_connection(
+                    conn, conn.execute,
+                    "UPDATE chat_messages SET published_kms_in_context = ? WHERE id = ?",
+                    (
+                        None if source_published_context[pos - 1] is None
+                        else int(source_published_context[pos - 1] == 1),
+                        new_id,
+                    ),
+                )
             turn_vals = (
                 source_turn_rows[pos - 1]
                 if pos - 1 < len(source_turn_rows)
@@ -3807,6 +3865,17 @@ async def fork_session(
             "currency_warnings": _safe_json_loads(ftcurrency),
             "citation_enforcement": _safe_json_loads(ftenf),
         }
+
+    if "published_kms_in_context" in fork_col_names:
+        fork_context_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, published_kms_in_context FROM chat_messages WHERE session_id = ?",
+            (new_session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(conn, fork_context_result.fetchall):
+            fork_turn_by_id.setdefault(message_id, {})["published_kms_in_context"] = (
+                None if value is None else value == 1
+            )
 
     messages = []
     for row in copied_rows:
