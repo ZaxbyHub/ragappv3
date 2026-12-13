@@ -57,7 +57,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # 73 -> 74: PR #1193 (#800 AC3) adds quality_eval_cases_archive — the reversible
 # archive for distinct legacy eval cases the one-case-per-report index converges.
 # 74 -> 75: issue #1365 adds wiki_memory_promotions.
-EXPECTED_BASE_TABLE_COUNT = 75
+# 75 -> 76: issue #1353 adds file_ingest_attempts for recoverable upload history.
+EXPECTED_BASE_TABLE_COUNT = 76
 
 # Curated set of critical application tables that must always exist. If any of
 # these disappears, the drift test fails with a clear message naming the table.
@@ -67,6 +68,7 @@ CRITICAL_TABLES = {
     "users",
     "user_sessions",
     "files",
+    "file_ingest_attempts",
     "vaults",
     "vault_members",
     "memories",

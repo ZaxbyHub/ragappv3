@@ -1342,10 +1342,12 @@ export async function triggerDocumentReindex(): Promise<ReindexTriggerResponse> 
 export async function uploadDocument(
   file: File,
   onProgress?: (progress: number) => void,
-  vaultId?: number
+  vaultId?: number,
+  batchId?: string
 ): Promise<UploadDocumentResponse> {
   const formData = new FormData();
   formData.append("file", file);
+  if (batchId) formData.append("batch_id", batchId);
 
   const response = await apiClient.post<UploadDocumentResponse>(
     "/documents",

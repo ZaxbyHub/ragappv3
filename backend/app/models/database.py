@@ -751,6 +751,24 @@ CREATE TABLE IF NOT EXISTS files (
     FOREIGN KEY (vault_id) REFERENCES vaults(id)
 );
 
+-- User initiated ingest attempts retain provenance across file retries.
+CREATE TABLE IF NOT EXISTS file_ingest_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    vault_id INTEGER NOT NULL REFERENCES vaults(id),
+    actor_id TEXT NOT NULL,
+    batch_id TEXT,
+    original_filename TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('upload', 'retry')),
+    attempt_number INTEGER NOT NULL,
+    job_id INTEGER,
+    settled_status TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(file_id, attempt_number)
+);
+CREATE INDEX IF NOT EXISTS idx_file_ingest_attempts_batch
+    ON file_ingest_attempts(vault_id, actor_id, batch_id);
+
 -- Per-chunk failure records for partial-embedding retry (Issue #396).
 -- Unlike files.chunks_failed (an aggregate counter), this table stores the
 -- identity + rebuild metadata of each chunk that failed to embed so a

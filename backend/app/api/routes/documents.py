@@ -16,13 +16,14 @@ import sqlite3
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Annotated, Callable, List, Mapping, Optional, Sequence
 
 import aiofiles
 from fastapi import (
     APIRouter,
     Body,
     Depends,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -246,6 +247,8 @@ async def retry_document(
     current_user: dict | None = Depends(_optional_current_user),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
 ) -> dict:
+    principal = current_user if current_user and current_user.get("id") else user
+    user_id = _user_id_str(principal)
     try:
         cursor = await to_thread_on_connection(conn,
             conn.execute,
@@ -267,13 +270,14 @@ async def retry_document(
             vault_id=row["vault_id"],
             file_id=file_id,
             _dedupe_existing_job=True,
+            attempt_metadata={
+                "actor_id": user_id,
+                "batch_id": None,
+                "original_filename": row["file_path"].replace("\\", "/").rsplit("/", 1)[-1],
+                "origin": "retry",
+            } if user_id != "unknown" else None,
         )
         retry_status = "scheduled" if enqueued else "already_in_progress"
-        user_id = (
-            str(current_user["id"])
-            if current_user and current_user.get("id")
-            else user.get("id", "unknown")
-        )
         await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
@@ -289,11 +293,6 @@ async def retry_document(
         raise
     except (sqlite3.Error, OSError, RuntimeError):
         logger.exception("Error reprocessing document %d", file_id)
-        user_id = (
-            str(current_user["id"])
-            if current_user and current_user.get("id")
-            else user.get("id", "unknown")
-        )
         await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
@@ -2565,6 +2564,8 @@ async def upload_document_root(
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
     db: sqlite3.Connection = Depends(get_db),
+    *,
+    batch_id: Annotated[str | None, Form(max_length=36)] = None,
 ):
     """
     Upload endpoint at root /documents for frontend compatibility.
@@ -2586,6 +2587,7 @@ async def upload_document_root(
         vault_id,
         user,
         db=db,
+        batch_id=batch_id,
     )
     await _record_upload_audit(
         response.file_id,
@@ -2610,6 +2612,8 @@ async def upload_document(
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
     db: sqlite3.Connection = Depends(get_db),
+    *,
+    batch_id: Annotated[str | None, Form(max_length=36)] = None,
 ):
     """
     Upload a file with strict security controls and queue it for indexing.
@@ -2631,6 +2635,7 @@ async def upload_document(
         vault_id,
         user,
         db=db,
+        batch_id=batch_id,
     )
     await _record_upload_audit(
         response.file_id,
@@ -2805,6 +2810,7 @@ async def _do_upload(
     vault_id: int,
     user: dict | None = None,
     db: Optional[sqlite3.Connection] = None,
+    batch_id: str | None = None,
 ) -> UploadResponse:
     # ``db`` is the request-scoped ``Depends(get_db)`` connection the upload
     # handlers already hold through their auth chain (issue #1217): every
@@ -2814,6 +2820,14 @@ async def _do_upload(
     # pre-registration validation paths (400/413 rejections, which never touch
     # the DB) can be exercised without one; REGISTRATION REQUIRES IT and
     # raises RuntimeError when it is missing.
+    if batch_id is not None:
+        try:
+            canonical_batch = str(uuid.UUID(batch_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid upload batch ID") from exc
+        if batch_id != canonical_batch:
+            raise HTTPException(status_code=422, detail="Invalid upload batch ID")
+
     # Validate file is provided
     if file is None:
         _log_upload_rejection("No file provided", None, vault_id, user)
@@ -3126,6 +3140,12 @@ async def _do_upload(
                 file_id=file_id,
                 file_hash=file_hash,
                 conn=db,
+                attempt_metadata={
+                    "actor_id": _user_id_str(user),
+                    "batch_id": batch_id,
+                    "original_filename": file_name,
+                    "origin": "upload",
+                } if user and user.get("id") else None,
             )
 
             return UploadResponse(

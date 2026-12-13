@@ -17,7 +17,7 @@ import uuid
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, List, Optional
+from typing import Any, Awaitable, Callable, List, Optional
 
 from app.config import settings
 from app.services.admission import (
@@ -59,6 +59,45 @@ from .vector_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _record_ingest_attempt(
+    conn: sqlite3.Connection,
+    file_id: int,
+    vault_id: int,
+    metadata: dict[str, Any],
+    job_id: Optional[int],
+) -> int:
+    """Record a user action while the enqueue transaction holds its write lock."""
+    cursor = conn.execute(
+        "INSERT INTO file_ingest_attempts "
+        "(file_id, vault_id, actor_id, batch_id, original_filename, origin, "
+        "attempt_number, job_id) "
+        "SELECT ?, ?, ?, ?, ?, ?, COALESCE(MAX(attempt_number), 0) + 1, ? "
+        "FROM file_ingest_attempts WHERE file_id = ?",
+        (
+            file_id, vault_id, str(metadata["actor_id"]), metadata.get("batch_id"),
+            metadata["original_filename"], metadata["origin"], job_id, file_id,
+        ),
+    )
+    if cursor.lastrowid is None:
+        raise RuntimeError("Ingestion attempt insert returned no row ID")
+    return cursor.lastrowid
+
+
+def _unsettled_legacy_attempt(conn: sqlite3.Connection, file_id: int, vault_id: int) -> int | None:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+    ).fetchone() is None:
+        return None
+    row = conn.execute(
+        "SELECT id, job_id, settled_status FROM file_ingest_attempts WHERE file_id=? AND vault_id=? "
+        "ORDER BY attempt_number DESC LIMIT 1",
+        (file_id, vault_id),
+    ).fetchone()
+    if row is not None and row[1] is None and row[2] is None:
+        return int(row[0])
+    return None
 
 
 def _accepts_conn_kwarg(fn) -> bool:
@@ -409,6 +448,8 @@ class TaskItem:
     # any deferred retry) settles. Normal route tasks that were queued during
     # the recovery SELECT are skipped while this claim is active.
     recovery_claim: bool = False
+    user_attempt_id: Optional[int] = None
+    attempt_recorded: Optional[asyncio.Event] = None
     # When set, this item is backed by a jobs-lease row (issue #559): the
     # durable claim ledger lives in the DB, the heartbeat renews it while the
     # worker runs, and the worker settles the row (complete/requeue/fail)
@@ -431,6 +472,31 @@ class _RetryTicket:
     due_at: float
     queue: "asyncio.Queue"
     item: object
+
+
+async def _finish_accepted_attempt(task: TaskItem, write: Callable[[], Awaitable[int]]) -> None:
+    """Publish the attempt identity before permitting the owned queue item to run."""
+    async def publish() -> None:
+        try:
+            task.user_attempt_id = await write()
+        except Exception:
+            logger.warning("Could not record accepted ingestion attempt", exc_info=True)
+        finally:
+            if task.attempt_recorded is not None:
+                task.attempt_recorded.set()
+
+    recording = asyncio.create_task(publish())
+    try:
+        await asyncio.shield(recording)
+    except asyncio.CancelledError:
+        # Queue.put already accepted the task. Let the write finish before
+        # releasing the request connection or unblocking the worker.
+        while not recording.done():
+            try:
+                await asyncio.shield(recording)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 @dataclass
@@ -1618,6 +1684,17 @@ class BackgroundProcessor:
                         # already wrote the files row).
                         cap_fids: list[int] = []
                         if newly_capped:
+                            # Settle the same user attempts with the lease and
+                            # file rows, before a later retry can obscure them.
+                            has_attempts = conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+                            ).fetchone()
+                            if has_attempts:
+                                conn.execute(
+                                    "UPDATE file_ingest_attempts SET settled_status = 'error' "
+                                    "WHERE job_id IN (SELECT value FROM json_each(?)) AND settled_status IS NULL",
+                                    (json.dumps(newly_capped),),
+                                )
                             placeholders = ",".join("?" * len(newly_capped))
                             cap_rows = conn.execute(
                                 f"""
@@ -1789,28 +1866,38 @@ class BackgroundProcessor:
         def _settle() -> bool:
             with self.processor.pool.connection() as conn:
                 lease = self._make_ingest_lease(conn)
-                if outcome == "complete":
-                    return bool(lease.complete(job_id, worker_id))
-                if outcome == "cancel":
-                    # issue #783: terminal cancellation — never requeued.
-                    return bool(
-                        lease.cancel(job_id, worker_id, (error or "cancelled")[:500])
-                    )
-                if outcome == "fail":
-                    return bool(
-                        lease.fail(job_id, worker_id, (error or "failed")[:500])
-                    )
-                if outcome == "release":
-                    return bool(lease.release(job_id, worker_id))
-                return bool(
-                    lease.requeue(
-                        job_id,
-                        worker_id,
-                        delay_seconds=delay,
-                        error=error,
-                    )
-                )
-
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if outcome == "complete":
+                        settled = bool(lease.complete(job_id, worker_id))
+                    elif outcome == "cancel":
+                        settled = bool(lease.cancel(job_id, worker_id, (error or "cancelled")[:500]))
+                    elif outcome == "fail":
+                        settled = bool(lease.fail(job_id, worker_id, (error or "failed")[:500]))
+                    elif outcome == "release":
+                        settled = bool(lease.release(job_id, worker_id))
+                    else:
+                        settled = bool(lease.requeue(job_id, worker_id, delay_seconds=delay, error=error))
+                    if settled and outcome in ("complete", "cancel", "fail"):
+                        has_attempts = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+                        ).fetchone()
+                        if has_attempts:
+                            status = {"complete": "indexed", "cancel": "cancelled", "fail": "error"}[outcome]
+                            conn.execute(
+                                "UPDATE file_ingest_attempts SET settled_status = CASE "
+                                "WHEN ? = 'indexed' THEN (SELECT CASE WHEN status IN "
+                                "('indexed', 'partial') THEN status ELSE NULL END FROM files "
+                                "WHERE id = file_ingest_attempts.file_id AND vault_id = "
+                                "file_ingest_attempts.vault_id) ELSE ? END "
+                                "WHERE job_id = ? AND settled_status IS NULL",
+                                (status, status, job_id),
+                            )
+                    conn.commit()
+                    return settled
+                except BaseException:
+                    conn.rollback()
+                    raise
         try:
             settled = await asyncio.to_thread(_settle)
         except Exception:  # noqa: BLE001 — settlement failures are janitor food
@@ -4109,6 +4196,7 @@ class BackgroundProcessor:
         _recovery_claim: bool = False,
         _dedupe_existing_job: bool = False,
         conn: Optional[sqlite3.Connection] = None,
+        attempt_metadata: Optional[dict[str, Any]] = None,
     ) -> bool:
         """
         Add a file to the processing queue.
@@ -4226,6 +4314,8 @@ class BackgroundProcessor:
                     owned = not conn.in_transaction
                     if owned:
                         conn.execute("BEGIN IMMEDIATE")
+                    else:
+                        conn.execute("SAVEPOINT ingest_attempt_enqueue")
                     try:
                         if _dedupe_existing_job and file_id is not None:
                             row = conn.execute(
@@ -4238,6 +4328,8 @@ class BackgroundProcessor:
                             if row is not None:
                                 if owned:
                                     conn.commit()
+                                else:
+                                    conn.execute("RELEASE SAVEPOINT ingest_attempt_enqueue")
                                 return "in_progress"
                         lease = self._make_ingest_lease(conn)
                         if file_id is None:
@@ -4248,12 +4340,27 @@ class BackgroundProcessor:
                             )
                         else:
                             inserted = lease.enqueue(INGESTION_QUEUE, payload)
+                        if inserted is not None and file_id is not None:
+                            if attempt_metadata is not None:
+                                _record_ingest_attempt(conn, file_id, vault_id, attempt_metadata, inserted)
+                            elif _recovery_claim:
+                                attempt_id = _unsettled_legacy_attempt(conn, file_id, vault_id)
+                                if attempt_id is not None:
+                                    conn.execute(
+                                        "UPDATE file_ingest_attempts SET job_id=? WHERE id=?",
+                                        (inserted, attempt_id),
+                                    )
                         if owned:
                             conn.commit()
+                        else:
+                            conn.execute("RELEASE SAVEPOINT ingest_attempt_enqueue")
                         return inserted
                     except BaseException:
                         if owned:
                             conn.rollback()
+                        else:
+                            conn.execute("ROLLBACK TO SAVEPOINT ingest_attempt_enqueue")
+                            conn.execute("RELEASE SAVEPOINT ingest_attempt_enqueue")
                         raise
 
             try:
@@ -4300,6 +4407,9 @@ class BackgroundProcessor:
             file_hash=file_hash,
             recovery_claim=_recovery_claim,
             job_id=job_id,
+            attempt_recorded=(
+                asyncio.Event() if job_id is None and file_id is not None and attempt_metadata is not None else None
+            ),
         )
         if job_insert_suppressed:
             # An equivalent non-terminal job already holds this path's
@@ -4317,6 +4427,15 @@ class BackgroundProcessor:
                 self.processor.clear_cancel(file_id)
             logger.debug(f"Enqueued file to jobs lease: {file_path} (job_id={job_id})")
             return True
+        if _recovery_claim and file_id is not None and self.processor.pool is not None:
+            def restore_attempt() -> int | None:
+                with self.processor.pool.connection() as attempt_conn:
+                    return _unsettled_legacy_attempt(attempt_conn, file_id, vault_id)
+
+            try:
+                task.user_attempt_id = await asyncio.to_thread(restore_attempt)
+            except Exception:
+                logger.warning("Could not restore ingestion attempt for file %s", file_id, exc_info=True)
         if file_id is not None:
             async with self._active_file_ids_lock:
                 self._mark_file_queued_locked(file_id)
@@ -4331,6 +4450,23 @@ class BackgroundProcessor:
             if reservation_added:
                 await self._release_recovery_file(file_id)
             raise
+        if file_id is not None and attempt_metadata is not None:
+            def _record_legacy_attempt() -> int:
+                with (
+                    nullcontext(conn) if conn is not None else self.processor.pool.connection()
+                ) as attempt_conn:
+                    owned = not attempt_conn.in_transaction
+                    try:
+                        attempt_id = _record_ingest_attempt(attempt_conn, file_id, vault_id, attempt_metadata, None)
+                        if owned:
+                            attempt_conn.commit()
+                        return attempt_id
+                    except BaseException:
+                        if owned and attempt_conn.in_transaction:
+                            attempt_conn.rollback()
+                        raise
+
+            await _finish_accepted_attempt(task, lambda: asyncio.to_thread(_record_legacy_attempt))
         logger.debug(f"Enqueued file: {file_path} (file_id={file_id})")
         return True
 
@@ -6741,6 +6877,8 @@ class BackgroundProcessor:
                         return
                     self._active_file_ids.add(leased_id)
                     lease_registered = True
+            if task.attempt_recorded is not None:
+                await task.attempt_recorded.wait()
             await self._process_task(task)
         finally:
             self.queue.task_done()
@@ -6811,6 +6949,28 @@ class BackgroundProcessor:
         )
         logger.debug(f"Successfully processed: {task.file_path}")
 
+    async def _settle_memory_ingest_attempt(self, task: TaskItem, cancelled: bool = False) -> None:
+        if task.user_attempt_id is None or self.processor.pool is None:
+            return
+
+        def settle() -> None:
+            with self.processor.pool.connection() as conn:
+                conn.execute(
+                    "UPDATE file_ingest_attempts SET settled_status = CASE WHEN ? THEN 'cancelled' "
+                    "ELSE (SELECT CASE WHEN status IN ('indexed', 'partial', 'error') THEN status END "
+                    "FROM files WHERE files.id = file_ingest_attempts.file_id "
+                    "AND files.vault_id = file_ingest_attempts.vault_id) END "
+                    "WHERE id = ? AND file_id = ? AND vault_id = ? AND settled_status IS NULL "
+                    "AND id = (SELECT MAX(id) FROM file_ingest_attempts WHERE file_id=? AND vault_id=?)",
+                    (cancelled, task.user_attempt_id, task.file_id, task.vault_id, task.file_id, task.vault_id),
+                )
+                conn.commit()
+
+        try:
+            await asyncio.to_thread(settle)
+        except Exception:
+            logger.warning("Could not settle ingestion attempt %s", task.user_attempt_id, exc_info=True)
+
     async def _process_task(self, task: TaskItem) -> None:
         """
         Process a single task with retry logic.
@@ -6838,6 +6998,7 @@ class BackgroundProcessor:
                 task.file_path,
                 task.file_id,
             )
+            await self._settle_memory_ingest_attempt(task, cancelled=True)
             return
         logger.info(
             f"Processing file (attempt {task.attempt},"
@@ -6854,6 +7015,7 @@ class BackgroundProcessor:
             # issue #783: user cancellation — unwind, never retry, never
             # land status='error'.
             await self._handle_cancellation(task, exc)
+            await self._settle_memory_ingest_attempt(task, cancelled=True)
         except DocumentProcessingError as e:
             logger.error(
                 f"Processing error (path_len={len(task.file_path)},"
@@ -6869,6 +7031,8 @@ class BackgroundProcessor:
             )
             logger.debug(f"Unexpected error processing {task.file_path}: {e}")
             await self._handle_failure(task, e)
+        else:
+            await self._settle_memory_ingest_attempt(task)
 
     async def _handle_failure(self, task: TaskItem, error: BaseException | str) -> None:
         """
@@ -6935,6 +7099,7 @@ class BackgroundProcessor:
                 classify_ingest_error(error),
             )
             self._mark_task_permanently_failed(task, error)
+            await self._settle_memory_ingest_attempt(task)
             return
 
         if task.attempt < self.max_retries or (
@@ -6980,6 +7145,7 @@ class BackgroundProcessor:
                 file_id=task.file_id,
                 file_hash=task.file_hash,
                 recovery_claim=task.recovery_claim,
+                user_attempt_id=task.user_attempt_id,
             )
             retry_scheduled = self._schedule_retry(
                 queue=self.queue, item=new_task, delay=delay
@@ -7064,6 +7230,7 @@ class BackgroundProcessor:
                 task.recovery_claim = False
         else:
             self._mark_task_permanently_failed(task, error)
+            await self._settle_memory_ingest_attempt(task)
 
     def _mark_task_permanently_failed(
         self, task: TaskItem, error: BaseException | str

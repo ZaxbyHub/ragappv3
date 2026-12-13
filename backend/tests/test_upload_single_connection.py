@@ -248,21 +248,23 @@ def _query(db_path, sql, params=()):
         conn.close()
 
 
-def _post(client, path, name, body):
+def _post(client, path, name, body, *, batch_id=None):
     return client.post(
         f"{path}?vault_id={VAULT_ID}",
+        data={"batch_id": batch_id} if batch_id is not None else None,
         files={"file": (name, body, "text/plain")},
     )
 
 
 @pytest.mark.parametrize("path", ["/api/documents/upload", "/api/documents/"])
 def test_success_single_checkout_release(counting_pool, path):
-    """Success leg: 200, row queued, job row + audit row written, 1/1."""
+    """Both upload paths persist multipart batch and audit identity in one checkout."""
     client = _build_client(counting_pool)
     _reset(counting_pool)
     body = b"issue 1217 single-connection upload body"
+    batch_id = "12345678-1234-4234-8234-123456789abc"
 
-    response = _post(client, path, "ok_1217.txt", body)
+    response = _post(client, path, "ok_1217.txt", body, batch_id=batch_id)
 
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -292,6 +294,12 @@ def test_success_single_checkout_release(counting_pool, path):
     assert [j["status"] for j in jobs] == ["pending"], (
         "the durable ingestion job row must be committed by the request"
     )
+    attempts = _query(
+        db_path,
+        "SELECT batch_id, actor_id, original_filename, origin FROM file_ingest_attempts WHERE file_id = ?",
+        (file_id,),
+    )
+    assert [tuple(attempt) for attempt in attempts] == [(batch_id, "2", "ok_1217.txt", "upload")]
     actions = _query(
         db_path,
         "SELECT action, status, user_id FROM document_actions WHERE file_id = ?",
@@ -865,3 +873,43 @@ def test_progress_and_job_insert_acquisition_use_route_connection():
         f"_insert_job checks out at lines {unguarded} even when enqueue was "
         "given the caller's connection"
     )
+
+
+def test_retry_retains_original_and_collision_filename(counting_pool):
+    client = _build_client(counting_pool)
+    batch_id = "12345678-1234-4234-8234-123456789abc"
+    first = _post(client, "/api/documents/upload", "collision.txt", b"first upload", batch_id=batch_id)
+    second = _post(client, "/api/documents/upload", "collision.txt", b"second upload", batch_id=batch_id)
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    file_id = second.json()["file_id"]
+    db_path = counting_pool["db_path"]
+    file_row = _query(db_path, "SELECT file_path FROM files WHERE id = ?", (file_id,))[0]
+    assert Path(file_row["file_path"]).name == "collision_1.txt"
+
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "UPDATE jobs SET status='failed' WHERE id=(SELECT job_id FROM file_ingest_attempts WHERE file_id=?)",
+            (file_id,),
+        )
+        db.execute("UPDATE file_ingest_attempts SET settled_status='error' WHERE file_id=?", (file_id,))
+    processor = client.app.state.background_processor
+    processor._running = True
+    client.app.dependency_overrides[documents_module.require_ingest_ready] = lambda: None
+    try:
+        response = client.post(f"/api/documents/admin/retry/{file_id}")
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "scheduled"
+    finally:
+        processor._running = False
+
+    attempts = _query(
+        db_path,
+        "SELECT attempt_number, origin, original_filename FROM file_ingest_attempts "
+        "WHERE file_id=? ORDER BY attempt_number",
+        (file_id,),
+    )
+    assert [tuple(row) for row in attempts] == [
+        (1, "upload", "collision.txt"),
+        (2, "retry", "collision_1.txt"),
+    ]

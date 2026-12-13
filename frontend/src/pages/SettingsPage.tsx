@@ -17,6 +17,7 @@
  * url/model.
  */
 import { useEffect, useMemo, useState } from "react";
+import { useInRouterContext, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -95,11 +96,15 @@ function SettingsPageContent({
   connectionResult,
   isTestingConnections,
   onTestConnections,
+  activeTab,
+  onActiveTabChange,
 }: {
   health: HealthStatus;
   connectionResult: ConnectionTestResult | null;
   isTestingConnections: boolean;
   onTestConnections: () => Promise<void>;
+  activeTab: SettingsTab;
+  onActiveTabChange: (value: string) => void;
 }) {
   const testMode = useTestMode();
   const {
@@ -129,7 +134,6 @@ function SettingsPageContent({
 
   const activeVaultId = useVaultStore((s) => s.activeVaultId);
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<SettingsTab>("overview");
   const [reindexDialogOpen, setReindexDialogOpen] = useState(false);
   // Retry counter for the initial-load error card: incrementing it re-runs
   // the load effect (state-driven retry). The effect body does not read
@@ -384,7 +388,7 @@ function SettingsPageContent({
 
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as SettingsTab)}
+        onValueChange={onActiveTabChange}
         className="w-full"
       >
         <TabsList className="flex-wrap h-auto gap-1 mb-4">
@@ -488,7 +492,18 @@ function SettingsPageContent({
   );
 }
 
-function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
+function SettingsPageWithStatus({
+  health,
+  activeTab: routedActiveTab,
+  onActiveTabChange: routedTabChange,
+}: {
+  health: HealthStatus;
+  activeTab?: SettingsTab;
+  onActiveTabChange?: (value: string) => void;
+}) {
+  const [localActiveTab, setLocalActiveTab] = useState<SettingsTab>("overview");
+  const activeTab = routedActiveTab ?? localActiveTab;
+  const onActiveTabChange = routedTabChange ?? ((value: string) => setLocalActiveTab(value as SettingsTab));
   const formatLastChecked = (date: Date | null) => {
     if (!date) return "Not checked";
     return `Last checked: ${date.toLocaleTimeString()}`;
@@ -532,6 +547,8 @@ function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
         connectionResult={connectionResult}
         isTestingConnections={isTestingConnections}
         onTestConnections={handleConnectionTest}
+        activeTab={activeTab}
+        onActiveTabChange={onActiveTabChange}
       />
     </div>
   );
@@ -539,5 +556,38 @@ function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
 
 export default function SettingsPage() {
   const health = useHealthCheck();
-  return <SettingsPageWithStatus health={health} />;
+  const inRouter = useInRouterContext();
+  return inRouter ? <RoutedSettingsPageWithStatus health={health} /> : <SettingsPageWithStatus health={health} />;
+}
+
+function isSettingsTab(value: string | null): value is SettingsTab {
+  return value === "overview" || value === "models" || value === "documents" ||
+    value === "retrieval" || value === "wiki" || value === "maintenance";
+}
+
+function RoutedSettingsPageWithStatus({ health }: { health: HealthStatus }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
+    const tab = searchParams.get("tab");
+    return isSettingsTab(tab) ? tab : "overview";
+  });
+
+  useEffect(() => {
+    const tab = searchParams.get("tab");
+    if (searchParams.has("stuckRecord")) setActiveTab("maintenance");
+    else if (isSettingsTab(tab)) setActiveTab(tab);
+  }, [searchParams]);
+
+  const handleTabChange = (value: string) => {
+    const nextTab = value as SettingsTab;
+    setActiveTab(nextTab);
+    if (searchParams.has("stuckRecord")) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete("tab");
+      nextParams.delete("stuckRecord");
+      setSearchParams(nextParams, { replace: true });
+    }
+  };
+
+  return <SettingsPageWithStatus health={health} activeTab={activeTab} onActiveTabChange={handleTabChange} />;
 }
