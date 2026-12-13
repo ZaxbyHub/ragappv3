@@ -86,6 +86,32 @@ def test_compile_state_distinguishes_non_article_outcomes(
     ) == {"state": expected, "url": None}
 
 
+def test_activity_compile_poll_uses_index_after_upgrading_existing_jobs(compile_db):
+    ensure_jobs_schema(compile_db)
+    compile_db.execute("DROP INDEX idx_jobs_compile_activity")
+    compile_db.executemany(
+        "INSERT INTO jobs (queue, status, payload_json, created_at) VALUES ('kms', ?, ?, ?)",
+        [
+            ("pending", '{"trigger_id":"file:7","vault_id":11}', "2026-12-13 16:00:01"),
+            ("failed", '{"trigger_id":"file:7","vault_id":12}', "2026-12-13 16:00:02"),
+            ("failed", "{invalid", "2026-12-13 16:00:03"),
+        ],
+    )
+    ensure_jobs_schema(compile_db)
+
+    statements = []
+    compile_db.set_trace_callback(statements.append)
+    try:
+        assert _ingest_compile_outcome(
+            compile_db, "kms", 7, 11, "2026-12-13 16:00:00", True,
+        ) == {"state": "waiting", "url": None}
+    finally:
+        compile_db.set_trace_callback(None)
+    query, = statements
+    plan = compile_db.execute("EXPLAIN QUERY PLAN " + query)
+    assert any("idx_jobs_compile_activity" in row["detail"] for row in plan)
+
+
 def test_compile_from_older_attempt_and_same_second_stay_unknown(compile_db):
 
     _add_job(
@@ -198,6 +224,34 @@ def test_upload_history_groups_ten_files_and_keeps_known_results(ingest_history_
     assert not rows
 
 
+@pytest.mark.parametrize("visible_vault", [1, 2])
+def test_activity_limits_current_and_historical_uploads_to_visible_vault(
+    ingest_history_db, visible_vault,
+):
+    db = ingest_history_db
+    db.execute("INSERT OR IGNORE INTO vaults (id, name) VALUES (2, 'Second vault')")
+    for vault_id in (1, 2):
+        db.execute(
+            "INSERT INTO files (id, file_path, file_name, file_size, vault_id, status) "
+            "VALUES (?, ?, 'Source.txt', 1, ?, 'indexed')",
+            (vault_id, f"/fixture/vault-{vault_id}", vault_id),
+        )
+        db.executemany(
+            "INSERT INTO file_ingest_attempts (file_id, vault_id, actor_id, batch_id, "
+            "original_filename, origin, attempt_number, settled_status) "
+            "VALUES (?, ?, '17', ?, 'Source.txt', 'upload', ?, 'indexed')",
+            [(vault_id, vault_id, batch_id, seq) for seq, batch_id in enumerate(("past", "current"), 1)],
+        )
+
+    rows, _ = _collect_snapshot(db, f"[{visible_vault}]", False, 17, 50)
+    uploads = [row for row in rows if row.family == "ingest"]
+    assert len(uploads) == 2
+    assert {row.vault_id for row in uploads} == {visible_vault}
+    assert {row.file_id for row in uploads} == {str(visible_vault)}
+    assert {bool(row.historical_upload) for row in uploads} == {True, False}
+    assert all(row.upload_group and row.upload_group["total_count"] == 1 for row in uploads)
+
+
 def test_activity_uses_latest_durable_lease_without_erasing_prior_outcome(ingest_history_db):
     db = ingest_history_db
     jid = db.execute(
@@ -269,6 +323,11 @@ def test_restart_reclaims_two_distinct_upload_leases_without_reclaiming_complete
         resumed.row_factory = sqlite3.Row
         lease = JobLease(resumed, reclaim_timeout_seconds=1, max_attempts=4)
         assert lease.reclaim_expired("ingestion") == 2
+        pending, _ = _collect_snapshot(resumed, "[1]", False, 17, 50)
+        for file_id in (4, 5):
+            entry = next(row for row in pending if row.id == file_id)
+            assert entry.next_retry_at is None
+            assert entry.retry_ready_now is True
         settled = SimpleNamespace(
             processor=SimpleNamespace(pool=SimpleNamespace(connection=lambda: nullcontext(resumed))),
             _make_ingest_lease=lambda conn: JobLease(conn, reclaim_timeout_seconds=1, max_attempts=4),
@@ -280,6 +339,7 @@ def test_restart_reclaims_two_distinct_upload_leases_without_reclaiming_complete
             active, _ = _collect_snapshot(resumed, "[1]", False, 17, 50)
             entry = next(row for row in active if row.id == file_id)
             assert entry.lease_started_at is not None
+            assert entry.retry_ready_now is False
             assert entry.attempt_number == 1
             resumed.execute("UPDATE files SET status=? WHERE id=?", (file_status, file_id))
             resumed.commit()
@@ -391,5 +451,75 @@ async def test_durable_attempt_failure_preserves_ambient_transaction_and_queues_
             processor.queue.task_done()
             assert queued.user_attempt_id == attempt["id"]
             assert queued.attempt_recorded is not None and queued.attempt_recorded.is_set()
+    finally:
+        pool.close_all()
+
+
+@pytest.mark.asyncio
+async def test_capped_upload_outcome_survives_later_upload_and_real_retry(tmp_path, monkeypatch):
+    path = str(tmp_path / "cap-history.sqlite")
+    run_migrations(path)
+    monkeypatch.setattr(settings, "ingestion_job_lease_enabled", True)
+    for flag in ("wiki_enabled", "kms_enabled", "wiki_kms_job_lease_enabled", "reindex_job_lease_enabled"):
+        monkeypatch.setattr(settings, flag, False)
+    pool = SQLiteConnectionPool(path, max_size=2)
+    try:
+        processor = BackgroundProcessor(pool=pool)
+        with pool.connection() as db:
+            db.execute(
+                "INSERT INTO files (id, file_path, file_name, file_size, vault_id, status) "
+                "VALUES (30, '/fake/source_1.txt', 'source.txt', 1, 1, 'processing')"
+            )
+            db.commit()
+
+        first = {"actor_id": "17", "batch_id": "first", "origin": "upload", "original_filename": "source.txt"}
+        assert await processor.enqueue("/fake/source_1.txt", 1, file_id=30, attempt_metadata=first)
+        with pool.connection() as db:
+            first_job = db.execute("SELECT job_id FROM file_ingest_attempts WHERE file_id=30").fetchone()[0]
+            db.execute(
+                "UPDATE jobs SET status='running', worker_id='old-worker', "
+                "heartbeat_at='2000-01-01 00:00:00', attempts=? WHERE id=?",
+                (settings.jobs_max_attempts, first_job),
+            )
+            db.commit()
+
+        await processor._janitor_sweep_ingestion()
+        with pool.connection() as db:
+            assert db.execute(
+                "SELECT settled_status FROM file_ingest_attempts WHERE job_id=?", (first_job,)
+            ).fetchone()[0] == "error"
+            assert db.execute("SELECT status FROM files WHERE id=30").fetchone()[0] == "error"
+
+        second = {"actor_id": "17", "batch_id": "second", "origin": "upload", "original_filename": "source.txt"}
+        assert await processor.enqueue("/fake/source_1.txt", 1, file_id=30, attempt_metadata=second)
+        with pool.connection() as db:
+            rows, _ = _collect_snapshot(db, "[1]", False, 17, 50)
+            historical = [row for row in rows if row.historical_upload]
+            assert len(historical) == 1
+            old = historical[0]
+            assert old.status == "error"
+            assert old.attempts[0]["status"] == "error"
+            assert old.upload_group["unresolved_failure_count"] == 1
+            lease = JobLease(db)
+            claim = lease.claim("ingestion", "new-worker")
+            assert claim is not None
+            db.execute("UPDATE files SET status='indexed' WHERE id=30")
+            db.commit()
+
+        assert await processor._settle_ingest_job(claim["id"], "new-worker", "complete")
+        retry = {"actor_id": "17", "batch_id": None, "origin": "retry", "original_filename": "source_1.txt"}
+        assert await processor.enqueue(
+            "/fake/source_1.txt", 1, file_id=30, _dedupe_existing_job=True, attempt_metadata=retry
+        )
+        with pool.connection() as db:
+            attempts = db.execute(
+                "SELECT attempt_number, origin, original_filename FROM file_ingest_attempts "
+                "WHERE file_id=30 ORDER BY attempt_number"
+            ).fetchall()
+            assert [tuple(row) for row in attempts] == [
+                (1, "upload", "source.txt"),
+                (2, "upload", "source.txt"),
+                (3, "retry", "source_1.txt"),
+            ]
     finally:
         pool.close_all()

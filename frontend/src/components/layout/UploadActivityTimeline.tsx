@@ -55,6 +55,7 @@ export function UploadActivityTimeline({ details, documentId }: { details: Uploa
       {documentId && <p>File ID {documentId}</p>}
       {leaseAge && <p>Lease age {leaseAge}</p>}
       {nextRetry && <p>Next retry {nextRetry}</p>}
+      {details.retry_ready_now && !nextRetry && <p>Ready to retry</p>}
       {attempts.length > 0 && (
         <ol className="list-decimal pl-4" aria-label="Ingestion attempts">
           {attempts.map((attempt) => (

@@ -108,6 +108,7 @@ class ActivityJobResponse(BaseModel):
     original_filename: Optional[str] = None
     lease_started_at: Optional[str] = None
     next_retry_at: Optional[str] = None
+    retry_ready_now: bool = False
     attempts: Optional[list[dict[str, Any]]] = None
     attempts_partial: Optional[bool] = None
     historical_upload: Optional[bool] = None
@@ -719,7 +720,7 @@ def _collect_snapshot(
         result.original_filename = history["original_filename"]
         if has_jobs and history["job_id"] is not None:
             timing = db.execute(
-                "SELECT status, started_at, run_after FROM jobs WHERE id=? AND queue='ingestion'",
+                "SELECT status, started_at, run_after, attempts FROM jobs WHERE id=? AND queue='ingestion'",
                 (history["job_id"],),
             ).fetchone()
             if timing is not None:
@@ -727,6 +728,7 @@ def _collect_snapshot(
                     result.lease_started_at = timing["started_at"]
                 elif timing["status"] == "pending":
                     result.next_retry_at = timing["run_after"]
+                    result.retry_ready_now = timing["attempts"] > 0 and timing["run_after"] is None
         if has_jobs:
             attempt_query = """
                 SELECT a.attempt_number, a.origin, a.original_filename, a.created_at,

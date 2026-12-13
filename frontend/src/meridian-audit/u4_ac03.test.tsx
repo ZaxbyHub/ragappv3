@@ -26,6 +26,15 @@ it("shows lease and retry timing, then outcomes with the original attempt on rel
   expect(screen.getAllByText(/Next retry/)).toHaveLength(2);
   first.unmount();
 
+  const reclaimed = render(<UploadActivityTimeline details={{
+    attempts: detail("pending").attempts,
+    retry_ready_now: true,
+  }} />);
+  await user.click(screen.getByText("Upload history"));
+  expect(screen.getByText("Ready to retry")).toBeVisible();
+  expect(screen.queryByText(/Next retry/)).not.toBeInTheDocument();
+  reclaimed.unmount();
+
   render(<><UploadActivityTimeline details={detail("indexed")} /><UploadActivityTimeline details={detail("failed")} /></>);
   for (const toggle of screen.getAllByText("Upload history")) await user.click(toggle);
   expect(screen.getAllByText(/Attempt 1 · Upload/)).toHaveLength(2);

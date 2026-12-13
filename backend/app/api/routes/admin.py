@@ -6,8 +6,9 @@ import hmac
 import logging
 import sqlite3
 from datetime import datetime, timezone
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel
 
 from app.api.deps import (
@@ -50,6 +51,7 @@ class MaintenanceResponse(BaseModel):
 
 
 class StuckVectorDelete(BaseModel):
+    id: int
     file_id: int
     vault_id: int | None
     attempts: int
@@ -86,6 +88,17 @@ class StuckStatesResponse(BaseModel):
     draft_jobs: list[StuckDraftJob]
 
 
+class StuckStateRecordResponse(BaseModel):
+    kind: Literal["vector-delete", "draft-job"]
+    record_id: int
+    attempts: int
+    attempt_cap: int
+    file_id: int | None = None
+    vault_id: int | None = None
+    draft_id: int | None = None
+    job_type: str | None = None
+
+
 STUCK_STATE_ITEM_LIMIT = 100
 
 
@@ -101,7 +114,7 @@ def _read_stuck_states(conn: sqlite3.Connection) -> StuckStatesResponse:
         ).fetchone()[0]
     )
     vector_delete_rows = conn.execute(
-        "SELECT file_id, vault_id, attempts FROM vector_delete_pending "
+        "SELECT id, file_id, vault_id, attempts FROM vector_delete_pending "
         "WHERE attempts >= ? ORDER BY attempts DESC, id DESC LIMIT ?",
         (MAX_VECTOR_DELETE_ATTEMPTS, STUCK_STATE_ITEM_LIMIT),
     ).fetchall()
@@ -155,6 +168,7 @@ def _read_stuck_states(conn: sqlite3.Connection) -> StuckStatesResponse:
         vector_delete_count=vector_delete_count,
         vector_deletes=[
             StuckVectorDelete(
+                id=int(row["id"]),
                 file_id=int(row["file_id"]),
                 vault_id=int(row["vault_id"]) if row["vault_id"] is not None else None,
                 attempts=int(row["attempts"]),
@@ -184,6 +198,58 @@ async def get_stuck_states(
 ) -> StuckStatesResponse:
     """Return current capped-work diagnostics for administrators."""
     return await to_thread_on_connection(conn, _read_stuck_states, conn)
+
+
+def _read_stuck_state_record(
+    conn: sqlite3.Connection,
+    kind: Literal["vector-delete", "draft-job"],
+    record_id: int,
+) -> StuckStateRecordResponse:
+    if kind == "vector-delete":
+        row = conn.execute(
+            "SELECT id, file_id, vault_id, attempts FROM vector_delete_pending "
+            "WHERE id = ? AND attempts >= ? LIMIT 1",
+            (record_id, MAX_VECTOR_DELETE_ATTEMPTS),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Stuck diagnostic record is unavailable")
+        return StuckStateRecordResponse(
+            kind=kind,
+            record_id=int(row["id"]),
+            attempts=int(row["attempts"]),
+            attempt_cap=MAX_VECTOR_DELETE_ATTEMPTS,
+            file_id=int(row["file_id"]),
+            vault_id=int(row["vault_id"]) if row["vault_id"] is not None else None,
+        )
+
+    row = conn.execute(
+        "SELECT id, draft_id, vault_id, job_type, attempts FROM draft_jobs "
+        "WHERE id = ? AND status = 'failed' AND worker_id IS NULL "
+        "AND heartbeat_at IS NULL AND attempts >= ? LIMIT 1",
+        (record_id, max(int(settings.jobs_max_attempts), 1)),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Stuck diagnostic record is unavailable")
+    return StuckStateRecordResponse(
+        kind=kind,
+        record_id=int(row["id"]),
+        attempts=int(row["attempts"]),
+        attempt_cap=max(int(settings.jobs_max_attempts), 1),
+        vault_id=int(row["vault_id"]),
+        draft_id=int(row["draft_id"]),
+        job_type=str(row["job_type"]),
+    )
+
+
+@router.get("/stuck-states/records/{kind}/{record_id}", response_model=StuckStateRecordResponse)
+async def get_stuck_state_record(
+    kind: Literal["vector-delete", "draft-job"],
+    record_id: int = Path(ge=1, le=2**63 - 1),
+    conn: sqlite3.Connection = Depends(get_db),
+    _admin: dict = Depends(require_admin_role),
+) -> StuckStateRecordResponse:
+    """Resolve one current stuck record without crossing document or draft ACLs."""
+    return await to_thread_on_connection(conn, _read_stuck_state_record, conn, kind, record_id)
 
 
 def _compute_hmac(key: bytes, feature: str, enabled: bool, user_id: str | None, ip: str | None) -> tuple[str, str]:

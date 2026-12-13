@@ -1684,6 +1684,17 @@ class BackgroundProcessor:
                         # already wrote the files row).
                         cap_fids: list[int] = []
                         if newly_capped:
+                            # Settle the same user attempts with the lease and
+                            # file rows, before a later retry can obscure them.
+                            has_attempts = conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+                            ).fetchone()
+                            if has_attempts:
+                                conn.execute(
+                                    "UPDATE file_ingest_attempts SET settled_status = 'error' "
+                                    "WHERE job_id IN (SELECT value FROM json_each(?)) AND settled_status IS NULL",
+                                    (json.dumps(newly_capped),),
+                                )
                             placeholders = ",".join("?" * len(newly_capped))
                             cap_rows = conn.execute(
                                 f"""

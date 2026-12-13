@@ -49,6 +49,7 @@ export interface UploadActivity {
   original_filename?: string | null;
   lease_started_at?: string | null;
   next_retry_at?: string | null;
+  retry_ready_now?: boolean;
   attempts?: UploadActivityAttempt[] | null;
   attempts_partial?: boolean;
   historical_upload?: boolean | null;

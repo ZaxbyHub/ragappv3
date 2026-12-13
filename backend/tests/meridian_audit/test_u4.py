@@ -2,7 +2,8 @@
 
 import asyncio
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,6 +17,8 @@ from app.services.background_tasks import (
     MAX_VECTOR_DELETE_ATTEMPTS,
     BackgroundProcessor,
 )
+from app.services.draft_job_processor import DraftJobProcessor
+from app.services.draft_store import DraftStore
 from app.services.job_lease import JobLease, ensure_jobs_schema
 
 
@@ -33,7 +36,11 @@ def conn():
             id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL, vault_id INTEGER NOT NULL,
             job_type TEXT NOT NULL, status TEXT NOT NULL, worker_id TEXT,
             heartbeat_at TEXT, attempts INTEGER NOT NULL, error_code TEXT,
+            error_message TEXT, input_id INTEGER,
             completed_at TEXT
+        );
+        CREATE TABLE draft_inputs (
+            id INTEGER PRIMARY KEY, parse_status TEXT, parse_error TEXT, updated_at TEXT
         );
         """
     )
@@ -65,7 +72,7 @@ def test_u4_ac05(conn):
     body = response.json()
     assert body["vector_delete_count"] == 1
     assert body["vector_deletes"] == [
-        {"file_id": 81, "vault_id": 4, "attempts": MAX_VECTOR_DELETE_ATTEMPTS}
+        {"id": 1, "file_id": 81, "vault_id": 4, "attempts": MAX_VECTOR_DELETE_ATTEMPTS}
     ]
 
 
@@ -119,6 +126,76 @@ def test_u4_ac07(conn):
     ]
 
 
+def test_u4_ac07_reports_a_job_reclaimed_by_the_draft_janitor(conn, monkeypatch):
+    """The report sees a terminal failure produced by the real janitor path."""
+    cap = admin.settings.jobs_max_attempts
+    conn.execute("INSERT INTO draft_inputs(id, parse_status) VALUES (100, 'running')")
+    conn.execute(
+        "INSERT INTO draft_jobs(id, draft_id, vault_id, job_type, status, worker_id, "
+        "heartbeat_at, attempts, input_id) VALUES (20, 50, 4, 'parse_input', 'running', "
+        "'worker-20', '2000-01-01 00:00:00', ?, 100)",
+        (cap,),
+    )
+    conn.commit()
+
+    @contextmanager
+    def connection():
+        yield conn
+
+    monkeypatch.setattr(DraftStore, "recover_orphaned_parse_jobs", lambda self, heartbeat_cutoff=None: 0)
+    monkeypatch.setattr(DraftStore, "recover_orphaned_compile_jobs", lambda self, heartbeat_cutoff=None: 0)
+    processor = DraftJobProcessor(
+        pool=SimpleNamespace(connection=connection), storage=None, extraction=None
+    )
+    assert processor._reclaim_expired_leases() == 1
+    stored = conn.execute("SELECT status, error_code FROM draft_jobs WHERE id=20").fetchone()
+    assert tuple(stored) == ("failed", "lease_attempt_cap_exceeded")
+
+    with _admin_client(conn) as client:
+        response = client.get("/api/admin/stuck-states")
+    assert response.status_code == 200
+    assert response.json()["draft_jobs"] == [
+        {"id": 20, "draft_id": 50, "vault_id": 4, "job_type": "parse_input", "attempts": cap}
+    ]
+
+
+def test_stuck_state_record_resolves_beyond_summary_limit(conn):
+    conn.executemany(
+        "INSERT INTO vector_delete_pending(id, file_id, vault_id, attempts) VALUES (?, ?, ?, ?)",
+        [
+            (record_id, 1000 + record_id, 4, MAX_VECTOR_DELETE_ATTEMPTS)
+            for record_id in range(1, admin.STUCK_STATE_ITEM_LIMIT + 2)
+        ],
+    )
+    with _admin_client(conn) as client:
+        summary = client.get("/api/admin/stuck-states")
+        uncapped_record = client.get("/api/admin/stuck-states/records/vector-delete/1")
+        missing_record = client.get("/api/admin/stuck-states/records/vector-delete/999")
+
+    assert summary.status_code == 200
+    assert summary.json()["vector_delete_count"] == admin.STUCK_STATE_ITEM_LIMIT + 1
+    assert len(summary.json()["vector_deletes"]) == admin.STUCK_STATE_ITEM_LIMIT
+    assert 1 not in {item["id"] for item in summary.json()["vector_deletes"]}
+    assert uncapped_record.status_code == 200
+    assert uncapped_record.json() == {
+        "kind": "vector-delete",
+        "record_id": 1,
+        "attempts": MAX_VECTOR_DELETE_ATTEMPTS,
+        "attempt_cap": MAX_VECTOR_DELETE_ATTEMPTS,
+        "file_id": 1001,
+        "vault_id": 4,
+        "draft_id": None,
+        "job_type": None,
+    }
+    assert missing_record.status_code == 404
+
+
+def test_stuck_state_record_id_is_bounded_for_sqlite(conn):
+    with _admin_client(conn) as client:
+        response = client.get("/api/admin/stuck-states/records/draft-job/9223372036854775808")
+    assert response.status_code == 422
+
+
 def _api(conn):
     app = FastAPI()
     app.include_router(admin.router, prefix="/api")
@@ -132,33 +209,63 @@ def _admin_client(conn):
     return TestClient(app)
 
 
-def test_u4_ac08_member_is_forbidden(conn):
+def test_u4_ac08(conn):
     """A member does not receive administrative diagnostics."""
     app = _api(conn)
 
     app.dependency_overrides[get_current_active_user] = lambda: {"id": 2, "role": "member"}
     with TestClient(app) as client:
         assert client.get("/api/admin/stuck-states").status_code == 403
+        assert client.get("/api/admin/stuck-states/records/vector-delete/1").status_code == 403
 
 
-def test_u4_ac09_unauthenticated_request_is_rejected(conn):
+def test_u4_ac09(conn):
     """The real admin dependency rejects a request without credentials."""
     with TestClient(_api(conn)) as client:
         assert client.get("/api/admin/stuck-states").status_code == 401
+        assert client.get("/api/admin/stuck-states/records/draft-job/1").status_code == 401
 
 
-def test_u4_ac10(conn, monkeypatch):
+def test_u4_ac10(conn):
     """The empty state reports every total as zero and a UTC refresh instant."""
     app = _api(conn)
     app.dependency_overrides[get_current_active_user] = lambda: {"id": 1, "role": "admin"}
     with TestClient(app) as client:
+        started = datetime.now(timezone.utc).replace(microsecond=0)
         response = client.get("/api/admin/stuck-states")
+        finished = datetime.now(timezone.utc)
     assert response.status_code == 200
     body = response.json()
-    assert body["last_refreshed_at"].endswith("Z")
+    refreshed_at = datetime.fromisoformat(body["last_refreshed_at"])
+    assert refreshed_at.tzinfo == timezone.utc
+    assert started <= refreshed_at <= finished
     assert body["jobs_max_attempts"] == admin.settings.jobs_max_attempts
     assert body["vector_delete_count"] == 0
     assert body["lease_job_count"] == 0
     assert body["lease_jobs_by_queue"] == []
     assert body["draft_job_count"] == 0
     assert body["draft_jobs"] == []
+
+
+def test_stuck_state_diagnostic_is_readable_for_a_draft_owned_by_another_user(conn):
+    cap = admin.settings.jobs_max_attempts
+    conn.execute("CREATE TABLE drafts (id INTEGER PRIMARY KEY, created_by INTEGER NOT NULL)")
+    conn.execute("INSERT INTO drafts(id, created_by) VALUES (41, 99)")
+    conn.execute(
+        "INSERT INTO draft_jobs(id, draft_id, vault_id, job_type, status, attempts) "
+        "VALUES (31, 41, 4, 'compile', 'failed', ?)",
+        (cap,),
+    )
+    with _admin_client(conn) as client:
+        response = client.get("/api/admin/stuck-states/records/draft-job/31")
+    assert response.status_code == 200
+    assert response.json() == {
+        "kind": "draft-job",
+        "record_id": 31,
+        "attempts": cap,
+        "attempt_cap": cap,
+        "file_id": None,
+        "vault_id": 4,
+        "draft_id": 41,
+        "job_type": "compile",
+    }
