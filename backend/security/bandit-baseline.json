@@ -3063,7 +3063,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1121 \n1122                 sql = f\"\"\"\n1123                     UPDATE memories\n1124                     SET {\", \".join(sql_fields)}, updated_at = CURRENT_TIMESTAMP\n1125                     WHERE id = ?\n1126                 \"\"\"\n1127                 await to_thread_on_connection(conn, conn.execute, sql, sql_params)\n",
+      "code": "1124 \n1125                 sql = f\"\"\"\n1126                     UPDATE memories\n1127                     SET {\", \".join(sql_fields)}, updated_at = CURRENT_TIMESTAMP\n1128                     WHERE id = ?\n1129                 \"\"\"\n1130                 await to_thread_on_connection(conn, conn.execute, sql, sql_params)\n",
       "col_offset": 22,
       "end_col_offset": 19,
       "filename": "backend/app/api/routes/memories.py",
@@ -3074,13 +3074,13 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1122,
+      "line_number": 1125,
       "line_range": [
-        1122,
-        1123,
-        1124,
         1125,
-        1126
+        1126,
+        1127,
+        1128,
+        1129
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -4637,7 +4637,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "741         cur = self._db.execute(\n742             f\"UPDATE wiki_pages SET {set_clause} WHERE id = ? AND vault_id = ? AND version = ?\",\n743             values,\n",
+      "code": "878         cur = self._db.execute(\n879             f\"UPDATE wiki_pages SET {set_clause} WHERE id = ? AND vault_id = ? AND version = ?\",\n880             values,\n",
       "col_offset": 12,
       "end_col_offset": 95,
       "filename": "backend/app/services/wiki_store.py",
@@ -4648,16 +4648,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 742,
+      "line_number": 879,
       "line_range": [
-        742
+        879
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "831                 conflicts = self._db.execute(\n832                     f\"SELECT canonical_name FROM wiki_entities WHERE vault_id = ? AND id != ? AND lower(canonical_name) IN ({placeholders})\",\n833                     [vault_id, existing_entity.id] + [a.lower() for a in merged_aliases],\n",
+      "code": "968                 conflicts = self._db.execute(\n969                     f\"SELECT canonical_name FROM wiki_entities WHERE vault_id = ? AND id != ? AND lower(canonical_name) IN ({placeholders})\",\n970                     [vault_id, existing_entity.id] + [a.lower() for a in merged_aliases],\n",
       "col_offset": 20,
       "end_col_offset": 140,
       "filename": "backend/app/services/wiki_store.py",
@@ -4668,16 +4668,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 832,
+      "line_number": 969,
       "line_range": [
-        832
+        969
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "882             rows = self._db.execute(\n883                 f\"SELECT * FROM wiki_entities WHERE id IN ({placeholders}) AND vault_id = ?\"\n884                 f\" ORDER BY canonical_name{page_clause}\",\n885                 [*ids, vault_id, *page_params],\n",
+      "code": "1019             rows = self._db.execute(\n1020                 f\"SELECT * FROM wiki_entities WHERE id IN ({placeholders}) AND vault_id = ?\"\n1021                 f\" ORDER BY canonical_name{page_clause}\",\n1022                 [*ids, vault_id, *page_params],\n",
       "col_offset": 16,
       "end_col_offset": 56,
       "filename": "backend/app/services/wiki_store.py",
@@ -4688,17 +4688,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 883,
+      "line_number": 1020,
       "line_range": [
-        883,
-        884
+        1020,
+        1021
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "888             rows = self._db.execute(\n889                 f\"SELECT * FROM wiki_entities WHERE vault_id = ? AND page_id = ?\"\n890                 f\" ORDER BY canonical_name{page_clause}\",\n891                 [vault_id, page_id, *page_params],\n",
+      "code": "1025             rows = self._db.execute(\n1026                 f\"SELECT * FROM wiki_entities WHERE vault_id = ? AND page_id = ?\"\n1027                 f\" ORDER BY canonical_name{page_clause}\",\n1028                 [vault_id, page_id, *page_params],\n",
       "col_offset": 16,
       "end_col_offset": 56,
       "filename": "backend/app/services/wiki_store.py",
@@ -4709,17 +4709,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 889,
+      "line_number": 1026,
       "line_range": [
-        889,
-        890
+        1026,
+        1027
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "894             rows = self._db.execute(\n895                 f\"SELECT * FROM wiki_entities WHERE vault_id = ?\"\n896                 f\" ORDER BY canonical_name{page_clause}\",\n897                 [vault_id, *page_params],\n",
+      "code": "1031             rows = self._db.execute(\n1032                 f\"SELECT * FROM wiki_entities WHERE vault_id = ?\"\n1033                 f\" ORDER BY canonical_name{page_clause}\",\n1034                 [vault_id, *page_params],\n",
       "col_offset": 16,
       "end_col_offset": 56,
       "filename": "backend/app/services/wiki_store.py",
@@ -4730,17 +4730,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 895,
+      "line_number": 1032,
       "line_range": [
-        895,
-        896
+        1032,
+        1033
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "983             placeholders = \",\".join(\"?\" * len(ids))\n984             sql = f\"SELECT * FROM wiki_claims WHERE id IN ({placeholders}) AND vault_id = ?\"\n985             params: list[Any] = [*ids, vault_id]\n",
+      "code": "1120             placeholders = \",\".join(\"?\" * len(ids))\n1121             sql = f\"SELECT * FROM wiki_claims WHERE id IN ({placeholders}) AND vault_id = ?\"\n1122             params: list[Any] = [*ids, vault_id]\n",
       "col_offset": 18,
       "end_col_offset": 92,
       "filename": "backend/app/services/wiki_store.py",
@@ -4751,16 +4751,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 984,
+      "line_number": 1121,
       "line_range": [
-        984
+        1121
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1091         self._db.execute(\n1092             f\"UPDATE wiki_claims SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n1093         )\n",
+      "code": "1228         self._db.execute(\n1229             f\"UPDATE wiki_claims SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n1230         )\n",
       "col_offset": 12,
       "end_col_offset": 80,
       "filename": "backend/app/services/wiki_store.py",
@@ -4771,16 +4771,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1092,
+      "line_number": 1229,
       "line_range": [
-        1092
+        1229
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1174         rows = self._db.execute(\n1175             f\"SELECT * FROM wiki_claim_sources WHERE claim_id IN ({placeholders}) ORDER BY claim_id, id\",\n1176             claim_ids,\n",
+      "code": "1311         rows = self._db.execute(\n1312             f\"SELECT * FROM wiki_claim_sources WHERE claim_id IN ({placeholders}) ORDER BY claim_id, id\",\n1313             claim_ids,\n",
       "col_offset": 12,
       "end_col_offset": 104,
       "filename": "backend/app/services/wiki_store.py",
@@ -4791,16 +4791,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1175,
+      "line_number": 1312,
       "line_range": [
-        1175
+        1312
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2468             rows = self._db.execute(\n2469                 f\"SELECT id FROM {table} WHERE id IN ({ph}) AND vault_id = ?{extra_clauses}\",\n2470                 [*chunk, vault_id, *params],\n",
+      "code": "2605             rows = self._db.execute(\n2606                 f\"SELECT id FROM {table} WHERE id IN ({ph}) AND vault_id = ?{extra_clauses}\",\n2607                 [*chunk, vault_id, *params],\n",
       "col_offset": 16,
       "end_col_offset": 92,
       "filename": "backend/app/services/wiki_store.py",
@@ -4811,16 +4811,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2469,
+      "line_number": 2606,
       "line_range": [
-        2469
+        2606
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2515                 rows = self._db.execute(\n2516                     f\"SELECT * FROM wiki_pages WHERE id IN ({ph}) \"\n2517                     f\"ORDER BY {order_col} {order_dir} LIMIT ?\",\n2518                     [*matched, limit],\n",
+      "code": "2652                 rows = self._db.execute(\n2653                     f\"SELECT * FROM wiki_pages WHERE id IN ({ph}) \"\n2654                     f\"ORDER BY {order_col} {order_dir} LIMIT ?\",\n2655                     [*matched, limit],\n",
       "col_offset": 20,
       "end_col_offset": 63,
       "filename": "backend/app/services/wiki_store.py",
@@ -4831,17 +4831,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2516,
+      "line_number": 2653,
       "line_range": [
-        2516,
-        2517
+        2653,
+        2654
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2527                 rows = self._db.execute(\n2528                     f\"SELECT * FROM wiki_claims WHERE id IN ({ph}) \"\n2529                     \"ORDER BY created_at DESC, id DESC LIMIT ?\",\n2530                     [*matched, limit],\n",
+      "code": "2664                 rows = self._db.execute(\n2665                     f\"SELECT * FROM wiki_claims WHERE id IN ({ph}) \"\n2666                     \"ORDER BY created_at DESC, id DESC LIMIT ?\",\n2667                     [*matched, limit],\n",
       "col_offset": 20,
       "end_col_offset": 63,
       "filename": "backend/app/services/wiki_store.py",
@@ -4852,17 +4852,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2528,
+      "line_number": 2665,
       "line_range": [
-        2528,
-        2529
+        2665,
+        2666
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2539                 rows = self._db.execute(\n2540                     f\"SELECT * FROM wiki_entities WHERE id IN ({ph}) \"\n2541                     \"ORDER BY canonical_name LIMIT ?\",\n2542                     [*matched, limit],\n",
+      "code": "2676                 rows = self._db.execute(\n2677                     f\"SELECT * FROM wiki_entities WHERE id IN ({ph}) \"\n2678                     \"ORDER BY canonical_name LIMIT ?\",\n2679                     [*matched, limit],\n",
       "col_offset": 20,
       "end_col_offset": 53,
       "filename": "backend/app/services/wiki_store.py",
@@ -4873,17 +4873,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2540,
+      "line_number": 2677,
       "line_range": [
-        2540,
-        2541
+        2677,
+        2678
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2725                 for r in self._db.execute(\n2726                     f\"SELECT id, slug FROM wiki_pages WHERE vault_id = ? AND slug IN ({placeholders})\",\n2727                     [vault_id, *unique_slugs],\n",
+      "code": "2862                 for r in self._db.execute(\n2863                     f\"SELECT id, slug FROM wiki_pages WHERE vault_id = ? AND slug IN ({placeholders})\",\n2864                     [vault_id, *unique_slugs],\n",
       "col_offset": 20,
       "end_col_offset": 102,
       "filename": "backend/app/services/wiki_store.py",
@@ -4894,9 +4894,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2726,
+      "line_number": 2863,
       "line_range": [
-        2726
+        2863
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

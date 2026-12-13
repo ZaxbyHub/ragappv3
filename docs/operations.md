@@ -18,6 +18,11 @@ roles, not capacity claims.
   concurrently, but writes rely on SQLite's single-writer serialization and
   on each replica's own in-process queues; scale-out write topology is NOT
   enabled by default.
+- When upgrading replicas that share app.db to durable Wiki memory promotion,
+  stop the old writers before upgraded replicas accept promotion writes. Older
+  binaries can bypass the durable association even though SQLite serializes
+  their writes. Reload open browser tabs after deployment to pick up the updated
+  duplicate-promotion handling.
 - Redis (already deployed for the slowapi rate limiter and the embedding L2
   cache) is the cross-process coordination point. Set
   `ADMISSION_STORE_URL=redis://...` to share inference admission budgets

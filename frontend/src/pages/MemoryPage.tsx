@@ -16,6 +16,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Brain, Plus, Search, Trash2, Pencil, Loader2, BookOpen } from "lucide-react";
+import { Link } from "react-router-dom";
 import { EmptyState } from "@/components/EmptyState";
 import { toast } from "sonner";
 import { useVaultStore } from "@/stores/useVaultStore";
@@ -189,6 +190,10 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
       setTimeout(() => fetchWikiStatuses([memory]), 1500);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Promote failed");
+      // A same-vault duplicate returns 409 while the linked page is still
+      // available in the batch status response. Refresh this memory so the
+      // existing page link appears without waiting for a page reload.
+      void fetchWikiStatuses([memory]);
     } finally {
       setPromotingId(null);
     }
@@ -392,7 +397,13 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                       )}
                       {(() => {
                         const ws = wikiStatusMap[memory.id];
-                        if (!ws || ws.wiki_status === "not_promoted") return null;
+                        if (!ws) return null;
+                        const hasLinkedPages = ws.linked_pages.length > 0;
+                        if (
+                          ws.wiki_status === "not_promoted" &&
+                          !ws.promotion_needs_review &&
+                          !hasLinkedPages
+                        ) return null;
                         const colorMap: Record<string, string> = {
                           promoted: "text-success",
                           stale: "text-warning",
@@ -404,12 +415,25 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                           promoting: "Wiki: promoting…",
                         };
                         return (
-                          <span
-                            className={`text-xs font-mono ${colorMap[ws.wiki_status] ?? "text-muted-foreground"}`}
-                            title={`Wiki status: ${ws.wiki_status} — ${ws.claims_count} claims, ${ws.linked_pages.length} pages`}
-                          >
-                            {labelMap[ws.wiki_status] ?? ws.wiki_status}
-                          </span>
+                          <>
+                            <span
+                              className={`text-xs font-mono ${ws.promotion_needs_review ? "text-warning" : colorMap[ws.wiki_status] ?? "text-muted-foreground"}`}
+                              title={`Wiki status: ${ws.promotion_needs_review ? "promotion needs review" : ws.wiki_status} — ${ws.claims_count} claims, ${ws.linked_pages.length} pages`}
+                            >
+                              {ws.promotion_needs_review
+                                ? "Wiki: promotion needs review"
+                                : labelMap[ws.wiki_status] ?? ws.wiki_status}
+                            </span>
+                            {ws.linked_pages.map((page) => (
+                              <Link
+                                key={page.id}
+                                to={`/wiki?page=${page.id}`}
+                                className="text-xs text-primary underline underline-offset-2"
+                              >
+                                {page.title}
+                              </Link>
+                            ))}
+                          </>
                         );
                       })()}
                     </div>
