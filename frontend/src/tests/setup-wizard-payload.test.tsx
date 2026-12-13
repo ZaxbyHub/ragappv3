@@ -161,5 +161,33 @@ describe("setup wizard payload (AC9)", () => {
     expect(payload?.instant_chat_url).toBe("http://localhost:11435");
     expect(payload).not.toHaveProperty("instant_chat_model");
     cleanup();
+    mockUpdateSettings.mockClear();
+
+    // (e) Only the thinking API key is filled (r2 TF-001: the key-only arm
+    // added by this PR — the guard accepts api_key alone, so the payload
+    // must carry exactly the key with no empty endpoint fields).
+    render(<ModelEndpointStep onFinish={vi.fn()} />);
+    await user.type(screen.getByLabelText("API key (optional)"), "sk-test-1");
+    await user.click(screen.getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(mockUpdateSettings).toHaveBeenCalledTimes(1));
+
+    payload = sentPayload();
+    expect(payload).toEqual({ chat_api_key: "sk-test-1" });
+    cleanup();
+    mockUpdateSettings.mockClear();
+
+    // (f) Only the instant API key is filled (r2 TF-001: the instant
+    // key-only arm under split topology).
+    render(<ModelEndpointStep onFinish={vi.fn()} />);
+    await user.type(
+      screen.getByLabelText("Instant API key (optional)"),
+      "sk-test-2",
+    );
+    await user.click(screen.getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(mockUpdateSettings).toHaveBeenCalledTimes(1));
+
+    payload = sentPayload();
+    expect(payload).toEqual({ instant_api_key: "sk-test-2" });
+    cleanup();
   });
 });

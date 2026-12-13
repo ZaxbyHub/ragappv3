@@ -20,7 +20,7 @@ export function DocumentProcessingSettings({
     <Card>
       <CardHeader>
         <CardTitle>Document Processing</CardTitle>
-        <CardDescription>Configure document chunking and retrieval parameters</CardDescription>
+        <CardDescription>Configure document chunking and auto-scan parameters</CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
         {/* Chunk Size */}

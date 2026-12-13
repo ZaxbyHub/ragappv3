@@ -1011,12 +1011,24 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         (next as Record<string, unknown>)[k] = live[k];
       }
     });
+    // Re-derive validation against the MERGED form, mirroring the load
+    // path: a retained in-flight edit keeps (or regains) its error, stale
+    // errors for values the server reset clear, and cross-field validity
+    // (chunk overlap vs chunk size) is re-checked against the result
+    // (feedback r2 CON-002 — errors:{} hid a retained invalid edit).
+    const mergedErrors: SettingsErrors = {};
+    (Object.keys(FIELD_VALIDATORS) as Array<keyof SettingsFormData>).forEach(
+      (field) => {
+        const message = FIELD_VALIDATORS[field]?.(next);
+        if (message) mergedErrors[field] = message;
+      },
+    );
     set({
       formData: next,
       loadedFormData: serverSnapshot,
       loading: false,
       error: null,
-      errors: {},
+      errors: mergedErrors,
     });
   },
 

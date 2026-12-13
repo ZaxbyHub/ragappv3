@@ -263,6 +263,10 @@ export default function ModelEndpointStep({ onFinish }: ModelEndpointStepProps) 
             <div key={option.value} className="flex items-center gap-2">
               <RadioGroupItem
                 value={option.value}
+                // Explicit id so the Label htmlFor pairing does not depend
+                // on RadioGroupItem's internal id-generation convention
+                // (Copilot review thread 4895656985).
+                id={`radio-wizard-topology-${option.value}`}
                 aria-label={option.label}
                 className="h-4 w-4"
               />

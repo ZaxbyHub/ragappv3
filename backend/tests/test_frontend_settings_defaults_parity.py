@@ -30,12 +30,15 @@ _LITERAL_FALLBACK = re.compile(
     r"(?P<value>true|false|-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
     r"|[A-Za-z_]\w*)\s*,",
 )
-# The same fallback line without restricting the right-hand side: the shape
-# finds every ``settings.<field> ??`` OCCURRENCE and the right-hand side is
-# cut from the line tail by depth (``_fallback_rhs``), so parenthesized or
-# call-argument expressions are recorded in full instead of being skipped
-# (feedback F-002 / Stage B R3 — every occurrence must be compared or
-# explicitly rejected).
+# The same fallback line without restricting the right-hand side, scoped to
+# SAME-NAME KEY-COLON LINES (``field: settings.field ??``) — this shape does
+# NOT enumerate every ``settings.<field> ??`` spelling in the file (r2
+# UI-003: parenthesized receivers, quoted keys and optional chaining are
+# outside it; the separate string and inline scans cover other spellings).
+# The right-hand side is cut from the line tail by depth (``_fallback_rhs``),
+# so parenthesized or call-argument expressions are recorded in full instead
+# of being skipped (feedback F-002 / Stage B R3 — every recorded occurrence
+# must be compared or explicitly rejected).
 _FALLBACK_SHAPE = re.compile(
     r"(?m)^\s*(?P<field>[A-Za-z_]\w*)\s*:\s*"
     r"settings\.(?P=field)\s*\?\?"
@@ -101,12 +104,21 @@ _INLINE_FALLBACK = re.compile(
     r"(?P<value>" + _LITERAL_VALUE + r"|[A-Za-z_]\w*)" + _LITERAL_END,
     re.MULTILINE,
 )
-# Every ``formData.<field> ??`` OCCURRENCE; the right-hand side comes from
-# the line tail via ``_fallback_rhs`` so parenthesized expressions record in
-# full (feedback F-012 / Stage B R3).
+# Every ``formData.<field> ??`` OCCURRENCE, including optional chaining
+# (``formData?.field ??``); bracket-LITERAL access (``formData["field"] ??``
+# and ``formData?.["field"] ??``) has its own shape below — dynamic
+# ``formData[k]`` is deliberately not matched: it carries no literal field
+# name to compare. The right-hand side comes from the line tail via
+# ``_fallback_rhs`` so parenthesized expressions record in full (feedback
+# F-012 / Stage B R3; r2 UI-004 widened the dot-only shape, Stage B R2
+# added the optional-bracket combination).
 _INLINE_FALLBACK_SHAPE = re.compile(
-    r"formData\.(?P<field>[A-Za-z_]\w*)\s*\?\?"
+    r"formData(?:\?\.|\.)" r"(?P<field>[A-Za-z_]\w*)" r"\s*\?\?"
 )
+_INLINE_BRACKET_SHAPE = re.compile(
+    r"formData(?:\?\.)?\[\s*[\"'](?P<field>[A-Za-z_]\w*)[\"']\s*\]\s*\?\?"
+)
+_INLINE_FALLBACK_SHAPES = (_INLINE_FALLBACK_SHAPE, _INLINE_BRACKET_SHAPE)
 # Module level constants a fallback may reference instead of a literal.
 _INLINE_CONSTANT = re.compile(
     r"(?m)\b(?:const|let|var)\s+(?P<name>[A-Za-z_]\w*)\s*(?::[^=;\n]+)?=\s*"
@@ -124,7 +136,16 @@ _DIRECT_STRING_FALLBACK = re.compile(
     re.MULTILINE,
 )
 _DECODE_STR_SHAPE = re.compile(r"decodeStr\(\s*settings\.(?P<field>[A-Za-z_]\w*)\b")
-_DIRECT_STRING_SHAPE = re.compile(r"settings\.(?P<field>[A-Za-z_]\w*)\s*\?\?\s*\"")
+# Any STRING-ISH right-hand side counts as a raw occurrence — double-quoted,
+# single-quoted, or identifier (the forms ``_DIRECT_STRING_FALLBACK``
+# attempts) — so an occurrence the resolver cannot resolve fails the count
+# check instead of vanishing (r2 UNCL-004: the old ``\\"``-only shape let
+# an unresolved identifier fallback disappear from both the resolved values
+# and the raw counts). Numeric/boolean RHS occurrences are owned by the
+# key-colon ``_FALLBACK_SHAPE`` literal scan, not here.
+_DIRECT_STRING_SHAPE = re.compile(
+    r"settings\.(?P<field>[A-Za-z_]\w*)\s*\?\?\s*(?:[\"']|[A-Za-z_])"
+)
 
 
 def _literal_value(raw: str) -> bool | int | float | str:
@@ -144,10 +165,22 @@ _ARITH_OPS = {
     ast.Sub: lambda a, b: a - b,
     ast.Mult: lambda a, b: a * b,
     ast.Div: lambda a, b: a / b,
-    ast.FloorDiv: lambda a, b: a // b,
-    ast.Mod: lambda a, b: a % b,
+    # FloorDiv and Mod are intentionally absent (r2 UI-002): Python's
+    # floor-division and modulo semantics diverge from JavaScript for
+    # negative operands (and Python ints are arbitrary-precision where JS
+    # Numbers are float64), so an expression using them would compare equal
+    # under Python while the frontend evaluates something else. Such an
+    # expression fails closed as non-arithmetic (None -> occurrence count
+    # mismatch -> AssertionError).
     ast.Pow: lambda a, b: a**b,
 }
+
+# JS Number is float64: integers beyond 2**53 are not representable, so a
+# Python-exact result above this bound can never equal the frontend's value
+# (r2 UI-002). Exponents are pre-bounded too, so ``10 ** 10 ** 10`` fails
+# closed instead of exhausting memory (r2 UI-001).
+_JS_SAFE_INT = 2**53
+_MAX_POW_EXPONENT = 1024
 
 
 def _resolve_arithmetic(raw: str) -> Any:
@@ -166,9 +199,30 @@ def _resolve_arithmetic(raw: str) -> Any:
         if isinstance(node, ast.Expression):
             return ev(node.body)
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            if isinstance(node.value, int) and abs(node.value) > _JS_SAFE_INT:
+                # Reject unsafe OPERANDS at the leaf: a result-only bound
+                # misses cancellation (2**53+1 - 2**53 is 1 in Python but 0
+                # in JS) — Stage B R3.
+                raise _NotArith
             return node.value
         if isinstance(node, ast.BinOp) and type(node.op) in _ARITH_OPS:
-            return _ARITH_OPS[type(node.op)](ev(node.left), ev(node.right))
+            left = ev(node.left)
+            right = ev(node.right)
+            if isinstance(left, int) and abs(left) > _JS_SAFE_INT:
+                raise _NotArith
+            if isinstance(right, int) and abs(right) > _JS_SAFE_INT:
+                raise _NotArith
+            if isinstance(node.op, ast.Pow):
+                # Pre-bound the exponent so a huge power fails closed
+                # before it is computed (r2 UI-001).
+                if abs(right) > _MAX_POW_EXPONENT:
+                    raise _NotArith
+            result = _ARITH_OPS[type(node.op)](left, right)
+            if isinstance(result, int) and abs(result) > _JS_SAFE_INT:
+                # Beyond float64 exact-integer range: Python and JavaScript
+                # can no longer agree (r2 UI-002).
+                raise _NotArith
+            return result
         if isinstance(node, ast.UnaryOp) and type(node.op) in (ast.UAdd, ast.USub):
             value = ev(node.operand)
             return value if isinstance(node.op, ast.UAdd) else -value
@@ -176,7 +230,7 @@ def _resolve_arithmetic(raw: str) -> Any:
 
     try:
         return ev(tree)
-    except (_NotArith, ZeroDivisionError, OverflowError):
+    except (_NotArith, ZeroDivisionError, OverflowError, RecursionError, MemoryError):
         return None
 
 
@@ -319,13 +373,20 @@ def _resolve_seed_value(raw: str, constants: dict[str, Any]) -> Any:
     """Resolve one defaultFormData entry value.
 
     Returns ``None`` when the entry is not a comparable literal — the caller
-    must treat that as a flagged entry, never as a skip.
+    must treat that as a flagged entry, never as a skip. Integers beyond the
+    JavaScript float64-safe range are rejected too: Python holds them exactly
+    where JS Number rounds, so a Python-exact comparison would certify a
+    value the frontend does not actually use (r2 UI-002 Stage B R1 — the
+    bound must cover EVERY seed resolution path, not just ``_resolve_arithmetic``).
     """
     value = raw.strip()
     if value.endswith(","):
         value = value[:-1].rstrip()
     resolved = _resolve_literal(value, constants)
     if resolved is not None:
+        if isinstance(resolved, int) and not isinstance(resolved, bool):
+            if abs(resolved) > _JS_SAFE_INT:
+                return None
         return resolved
     if value == "[]":
         return []
@@ -333,9 +394,14 @@ def _resolve_seed_value(raw: str, constants: dict[str, Any]) -> Any:
         product = 1
         for factor in re.split(r"[ \t]*\*[ \t]*", value):
             product *= int(factor)
+        if abs(product) > _JS_SAFE_INT:
+            return None
         return product
     if re.fullmatch(r"\d[\d_]*", value):
-        return int(value.replace("_", ""))
+        number = int(value.replace("_", ""))
+        if abs(number) > _JS_SAFE_INT:
+            return None
+        return number
     return None
 
 
@@ -474,7 +540,9 @@ def _same_default(frontend: Any, backend: Any) -> bool:
 def _frontend_sources() -> list[Path]:
     """Every frontend source file that may carry an inline fallback."""
     sources: list[Path] = []
-    for pattern in ("*.ts", "*.tsx"):
+    # All JS/TS extensions, not just .ts/.tsx: a production source in a
+    # sibling extension must be scanned, not silently skipped (r2 UI-005).
+    for pattern in ("*.ts", "*.tsx", "*.js", "*.jsx", "*.mts", "*.cts"):
         for path in sorted(FRONTEND_SRC.rglob(pattern)):
             if ".test." in path.name or ".spec." in path.name:
                 continue
@@ -501,22 +569,27 @@ def _frontend_inline_fallbacks() -> tuple[
         # ``formData.<field> ??`` occurrence is recorded as raw, the RHS is
         # cut from the line tail by depth (parenthesized expressions record
         # in full), and an occurrence that does not resolve fails the check
-        # instead of vanishing from the comparison.
-        for item in _INLINE_FALLBACK_SHAPE.finditer(source):
-            field = item.group("field")
-            line_end = source.find("\n", item.end())
-            tail = (
-                source[item.end() :] if line_end == -1 else source[item.end() : line_end]
-            )
-            rhs = _fallback_rhs(tail)
-            raw.setdefault(field, []).append(relative)
-            value = _resolve_literal(rhs, constants)
-            if value is None:
-                raise AssertionError(
-                    "inline component fallback not compared against Settings(): "
-                    f"formData.{field} ?? {rhs} ({relative})"
+        # instead of vanishing from the comparison. Dot/optional-dot and
+        # bracket-literal (incl. optional-bracket) spellings each carry a
+        # shape (r2 UI-004 / Stage B R2).
+        for shape in _INLINE_FALLBACK_SHAPES:
+            for item in shape.finditer(source):
+                field = item.group("field")
+                line_end = source.find("\n", item.end())
+                tail = (
+                    source[item.end() :]
+                    if line_end == -1
+                    else source[item.end() : line_end]
                 )
-            literals.setdefault(field, []).append((relative, value))
+                rhs = _fallback_rhs(tail)
+                raw.setdefault(field, []).append(relative)
+                value = _resolve_literal(rhs, constants)
+                if value is None:
+                    raise AssertionError(
+                        "inline component fallback not compared against Settings(): "
+                        f"formData.{field} ?? {rhs} ({relative})"
+                    )
+                literals.setdefault(field, []).append((relative, value))
     return literals, raw
 
 
