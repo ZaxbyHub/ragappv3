@@ -248,21 +248,23 @@ def _query(db_path, sql, params=()):
         conn.close()
 
 
-def _post(client, path, name, body):
+def _post(client, path, name, body, *, batch_id=None):
     return client.post(
         f"{path}?vault_id={VAULT_ID}",
+        data={"batch_id": batch_id} if batch_id is not None else None,
         files={"file": (name, body, "text/plain")},
     )
 
 
 @pytest.mark.parametrize("path", ["/api/documents/upload", "/api/documents/"])
 def test_success_single_checkout_release(counting_pool, path):
-    """Success leg: 200, row queued, job row + audit row written, 1/1."""
+    """Both upload paths persist multipart batch and audit identity in one checkout."""
     client = _build_client(counting_pool)
     _reset(counting_pool)
     body = b"issue 1217 single-connection upload body"
+    batch_id = "12345678-1234-4234-8234-123456789abc"
 
-    response = _post(client, path, "ok_1217.txt", body)
+    response = _post(client, path, "ok_1217.txt", body, batch_id=batch_id)
 
     assert response.status_code == 200, response.text
     payload = response.json()
@@ -292,6 +294,12 @@ def test_success_single_checkout_release(counting_pool, path):
     assert [j["status"] for j in jobs] == ["pending"], (
         "the durable ingestion job row must be committed by the request"
     )
+    attempts = _query(
+        db_path,
+        "SELECT batch_id, actor_id, original_filename, origin FROM file_ingest_attempts WHERE file_id = ?",
+        (file_id,),
+    )
+    assert [tuple(attempt) for attempt in attempts] == [(batch_id, "2", "ok_1217.txt", "upload")]
     actions = _query(
         db_path,
         "SELECT action, status, user_id FROM document_actions WHERE file_id = ?",

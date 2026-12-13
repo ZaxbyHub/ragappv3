@@ -247,6 +247,8 @@ async def retry_document(
     current_user: dict | None = Depends(_optional_current_user),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
 ) -> dict:
+    principal = current_user if current_user and current_user.get("id") else user
+    user_id = _user_id_str(principal)
     try:
         cursor = await to_thread_on_connection(conn,
             conn.execute,
@@ -263,7 +265,6 @@ async def retry_document(
         # durable row IS the queue entry, so a second retry call must see the
         # first call's non-terminal job and answer "already_in_progress"
         # instead of inserting a second jobs row for the same file.
-        user_id = _user_id_str(current_user or user)
         enqueued = await background_processor.enqueue(
             row["file_path"],
             vault_id=row["vault_id"],
@@ -292,11 +293,6 @@ async def retry_document(
         raise
     except (sqlite3.Error, OSError, RuntimeError):
         logger.exception("Error reprocessing document %d", file_id)
-        user_id = (
-            str(current_user["id"])
-            if current_user and current_user.get("id")
-            else user.get("id", "unknown")
-        )
         await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
@@ -2558,7 +2554,6 @@ async def toggle_file_enrichment(
 async def upload_document_root(
     request: Request,
     file: Optional[UploadFile] = None,
-    batch_id: Annotated[str | None, Form(max_length=36)] = None,
     vault_id: int = Query(..., description="Target vault ID (required — no default)"),
     settings_dep: Settings = Depends(get_settings),
     vector_store: VectorStore = Depends(get_vector_store),
@@ -2569,6 +2564,8 @@ async def upload_document_root(
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
     db: sqlite3.Connection = Depends(get_db),
+    *,
+    batch_id: Annotated[str | None, Form(max_length=36)] = None,
 ):
     """
     Upload endpoint at root /documents for frontend compatibility.
@@ -2605,7 +2602,6 @@ async def upload_document_root(
 async def upload_document(
     request: Request,
     file: Optional[UploadFile] = None,
-    batch_id: Annotated[str | None, Form(max_length=36)] = None,
     vault_id: int = Query(..., description="Target vault ID (required — no default)"),
     settings_dep: Settings = Depends(get_settings),
     vector_store: VectorStore = Depends(get_vector_store),
@@ -2616,6 +2612,8 @@ async def upload_document(
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
     db: sqlite3.Connection = Depends(get_db),
+    *,
+    batch_id: Annotated[str | None, Form(max_length=36)] = None,
 ):
     """
     Upload a file with strict security controls and queue it for indexing.
