@@ -226,5 +226,34 @@ class TestAC45UnifiedSearchEndpoint(unittest.TestCase):
         )
 
 
+    def test_kms_query_keeps_literal_and_late_content_terms(self):
+        conn = self._connection_pool.get_connection()
+        try:
+            conn.executemany(
+                "INSERT INTO kms_entries "
+                "(vault_id, slug, title, body, source_type, status) "
+                "VALUES (1, ?, ?, ?, 'manual', 'published')",
+                (
+                    ("birch-291", "IT security Birch-291", "Network guide."),
+                    ("physical", "Physical security", "Building guide."),
+                ),
+            )
+            conn.commit()
+        finally:
+            self._connection_pool.release_connection(conn)
+
+        for query in ("IT", "IT security", "what is the and of to in a Birch-291"):
+            with self.subTest(query=query):
+                response = self.client.get(
+                    "/api/search/unified",
+                    params={"q": query, "vault_id": 1, "types": "kms"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(
+                    [row["title"] for row in response.json()["results"]],
+                    ["IT security Birch-291"],
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
