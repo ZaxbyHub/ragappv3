@@ -424,6 +424,11 @@ function MemoryPageContent({ activeVaultId }: { activeVaultId: number }) {
                                 ? "Wiki: promotion needs review"
                                 : labelMap[ws.wiki_status] ?? ws.wiki_status}
                             </span>
+                            {ws.promotion_needs_review && !hasLinkedPages && (
+                              <span className="text-xs text-warning">
+                                An existing promotion needs administrator review before it can be linked.
+                              </span>
+                            )}
                             {ws.linked_pages.map((page) => (
                               <Link
                                 key={page.id}

@@ -471,6 +471,7 @@ class TestWikiPromoteMemoryRoute(WikiRouteTestBase):
             json={"memory_id": mem_id, "vault_id": 1},
         )
         self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.json()["detail"], "Memory does not belong to the requested vault")
 
 
 # ---------------------------------------------------------------------------

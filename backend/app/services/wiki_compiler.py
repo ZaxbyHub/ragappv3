@@ -309,11 +309,14 @@ def extract_entities_from_text(text: str) -> ExtractionResult:
 # ---------------------------------------------------------------------------
 
 class MemoryAlreadyPromotedError(Exception):
-    def __init__(self, memory_id: int, page_id: Optional[int], vault_id: int):
+    def __init__(
+        self, memory_id: int, page_id: Optional[int], vault_id: int, *, page_deleted: bool = False
+    ):
         super().__init__("Memory has already been promoted")
         self.memory_id = memory_id
         self.page_id = page_id
         self.vault_id = vault_id
+        self.page_deleted = page_deleted
 
 
 class WikiCompiler:
@@ -567,7 +570,7 @@ class WikiCompiler:
         # Vault scope enforcement
         if memory_vault_id is not None and memory_vault_id != vault_id:
             raise PermissionError(
-                f"Memory {memory_id} belongs to vault {memory_vault_id}, not {vault_id}"
+                "Memory does not belong to the requested vault"
             )
         # Global-memory tier (vault_id IS NULL) is admin-only (issue #404).
         # Without this, any user with write access to a vault could promote a
@@ -615,7 +618,9 @@ class WikiCompiler:
                     or prior_page is None
                     or target_page_id not in (None, prior_page)
                 ):
-                    raise MemoryAlreadyPromotedError(memory_id, prior_page, prior["vault_id"])
+                    raise MemoryAlreadyPromotedError(
+                        memory_id, prior_page, prior["vault_id"], page_deleted=prior_page is None
+                    )
                 target_page_id = prior_page
             # Determine or create page while holding the reservation lock.
             if target_page_id:

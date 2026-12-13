@@ -722,12 +722,41 @@ class WikiStore:
             affected.add(vault_id)
         return affected
 
+    def _has_deleted_legacy_source(self, page_id: int) -> bool:
+        """Detect a deleted source only when exact page provenance survives."""
+        row = self._db.execute(
+            """WITH retained_sources AS (
+                   SELECT json_extract(
+                              CASE WHEN json_valid(a.details_json) THEN a.details_json ELSE '{}' END,
+                              '$.source_memory_id'
+                          ) AS memory_id
+                   FROM wiki_pages p
+                   JOIN wiki_activity_log a ON a.vault_id = p.vault_id AND a.target_id = p.id
+                   WHERE p.id = ? AND a.action = 'page_created' AND a.target_type = 'page'
+                     AND json_type(CASE WHEN json_valid(a.details_json)
+                                        THEN a.details_json ELSE '{}' END,
+                                   '$.source_memory_id') = 'integer'
+                   UNION ALL
+                   SELECT s.memory_id
+                   FROM wiki_pages p
+                   JOIN wiki_claims c ON c.page_id = p.id AND c.vault_id = p.vault_id
+                   JOIN wiki_claim_sources s ON s.claim_id = c.id
+                   WHERE p.id = ? AND s.source_kind = 'memory'
+               )
+               SELECT 1 FROM retained_sources r
+               WHERE typeof(r.memory_id) = 'integer' AND r.memory_id > 0
+                 AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = r.memory_id)
+               LIMIT 1""",
+            (page_id, page_id),
+        ).fetchone()
+        return row is not None
+
     def page_source_memory_missing(self, page_id: int) -> bool:
         row = self._db.execute(
             """SELECT COUNT(*), COUNT(memory_id) FROM wiki_memory_promotions WHERE page_id = ?""",
             (page_id,),
         ).fetchone()
-        if not row[0] or row[1]:
+        if row[1] or (not row[0] and not self._has_deleted_legacy_source(page_id)):
             return False
         # A legacy source can still be live even when it has not been repaired.
         # Scope predicates match the legacy resolver and ignore stale evidence
@@ -753,7 +782,7 @@ class WikiStore:
                SELECT 1
                FROM wiki_pages p JOIN wiki_claims c ON c.page_id = p.id AND c.vault_id = p.vault_id
                JOIN wiki_claim_sources s ON s.claim_id = c.id
-               JOIN memories m ON m.id = s.memory_id
+               JOIN memories m ON m.id = s.memory_id AND s.source_kind = 'memory'
                WHERE p.id = ? AND m.scope IS NOT 'personal'
                  AND (m.vault_id IS NULL OR m.vault_id = p.vault_id)
                  AND NOT EXISTS (

@@ -731,7 +731,22 @@ apiClient.interceptors.response.use(
           .join("; ");
         message = formatted || data?.message || data?.error || error.response.statusText || message;
       } else {
-        message = detail || data?.message || data?.error || error.response.statusText || message;
+        // Structured details can include a permission-safe message and opaque ids.
+        // Surface only the message field instead of coercing the object.
+        const detailMessage =
+          typeof detail === "string"
+            ? detail
+            : detail !== null && typeof detail === "object" &&
+                typeof (detail as { message?: unknown }).message === "string"
+              ? (detail as { message: string }).message
+              : undefined;
+        const envelopeMessage =
+          typeof data?.message === "string"
+            ? data.message
+            : typeof data?.error === "string"
+              ? data.error
+              : undefined;
+        message = detailMessage || envelopeMessage || error.response.statusText || message;
       }
       // T3b: a body-replacing proxy serves its own HTML error page, so the
       // JSON contract (detail/message/error) is gone. Recover the recorded

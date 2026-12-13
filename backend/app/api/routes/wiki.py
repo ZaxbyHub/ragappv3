@@ -433,6 +433,7 @@ async def update_wiki_page(
         raise HTTPException(status_code=400, detail=str(e))
     result = _page_dict(updated)
     result["version"] = updated.version if updated else None
+    result["source_memory_missing"] = store.page_source_memory_missing(page_id)
     return result
 
 
@@ -1084,8 +1085,11 @@ async def promote_memory_to_wiki(
             ) from exc
     except MemoryAlreadyPromotedError as exc:
         detail = {"message": "Memory has already been promoted"}
-        if exc.vault_id == request.vault_id and exc.page_id is not None:
-            detail["page_id"] = exc.page_id
+        if exc.vault_id == request.vault_id:
+            if exc.page_deleted:
+                detail["message"] = "The promoted Wiki page was deleted. This memory cannot be promoted again."
+            elif exc.page_id is not None:
+                detail["page_id"] = exc.page_id
         raise HTTPException(status_code=409, detail=detail) from exc
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1568,7 +1572,17 @@ def _memory_wiki_status_payload(
             memory_id, memory["vault_id"], repair=False
         )
         if candidate is not None and candidate["vault_id"] == vault_id:
-            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                if primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise HTTPException(
+                    status_code=503,
+                    detail="Wiki promotion status is busy; retry shortly",
+                    headers={"Retry-After": "1"},
+                ) from exc
             try:
                 fresh = _eligible_wiki_memory(db, memory_id, vault_id, is_admin=is_admin)
                 if fresh is None:

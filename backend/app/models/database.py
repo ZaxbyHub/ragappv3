@@ -1419,6 +1419,9 @@ CREATE TABLE IF NOT EXISTS wiki_activity_log (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_vault ON wiki_activity_log(vault_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_page_created_target
+    ON wiki_activity_log(vault_id, target_id)
+    WHERE action = 'page_created' AND target_type = 'page';
 CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_source_memory
     ON wiki_activity_log(json_extract(
         CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.source_memory_id'
@@ -6495,6 +6498,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_detached
     ON wiki_memory_promotions(detached_memory_id, page_id) WHERE detached_memory_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_wiki_memory_promotions_page
     ON wiki_memory_promotions(page_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_page_created_target
+    ON wiki_activity_log(vault_id, target_id)
+    WHERE action = 'page_created' AND target_type = 'page';
 CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_source_memory
     ON wiki_activity_log(json_extract(
         CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.source_memory_id'
