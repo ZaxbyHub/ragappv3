@@ -34,7 +34,7 @@ except ImportError:
 
 from _db_pool import SimpleConnectionPool
 from fastapi.testclient import TestClient
-from meridian_audit.test_b1006 import _validate
+from kms_schema_assertions import assert_kms_schema
 
 from app.api.deps import get_db
 from app.config import settings
@@ -163,7 +163,7 @@ class TestKMSJobResponseContract(KMSFixTestBase):
         self.assertEqual(detail.json()["id"], job_id)
         self.assertEqual(detail.json()["status"], queued.json()["status"])
         queued_json_schema = queued_schema["content"]["application/json"]["schema"]
-        _validate(queued.json(), queued_json_schema, openapi)
+        assert_kms_schema(queued.json(), queued_json_schema, openapi)
         schemas = {}
         for path, response in (
             ("/api/kms/jobs", listing),
@@ -174,12 +174,12 @@ class TestKMSJobResponseContract(KMSFixTestBase):
             ]["schema"]
             self.assertTrue(schema)
             schemas[path] = schema
-            _validate(response.json(), schema, openapi)
+            assert_kms_schema(response.json(), schema, openapi)
 
         broken = detail.json()
         del broken["created_at"]
         with self.assertRaisesRegex(AssertionError, "required field created_at missing"):
-            _validate(broken, schemas["/api/kms/jobs/{job_id}"], openapi)
+            assert_kms_schema(broken, schemas["/api/kms/jobs/{job_id}"], openapi)
 
         conn = self._connection_pool.get_connection()
         try:
@@ -195,7 +195,7 @@ class TestKMSJobResponseContract(KMSFixTestBase):
             f"/api/kms/documents/{file_id}/compile?vault_id=2", headers=headers
         )
         self.assertEqual(compiled.status_code, 202, compiled.text)
-        _validate(compiled.json(), queued_json_schema, openapi)
+        assert_kms_schema(compiled.json(), queued_json_schema, openapi)
 
 
     def test_legacy_job_with_null_created_at_keeps_its_wire_value(self):

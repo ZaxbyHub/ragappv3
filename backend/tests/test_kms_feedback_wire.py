@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
+from kms_schema_assertions import assert_kms_schema, resolve_kms_schema
 
 from app.api.deps import get_current_active_user, get_db, get_evaluate_policy
 from app.api.routes import kms
@@ -47,19 +48,8 @@ def kms_wire_client(tmp_path, monkeypatch):
         conn.close()
 
 
-def _resolve(document, schema):
-    while "$ref" in schema:
-        assert set(schema) == {"$ref"}, schema
-        reference = schema["$ref"]
-        assert reference.startswith("#/"), reference
-        schema = document
-        for token in reference[2:].split("/"):
-            schema = schema[token.replace("~1", "/").replace("~0", "~")]
-    return schema
-
-
 def _json_types(document, schema):
-    schema = _resolve(document, schema)
+    schema = resolve_kms_schema(schema, document)
     assert schema, "an unconstrained schema permits every value"
     if "anyOf" in schema:
         return set().union(
@@ -71,12 +61,17 @@ def _json_types(document, schema):
 
 
 def _response_schema(document, path, status="200"):
-    return _resolve(
-        document,
-        document["paths"][path]["get"]["responses"][status]["content"][
-            "application/json"
-        ]["schema"],
-    )
+    schema = document["paths"][path]["get"]["responses"][status]["content"][
+        "application/json"
+    ]["schema"]
+    return resolve_kms_schema(schema, document)
+
+
+def _validate_wire_response(response, document, path):
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert_kms_schema(payload, _response_schema(document, path), document)
+    return payload
 
 
 @pytest.mark.parametrize(
@@ -90,9 +85,18 @@ def test_kms_wire_schema_describes_all_preserved_json_types(path, name):
     document = app.openapi()
     response = _response_schema(document, path)
     allowed_types = {"array", "object", "string", "number", "boolean", "null"}
-    actual = _json_types(document, response["properties"][name])
+    field = response["properties"][name]
+    actual = _json_types(document, field)
     assert allowed_types <= actual, (name, actual)
     assert name in response["required"]
+
+    reversed_field = dict(field, anyOf=list(reversed(field["anyOf"])))
+    for value, kind in ((True, "boolean"), (2.75, "number")):
+        assert_kms_schema(value, field, document)
+        assert_kms_schema(value, reversed_field, document)
+        remaining = [option for option in field["anyOf"] if option["type"] != kind]
+        with pytest.raises(AssertionError, match="does not match any allowed schema"):
+            assert_kms_schema(value, dict(field, anyOf=remaining), document)
 
 
 def _assert_same_json_value(actual, expected):
@@ -103,6 +107,7 @@ def _assert_same_json_value(actual, expected):
 
 def test_kms_entry_routes_preserve_legacy_tag_json(kms_wire_client):
     client, conn = kms_wire_client
+    document = app.openapi()
     values = [
         ["normal", "tags"],
         ["mixed", 2, None, {"nested": [True]}],
@@ -140,18 +145,21 @@ def test_kms_entry_routes_preserve_legacy_tag_json(kms_wire_client):
     conn.commit()
 
     listing = client.get("/api/kms/entries", params={"vault_id": 2, "per_page": 50})
-    assert listing.status_code == 200, listing.text
-    entries = {entry["id"]: entry for entry in listing.json()["entries"]}
+    payload = _validate_wire_response(listing, document, "/api/kms/entries")
+    entries = {entry["id"]: entry for entry in payload["entries"]}
     assert set(entries) == set(expected)
     for entry_id, value in expected.items():
         _assert_same_json_value(entries[entry_id]["tags"], value)
         detail = client.get(f"/api/kms/entries/{entry_id}")
-        assert detail.status_code == 200, detail.text
-        _assert_same_json_value(detail.json()["tags"], value)
+        payload = _validate_wire_response(
+            detail, document, "/api/kms/entries/{entry_id}"
+        )
+        _assert_same_json_value(payload["tags"], value)
 
 
 def test_kms_lease_jobs_preserve_input_json_types(kms_wire_client, monkeypatch):
     client, conn = kms_wire_client
+    document = app.openapi()
     monkeypatch.setattr(settings, "wiki_kms_job_lease_enabled", True)
     ensure_jobs_schema(conn)
     values = [
@@ -175,13 +183,13 @@ def test_kms_lease_jobs_preserve_input_json_types(kms_wire_client, monkeypatch):
     conn.commit()
 
     listing = client.get("/api/kms/jobs", params={"vault_id": 2})
-    assert listing.status_code == 200, listing.text
-    jobs = {job["id"]: job for job in listing.json()["jobs"]}
+    payload = _validate_wire_response(listing, document, "/api/kms/jobs")
+    jobs = {job["id"]: job for job in payload["jobs"]}
     assert set(jobs) == set(expected)
     for job_id, value in expected.items():
         detail = client.get(f"/api/kms/jobs/{job_id}", params={"vault_id": 2})
-        assert detail.status_code == 200, detail.text
-        for job in (jobs[job_id], detail.json()):
+        payload = _validate_wire_response(detail, document, "/api/kms/jobs/{job_id}")
+        for job in (jobs[job_id], payload):
             _assert_same_json_value(job["input_json"], value)
             assert job["created_at"] is not None
             assert job["started_at"] is None
@@ -190,6 +198,7 @@ def test_kms_lease_jobs_preserve_input_json_types(kms_wire_client, monkeypatch):
 
 def test_kms_legacy_jobs_preserve_nullable_and_text_input(kms_wire_client, monkeypatch):
     client, conn = kms_wire_client
+    document = app.openapi()
     monkeypatch.setattr(settings, "wiki_kms_job_lease_enabled", False)
     expected = {}
     for value in (None, '{"file_id": 11}'):
@@ -203,13 +212,13 @@ def test_kms_legacy_jobs_preserve_nullable_and_text_input(kms_wire_client, monke
     conn.commit()
 
     listing = client.get("/api/kms/jobs", params={"vault_id": 2})
-    assert listing.status_code == 200, listing.text
-    jobs = {job["id"]: job for job in listing.json()["jobs"]}
+    payload = _validate_wire_response(listing, document, "/api/kms/jobs")
+    jobs = {job["id"]: job for job in payload["jobs"]}
     assert set(jobs) == set(expected)
     for job_id, value in expected.items():
         assert jobs[job_id]["created_at"] is None
         _assert_same_json_value(jobs[job_id]["input_json"], value)
         detail = client.get(f"/api/kms/jobs/{job_id}", params={"vault_id": 2})
-        assert detail.status_code == 200, detail.text
-        assert detail.json()["created_at"] is None
-        _assert_same_json_value(detail.json()["input_json"], value)
+        payload = _validate_wire_response(detail, document, "/api/kms/jobs/{job_id}")
+        assert payload["created_at"] is None
+        _assert_same_json_value(payload["input_json"], value)
