@@ -16,7 +16,10 @@ dependency is added per-route on the two handler functions, not at
 router-assembly time in `backend/app/main.py`, which stays unchanged.
 
 A new regression suite, `backend/tests/test_issue1296_eval_csrf.py`,
-pins the fix from both sides (every test RED at the pre-fix base):
+pins the fix from both sides. The discriminating tests (the census and the
+without-token and mismatched-token rejections) are RED at the pre-fix base;
+the census discovery guard and the valid-pair acceptance test pass at both
+(they guard against a vacuous census and against over-blocking):
 
 - a route-inventory census (the `test_d06_guardrails.py` pattern
   extended to the eval router): every mutating route on
@@ -32,7 +35,7 @@ pins the fix from both sides (every test RED at the pre-fix base):
   returns 403 "CSRF token missing or mismatch" with the `x-csrf-error`
   header; with the double-submit pair each route completes its normal
   200 path (embedding service and RAG engine mocked). A mismatched
-  header token is also rejected 403.
+  header token is also rejected 403 on each of the three routes.
 
 ## Why
 
@@ -56,9 +59,18 @@ axios interceptor attaches it to every POST/PUT/PATCH/DELETE with a
 403-triggered refetch, so the frontend needs no change). Scripted
 clients that call `/api/eval/live`, `/api/eval/heuristic` or
 `/api/eval/ragas` with cookie or bearer auth must now perform the
-double-submit handshake: `GET /api/csrf-token`, then send the returned
-token as both the `X-CSRF-Token` header and the CSRF cookie
-(`scripts/runbook_smoke.sh` shows the canonical curl pattern).
+double-submit handshake: `GET /api/csrf-token` while saving the cookie it
+sets, then send that cookie back together with the returned token as the
+`X-CSRF-Token` header. A bearer token alone does not exempt the request.
+The pattern matches the reindex example in `README.md`:
+
+```bash
+curl -s -c kv.cookies http://localhost:9090/api/csrf-token
+curl -X POST http://localhost:9090/api/eval/live \
+  -H "Authorization: Bearer <admin token>" \
+  -H "X-CSRF-Token: <csrf token>" -b kv.cookies \
+  -H "Content-Type: application/json" -d @live-eval.json
+```
 
 ## Known caveats
 

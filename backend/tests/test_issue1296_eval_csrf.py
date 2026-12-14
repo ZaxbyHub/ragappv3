@@ -13,7 +13,10 @@ This suite pins both halves of the fix:
   token pair is rejected 403 with the CSRF error shape, and with the
   double-submit pair is accepted 200.
 
-Every test here is RED at the pre-fix base and GREEN after the fix.
+The discriminating tests (the census, the without-token rejection and the
+mismatched-token rejection) are RED at the pre-fix base and GREEN after the
+fix. The census discovery guard and the valid-pair acceptance test pass at
+both: they guard against a vacuous census and against over-blocking.
 
 Harness notes (deliberate):
 
@@ -362,8 +365,9 @@ class TestEvalPostCsrfHandshake(unittest.TestCase):
                 self.assertEqual(response.headers.get("x-csrf-error"), "true")
 
     def test_cookie_auth_post_with_csrf_token_is_accepted(self):
-        """RED at base: the same cookie-authenticated POST with the valid
-        double-submit pair reaches the handler and returns 200."""
+        """Over-blocking guard (GREEN at base and after the fix): the same
+        cookie-authenticated POST with the valid double-submit pair reaches
+        the handler and returns 200."""
         payload_by_path = {
             "/api/eval/heuristic": HEURISTIC_PAYLOAD,
             "/api/eval/ragas": HEURISTIC_PAYLOAD,
@@ -388,20 +392,29 @@ class TestEvalPostCsrfHandshake(unittest.TestCase):
                     self.assertIn("run_id", body)
                     self.assertEqual(body["top_k"], LIVE_PAYLOAD["top_k"])
 
-    def test_heuristic_mismatched_csrf_token_is_rejected(self):
+    def test_mismatched_csrf_token_is_rejected(self):
         """A header token that does not match the transmitted cookie value
-        fails 403 (strict double-submit), even with valid cookie auth."""
-        cookie, _ = self._csrf_pair()
-        response = self._csrf_post(
-            "/api/eval/heuristic",
-            HEURISTIC_PAYLOAD,
-            cookie=cookie,
-            token="not-the-cookie-value",
-        )
-        self.assertEqual(response.status_code, 403, response.text)
-        self.assertEqual(
-            response.json().get("detail"), "CSRF token missing or mismatch"
-        )
+        fails 403 (strict double-submit) on every eval POST route, even with
+        valid cookie auth."""
+        payload_by_path = {
+            "/api/eval/heuristic": HEURISTIC_PAYLOAD,
+            "/api/eval/ragas": HEURISTIC_PAYLOAD,
+            "/api/eval/live": LIVE_PAYLOAD,
+        }
+        for path in EVAL_POST_PATHS:
+            with self.subTest(path=path):
+                cookie, _ = self._csrf_pair()
+                response = self._csrf_post(
+                    path,
+                    payload_by_path[path],
+                    cookie=cookie,
+                    token="not-the-cookie-value",
+                )
+                self.assertEqual(response.status_code, 403, response.text)
+                self.assertEqual(
+                    response.json().get("detail"), "CSRF token missing or mismatch"
+                )
+                self.assertEqual(response.headers.get("x-csrf-error"), "true")
 
 
 if __name__ == "__main__":

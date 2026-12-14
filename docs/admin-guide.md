@@ -656,7 +656,7 @@ ab -n 100 -c 10 http://localhost:9090/health
 
 The `/api/eval/heuristic` endpoint computes lexical-overlap approximation metrics (faithfulness, answer relevancy, context precision/recall/relevancy, and an embedding-cosine `answer_similarity` on `[-1, 1]` — negative means anti-correlated) over a supplied query/answer/contexts triple. These are hand-rolled sanity-check heuristics, not library-computed reference metrics.
 
-**Access:** Admin-only (`require_admin_role`).
+**Access:** Admin-only (`require_admin_role`), CSRF-protected: send the `X-CSRF-Token` header together with the CSRF cookie from `GET /api/csrf-token` (double-submit; a bearer token alone gets 403). See the reindex curl example in `README.md`.
 **Feature flag:** Requires `EVAL_ENABLED=true` in `.env` (defaults to `false`).
 
 The legacy `/api/eval/ragas` path remains as a **deprecated alias** of `/api/eval/heuristic` (identical responses; marked deprecated in OpenAPI).
@@ -675,7 +675,7 @@ See `docs/eval-operator-workflow.md` for the full labeling workflow, the tuning/
 
 The `/api/eval/live` endpoint runs a retrieval-quality benchmark against the **live** RAG pipeline, computing MRR, nDCG@k, and recall@k from ground-truth query results. This bridges the offline eval harness with production retrieval quality measurement.
 
-**Access:** Admin-only (`require_admin_role`).
+**Access:** Admin-only (`require_admin_role`), CSRF-protected: send the `X-CSRF-Token` header together with the CSRF cookie from `GET /api/csrf-token` (double-submit; a bearer token alone gets 403). See the reindex curl example in `README.md`.
 **Feature flag:** Requires `EVAL_ENABLED=true` in `.env` (defaults to `false`).
 
 When disabled, the endpoint returns HTTP 501:
