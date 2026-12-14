@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from backend.tests.schema_constants import TEST_SCHEMA, build_test_schema
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -37,10 +37,7 @@ def setup_db(monkeypatch):
         _pool_cache.clear()
 
     # Initialize schema manually with valid SQL
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    build_test_schema(conn)
+    conn = setup_test_db(db_path)
     conn.commit()
     conn.close()
 

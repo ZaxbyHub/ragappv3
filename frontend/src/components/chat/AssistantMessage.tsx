@@ -406,6 +406,11 @@ export function AssistantMessage({
         })()}
 
         {/* Markdown body */}
+        {message.publishedKmsInContext === true && (
+          <div role="status" className="mb-2 text-xs font-medium text-success">
+            Published article in context
+          </div>
+        )}
         <div ref={markdownRef}>
         <MarkdownMessage
           content={message.content}

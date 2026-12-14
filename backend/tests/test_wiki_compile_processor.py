@@ -1287,7 +1287,7 @@ class TestIdempotentCompilation(unittest.TestCase):
         )
         self.conn.commit()
         r1 = self.compiler.promote_memory(memory_id=1, vault_id=1)
-        self.compiler.promote_memory(memory_id=1, vault_id=1)
+        self.compiler.promote_memory(memory_id=1, vault_id=1, refresh_existing=True)
         count_after_two = self.conn.execute(
             "SELECT COUNT(*) FROM wiki_claims WHERE vault_id = 1"
         ).fetchone()[0]
@@ -1301,11 +1301,11 @@ class TestIdempotentCompilation(unittest.TestCase):
         )
         self.conn.commit()
         self.compiler.promote_memory(memory_id=1, vault_id=1)
-        self.compiler.promote_memory(memory_id=1, vault_id=1)
+        self.compiler.promote_memory(memory_id=1, vault_id=1, refresh_existing=True)
         count = self.conn.execute(
             "SELECT COUNT(*) FROM wiki_relations WHERE vault_id = 1"
         ).fetchone()[0]
-        self.compiler.promote_memory(memory_id=1, vault_id=1)
+        self.compiler.promote_memory(memory_id=1, vault_id=1, refresh_existing=True)
         count_after_third = self.conn.execute(
             "SELECT COUNT(*) FROM wiki_relations WHERE vault_id = 1"
         ).fetchone()[0]

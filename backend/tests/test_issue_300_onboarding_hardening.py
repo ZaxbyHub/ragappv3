@@ -16,24 +16,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from backend.tests.schema_constants import build_test_schema
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
-# Additional tables needed by the register flow but not in TEST_SCHEMA.
-_EXTRA_SCHEMA = """
-CREATE TABLE IF NOT EXISTS user_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    refresh_token_hash TEXT NOT NULL,
-    expires_at TIMESTAMP NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    last_used_at TIMESTAMP,
-    ip_address TEXT,
-    user_agent TEXT,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-);
-"""
 
 # Set up test environment BEFORE importing app modules
 os.environ["JWT_SECRET_KEY"] = (
@@ -117,11 +102,7 @@ def db_path(monkeypatch):
             p.close_all()
         _pool_cache.clear()
 
-    conn = sqlite3.connect(path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    build_test_schema(conn)
-    conn.executescript(_EXTRA_SCHEMA)
+    conn = setup_test_db(path)
 
     superadmin_id = _seed_user(conn, "superadmin", "superadmin")
     admin_id = _seed_user(conn, "admin1", "admin")

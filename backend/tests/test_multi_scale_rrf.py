@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from app.utils.fusion import rrf_fuse
+from app.utils.fusion import cross_scale_span_ids, rrf_fuse
 
 
 class TestMultiScaleRRFParametrization(unittest.TestCase):
@@ -70,6 +70,31 @@ class TestMultiScaleRRFParametrization(unittest.TestCase):
         self.assertNotEqual(
             out_small[0]["_rrf_score"], out_large[0]["_rrf_score"]
         )
+
+
+def test_enriched_chunk_ids_preserve_generation_boundaries():
+    raw_text = "Weekly inventory notes describe part counts and shortages across the facility."
+
+    def record(record_id, scale):
+        return {
+            "id": record_id,
+            "file_id": "7",
+            "vault_id": "vault-1",
+            "chunk_scale": scale,
+            "metadata": {"raw_text": raw_text},
+        }
+
+    small = [
+        record("7_aaaaaaaa_768_0", "768"),
+        record("7_bbbbbbbb_768_0__enriched", "768"),
+    ]
+    large = [
+        record("7_aaaaaaaa_1536_0__enriched", "1536"),
+        record("7_cccccccc_1536_0__enriched", "1536"),
+    ]
+    assert cross_scale_span_ids([small, large]) == {
+        "7_aaaaaaaa_1536_0__enriched": "7_aaaaaaaa_768_0",
+    }
 
 
 if __name__ == "__main__":

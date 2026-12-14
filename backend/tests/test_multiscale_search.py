@@ -26,6 +26,17 @@ from app.config import Settings
 from app.services.vector_store import VectorStore
 
 
+def _mock_chunks_table() -> MagicMock:
+    table = MagicMock()
+    metadata_probe = MagicMock()
+    metadata_probe.where.return_value = metadata_probe
+    metadata_probe.select.return_value = metadata_probe
+    metadata_probe.limit.return_value = metadata_probe
+    metadata_probe.to_list = AsyncMock(return_value=[])
+    table.query.return_value = metadata_probe
+    return table
+
+
 class TestVectorSearchConcurrencyDefault(unittest.TestCase):
     """Test cases for vector_search_concurrency default value."""
 
@@ -52,7 +63,7 @@ class TestMultiScaleSearchSemaphore(unittest.IsolatedAsyncioTestCase):
         """Helper to create a VectorStore instance with test path."""
         store = VectorStore(db_path=self.db_path)
         # Initialize with a mock table to avoid None checks
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
         store._embedding_dim = self.embedding_dim
@@ -97,7 +108,7 @@ class TestMultiScaleSearchSemaphore(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -149,7 +160,7 @@ class TestMultiScaleSearchSemaphore(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -190,7 +201,7 @@ class TestMultiScaleSemaphoreConcurrency(unittest.IsolatedAsyncioTestCase):
     def create_vector_store(self) -> VectorStore:
         """Helper to create a VectorStore instance with test path."""
         store = VectorStore(db_path=self.db_path)
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
         store._embedding_dim = self.embedding_dim
@@ -242,7 +253,7 @@ class TestMultiScaleSemaphoreConcurrency(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -307,7 +318,7 @@ class TestMultiScaleSemaphoreConcurrency(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -372,7 +383,7 @@ class TestMultiScaleSemaphoreConcurrency(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -411,7 +422,7 @@ class TestMultiScaleSearchEdgeCases(unittest.IsolatedAsyncioTestCase):
     def create_vector_store(self) -> VectorStore:
         """Helper to create a VectorStore instance with test path."""
         store = VectorStore(db_path=self.db_path)
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
         store._embedding_dim = self.embedding_dim
@@ -446,7 +457,7 @@ class TestMultiScaleSearchEdgeCases(unittest.IsolatedAsyncioTestCase):
             return_value=MagicMock()
         )  # Mock open_table as async
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
         query_mock = MagicMock()
@@ -508,7 +519,7 @@ class TestMultiScaleSearchEdgeCases(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -564,7 +575,7 @@ class TestMultiScaleSearchEdgeCases(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -623,7 +634,7 @@ class TestMultiScaleSearchEdgeCases(unittest.IsolatedAsyncioTestCase):
             )
         )
         store.db = mock_db
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 
@@ -680,7 +691,7 @@ class TestMultiScaleSearchEdgeCases(unittest.IsolatedAsyncioTestCase):
             ],
         }
 
-        store.table = MagicMock()
+        store.table = _mock_chunks_table()
         store.table.list_indices = AsyncMock(return_value=[])
         store.table.count_rows = AsyncMock(return_value=0)
 

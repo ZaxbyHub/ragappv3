@@ -149,6 +149,28 @@ def test_claude_pointer_adapters_resolve() -> None:
         assert (REPO / target_rel).is_file(), f"pointer target missing: {target_rel}"
 
 
+# These three adapters were synced from the canonical skills together with
+# full copies of the canonical assets and references; the copies were stale
+# duplicates of `.agents/skills/<name>/` and are gone. The adapter directory
+# is the one `SKILL.md` and nothing else. (`ci-compatibility-audit` keeps a
+# repository-written reference beside its pointer, so the rule is per skill.)
+SINGLE_FILE_POINTER_SKILLS = ("issue-tracer", "swarm-pr-review", "swarm-pr-feedback")
+
+
+def test_synced_pointer_adapters_are_one_file() -> None:
+    for name in SINGLE_FILE_POINTER_SKILLS:
+        adapter_dir = REPO / ".claude" / "skills" / name
+        present = sorted(
+            path.relative_to(adapter_dir).as_posix()
+            for path in adapter_dir.rglob("*")
+            if path.is_file()
+        )
+        assert present == ["SKILL.md"], (
+            f"files beside the {name} pointer adapter (stale copies of "
+            f".agents/skills/{name}?): {present}"
+        )
+
+
 ADAPTER_NOTICE = (
     "Adapter pointing to the canonical repo skill; refer to that for the full protocol."
 )
@@ -169,7 +191,14 @@ def _normalized_description(path: Path) -> str:
             description = "" if folded else value
         elif line.startswith((" ", "\t")):
             description += " " + line.strip()
-        elif description is not None and not folded:
+        elif not line.strip():
+            # A blank line inside a folded scalar separates paragraphs; the
+            # next key, if any, is still ahead.
+            continue
+        else:
+            # Any other unindented line is the next frontmatter key (for
+            # example ``metadata:``): the description ends here, whether it was
+            # a plain scalar or a folded block.
             break
     assert description is not None, f"no description frontmatter: {path}"
     if len(description) >= 2 and description.startswith('"') and description.endswith('"'):

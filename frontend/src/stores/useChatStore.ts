@@ -27,6 +27,8 @@ export interface Message {
   wikiRefs?: WikiReference[];
   /** KMS evidence cited as [K#] in this assistant message. */
   kmsRefs?: KMSReference[];
+  /** Explicit backend signal that a published KMS article supported this answer. */
+  publishedKmsInContext?: boolean;
   /** Chat mode used to generate this assistant message. */
   mode?: "instant" | "thinking";
   /** Citation confidence scores per citation label, from the done event. */

@@ -43,10 +43,9 @@ The authoritative testing policy and conventions live in
   alone is not used for classification. To test real CSRF enforcement, ensure
   the module source references csrf; to just hit a protected endpoint, do
   nothing.
-- **Per-file `lancedb`/`pyarrow`/`unstructured` stubs are load-bearing for CI**,
-  not redundant boilerplate — CI installs `requirements-ci.txt`, which omits
-  those packages (see `ci-compatibility-audit`). Removing a stub can break
-  collection in CI even though it passes locally with the full deps installed.
+- Where tests import `unstructured`, its per-file stubs are load-bearing
+  because the CI lock omits the package. The CI lock includes `lancedb` and `pyarrow`. Check collection under
+  the CI dependency set before changing any test double.
 - **CI pins Python 3.11.** Local 3.14+ fails some tests with `RuntimeError: There is no current event loop` — a local artifact, not a regression. Avoid manual `asyncio.get_event_loop()` in new tests.
 
 ### Authz-aware test fixture setup
@@ -54,7 +53,7 @@ The authoritative testing policy and conventions live in
 When you modify endpoint authorization (adding caller-org intersection checks,
 role-based access, assigned-org validation, etc.), the new authz preconditions
 can break tests in **any file that exercises that endpoint** — not just the
-files in your PR diff. CI runs the full `pytest tests/` suite (~3918 tests),
+files in your PR diff. CI runs the full `pytest tests/` suite,
 so a test file you never touched can fail if its fixture doesn't seed the data
 the new check requires.
 
@@ -239,11 +238,9 @@ inspection, add a comment explaining why a behavioral test is not used.
 
 ## Running
 
-Since PR #215 (issue #209), the Backend job runs the full `pytest tests/`
-suite (3918 tests, ~18m on CI Linux, ~3-5m locally). The job timeout is
-60m. The full suite is the source of truth — there's no separate "narrow
-subset" anymore. Run your changed area's tests locally first for fast
-feedback (`pytest -q tests/<file>`); then run the full suite before
-pushing. Use `ci-compatibility-audit` for the exact CI-mirror commands.
+The Backend job runs the full `pytest tests/` suite with an inline coverage
+gate. Run the changed-area tests first for fast feedback
+(`pytest -q tests/<file>`), then run the full suite before pushing. Follow
+`ci-compatibility-audit` for the exact CI-mirror commands.
 
 See `docs/engineering/testing.md` for full detail.

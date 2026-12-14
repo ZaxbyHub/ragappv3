@@ -308,6 +308,17 @@ def extract_entities_from_text(text: str) -> ExtractionResult:
 # WikiCompiler
 # ---------------------------------------------------------------------------
 
+class MemoryAlreadyPromotedError(Exception):
+    def __init__(
+        self, memory_id: int, page_id: Optional[int], vault_id: int, *, page_deleted: bool = False
+    ):
+        super().__init__("Memory has already been promoted")
+        self.memory_id = memory_id
+        self.page_id = page_id
+        self.vault_id = vault_id
+        self.page_deleted = page_deleted
+
+
 class WikiCompiler:
     """
     Orchestrates deterministic extraction and wiki page/claim/entity creation.
@@ -518,6 +529,8 @@ class WikiCompiler:
         status: str = "needs_review",
         created_by: Optional[int] = None,
         is_admin: bool = False,
+        *,
+        refresh_existing: bool = False,
     ) -> dict:
         """
         Promote a memory record into wiki pages, entities, claims, and relations.
@@ -532,7 +545,8 @@ class WikiCompiler:
         caller that forgets the flag cannot promote a global memory. The
         interactive ``/wiki/promote-memory`` route passes the caller's
         role-derived value; trusted system callers (e.g. the background
-        WikiCompileProcessor) pass ``True`` explicitly.
+        WikiCompileProcessor) pass ``True`` explicitly. Worker reindex may
+        refresh a linked page in its own vault without reserving a new one.
         """
         if not self._vault_row_exists(vault_id):
             return {"skipped": True, "reason": f"vault {vault_id} no longer exists"}
@@ -556,7 +570,7 @@ class WikiCompiler:
         # Vault scope enforcement
         if memory_vault_id is not None and memory_vault_id != vault_id:
             raise PermissionError(
-                f"Memory {memory_id} belongs to vault {memory_vault_id}, not {vault_id}"
+                "Memory does not belong to the requested vault"
             )
         # Global-memory tier (vault_id IS NULL) is admin-only (issue #404).
         # Without this, any user with write access to a vault could promote a
@@ -592,7 +606,23 @@ class WikiCompiler:
         # publishing the half-written step (a claim without its memory
         # source). Roll it back before re-raising.
         try:
-            # Determine or create page
+            guard()
+            prior, ambiguous = self._store.resolve_memory_promotion(memory_id, memory_vault_id)
+            if ambiguous:
+                raise MemoryAlreadyPromotedError(memory_id, None, vault_id)
+            if prior:
+                prior_page = prior["page_id"]
+                if (
+                    not refresh_existing
+                    or prior["vault_id"] != vault_id
+                    or prior_page is None
+                    or target_page_id not in (None, prior_page)
+                ):
+                    raise MemoryAlreadyPromotedError(
+                        memory_id, prior_page, prior["vault_id"], page_deleted=prior_page is None
+                    )
+                target_page_id = prior_page
+            # Determine or create page while holding the reservation lock.
             if target_page_id:
                 page = self._store.get_page(target_page_id)
                 if not page or page.vault_id != vault_id:
@@ -611,7 +641,6 @@ class WikiCompiler:
                 if existing_row:
                     page = self._store.get_page(existing_row[0], load_relations=False)
                 else:
-                    guard()
                     page = self._store.create_page(
                         vault_id=vault_id,
                         title=title,
@@ -624,9 +653,16 @@ class WikiCompiler:
                         # it keeps the memory from becoming personal while the
                         # page exists (issue #1168).
                         activity_details={"source_memory_id": memory_id},
+                        commit=False,
                     )
 
             page_id = page.id  # type: ignore[union-attr]
+            if prior is None:
+                self._db.execute(
+                    "INSERT INTO wiki_memory_promotions(memory_id, page_id, vault_id) VALUES (?, ?, ?)",
+                    (memory_id, page_id, vault_id),
+                )
+            self._db.commit()
 
             # Create/upsert acronym entities
             for acronym_info in extraction.acronyms:

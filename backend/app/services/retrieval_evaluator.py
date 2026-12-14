@@ -4,7 +4,12 @@ import logging
 from html import escape as _xml_escape
 from typing import Any, Dict, List
 
-from .llm_client import LLMClient, select_no_think_chat_template_kwargs
+from .llm_client import (
+    LLMClient,
+    auxiliary_chat_completion,
+    auxiliary_deadline,
+    select_no_think_chat_template_kwargs,
+)
 from .telemetry import get_telemetry
 
 _UNSET = object()
@@ -104,8 +109,10 @@ class RetrievalEvaluator:
             # open to a VISIBLE counter (fail_open_total{reason=exception}),
             # never silently; that deployment risk is disclosed in the
             # release fragment.
-            response = await self._llm_client.chat_completion(
-                messages=messages,
+            deadline = auxiliary_deadline()
+            response = await auxiliary_chat_completion(
+                self._llm_client, "retrieval_evaluator", messages=messages,
+                deadline=deadline,
                 max_tokens=_EVALUATOR_MAX_TOKENS,
                 temperature=0.1,
                 reasoning_effort="none",
@@ -139,15 +146,15 @@ class RetrievalEvaluator:
                     )
                 if template_control:
                     retry_kwargs["chat_template_kwargs"] = template_control
-                response = await self._llm_client.chat_completion(
-                    messages=messages,
+                response = await auxiliary_chat_completion(
+                    self._llm_client, "retrieval_evaluator_retry", messages=messages,
+                    deadline=deadline,
                     max_tokens=_EVALUATOR_RETRY_MAX_TOKENS,
                     temperature=0.1,
                     reasoning_effort="none",
                     **retry_kwargs,
                 )
             if not response:
-                logger.warning("Retrieval evaluator returned empty response")
                 RetrievalEvaluator.fail_open_count += 1
                 get_telemetry().record_evaluator_fail_open("empty_response")
                 return "CONFIDENT"
@@ -164,8 +171,7 @@ class RetrievalEvaluator:
             else:
                 # Unexpected response, log and default to CONFIDENT
                 logger.warning(
-                    "Retrieval evaluator returned unexpected response: '%s', defaulting to CONFIDENT",
-                    response,
+                    "Retrieval evaluator returned an unexpected response, defaulting to CONFIDENT",
                 )
                 RetrievalEvaluator.fail_open_count += 1
                 get_telemetry().record_evaluator_fail_open("unexpected_response")

@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -16,18 +16,6 @@ from app.services.auth_service import (
     create_access_token,
     hash_password,
 )
-
-# Local supplement: simplified org_members for org-scoped public vault visibility tests.
-# The shared TEST_SCHEMA creates org_members with full FKs/role/joined_at.
-# This file's tests only need (org_id, user_id) pairs, so we simplify.
-_ORG_MEMBERS_SIMPLIFIED = """
-DROP TABLE IF EXISTS org_members;
-CREATE TABLE IF NOT EXISTS org_members (
-    org_id INTEGER NOT NULL,
-    user_id INTEGER NOT NULL,
-    UNIQUE(org_id, user_id)
-);
-"""
 
 
 @pytest.fixture(autouse=True)
@@ -44,12 +32,9 @@ def setup_db(monkeypatch):
             pool.close_all()
         _pool_cache.clear()
 
-    # Initialize schema manually with valid SQL
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(TEST_SCHEMA)
-    conn.executescript(_ORG_MEMBERS_SIMPLIFIED)
+    conn = setup_test_db(db_path)
+    # This fixture supplies its own vault in the bootstrap slot.
+    conn.execute("DELETE FROM vaults WHERE id = 1")
     conn.commit()
     conn.close()
 

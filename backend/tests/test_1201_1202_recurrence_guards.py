@@ -158,20 +158,33 @@ def _selects_after_failure(handler):
     handed to ``asyncio.to_thread``)."""
     for stmt in handler.body:
         for node in ast.walk(stmt):
-            if not isinstance(node, ast.Call) or not isinstance(
-                node.func, ast.Attribute
-            ):
+            if not isinstance(node, ast.Call):
                 continue
-            if node.func.attr == "execute" and node.args:
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "execute" and node.args:
                 if _is_select_statement(node.args[0]):
                     return True
             elif (
-                node.func.attr == "to_thread"
+                isinstance(func, ast.Attribute)
+                and func.attr == "to_thread"
                 and node.args
                 and isinstance(node.args[0], ast.Attribute)
                 and node.args[0].attr == "execute"
             ):
                 if len(node.args) < 2 or _is_select_statement(node.args[1]):
+                    return True
+            elif isinstance(func, ast.Name) and func.id == (
+                "to_thread_on_connection"
+            ):
+                # Issue #1292: the request-connection offload now hands the bound
+                # ``conn.execute`` to the lease helper rather than calling it
+                # inline, so the SELECT is the helper's third argument.
+                if (
+                    len(node.args) >= 3
+                    and isinstance(node.args[1], ast.Attribute)
+                    and node.args[1].attr == "execute"
+                    and _is_select_statement(node.args[2])
+                ):
                     return True
     return False
 

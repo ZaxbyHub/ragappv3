@@ -7,14 +7,16 @@ Provides per-vault upload directories and handles migration from legacy flat str
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from app.config import settings
 from app.services.atomic_write import temp_sibling
 
 logger = logging.getLogger(__name__)
+
+MigrationError = Literal["copy", "size_mismatch", "row_update"]
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -78,12 +80,13 @@ class UploadPathProvider:
 
 @dataclass
 class MigrationResult:
-    """Result of a migration operation."""
+    """Keep legacy failed filenames and classify genuine per-file errors."""
 
     total: int
     migrated: int
     failed: list[str]
     can_rollback: bool
+    errors: list[MigrationError] = field(default_factory=list)
 
 
 def migrate_uploads(dry_run: bool = False) -> MigrationResult:
@@ -113,6 +116,7 @@ def migrate_uploads(dry_run: bool = False) -> MigrationResult:
 
     migrated = 0
     failed = []
+    errors: list[MigrationError] = []
 
     for f in old_files:
         if not f.is_file():
@@ -174,6 +178,7 @@ def migrate_uploads(dry_run: bool = False) -> MigrationResult:
             if f.stat().st_size != temp_path.stat().st_size:
                 _unlink_quietly(temp_path)  # Rollback copy
                 failed.append(f.name)
+                errors.append("size_mismatch")
                 logger.warning(
                     f"Size mismatch for uploaded file (name_len={len(f.name)})"
                     f", skipping"
@@ -195,6 +200,7 @@ def migrate_uploads(dry_run: bool = False) -> MigrationResult:
             # review PRR-006).
             _unlink_quietly(temp_path)
             failed.append(f.name)
+            errors.append("copy")
             logger.error(
                 f"Failed to migrate uploaded file (name_len={len(f.name)},"
                 f" exc={type(e).__name__})"
@@ -224,6 +230,7 @@ def migrate_uploads(dry_run: bool = False) -> MigrationResult:
                 )
         except Exception as e:
             failed.append(f.name)
+            errors.append("row_update")
             if backup_path.exists():
                 if f.exists():
                     # Path.rename replaces silently on POSIX, so an explicit
@@ -318,6 +325,7 @@ def migrate_uploads(dry_run: bool = False) -> MigrationResult:
         migrated=migrated,
         failed=failed,
         can_rollback=migrated > 0,
+        errors=errors,
     )
 
 

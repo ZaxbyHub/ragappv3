@@ -24,6 +24,9 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.admission import (
     AdmissionClass,
@@ -529,7 +532,10 @@ def _memory_published_to_wiki(
     row = conn.execute(
         """
         SELECT
-            EXISTS (SELECT 1 FROM wiki_claim_sources WHERE memory_id = ?)
+            EXISTS (
+                SELECT 1 FROM wiki_memory_promotions WHERE memory_id = ? AND page_id IS NOT NULL
+            )
+            OR EXISTS (SELECT 1 FROM wiki_claim_sources WHERE memory_id = ?)
             OR EXISTS (
                 SELECT 1 FROM wiki_activity_log a
                 JOIN wiki_pages p ON p.id = a.target_id AND p.vault_id = a.vault_id
@@ -542,7 +548,7 @@ def _memory_published_to_wiki(
                 WHERE markdown = ? AND (? IS NULL OR vault_id = ?)
             )
         """,
-        (memory_id, memory_id, content, vault_id, vault_id),
+        (memory_id, memory_id, memory_id, content, vault_id, vault_id),
     ).fetchone()
     return bool(row and row[0])
 
@@ -581,8 +587,8 @@ async def _atomic_memory_write(conn: sqlite3.Connection):
     stale write from joining this transaction.
     """
     if conn.in_transaction:
-        await asyncio.to_thread(conn.rollback)
-    await asyncio.to_thread(conn.execute, "BEGIN IMMEDIATE")
+        await to_thread_on_connection(conn, conn.rollback)
+    await to_thread_on_connection(conn, conn.execute, "BEGIN IMMEDIATE")
     # Recovery-critical (#799/#854 shutdown gate): the commit/rollback arms
     # are a durability decision that absorbs cancellation — while this
     # transaction is open, the bounded tail exit must not fire.
@@ -593,12 +599,12 @@ async def _atomic_memory_write(conn: sqlite3.Connection):
             yield
         except BaseException:
             try:
-                await asyncio.to_thread(conn.rollback)
+                await to_thread_on_connection(conn, conn.rollback)
             except sqlite3.Error:
                 logger.exception("Rollback failed after memory write error")
             raise
         else:
-            await asyncio.to_thread(conn.commit)
+            await to_thread_on_connection(conn, conn.commit)
 
 
 def _get_backfill_lock(memory_store: MemoryStore) -> asyncio.Lock:
@@ -767,7 +773,7 @@ async def list_memories(
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
             """
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute, sql, (vault_id, author, vault_id, limit, offset)
         )
     else:
@@ -778,7 +784,7 @@ async def list_memories(
                 status_code=403,
                 detail="Listing memories across all vaults requires admin access. Please specify a vault_id.",
             )
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             """
             SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
@@ -790,7 +796,7 @@ async def list_memories(
             """,
             (author, limit, offset),
         )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(conn, cursor.fetchall)
 
     memories = [_memory_row_to_response(row) for row in rows]
 
@@ -913,12 +919,12 @@ async def update_memory(
         # Check if memory exists and get vault_id + current content and the
         # concurrency-token baseline (the content is the no-op-save baseline
         # for the claim invalidation below).
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, vault_id, content, updated_at, scope, created_by FROM memories WHERE id = ?",
             (memory_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(conn, cursor.fetchone)
         if row is None:
             raise HTTPException(
                 status_code=404, detail=f"Memory with id {memory_id} not found"
@@ -1008,7 +1014,7 @@ async def update_memory(
 
         if not update_fields and not scope_change:
             # No fields to update, just fetch and return current record
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 """
                 SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
@@ -1016,7 +1022,7 @@ async def update_memory(
                 """,
                 (memory_id,),
             )
-            row = await asyncio.to_thread(cursor.fetchone)
+            row = await to_thread_on_connection(conn, cursor.fetchone)
             if row is None:
                 raise HTTPException(
                     status_code=404, detail=f"Memory with id {memory_id} not found"
@@ -1036,13 +1042,13 @@ async def update_memory(
                 # races remain possible by design — a monotonic version
                 # column would close them; no schema change here), and the
                 # no-op-save baseline is refreshed from this same read.
-                recheck = await asyncio.to_thread(
+                recheck = await to_thread_on_connection(conn,
                     conn.execute,
                     "SELECT updated_at, content, vault_id, scope, created_by "
                     "FROM memories WHERE id = ?",
                     (memory_id,),
                 )
-                fresh = await asyncio.to_thread(recheck.fetchone)
+                fresh = await to_thread_on_connection(conn, recheck.fetchone)
                 if fresh is None:
                     raise HTTPException(
                         status_code=404,
@@ -1074,7 +1080,7 @@ async def update_memory(
                     scope_change
                     and body.scope == "personal"
                     and memory_scope != "personal"
-                    and await asyncio.to_thread(
+                    and await to_thread_on_connection(conn,
                         _memory_published_to_wiki,
                         conn,
                         memory_id,
@@ -1121,19 +1127,43 @@ async def update_memory(
                     SET {", ".join(sql_fields)}, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                 """
-                await asyncio.to_thread(conn.execute, sql, sql_params)
+                await to_thread_on_connection(conn, conn.execute, sql, sql_params)
 
                 # Mark wiki claims stale since the source memory content
                 # changed. No-op guard (issue #515, AC27): identical-content
                 # saves keep sole-source claims active. The helper no longer
                 # commits (DD-C009 / #108); our transaction commits it with
                 # the content change or rolls both back.
-                if (content_changed or leaves_vault) and memory_vault_id is not None:
+                moves_to_another_vault = (
+                    scope_change
+                    and target_vault_id is not None
+                    and target_vault_id != memory_vault_id
+                )
+                if content_changed or leaves_vault or moves_to_another_vault:
                     from app.services.wiki_store import WikiStore as _WikiStore
 
-                    await asyncio.to_thread(
-                        lambda: _WikiStore(conn).mark_claims_stale_by_memory(memory_id, memory_vault_id)
-                    )
+                    store = _WikiStore(conn)
+                    claim_vaults = set()
+                    if memory_vault_id is not None:
+                        claim_vaults.add(memory_vault_id)
+                    elif content_changed:
+                        promotion = await to_thread_on_connection(
+                            conn, store.get_memory_promotion, memory_id
+                        )
+                        if promotion is not None and promotion["page_id"] is not None:
+                            claim_vaults.add(promotion["vault_id"])
+                    if moves_to_another_vault:
+                        claim_vaults.update(await to_thread_on_connection(
+                            conn,
+                            store.detach_memory_promotions,
+                            memory_id,
+                            memory_vault_id,
+                            keep_vault_id=target_vault_id,
+                        ))
+                    for claim_vault in claim_vaults:
+                        await to_thread_on_connection(
+                            conn, store.mark_claims_stale_by_memory, memory_id, claim_vault
+                        )
         except HTTPException:
             raise
         except Exception:
@@ -1174,7 +1204,7 @@ async def update_memory(
                 )
 
         # Fetch updated record
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             """
             SELECT id, content, category, tags, source, importance, expires_at, created_at, updated_at, vault_id, scope
@@ -1182,7 +1212,7 @@ async def update_memory(
             """,
             (memory_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(conn, cursor.fetchone)
 
         # Race condition fix: check if row is None after fetch
         if row is None:
@@ -1215,12 +1245,12 @@ async def delete_memory(
     Returns 404 if the memory is not found.
     """
     # Check if memory exists and get vault_id
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id, scope, created_by FROM memories WHERE id = ?",
         (memory_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     if row is None:
         raise HTTPException(
             status_code=404, detail=f"Memory with id {memory_id} not found"
@@ -1253,12 +1283,12 @@ async def delete_memory(
             # concurrent re-scope (e.g. the author making it personal) must
             # be authorized against the row as it is now, answering as a
             # fresh request would.
-            recheck = await asyncio.to_thread(
+            recheck = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT vault_id, scope, created_by FROM memories WHERE id = ?",
                 (memory_id,),
             )
-            fresh = await asyncio.to_thread(recheck.fetchone)
+            fresh = await to_thread_on_connection(conn, recheck.fetchone)
             if fresh is None:
                 raise HTTPException(
                     status_code=404,
@@ -1275,14 +1305,20 @@ async def delete_memory(
                     "admin",
                     "No admin access to this vault",
                 )
-            memory_vault_id = fresh[0]
-            if memory_vault_id is not None:
-                from app.services.wiki_store import WikiStore as _WikiStore
+            from app.services.wiki_store import WikiStore as _WikiStore
 
-                await asyncio.to_thread(
-                    lambda: _WikiStore(conn).mark_claims_stale_by_memory(memory_id, memory_vault_id)
+            store = _WikiStore(conn)
+            memory_vault_id = fresh[0]
+            claim_vaults = await to_thread_on_connection(
+                conn, store.detach_memory_promotions, memory_id, memory_vault_id
+            )
+            if memory_vault_id is not None:
+                claim_vaults.add(memory_vault_id)
+            for source_vault_id in claim_vaults:
+                await to_thread_on_connection(
+                    conn, store.mark_claims_stale_by_memory, memory_id, source_vault_id
                 )
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(conn,
                 conn.execute, "DELETE FROM memories WHERE id = ?", (memory_id,)
             )
             # In-transaction re-check (mirrors update_memory): if another

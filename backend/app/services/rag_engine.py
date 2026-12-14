@@ -189,6 +189,18 @@ class RAGEngineError(Exception):
 
 RAGSourceKind = Literal["document", "wiki", "kms"]
 
+def _published_kms_in_context(
+    evidence: list, rendered_labels: Optional[set[str]]
+) -> Optional[bool]:
+    """Report published KMS evidence actually included in the final prompt."""
+    if rendered_labels is None:
+        return None
+    return any(
+        item.status == "published" and item.label_placeholder in rendered_labels
+        for item in evidence
+    )
+
+
 _ALL_RAG_SOURCE_KINDS: FrozenSet[RAGSourceKind] = frozenset({"document", "wiki", "kms"})
 
 
@@ -1146,7 +1158,7 @@ class RAGEngine:
                 )
                 registry.register(retrieval_tool)
                 registry.register(synthesis_tool)
-                planner = AgenticPlanner(registry, llm_client=agentic_client)
+                planner = AgenticPlanner(registry, llm_client=self.aux_llm_client)
                 result = await planner.plan_and_execute(user_input, vault_id=vault_id)
                 # #715 TQ-instruction-batch-4-07: the planner's source dicts
                 # carried a private _chunk_text evidence channel for
@@ -2222,7 +2234,7 @@ class RAGEngine:
                     # stays CONFIDENT and synthesis would not fire anyway, but we also
                     # withhold the client so it is structurally impossible in Instant.
                     synthesis_client = (
-                        active_client
+                        self.aux_llm_client
                         if (
                             settings.context_distillation_synthesis_enabled
                             and not (
@@ -2632,6 +2644,9 @@ class RAGEngine:
             cited_wiki_labels=only_rendered(set(cited_wikis)),
             kms_candidates=kms_evidence,
             cited_kms_labels=only_rendered(set(cited_kms)),
+        )
+        done_msg["published_kms_in_context"] = _published_kms_in_context(
+            kms_evidence or [], rendered_labels
         )
         if rendered_labels is not None:
             done_msg["sources"] = [

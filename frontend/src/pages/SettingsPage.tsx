@@ -17,6 +17,7 @@
  * url/model.
  */
 import { useEffect, useMemo, useState } from "react";
+import { useInRouterContext, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -113,11 +114,15 @@ function SettingsPageContent({
   connectionResult,
   isTestingConnections,
   onTestConnections,
+  activeTab,
+  onActiveTabChange,
 }: {
   health: HealthStatus;
   connectionResult: ConnectionTestResult | null;
   isTestingConnections: boolean;
   onTestConnections: () => Promise<void>;
+  activeTab: SettingsTab;
+  onActiveTabChange: (value: string) => void;
 }) {
   const testMode = useTestMode();
   const {
@@ -147,7 +152,6 @@ function SettingsPageContent({
 
   const activeVaultId = useVaultStore((s) => s.activeVaultId);
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<SettingsTab>(tabFromLocation);
   const [reindexDialogOpen, setReindexDialogOpen] = useState(false);
   // Retry counter for the initial-load error card: incrementing it re-runs
   // the load effect (state-driven retry). The effect body does not read
@@ -234,12 +238,6 @@ function SettingsPageContent({
     return byTab;
   }, [errors]);
   const effectiveSources = settings?.effective_sources ?? {};
-
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", activeTab);
-    window.history.replaceState(window.history.state, "", url);
-  }, [activeTab]);
 
   const setConfirmLeave = useNavigationGuardStore((state) => state.setConfirmLeave);
   useEffect(() => {
@@ -367,7 +365,7 @@ function SettingsPageContent({
           (field) => FIELD_TAB[field as keyof SettingsFormData] === tab,
         ),
       );
-      if (firstTabWithErrors) setActiveTab(firstTabWithErrors);
+      if (firstTabWithErrors) onActiveTabChange(firstTabWithErrors);
       toast.error("Please fix the highlighted errors before saving.");
       return;
     }
@@ -511,7 +509,7 @@ function SettingsPageContent({
 
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as SettingsTab)}
+        onValueChange={onActiveTabChange}
         className="w-full"
       >
         <TabsList className="flex-wrap h-auto gap-1 mb-4">
@@ -615,7 +613,28 @@ function SettingsPageContent({
   );
 }
 
-function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
+function SettingsPageWithStatus({
+  health,
+  activeTab: routedActiveTab,
+  onActiveTabChange: routedTabChange,
+}: {
+  health: HealthStatus;
+  activeTab?: SettingsTab;
+  onActiveTabChange?: (value: string) => void;
+}) {
+  // Outside a router (isolated renders) the page owns the tab and mirrors it
+  // into the browser URL itself; inside a router the routed wrapper owns it.
+  const [localActiveTab, setLocalActiveTab] = useState<SettingsTab>(tabFromLocation);
+  const activeTab = routedActiveTab ?? localActiveTab;
+  const onActiveTabChange =
+    routedTabChange ??
+    ((value: string) => {
+      const nextTab = value as SettingsTab;
+      setLocalActiveTab(nextTab);
+      const url = new URL(window.location.href);
+      url.searchParams.set("tab", nextTab);
+      window.history.replaceState(window.history.state, "", url);
+    });
   const [connectionResult, setConnectionResult] =
     useState<ConnectionTestResult | null>(null);
   const [isTestingConnections, setIsTestingConnections] = useState(false);
@@ -646,6 +665,8 @@ function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
         connectionResult={connectionResult}
         isTestingConnections={isTestingConnections}
         onTestConnections={handleConnectionTest}
+        activeTab={activeTab}
+        onActiveTabChange={onActiveTabChange}
       />
     </div>
   );
@@ -653,5 +674,37 @@ function SettingsPageWithStatus({ health }: { health: HealthStatus }) {
 
 export default function SettingsPage() {
   const health = useHealthCheck();
-  return <SettingsPageWithStatus health={health} />;
+  const inRouter = useInRouterContext();
+  return inRouter ? <RoutedSettingsPageWithStatus health={health} /> : <SettingsPageWithStatus health={health} />;
+}
+
+function isSettingsTab(value: string | null): value is SettingsTab {
+  return SETTINGS_TABS.includes(value as SettingsTab);
+}
+
+function RoutedSettingsPageWithStatus({ health }: { health: HealthStatus }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
+    const tab = searchParams.get("tab");
+    return isSettingsTab(tab) ? tab : "overview";
+  });
+
+  useEffect(() => {
+    const tab = searchParams.get("tab");
+    if (searchParams.has("stuckRecord")) setActiveTab("maintenance");
+    else if (isSettingsTab(tab)) setActiveTab(tab);
+  }, [searchParams]);
+
+  const handleTabChange = (value: string) => {
+    const nextTab = value as SettingsTab;
+    setActiveTab(nextTab);
+    // Keep the active tab in the URL so a reload or shared link restores it
+    // (#1167); leaving the tab also drops a stuck-record deep link.
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set("tab", nextTab);
+    nextParams.delete("stuckRecord");
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  return <SettingsPageWithStatus health={health} activeTab={activeTab} onActiveTabChange={handleTabChange} />;
 }

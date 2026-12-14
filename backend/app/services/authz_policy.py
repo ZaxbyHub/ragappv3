@@ -15,9 +15,12 @@ inverting the dependency direction.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import sqlite3
+
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,10 +219,10 @@ async def get_effective_vault_permissions(
     # diagnostic warning (see _warn_fallback_threading above).
     if not _SQLITE_SERIALIZED:
         _warn_fallback_threading()
-    members_rows = await asyncio.to_thread(_query_vault_members)
-    group_rows = await asyncio.to_thread(_query_group_access)
-    public_rows = await asyncio.to_thread(_query_public_vaults)
-    org_rows = await asyncio.to_thread(_query_org_vaults)
+    members_rows = await to_thread_on_connection(db, _query_vault_members)
+    group_rows = await to_thread_on_connection(db, _query_group_access)
+    public_rows = await to_thread_on_connection(db, _query_public_vaults)
+    org_rows = await to_thread_on_connection(db, _query_org_vaults)
 
     for vault_id, permission in members_rows:
         effective_levels[vault_id] = max(

@@ -26,7 +26,7 @@ os.environ["JWT_SECRET_KEY"] = (
 )
 os.environ["USERS_ENABLED"] = "true"
 
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db as setup_production_test_db
 
 from app.services.auth_service import (
     compute_client_fingerprint,
@@ -37,10 +37,7 @@ from app.services.auth_service import (
 
 def setup_test_db(db_path: str) -> sqlite3.Connection:
     """Set up test database with full schema."""
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(TEST_SCHEMA)
+    conn = setup_production_test_db(db_path)
     conn.execute(
         "INSERT OR IGNORE INTO vaults (id, name, description) VALUES (1, 'Default', 'Default vault')"
     )

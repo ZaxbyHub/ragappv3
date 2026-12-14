@@ -30,6 +30,7 @@ export function mapSessionMessage(m: ChatSessionMessage): Message {
     memoriesUsed: m.memories ?? undefined,
     wikiRefs: m.wiki_refs ?? undefined,
     kmsRefs: m.kms_refs ?? undefined,
+    publishedKmsInContext: m.published_kms_in_context ?? undefined,
     mode: m.mode ?? undefined,
     citationConfidence: m.citation_confidence ?? undefined,
     unverifiableClaims: m.unverifiable_claims ?? undefined,

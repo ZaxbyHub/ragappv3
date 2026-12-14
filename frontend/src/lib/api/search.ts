@@ -30,7 +30,11 @@ export interface UnifiedSearchResult {
   url_hint: string;
   /** bm25 for documents; deterministic title > summary > body tier otherwise. */
   score: number;
+  /** Other matched resources with explicit shared-file provenance. */
+  representations?: UnifiedSearchRepresentation[];
 }
+
+export type UnifiedSearchRepresentation = Omit<UnifiedSearchResult, "representations">;
 
 export interface UnifiedSearchResponse {
   results: UnifiedSearchResult[];

@@ -183,14 +183,10 @@ class TestRRFFusionConfig:
             weights=[1.0]
         )
 
-        # Verify same ordering for docs in original
+        # The disabled arms add neither candidates nor scores.
         ids_original = [r["id"] for r in result_original_only]
         ids_weighted = [r["id"] for r in result_weighted]
-        # The weighted result includes doc_X and doc_Y with score 0, so ordering differs
-        # But the top portion (docs from original) should match
-        assert ids_original == [r["id"] for r in result_weighted if r["id"] in ids_original], (
-            f"Top docs should match: got {ids_weighted}"
-        )
+        assert ids_weighted == ids_original
 
         # Verify same scores for docs present in original
         for doc_id in ["doc_A", "doc_B", "doc_C"]:
@@ -207,12 +203,6 @@ class TestRRFFusionConfig:
             assert weighted_record["_rrf_score"] == original_record["_rrf_score"], (
                 f"Scores mismatch for {doc_id}: {weighted_record['_rrf_score']} vs {original_record['_rrf_score']}"
             )
-
-        # Verify docs only in zero-weighted arms have score 0
-        doc_x_score = next(r["_rrf_score"] for r in result_weighted if r["id"] == "doc_X")
-        doc_y_score = next(r["_rrf_score"] for r in result_weighted if r["id"] == "doc_Y")
-        assert doc_x_score == 0.0, "Doc only in step-back (zero weight) should have score 0"
-        assert doc_y_score == 0.0, "Doc only in HyDE (zero weight) should have score 0"
 
     def test_fusion_preserves_distance_and_rerank_score(self):
         """Fusion output records preserve _distance and _rerank_score fields.
