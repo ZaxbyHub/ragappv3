@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: github.run_attempt == '1'
         shell: pwsh
-        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -ExpectedBaseImage $env:PYTHON_IMAGE
+        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
         run: docker build --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile .
       - name: Run documented backend suite and watchdog
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: github.run_attempt == '1'
         shell: pwsh
-        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -ExpectedBaseImage $env:SERVERCORE_IMAGE
+        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:SERVERCORE_IMAGE
       - shell: pwsh
         run: docker build --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile .
       - name: Lint frontend
@@ -96,7 +96,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: github.run_attempt == '1'
         shell: pwsh
-        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -ExpectedBaseImage $env:PYTHON_IMAGE
+        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
         run: docker build --no-cache --pull --tag ragapp-quality-windows --file scripts/ci/windows-container/backend.Dockerfile .
       - name: Run recorded quality-contract inventory

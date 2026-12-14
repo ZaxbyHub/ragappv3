@@ -28,8 +28,8 @@ RUN python -m pip install --no-cache-dir --require-hashes -r backend/requirement
 COPY . .
 RUN New-Item -ItemType Directory -Force C:\Tools\watchdog,C:\Tools\watchdog-dumps | Out-Null; `
     Copy-Item scripts/ci_watchdog_faulthandler_hook.py C:\Tools\watchdog\sitecustomize.py; `
-    icacls C:\src /grant 'ContainerUser:(OI)(CI)M' /T /C | Out-Null; `
-    icacls C:\npm-cache /grant 'ContainerUser:(OI)(CI)M' /T /C | Out-Null; `
+    icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `
+    icacls C:\npm-cache /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `
     python -c "import lancedb, pyarrow, pytest, xdist; print('backend test dependencies OK')"
 USER ContainerUser
 ENV REDIS_URL="" PYTHONFAULTHANDLER=1 WATCHDOG_DUMP_DIR=C:\Tools\watchdog-dumps

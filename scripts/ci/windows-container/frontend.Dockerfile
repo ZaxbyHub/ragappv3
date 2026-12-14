@@ -13,7 +13,7 @@ WORKDIR C:\src
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --engine-strict --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY frontend/ .
-RUN icacls C:\src /grant 'ContainerUser:(OI)(CI)M' /T /C | Out-Null; `
-    icacls C:\npm-cache /grant 'ContainerUser:(OI)(CI)M' /T /C | Out-Null; node --version; npm --version
+RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `
+    icacls C:\npm-cache /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; node --version; npm --version
 USER ContainerUser
 CMD ["npm", "run", "test:coverage"]
