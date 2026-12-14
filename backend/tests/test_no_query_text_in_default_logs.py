@@ -143,7 +143,7 @@ def _module_logger_names(tree: ast.AST) -> set:
     return names
 
 
-def _is_logger_receiver(node: ast.AST, tree: ast.AST | None = None) -> bool:
+def _is_logger_receiver(node: ast.AST, logger_names: set | None = None) -> bool:
     """True when ``node`` evaluates to a logger.
 
     Recognizes the bare-name form (``logger``/``LOG``/anything bound to
@@ -151,15 +151,20 @@ def _is_logger_receiver(node: ast.AST, tree: ast.AST | None = None) -> bool:
     attribute form, the inline ``logging.getLogger(...).warning(...)`` form
     (live at backend/app/api/routes/vaults.py:578), and
     ``self._logger``-style attributes whose final name is bound in the module.
+
+    ``logger_names`` is the module's logger-name set from
+    :func:`_module_logger_names`, computed once per module by the caller:
+    recomputing it per attribute call walked the whole module AST for every
+    call, which is what made this scan take minutes on large modules.
     """
     if _is_get_logger_call(node):
         return True
     if isinstance(node, ast.Name):
-        return tree is not None and node.id in _module_logger_names(tree)
+        return logger_names is not None and node.id in logger_names
     if isinstance(node, ast.Attribute):
         if node.attr == "logger":
             return True
-        return tree is not None and node.attr in _module_logger_names(tree)
+        return logger_names is not None and node.attr in logger_names
     return False
 
 
@@ -263,13 +268,14 @@ def _find_query_text_at_default_level(app_dir=None):
         except (OSError, ValueError, SyntaxError):
             skipped += 1
             continue
+        logger_names = _module_logger_names(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
             if not isinstance(func, ast.Attribute):
                 continue
-            if not _is_logger_receiver(func.value, tree):
+            if not _is_logger_receiver(func.value, logger_names):
                 continue
             if func.attr in ("info", "warning", "error", "exception", "critical"):
                 pass  # always default-or-higher
@@ -521,6 +527,45 @@ def test_detector_rejects_synthetic_query_leak(tmp_path):
     )
     assert "planted_leak.py" in violations[0], (
         f"the flagged site must be the planted file; got: {violations}"
+    )
+
+
+# Receivers whose names are NOT in _LOGGER_BINDING_NAMES: they are recognized
+# only through the per-module set built by _module_logger_names, which the scan
+# now computes once per module. Each planted module must still be flagged.
+_PLANTED_BOUND_LEAK_SOURCES = {
+    "bare_name": (
+        "import logging\n"
+        "svc_events = logging.getLogger(__name__)\n"
+        "\n"
+        "def _planted_leak(query):\n"
+        '    svc_events.info("q=%s", query)\n'
+    ),
+    "attribute": (
+        "import logging\n"
+        "\n"
+        "class _Service:\n"
+        "    def __init__(self):\n"
+        "        self._svc_log = logging.getLogger(__name__)\n"
+        "\n"
+        "    def leak(self, query):\n"
+        '        self._svc_log.warning("q=%s", query)\n'
+    ),
+}
+
+
+@pytest.mark.parametrize("bound_form", sorted(_PLANTED_BOUND_LEAK_SOURCES))
+def test_detector_flags_leak_through_module_bound_logger(tmp_path, bound_form):
+    planted = tmp_path / f"planted_{bound_form}.py"
+    planted.write_text(_PLANTED_BOUND_LEAK_SOURCES[bound_form], encoding="utf-8")
+
+    with mock.patch(
+        f"{__name__}._iter_app_files", return_value=iter([planted])
+    ):
+        violations = list(_find_query_text_at_default_level())
+
+    assert len(violations) == 1 and planted.name in violations[0], (
+        f"a logger bound under a non-default name must still be scanned; got: {violations}"
     )
 
 

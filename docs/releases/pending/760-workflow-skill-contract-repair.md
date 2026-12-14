@@ -2,13 +2,15 @@
 
 ## What changed
 
-- **issue-tracer PR template** (`.agents/skills/issue-tracer/assets/pr-template.md`,
-  plus the byte-identical asset copy under `.claude/skills/issue-tracer/`) now
-  carries the `## Summary`, `## Test plan` and `## Closure evidence` sections
-  that commit-pr's PR body contract requires. The root-cause, fix, risk and
-  regression-protection content survives as `###` subsections. Its title and
-  guidance paragraph sit in an HTML comment, so a copied template publishes
-  neither an extra `# ` heading nor the guidance.
+- **issue-tracer PR template** (`.agents/skills/issue-tracer/assets/pr-template.md`;
+  master has since collapsed the `.claude/skills/issue-tracer/` copy into a
+  pointer adapter) now carries the `## Summary`, `## Test plan` and
+  `## Closure evidence` sections that commit-pr's PR body contract requires,
+  added to master's rewritten template: `## Tests` is now `## Test plan`,
+  `## Issue Closure` is now `## Closure evidence` (the `Closes #N` line comes
+  first in it, followed by the closure-evidence line), and its other sections
+  are unchanged. Its title sits in an HTML comment, so a copied template
+  publishes no extra `# ` heading.
 - **gh-issues** (`.claude/skills/gh-issues/SKILL.md`) no longer tells agents to
   clear the global git credential helper or to embed `$GH_TOKEN` in a remote
   URL, where it would be saved in `.git/config`. Each push now gets the token
@@ -77,24 +79,21 @@
   NanoClaw and Verification Loop are now described as upstream ECC tools that
   this repo does not ship.
 - **`.gitignore`** ignores `.claude/issue-traces/`, the trace root of the
-  Claude Code issue-tracer agent, next to `.Codex/`. The canonical
-  issue-tracer SKILL.md now cites the real `.claude/agents/issue-tracer.md`
-  instead of `.Codex/agents/issue-tracer.md`, and names the trace root per
-  runner: `.claude/issue-traces/` for Claude Code (matching the agent) and
-  `.Codex/issue-traces/` for Codex and other runners.
-- **issue-tracer critic templates.** The `06-critic-review.md` template in
-  `references/evidence-artifacts.md` now uses the same `## ` headings as the
-  critic-gate fallback template: Verdict, Evidence Sufficiency, Plan
-  Correctness, Unwired Functionality, Edge Cases, Test Gaps, Scope Risk and
-  Required Revisions.
+  Claude Code issue-tracer agent, next to `.Codex/`. This PR's issue-tracer
+  SKILL.md edits are superseded by master's rewrite, whose scripts keep traces
+  under `.agents/issue-traces/`.
+- **issue-tracer critic templates.** Master's rewrite already gives the
+  critic artifacts one heading source: `references/evidence-artifacts.md`
+  defers `06-critic-review.md` to `references/critic-gate.md` and carries no
+  second template, and each `### Fallback Invocation` reuses the template
+  fenced above it. This PR's earlier heading edits are superseded; the AC9
+  test now pins that single-source layout.
 - **swarm-pr-review** (`.agents/skills/swarm-pr-review/SKILL.md`) no longer
-  requires the opencode-swarm plugin artifacts `bun:test` and
-  `.swarm/repo-graph.json`. The test-infrastructure lane now names
-  Vitest/pytest. Impact cones come from the fallback search, because the repo
-  keeps no prebuilt graph. Its description no longer calls the review
-  "graph-guided", the dependency lane checks Node/npm and Python 3.11 runtime
-  compatibility instead of Node/Bun, and the verifier table no longer cites a
-  `/swarm metrics` command this repo does not ship.
+  cites the opencode-swarm plugin artifact `.swarm/repo-graph.json` (the
+  context-pack `source`, the impact-cone rule and the verifier-table row):
+  impact cones come from the fallback search, because the repo keeps no
+  prebuilt graph. Master's repository-agnostic rewrite had already dropped
+  `bun:test`; this PR's other swarm-pr-review edits are superseded by it.
 - **Copilot PR publication hook (AC13).** `.github/hooks/pr-publication-gate.json`
   registered its entry with `"matcher": "*"`, an invalid regex, so Copilot
   skipped the entry and the gate never ran. The entry now uses the documented

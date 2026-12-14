@@ -242,6 +242,9 @@ class RecordingPromptBuilder:
         kms_evidence=None,
         system_prompt_override=None,
         citation_mode=None,
+        *,
+        max_prompt_tokens=None,
+        offered_label_capture=None,
     ):
         self.captured = {
             "kms_evidence": kms_evidence,

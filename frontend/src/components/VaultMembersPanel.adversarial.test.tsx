@@ -169,7 +169,7 @@ describe('VaultMembersPanel ADVERSARIAL', () => {
 
     it('should show error toast on permission change failure', async () => {
       const api = await import('@/lib/api');
-      vi.mocked(api.default.patch).mockRejectedValueOnce(new Error('403'));
+      vi.mocked(api.default.post).mockRejectedValueOnce(new Error('403'));
 
       await act(async () => { render(<VaultMembersPanel vaultId={1} />); });
 
@@ -186,6 +186,32 @@ describe('VaultMembersPanel ADVERSARIAL', () => {
       await waitFor(() => {
         expect(toast.error).toHaveBeenCalledWith('Failed to update permission');
       });
+    });
+
+    it('sends a permission change as a plain POST with no method-override header', async () => {
+      const api = await import('@/lib/api');
+      await act(async () => { render(<VaultMembersPanel vaultId={1} />); });
+      await waitFor(() => {
+        expect(inTable().getByText('Alice Johnson')).toBeInTheDocument();
+      });
+
+      const permSelects = document.querySelectorAll('select[aria-label*="alice"]');
+      await act(async () => {
+        fireEvent.change(permSelects[0], { target: { value: 'write' } });
+      });
+
+      await waitFor(() => {
+        expect(api.default.post).toHaveBeenCalledWith(
+          '/vaults/1/members/1',
+          { permission: 'write' },
+          { signal: expect.any(AbortSignal) },
+        );
+      });
+      const config = vi.mocked(api.default.post).mock.calls.find(([url]) => url === '/vaults/1/members/1')?.[2] as
+        | { headers?: Record<string, string> }
+        | undefined;
+      expect(config?.headers).toBeUndefined();
+      expect(api.default.patch).not.toHaveBeenCalled();
     });
 
     it('should show error toast on remove failure', async () => {
@@ -280,7 +306,7 @@ describe('VaultMembersPanel ADVERSARIAL', () => {
   describe('Concurrent permission changes', () => {
     it('should handle rapid permission changes without corruption', async () => {
       const api = await import('@/lib/api');
-      vi.mocked(api.default.patch).mockResolvedValue({ data: {} });
+      vi.mocked(api.default.post).mockResolvedValue({ data: {} });
 
       await act(async () => { render(<VaultMembersPanel vaultId={1} />); });
 
@@ -296,6 +322,14 @@ describe('VaultMembersPanel ADVERSARIAL', () => {
           fireEvent.change(permSelect, { target: { value: i % 2 === 0 ? 'write' : 'admin' } });
         });
       }
+
+      // Changes go out as a plain POST to the member route, never PATCH
+      expect(api.default.post).toHaveBeenCalledWith(
+        '/vaults/1/members/1',
+        { permission: expect.stringMatching(/^(write|admin)$/) },
+        expect.anything(),
+      );
+      expect(api.default.patch).not.toHaveBeenCalled();
 
       // Should not crash
       // #771: table-scoped (below-sm card list duplicates the text)

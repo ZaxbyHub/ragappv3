@@ -254,6 +254,13 @@ class Settings(BaseSettings):
     """Same contract for the Instant client, defaulting to the pre-#652
     hardcoded ``create_instant_client`` constant."""
 
+    auxiliary_request_timeout_seconds: float = Field(
+        default=30.0, gt=0, le=86400, allow_inf_nan=False,
+    )
+    """Total time available to one auxiliary model operation, including any
+    built-in retry. Applies to retrieval helpers, agentic planning, and
+    distillation synthesis."""
+
     instant_enable_thinking: bool = False
     """Whether Instant-mode chat requests should leave the model's chat-template
     thinking mode enabled. False (default) sends the family-appropriate no-think
@@ -744,9 +751,8 @@ class Settings(BaseSettings):
     remaining chunks (no early break). 'greedy' is the legacy first-fit with early break."""
 
     prompt_budget_enabled: bool = False
-    """Optional TOTAL model-aware prompt budget (issue #511). When False (default) prompts are built
-    exactly as before. When True the assembled prompt (system, history, evidence, memories, wiki/KMS,
-    visual observations) plus reserved answer tokens is kept within model_context_tokens."""
+    """Apply the optional model_context_tokens cap to the assembled prompt (issue #511).
+    Chat still respects the configured provider context window when this option is disabled."""
 
     model_context_tokens: int = 8192
     """Total context window of the selected chat model, in tokens. Operators MUST set this to match
@@ -754,8 +760,9 @@ class Settings(BaseSettings):
     prompt_budget_enabled is True."""
 
     prompt_reserve_output_tokens: int = 2048
-    """Answer tokens reserved out of model_context_tokens before the prompt budget is computed.
-    Only used when prompt_budget_enabled is True."""
+    """Target answer headroom before trimming a chat prompt to the provider window.
+    The target is capped by the requested output and half of the provider window. The optional
+    model_context_tokens budget also uses this setting when prompt_budget_enabled is True."""
 
     context_distiller_max_sentences: int = 600
     """Hard cap on sentences admitted to context-distiller dedup (issue #511). The greedy

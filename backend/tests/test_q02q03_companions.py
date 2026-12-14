@@ -636,7 +636,10 @@ class TestCompanions(unittest.TestCase):
         app.dependency_overrides[get_embedding_service] = lambda: _ExplodingEmbedding()
         try:
             self._spy_policy()
-            r = self._call("retrieval", {"query": "probe", "vault_id": 1})
+            # A query unique to this leg: leg 10 issues the same ("probe", vault 1)
+            # retrieval, so under xdist a warm retrieval cache can serve it and the
+            # call succeeds without ever reaching the exploding embedder.
+            r = self._call("retrieval", {"query": "leg11-sanitization-probe", "vault_id": 1})
             self.assertNotIn(_SECRET, r.text)
             self.assertFalse(r.json()["result"]["success"])
             self.assertEqual(r.json()["result"]["error"], "retrieval unavailable")

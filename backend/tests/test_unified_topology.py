@@ -555,9 +555,24 @@ class TestEngineFallbackAndAgentic:
         thinking = lc.create_thinking_client()
         instant = lc.create_instant_client()
         engine = self._engine(thinking, instant)
-        assert engine._candidate_max_tokens(thinking, thinking, 32768) == 32768
-        assert engine._candidate_max_tokens(instant, thinking, 32768) == 4096
-        assert engine._candidate_max_tokens(instant, thinking, 1000) == 1000
+        messages = [
+            {"role": "system", "content": "System instructions for a short chat."},
+            {"role": "user", "content": "What is the answer?"},
+        ]
+        from app.services.token_accounting import chat_prompt_token_count
+
+        prompt_tokens = chat_prompt_token_count(messages)
+        thinking_remaining = engine._candidate_context_limit(thinking) - prompt_tokens
+        instant_remaining = engine._candidate_context_limit(instant) - prompt_tokens
+        assert engine._candidate_max_tokens(thinking, thinking, 32768, messages) == min(
+            32768, thinking_remaining
+        )
+        assert engine._candidate_max_tokens(instant, thinking, 32768, messages) == min(
+            4096, instant_remaining
+        )
+        assert engine._candidate_max_tokens(instant, thinking, 1000, messages) == min(
+            1000, instant_remaining
+        )
 
     def test_cross_lane_fallback_reports_the_serving_mode(self):
         thinking = lc.create_thinking_client()
@@ -589,7 +604,7 @@ class TestEngineFallbackAndAgentic:
         assert {"type": "content", "content": "answer"} in out
         assert seen[1] == {"client": "instant", "max_tokens": 4096}
 
-    def test_agentic_path_uses_the_selected_mode_client(self):
+    def test_agentic_planner_uses_instant_client_in_both_modes(self):
         import test_agentic_control_parity as parity
 
         import app.services.rag_engine as rag_engine
@@ -630,7 +645,7 @@ class TestEngineFallbackAndAgentic:
             with patch.object(rag_engine, "AgenticPlanner", _Planner):
                 asyncio.run(_run(ChatMode.INSTANT))
                 asyncio.run(_run(ChatMode.THINKING))
-            assert used == [instant, thinking]
+            assert used == [instant, instant]
         finally:
             for a, v in saved.items():
                 setattr(settings, a, v)

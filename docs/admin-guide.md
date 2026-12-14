@@ -1149,6 +1149,9 @@ Indexes exist on `event_type`, `actor_user_id`, `target_user_id`, and `created_a
 | `vault.deleted` | `DELETE /api/vaults/{id}` | A vault admin deleted the vault (recorded after the durable delete) |
 | `vault.group_access_replaced` | `PUT /api/vaults/{id}/groups` | A vault's group-access list was replaced or cleared (metadata carries the resulting deduplicated group ids; an empty list is a full revoke). A clear that would leave the vault with zero effective admins is refused (409) and no event is recorded. |
 
+The `PATCH` routes listed here are also served as `POST` on the same path and
+emit the same event. The "Emitted by" column names the PATCH form.
+
 **Deactivation revokes sessions:** disabling a user (`PATCH /api/users/{id}/active`
 with `is_active: false`) deletes all of that user's refresh sessions in the same
 transaction — a refresh cookie issued before deactivation can never mint new
@@ -1418,6 +1421,13 @@ TRUST_PROXY_HEADERS=true
 - Optional additional authentication layer (e.g., Basic Auth for extranet access)
 - Request rate limiting
 - DDoS protection
+
+> **Proxies or portals that block PATCH:** every PATCH route (user, role, active, password, organization,
+> org member, vault member and group permission, profile, draft and
+> chat-feedback edits) also accepts a plain `POST` on the same path with the
+> same body, auth, CSRF, and rate limits. The web UI uses POST. API clients
+> behind a proxy that rejects PATCH or `X-HTTP-Method-Override` should POST
+> instead.
 
 ### File Upload Security
 

@@ -10,7 +10,11 @@ from html import unescape as _xml_unescape
 from typing import List, Optional, Tuple
 
 from app.config import settings
-from app.services.llm_client import LLMClient, no_think_call_kwargs
+from app.services.llm_client import (
+    LLMClient,
+    auxiliary_chat_completion,
+    no_think_call_kwargs,
+)
 from app.services.redis_io import redis_call
 
 logger = logging.getLogger(__name__)
@@ -654,16 +658,16 @@ class QueryTransformer:
                     },
                 ]
 
-                # DECISION(shared-breaker): this step-back call runs on the
-                # SAME per-client circuit breaker as answer generation
-                # (RAGEngine passes its active_client here), so step-back
-                # failures charge that breaker. Assessed LOW in #924
-                # (addendum 2): the breaker opens only on 5 consecutive
-                # failures with no interleaved success, and planner/HyDE/
-                # generation successes reset it within each request; the
-                # exposure is confined to bursts of retrieval-only traffic.
-                step_back = await self._llm_client.chat_completion(
-                    messages=messages,
+                # DECISION(shared-breaker): step-back uses the auxiliary
+                # client's per-client breaker, shared with other calls on
+                # that client. The #924 LOW assessment still applies: the
+                # breaker opens after five consecutive provider failures
+                # without a success on the same client. Auxiliary deadline
+                # expiry is breaker-neutral, while provider-reported failures
+                # (including outage statuses, connect errors, and HTTP
+                # timeouts) still charge the breaker.
+                step_back = await auxiliary_chat_completion(
+                    self._llm_client, "step_back", messages=messages,
                     max_tokens=100,
                     temperature=settings.query_transform_temperature,
                     **no_think_call_kwargs(self._llm_client),
@@ -684,9 +688,6 @@ class QueryTransformer:
                     ]
                     step_back_succeeded = True
                 else:
-                    logger.warning(
-                        "Query transformation returned empty response, using original only"
-                    )
                     variants: List[Tuple[str, str]] = [('original', query)]
 
             except Exception as e:
@@ -850,8 +851,8 @@ class QueryTransformer:
             "question verbatim."
         )
         try:
-            response = await self._llm_client.chat_completion(
-                messages=[
+            response = await auxiliary_chat_completion(
+                self._llm_client, "follow_up", messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
@@ -910,12 +911,14 @@ class QueryTransformer:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ]
-            response = await self._llm_client.chat_completion(
-                messages,
+            response = await auxiliary_chat_completion(
+                self._llm_client, "hyde", messages,
                 max_tokens=350,
                 temperature=settings.hyde_temperature,
                 **no_think_call_kwargs(self._llm_client),
             )
+            if not response:
+                return None
             response = response.strip()
             if len(response) < 20:
                 logger.info(
@@ -1203,8 +1206,8 @@ class QueryPlanner:
         )
 
         try:
-            raw_response = await self._llm_client.chat_completion(
-                messages=[
+            raw_response = await auxiliary_chat_completion(
+                self._llm_client, "query_plan", messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
@@ -1214,6 +1217,9 @@ class QueryPlanner:
             )
         except Exception as e:
             logger.warning("QueryPlanner LLM call failed: %s", e)
+            return [query]
+
+        if not raw_response:
             return [query]
 
         sub_queries = [

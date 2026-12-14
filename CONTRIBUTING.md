@@ -232,13 +232,9 @@ frontend, and embedding/LLM services together.
 
 ## Before you push — run the CI gates locally
 
-CI (`.github/workflows/ci.yml`) runs eleven jobs — Frontend, Playwright e2e
-smoke, Playwright a11y matrix, Playwright a11y gate extensions, Quality
-contracts, Detect docker scope, CPU operator runbook smoke, Docker build
-smoke, Native lock install (Windows + macOS), SAST (bandit), and
-Backend (full inventory:
-`docs/engineering/testing.md`, section 4). Reproduce them locally so your PR
-goes green on the first try:
+CI (`.github/workflows/ci.yml`) includes the path-filtered Windows grouped stop
+smoke. See the full job inventory in `docs/engineering/testing.md`, section 4.
+Run the relevant checks locally before pushing.
 
 **Backend** (from `backend/`):
 

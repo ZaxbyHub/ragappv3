@@ -218,11 +218,21 @@ class TestRecoveryDeadlockRegression:
             mock_cursor_processing.fetchall.return_value = []  # no stuck processing rows
 
             mock_conn = MagicMock()
-            # Each execute call gets its own cursor
-            mock_conn.execute.side_effect = [
-                mock_cursor_pending,
-                mock_cursor_processing,
-            ]
+            # Model the real call sequence: two SELECTs, then one ownership
+            # fence UPDATE per stranded pending row (issue #1310 review). A
+            # scripted list would be exhausted by the fence and hide it behind
+            # the driver-limitation arm, so dispatch on the SQL instead.
+            def _execute(sql, *_args, **_kwargs):
+                text = str(sql)
+                if "UPDATE" in text.upper():
+                    fence = MagicMock()
+                    fence.rowcount = 1  # ownership still ours
+                    return fence
+                if "status = 'pending'" in text:
+                    return mock_cursor_pending
+                return mock_cursor_processing
+
+            mock_conn.execute.side_effect = _execute
 
             mock_pool = MagicMock()
             mock_pool.connection.return_value.__enter__ = MagicMock(

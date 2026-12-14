@@ -25,6 +25,7 @@ Deterministic and pure-stdlib on the fallback path.
 
 import logging
 import math
+from collections.abc import Iterable, Mapping
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,17 @@ def fallback_count_tokens(text: str) -> int:
         else:
             other += 1
     return max(cjk + math.ceil(other / _NON_CJK_CHARS_PER_TOKEN), 1)
+
+
+def conservative_token_count(text: str) -> int:
+    """Keep the chat budget at least as conservative as its legacy estimate."""
+    return max(count_tokens(text), math.ceil(len(text) / 3.5))
+
+
+def chat_prompt_token_count(messages: Iterable[Mapping[str, str]]) -> int:
+    """Estimate message content and allow for role delimiters and reply framing."""
+    contents = [str(message.get("content", "")) for message in messages]
+    return conservative_token_count("\n".join(contents)) + (4 * len(contents) + 3 if contents else 0)
 
 
 def _get_encoding() -> Optional[Any]:

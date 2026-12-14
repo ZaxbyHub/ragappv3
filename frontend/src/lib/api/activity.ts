@@ -17,7 +17,49 @@ export type ActivityJobFamily =
 /** One job row, whatever the family (family-specific fields are null
  * outside their family; `vault_id` is null only for admin-visible global
  * reindex rows; `progress_percent` is a float). */
-export interface ActivityJob {
+export type CompileActivityState = "unknown" | "skipped" | "cancelled" | "failed" | "waiting" | "completed_without_article" | "available";
+
+export interface ActivityCompileOutcome {
+  state: CompileActivityState;
+  url: string | null;
+}
+
+export interface UploadActivityAttempt {
+  attempt_number: number;
+  origin: string;
+  original_filename: string;
+  started_at: string;
+  status: string;
+  lease_started_at: string | null;
+  next_retry_at: string | null;
+}
+
+export interface UploadActivityGroup {
+  total_count: number;
+  active_count?: number;
+  unresolved_failure_count: number;
+  partial: boolean;
+}
+
+export interface UploadActivity {
+  upload_group_key?: string | null;
+  upload_group?: UploadActivityGroup | null;
+  attempt_number?: number | null;
+  attempt_origin?: string | null;
+  original_filename?: string | null;
+  lease_started_at?: string | null;
+  next_retry_at?: string | null;
+  retry_ready_now?: boolean;
+  attempts?: UploadActivityAttempt[] | null;
+  attempts_partial?: boolean;
+  historical_upload?: boolean | null;
+  compile?: {
+    wiki?: ActivityCompileOutcome | null;
+    kms?: ActivityCompileOutcome | null;
+  } | null;
+}
+
+export interface ActivityJob extends UploadActivity {
   family: ActivityJobFamily;
   id: number;
   vault_id: number | null;
@@ -39,6 +81,7 @@ export interface ActivityJob {
 
 export interface ActivityJobsResponse {
   jobs: ActivityJob[];
+  upload_history?: ActivityJob[];
   change_token: string;
   changed: boolean;
 }

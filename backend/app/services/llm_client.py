@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
@@ -93,9 +94,13 @@ _MAX_THINKING_BUFFER = 1024 * 1024  # 1MB max thinking buffer
 # past the read timeout (review PRR-001 / F-1).
 _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 
-# Matches a complete <think> open tag case-insensitively, with optional attributes.
-# Examples: <think>, <THINK>, <think type="reasoning">, <Think foo="bar">
-_THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE)
+# The head of a <think> open tag, case-insensitively (<think>, <THINK>,
+# <Think foo="bar">). The complete opener is located by ``_find_think_open``:
+# a regex for it would need an unbounded ``[^>]*`` tail, which costs a scan
+# of the rest of the buffer at every candidate head (issue #1305).
+_THINK_OPEN_HEAD_RE = re.compile(r"<think", re.IGNORECASE)
+# Whitespace as the regex engine defines it (the class the old opener used).
+_WHITESPACE_RE = re.compile(r"\s")
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 # Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
@@ -111,6 +116,23 @@ _THINKING_PROCESS_MARKER = "Thinking Process:"
 # open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
 # the per-chunk rescan cost; a longer held prefix is released as answer text.
 _PREFIX_HOLD_LIMIT = 4096
+
+
+def _find_think_open(text: str) -> Optional[tuple[int, int]]:
+    """Bounds of the first complete ``<think ...>`` opener, as
+    ``<think(?:\\s[^>]*)?>`` matches it, in time linear in ``len(text)`` (issue #1305)."""
+    search_pos = 0
+    while (head := _THINK_OPEN_HEAD_RE.search(text, search_pos)) is not None:
+        start, end = head.start(), head.end()
+        if end < len(text):
+            if text[end] == ">":
+                return start, end + 1
+            if _WHITESPACE_RE.match(text, end):
+                tag_end = text.find(">", end + 1)
+                # no '>' after this head: no later head can have one either
+                return None if tag_end < 0 else (start, tag_end + 1)
+        search_pos = start + 1
+    return None
 
 
 class _ThinkStreamFilter:
@@ -172,7 +194,7 @@ class _ThinkStreamFilter:
             elif self._mode == "prefix":
                 stripped = self.buffer.lstrip()
                 ws = len(self.buffer) - len(stripped)
-                open_match = _THINK_OPEN_RE.match(stripped)
+                open_match = _find_think_open(stripped)
                 if stripped.startswith("_lhs"):
                     logger.debug(
                         "Filtering thinking content from model response (_lhs/_rhs pattern)"
@@ -185,12 +207,12 @@ class _ThinkStreamFilter:
                     )
                     out.append(self.buffer[:ws])
                     self._open("process", ws + len(_THINKING_PROCESS_MARKER))
-                elif open_match:
+                elif open_match is not None and open_match[0] == 0:
                     logger.debug(
                         "Filtering thinking content from model response (<think> pattern)"
                     )
                     out.append(self.buffer[:ws])
-                    self._open("think", ws + open_match.end())
+                    self._open("think", ws + open_match[1])
                 elif (
                     "<think".startswith(stripped.lower())
                     or _THINKING_PROCESS_MARKER.startswith(stripped)
@@ -203,7 +225,7 @@ class _ThinkStreamFilter:
                 else:
                     self._mode = "content"
             else:
-                open_match = _THINK_OPEN_RE.search(self.buffer)
+                open_match = _find_think_open(self.buffer)
                 if open_match is None:
                     out.append(self.buffer)
                     self.buffer = ""
@@ -211,8 +233,8 @@ class _ThinkStreamFilter:
                 logger.debug(
                     "Filtering thinking content from model response (<think> pattern)"
                 )
-                out.append(self.buffer[: open_match.start()])
-                self._open("think", open_match.end())
+                out.append(self.buffer[: open_match[0]])
+                self._open("think", open_match[1])
         result = "".join(out)
         if result.strip():
             self._shown = True
@@ -236,6 +258,66 @@ _DEFAULT_MAX_TOKENS = 32768
 # vocabulary has one edit point. Non-truncation tokens ("stop", None, or an
 # omitted field) are accepted as complete generations.
 TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens", "max_length"})
+_AUX_REPORTABLE_FINISH_REASONS = frozenset({"stop", "tool_calls", "content_filter"})
+
+
+@dataclass
+class _AuxiliaryCompletion:
+    finish_reason: Optional[str] = None
+    reasoning_present: Optional[bool] = None
+
+
+_auxiliary_completion: ContextVar[Optional[_AuxiliaryCompletion]] = ContextVar(
+    "auxiliary_completion", default=None,
+)
+
+
+def auxiliary_deadline() -> float:
+    """Monotonic deadline that can be shared with a caller's existing retry."""
+    return asyncio.get_running_loop().time() + settings.auxiliary_request_timeout_seconds
+
+
+async def auxiliary_chat_completion(
+    client: "LLMClient", site: str, *args: Any, deadline: Optional[float] = None, **kwargs: Any
+) -> str:
+    """Bound optional provider work while retaining the client's string API."""
+    if deadline is None:
+        deadline = auxiliary_deadline()
+    if asyncio.get_running_loop().time() >= deadline:
+        raise LLMError(f"Auxiliary model call {site} exceeded its time budget")
+
+    completion = _AuxiliaryCompletion()
+    token = _auxiliary_completion.set(completion)
+    try:
+        async with asyncio.timeout_at(deadline):
+            response = await client.chat_completion(*args, **kwargs)
+    except TimeoutError:
+        # The auxiliary SLA cancels the attempt without charging the shared
+        # provider breaker. Provider-reported failures still use its policy.
+        raise LLMError(f"Auxiliary model call {site} exceeded its time budget") from None
+    except Exception as exc:
+        # Keep typed provider diagnostics without forwarding exception text,
+        # which may carry URLs, response content, or other provider details.
+        cause = exc.__cause__ if isinstance(exc, LLMError) else None
+        if isinstance(cause, httpx.HTTPStatusError):
+            detail = f"provider returned HTTP {cause.response.status_code}"
+        elif isinstance(cause, httpx.TimeoutException):
+            detail = "provider request timed out"
+        else:
+            detail = type(exc).__name__
+        raise LLMError(f"Auxiliary model call {site} failed ({detail})") from exc
+    finally:
+        _auxiliary_completion.reset(token)
+
+    if not response or not response.strip():
+        logger.warning(
+            "Auxiliary model call %s returned empty content (finish_reason=%s, reasoning_present=%s)",
+            site,
+            completion.finish_reason or "unknown",
+            completion.reasoning_present if completion.reasoning_present is not None else "unknown",
+        )
+        return ""
+    return response
 
 
 class _UnsetMaxTokens(int):
@@ -1107,12 +1189,24 @@ class LLMClient:
             # off by the token limit (issue #511 FULL-ENH-01). None when the
             # provider omits the field.
             finish_reason = data["choices"][0].get("finish_reason")
-            if (
+            auxiliary = _auxiliary_completion.get()
+            reasoning_present = bool(message.get("reasoning_content") or message.get("reasoning"))
+            truncated = (
+                isinstance(finish_reason, str) and finish_reason in TRUNCATION_FINISH_REASONS
+            )
+            if auxiliary is not None:
+                # Provider-controlled values never pass through to the auxiliary diagnostic.
+                if isinstance(finish_reason, str) and (
+                    truncated or finish_reason in _AUX_REPORTABLE_FINISH_REASONS
+                ):
+                    auxiliary.finish_reason = finish_reason
+                auxiliary.reasoning_present = reasoning_present
+            elif (
                 not (content or "").strip()
-                and finish_reason in TRUNCATION_FINISH_REASONS
+                and truncated
                 # A 1-token health probe always stops on length; not starvation.
                 and (payload.get("max_tokens") or 0) > 1
-                and (message.get("reasoning_content") or message.get("reasoning"))
+                and reasoning_present
             ):
                 # Issue #712 starvation signature: the model reasoned until the
                 # token limit and produced no answer. Callers treat empty

@@ -13,7 +13,7 @@ from __future__ import annotations
 import sqlite3
 
 import pytest
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -24,60 +24,6 @@ from app.services.auth_service import (
     create_access_token,
     hash_password,
 )
-
-_WIDENED_FILES_DDL = """
-CREATE TABLE files (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    vault_id INTEGER NOT NULL,
-    file_path TEXT NOT NULL,
-    file_name TEXT NOT NULL,
-    file_hash TEXT,
-    file_size INTEGER NOT NULL DEFAULT 0,
-    file_type TEXT,
-    chunk_count INTEGER DEFAULT 0,
-    chunks_failed INTEGER NOT NULL DEFAULT 0,
-    partial_embeddings INTEGER NOT NULL DEFAULT 0,
-    status TEXT DEFAULT 'pending'
-        CHECK (status IN ('pending', 'processing', 'indexed', 'partial', 'error')),
-    error_message TEXT,
-    source TEXT DEFAULT 'upload',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    processed_at TIMESTAMP,
-    modified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-"""
-
-_DERIVATION_SUPPLEMENT = """
-CREATE TABLE IF NOT EXISTS user_onboarding_state (
-    user_id INTEGER PRIMARY KEY,
-    citation_opened_at TEXT,
-    checklist_dismissed_at TEXT,
-    updated_at TEXT
-);
-CREATE TABLE IF NOT EXISTS chat_sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    vault_id INTEGER NOT NULL,
-    user_id INTEGER,
-    title TEXT,
-    forked_from_session_id INTEGER,
-    fork_message_index INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (vault_id) REFERENCES vaults(id)
-);
-CREATE TABLE IF NOT EXISTS chat_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id INTEGER NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
-    content TEXT NOT NULL,
-    sources TEXT,
-    memories TEXT,
-    mode TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages(session_id);
-"""
 
 CSRF_TEST_POLICY = "naive"
 
@@ -94,16 +40,9 @@ def seeded_db(tmp_path):
             pool.close_all()
         _pool_cache.clear()
 
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.executescript(TEST_SCHEMA)
-    conn.executescript(_DERIVATION_SUPPLEMENT)
-    # TEST_SCHEMA files CHECK predates the widened status enum (issue
-    # #513): recreate with the production CHECK so the strict-vs-partial
-    # derivation census can insert a partial row (migrate_widen_files_status
-    # covers real databases; this is a test-schema convenience).
-    conn.execute("DROP TABLE IF EXISTS files")
-    conn.executescript(_WIDENED_FILES_DDL)
+    conn = setup_test_db(db_path)
+    # This fixture supplies its own vault in the bootstrap slot.
+    conn.execute("DELETE FROM vaults WHERE id = 1")
     pw = hash_password("testpass")
     conn.execute(
         "INSERT INTO users (id, username, hashed_password, full_name, role, is_active) "
@@ -202,8 +141,8 @@ class TestDerivationCensus:
 
         _sql(
             seeded_db,
-            "INSERT INTO files (vault_id, file_path, file_name, status) "
-            "VALUES (1, 'uploads/a.pdf', 'a.pdf', 'pending')",
+            "INSERT INTO files (vault_id, file_path, file_name, file_size, status) "
+            "VALUES (1, 'uploads/a.pdf', 'a.pdf', 0, 'pending')",
         )
         assert _flags(client)["upload_indexed"] is False
 
@@ -282,8 +221,8 @@ class TestDerivationCensus:
 
         _sql(
             seeded_db,
-            "INSERT INTO files (vault_id, file_path, file_name, status) "
-            "VALUES (1, 'uploads/b.pdf', 'b.pdf', 'partial')",
+            "INSERT INTO files (vault_id, file_path, file_name, file_size, status) "
+            "VALUES (1, 'uploads/b.pdf', 'b.pdf', 0, 'partial')",
         )
         flags = _flags(client)
         assert flags["upload_indexed"] is False
@@ -442,8 +381,8 @@ class TestDerivationCensus:
         )
         _sql(
             seeded_db,
-            "INSERT INTO files (vault_id, file_path, file_name, status) "
-            "VALUES (1, 'uploads/c.pdf', 'c.pdf', 'indexed')",
+            "INSERT INTO files (vault_id, file_path, file_name, file_size, status) "
+            "VALUES (1, 'uploads/c.pdf', 'c.pdf', 0, 'indexed')",
         )
         _sql(
             seeded_db,

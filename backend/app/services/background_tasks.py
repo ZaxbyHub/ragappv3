@@ -17,7 +17,7 @@ import uuid
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, List, Optional
+from typing import Any, Awaitable, Callable, List, Optional
 
 from app.config import settings
 from app.services.admission import (
@@ -59,6 +59,45 @@ from .vector_store import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _record_ingest_attempt(
+    conn: sqlite3.Connection,
+    file_id: int,
+    vault_id: int,
+    metadata: dict[str, Any],
+    job_id: Optional[int],
+) -> int:
+    """Record a user action while the enqueue transaction holds its write lock."""
+    cursor = conn.execute(
+        "INSERT INTO file_ingest_attempts "
+        "(file_id, vault_id, actor_id, batch_id, original_filename, origin, "
+        "attempt_number, job_id) "
+        "SELECT ?, ?, ?, ?, ?, ?, COALESCE(MAX(attempt_number), 0) + 1, ? "
+        "FROM file_ingest_attempts WHERE file_id = ?",
+        (
+            file_id, vault_id, str(metadata["actor_id"]), metadata.get("batch_id"),
+            metadata["original_filename"], metadata["origin"], job_id, file_id,
+        ),
+    )
+    if cursor.lastrowid is None:
+        raise RuntimeError("Ingestion attempt insert returned no row ID")
+    return cursor.lastrowid
+
+
+def _unsettled_legacy_attempt(conn: sqlite3.Connection, file_id: int, vault_id: int) -> int | None:
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+    ).fetchone() is None:
+        return None
+    row = conn.execute(
+        "SELECT id, job_id, settled_status FROM file_ingest_attempts WHERE file_id=? AND vault_id=? "
+        "ORDER BY attempt_number DESC LIMIT 1",
+        (file_id, vault_id),
+    ).fetchone()
+    if row is not None and row[1] is None and row[2] is None:
+        return int(row[0])
+    return None
 
 
 def _accepts_conn_kwarg(fn) -> bool:
@@ -333,16 +372,20 @@ LEASE_STALL_REASON = (
 )
 
 
-def _stall_watermark_age_seconds(value: str) -> Optional[float]:
-    """Wall-clock age in seconds of a SQLite/ISO timestamp string.
+def _stall_watermark_age_seconds(value: str, observed_at: str) -> Optional[float]:
+    """Age of a SQLite/ISO progress timestamp at the SQLite observation time.
 
     Accepts both ``YYYY-MM-DD HH:MM:SS`` (SQLite CURRENT_TIMESTAMP) and the
     ISO ``T``-separated form; unparseable input returns None (the watchdog
     treats it as no-signal rather than guessing).
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    parsed = None
+    try:
+        observed = datetime.strptime(observed_at, "%Y-%m-%d %H:%M:%S.%f")
+    except ValueError:
+        return None
+
     # Millisecond stamps carry a fractional suffix (%f); legacy
     # second-granularity rows parse without it.
     for fmt in (
@@ -353,14 +396,10 @@ def _stall_watermark_age_seconds(value: str) -> Optional[float]:
     ):
         try:
             parsed = datetime.strptime(value, fmt)
-            break
         except ValueError:
             continue
-    if parsed is None:
-        return None
-    return (
-        datetime.now(timezone.utc) - parsed.replace(tzinfo=timezone.utc)
-    ).total_seconds()
+        return (observed - parsed).total_seconds()
+    return None
 
 
 @dataclass
@@ -409,6 +448,8 @@ class TaskItem:
     # any deferred retry) settles. Normal route tasks that were queued during
     # the recovery SELECT are skipped while this claim is active.
     recovery_claim: bool = False
+    user_attempt_id: Optional[int] = None
+    attempt_recorded: Optional[asyncio.Event] = None
     # When set, this item is backed by a jobs-lease row (issue #559): the
     # durable claim ledger lives in the DB, the heartbeat renews it while the
     # worker runs, and the worker settles the row (complete/requeue/fail)
@@ -431,6 +472,31 @@ class _RetryTicket:
     due_at: float
     queue: "asyncio.Queue"
     item: object
+
+
+async def _finish_accepted_attempt(task: TaskItem, write: Callable[[], Awaitable[int]]) -> None:
+    """Publish the attempt identity before permitting the owned queue item to run."""
+    async def publish() -> None:
+        try:
+            task.user_attempt_id = await write()
+        except Exception:
+            logger.warning("Could not record accepted ingestion attempt", exc_info=True)
+        finally:
+            if task.attempt_recorded is not None:
+                task.attempt_recorded.set()
+
+    recording = asyncio.create_task(publish())
+    try:
+        await asyncio.shield(recording)
+    except asyncio.CancelledError:
+        # Queue.put already accepted the task. Let the write finish before
+        # releasing the request connection or unblocking the worker.
+        while not recording.done():
+            try:
+                await asyncio.shield(recording)
+            except asyncio.CancelledError:
+                continue
+        raise
 
 
 @dataclass
@@ -526,6 +592,20 @@ async def _embedding_identity_changed(vector_store: object) -> bool:
         except Exception:  # noqa: BLE001 - probe must never fail the job
             return False
     return False
+
+
+def _affected_rows(cursor) -> Optional[int]:
+    """Rows the statement touched, or None when the driver cannot report it.
+
+    sqlite3 cursors expose ``rowcount`` for an UPDATE, and that is the exact
+    count this fence needs — no extra statement, so a caller's stub connection
+    keeps its existing call sequence. Light test doubles expose no usable int,
+    so callers treat ``None`` as "unknown" and keep their pre-fence behaviour;
+    a real sqlite3 failure still propagates from the execute itself, so the
+    fence never silently passes a broken database off as "unknown".
+    """
+    count = getattr(cursor, "rowcount", None)
+    return count if isinstance(count, int) and count >= 0 else None
 
 
 class BackgroundProcessor:
@@ -852,7 +932,8 @@ class BackgroundProcessor:
                 (
                     lambda: (
                         self._recover_stranded_pending_rows(
-                            require_older_than_minutes=None
+                            require_older_than_minutes=None,
+                            startup_cutoff=self._startup_recovery_cutoff,
                         )
                         if not getattr(self, "_ingest_lease_enabled", False)
                         else self._sync_missing_ingest_job_rows_gated()
@@ -1053,6 +1134,8 @@ class BackgroundProcessor:
                     'file_hash', NULL)
                 FROM files f
                 WHERE f.status IN ('pending', 'processing')
+                  AND (? IS NULL OR COALESCE(f.modified_at, f.created_at) IS NULL
+                       OR julianday(COALESCE(f.modified_at, f.created_at)) < julianday(?) OR julianday(COALESCE(f.modified_at, f.created_at)) IS NULL)
                   AND (f.phase IS NULL OR f.phase != 'error')
                   AND f.id NOT IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
@@ -1090,7 +1173,11 @@ class BackgroundProcessor:
                       )
                   )
                 """,
-                (settings.jobs_max_attempts,),
+                (
+                    self._startup_recovery_cutoff,
+                    self._startup_recovery_cutoff,
+                    settings.jobs_max_attempts,
+                ),
             )
             created = cursor.rowcount
             # Files rows that are still 'processing' but now own a fresh
@@ -1100,6 +1187,8 @@ class BackgroundProcessor:
                 UPDATE files SET status = 'pending', phase = 'queued',
                     error_message = NULL
                 WHERE status = 'processing'
+                  AND (? IS NULL OR COALESCE(files.modified_at, files.created_at) IS NULL
+                       OR julianday(COALESCE(files.modified_at, files.created_at)) < julianday(?) OR julianday(COALESCE(files.modified_at, files.created_at)) IS NULL)
                   AND id IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
                                 THEN CAST(json_extract(j.payload_json,
@@ -1111,7 +1200,8 @@ class BackgroundProcessor:
                       AND json_valid(j.payload_json)
                       AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
-                """
+                """,
+                (self._startup_recovery_cutoff, self._startup_recovery_cutoff),
             )
             # Cap-excluded files (issue #702 / P02-SK2-08): their retry
             # budget is terminally exhausted — settle the files row to the
@@ -1136,6 +1226,8 @@ class BackgroundProcessor:
                     error_message = 'lease_attempt_cap_exceeded',
                     phase_message = 'lease_attempt_cap_exceeded'
                 WHERE status IN ('pending', 'processing')
+                  AND (? IS NULL OR COALESCE(files.modified_at, files.created_at) IS NULL
+                       OR julianday(COALESCE(files.modified_at, files.created_at)) < julianday(?) OR julianday(COALESCE(files.modified_at, files.created_at)) IS NULL)
                   AND (phase IS NULL OR phase != 'error')
                   AND id IN (
                     SELECT CASE WHEN json_valid(j.payload_json)
@@ -1173,7 +1265,11 @@ class BackgroundProcessor:
                       AND json_extract(CASE WHEN json_valid(j.payload_json) THEN j.payload_json END, '$.file_id') IS NOT NULL
                   )
                 """,
-                (settings.jobs_max_attempts,),
+                (
+                    self._startup_recovery_cutoff,
+                    self._startup_recovery_cutoff,
+                    settings.jobs_max_attempts,
+                ),
             )
             if owned:
                 conn.commit()
@@ -1588,6 +1684,17 @@ class BackgroundProcessor:
                         # already wrote the files row).
                         cap_fids: list[int] = []
                         if newly_capped:
+                            # Settle the same user attempts with the lease and
+                            # file rows, before a later retry can obscure them.
+                            has_attempts = conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+                            ).fetchone()
+                            if has_attempts:
+                                conn.execute(
+                                    "UPDATE file_ingest_attempts SET settled_status = 'error' "
+                                    "WHERE job_id IN (SELECT value FROM json_each(?)) AND settled_status IS NULL",
+                                    (json.dumps(newly_capped),),
+                                )
                             placeholders = ",".join("?" * len(newly_capped))
                             cap_rows = conn.execute(
                                 f"""
@@ -1759,28 +1866,38 @@ class BackgroundProcessor:
         def _settle() -> bool:
             with self.processor.pool.connection() as conn:
                 lease = self._make_ingest_lease(conn)
-                if outcome == "complete":
-                    return bool(lease.complete(job_id, worker_id))
-                if outcome == "cancel":
-                    # issue #783: terminal cancellation — never requeued.
-                    return bool(
-                        lease.cancel(job_id, worker_id, (error or "cancelled")[:500])
-                    )
-                if outcome == "fail":
-                    return bool(
-                        lease.fail(job_id, worker_id, (error or "failed")[:500])
-                    )
-                if outcome == "release":
-                    return bool(lease.release(job_id, worker_id))
-                return bool(
-                    lease.requeue(
-                        job_id,
-                        worker_id,
-                        delay_seconds=delay,
-                        error=error,
-                    )
-                )
-
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if outcome == "complete":
+                        settled = bool(lease.complete(job_id, worker_id))
+                    elif outcome == "cancel":
+                        settled = bool(lease.cancel(job_id, worker_id, (error or "cancelled")[:500]))
+                    elif outcome == "fail":
+                        settled = bool(lease.fail(job_id, worker_id, (error or "failed")[:500]))
+                    elif outcome == "release":
+                        settled = bool(lease.release(job_id, worker_id))
+                    else:
+                        settled = bool(lease.requeue(job_id, worker_id, delay_seconds=delay, error=error))
+                    if settled and outcome in ("complete", "cancel", "fail"):
+                        has_attempts = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
+                        ).fetchone()
+                        if has_attempts:
+                            status = {"complete": "indexed", "cancel": "cancelled", "fail": "error"}[outcome]
+                            conn.execute(
+                                "UPDATE file_ingest_attempts SET settled_status = CASE "
+                                "WHEN ? = 'indexed' THEN (SELECT CASE WHEN status IN "
+                                "('indexed', 'partial') THEN status ELSE NULL END FROM files "
+                                "WHERE id = file_ingest_attempts.file_id AND vault_id = "
+                                "file_ingest_attempts.vault_id) ELSE ? END "
+                                "WHERE job_id = ? AND settled_status IS NULL",
+                                (status, status, job_id),
+                            )
+                    conn.commit()
+                    return settled
+                except BaseException:
+                    conn.rollback()
+                    raise
         try:
             settled = await asyncio.to_thread(_settle)
         except Exception:  # noqa: BLE001 — settlement failures are janitor food
@@ -2374,6 +2491,7 @@ class BackgroundProcessor:
         *,
         ignore_active: Optional[set] = None,
         require_older_than_minutes: Optional[int] = STRANDED_PROCESSING_TIMEOUT_MINUTES,
+        startup_cutoff: Optional[str] = None,
     ) -> None:
         """Re-enqueue stranded `files` rows (startup sweep AND periodic rescan).
 
@@ -2393,6 +2511,13 @@ class BackgroundProcessor:
           phase ('parsing'/'extracting_text'/'chunking') remain age-gated by
           STRANDED_PROCESSING_TIMEOUT_MINUTES so a long legitimate parse is
           never stolen by a restart alone (AC24 lease semantics).
+
+        ``startup_cutoff`` bounds the detached startup sweep's *processing*
+        arm to rows whose ``modified_at``/``created_at`` predates process
+        start. Rows of unknown age -- both columns NULL, or an unparsable
+        stored value -- remain recoverable. The pending arm is bounded by
+        ownership instead (status/phase), not by age. The default ``None``
+        preserves periodic-rescan behavior.
 
         ``ignore_active`` is the live-job lease: file ids in the set are never
         touched. When None, the processor's current active lease
@@ -2440,11 +2565,15 @@ class BackgroundProcessor:
                 else:
                     # Startup semantics: post-parse stages are unconditional;
                     # parse stages stay age-gated (live-parse lease, AC24).
+                    # Detached startup recovery only owns rows that predate
+                    # this process start; periodic callers leave the cutoff unset.
                     processing_cursor = conn.execute(
                         """
                         SELECT id, file_path, vault_id, source
                         FROM files
                         WHERE status = 'processing'
+                          AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL
+                               OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)
                           AND (
                             (phase IS NULL OR phase NOT IN
                               ('parsing', 'extracting_text', 'chunking'))
@@ -2452,7 +2581,11 @@ class BackgroundProcessor:
                                 AND phase_started_at < datetime('now', ?))
                           )
                         """,
-                        (f"-{STRANDED_PROCESSING_TIMEOUT_MINUTES} minutes",),
+                        (
+                            startup_cutoff,
+                            startup_cutoff,
+                            f"-{STRANDED_PROCESSING_TIMEOUT_MINUTES} minutes",
+                        ),
                     )
                 processing_stranded = processing_cursor.fetchall()
         except Exception as e:  # pragma: no cover - defensive
@@ -2501,6 +2634,45 @@ class BackgroundProcessor:
                 source = (row["source"] if hasattr(row, "keys") else row[3]) or "upload"
                 if not await self._claim_recovery_file(int(row_id)):
                     continue
+                # issue #1295: the sweep's row set is a snapshot. A scan worker
+                # that starts this row between SELECT and here flips it to
+                # 'processing' (scan tasks hold no live-job lease), so acting on
+                # the stale snapshot would enqueue a second ingest or settle a
+                # live row to 'error'. Fence the action on the still-pending
+                # state, in the same statement that re-asserts it.
+                # Startup-only fence: the detached startup sweep deliberately
+                # ignores age, so a row that a scan worker starts between the
+                # SELECT and here must be re-checked. The periodic rescan is
+                # already age-gated and scoped to genuinely stale rows, so it
+                # keeps its existing single-statement path.
+                if startup_cutoff is not None:
+                    still_pending: Optional[int] = None
+                    try:
+                        async with self.processor.pool.connection_async() as conn:
+                            still_pending = _affected_rows(
+                                conn.execute(
+                                    "UPDATE files SET phase='queued' WHERE id = ? "
+                                    "AND status = 'pending' AND phase = 'queued'",
+                                    (row_id,),
+                                )
+                            )
+                            conn.commit()
+                    except (AttributeError, TypeError):
+                        # A driver or stub that cannot run the fence at all.
+                        # Only then does the row fall back to the pre-fence
+                        # behaviour; a real database failure still propagates,
+                        # so the fence cannot silently pass a broken database off
+                        # as "unknown". Scripted test doubles must model the real
+                        # call sequence instead of relying on this arm.
+                        still_pending = None
+                    if still_pending == 0:
+                        logger.debug(
+                            "Stranded pending row id=%s changed hands after selection; "
+                            "leaving it to its worker",
+                            row_id,
+                        )
+                        await self._release_recovery_file(int(row_id))
+                        continue
                 # If the saved file no longer exists on disk, mark error
                 # rather than re-enqueueing — the worker would just fail.
                 from pathlib import Path as _Path
@@ -2508,13 +2680,23 @@ class BackgroundProcessor:
                 if not _Path(file_path).exists():
                     try:
                         async with self.processor.pool.connection_async() as conn:
+                            # The settlement is fenced on the same pending state
+                            # the enqueue fence asserted: a row that went live in
+                            # between must not be settled to 'error'.
                             conn.execute(
                                 "UPDATE files SET status='error', "
                                 "error_message='Upload file missing after process restart', "
-                                "phase='error' WHERE id = ?",
+                                "phase='error' WHERE id = ? "
+                                "AND status = 'pending' AND phase = 'queued'",
                                 (row_id,),
                             )
                             conn.commit()
+                    except (AttributeError, TypeError):  # stub pools without commit
+                        logger.debug(
+                            "Missing stranded file settlement skipped for row id=%s "
+                            "(driver cannot report ownership)",
+                            row_id,
+                        )
                     except Exception:  # pragma: no cover - defensive
                         logger.debug(
                             "Failed to mark missing stranded file row id=%s as error",
@@ -2564,13 +2746,27 @@ class BackgroundProcessor:
 
                 if not _Path(file_path).exists():
                     async with self.processor.pool.connection_async() as conn:
-                        conn.execute(
-                            "UPDATE files SET status='error', "
-                            "error_message='File missing after process restart', "
-                            "phase='error' WHERE id = ?",
-                            (row_id,),
+                        # issue #1295: same ownership fence as the demotion
+                        # below — a row that went live after the SELECT must
+                        # not be settled to 'error' out from under its owner.
+                        settled = _affected_rows(
+                            conn.execute(
+                                "UPDATE files SET status='error', "
+                                "error_message='File missing after process restart', "
+                                "phase='error' WHERE id = ? "
+                                "AND status = 'processing' "
+                                "AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL "
+                                "OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)",
+                                (row_id, startup_cutoff, startup_cutoff),
+                            )
                         )
                         conn.commit()
+                    if settled == 0:
+                        logger.debug(
+                            "Missing-file settlement skipped for row id=%s: "
+                            "changed hands after selection",
+                            row_id,
+                        )
                     await self._release_recovery_file(int(row_id))
                     continue
 
@@ -2579,13 +2775,32 @@ class BackgroundProcessor:
                     # reset — the sweep's row set is a snapshot, so a row that
                     # settled through another path between SELECT and UPDATE
                     # must not be demoted or have its error wiped.
-                    conn.execute(
-                        "UPDATE files SET status='pending', phase='queued', "
-                        "error_message=NULL WHERE id = ? "
-                        "AND status = 'processing'",
-                        (row_id,),
+                    # issue #1295: the ownership check is re-evaluated in the
+                    # SAME statement as the demotion, so a scan worker that
+                    # flipped the row to processing after the SELECT (it holds
+                    # no live-job lease) cannot be demoted out from under itself.
+                    demoted = _affected_rows(
+                        conn.execute(
+                            "UPDATE files SET status='pending', phase='queued', "
+                            "error_message=NULL WHERE id = ? "
+                            "AND status = 'processing' "
+                            "AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL "
+                            "OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)",
+                            (row_id, startup_cutoff, startup_cutoff),
+                        )
                     )
                     conn.commit()
+                if demoted == 0:
+                    # The row went live (or settled) between SELECT and UPDATE:
+                    # a worker owns it now, so enqueuing again would ingest the
+                    # same file twice — the exact defect of issue #1295.
+                    logger.debug(
+                        "Processing row id=%s changed hands after selection; "
+                        "leaving it to its worker",
+                        row_id,
+                    )
+                    await self._release_recovery_file(int(row_id))
+                    continue
 
                 logger.info(
                     "Recovered stuck processing row id=%s: status=pending, phase=queued",
@@ -3981,6 +4196,7 @@ class BackgroundProcessor:
         _recovery_claim: bool = False,
         _dedupe_existing_job: bool = False,
         conn: Optional[sqlite3.Connection] = None,
+        attempt_metadata: Optional[dict[str, Any]] = None,
     ) -> bool:
         """
         Add a file to the processing queue.
@@ -4098,6 +4314,8 @@ class BackgroundProcessor:
                     owned = not conn.in_transaction
                     if owned:
                         conn.execute("BEGIN IMMEDIATE")
+                    else:
+                        conn.execute("SAVEPOINT ingest_attempt_enqueue")
                     try:
                         if _dedupe_existing_job and file_id is not None:
                             row = conn.execute(
@@ -4110,6 +4328,8 @@ class BackgroundProcessor:
                             if row is not None:
                                 if owned:
                                     conn.commit()
+                                else:
+                                    conn.execute("RELEASE SAVEPOINT ingest_attempt_enqueue")
                                 return "in_progress"
                         lease = self._make_ingest_lease(conn)
                         if file_id is None:
@@ -4120,12 +4340,27 @@ class BackgroundProcessor:
                             )
                         else:
                             inserted = lease.enqueue(INGESTION_QUEUE, payload)
+                        if inserted is not None and file_id is not None:
+                            if attempt_metadata is not None:
+                                _record_ingest_attempt(conn, file_id, vault_id, attempt_metadata, inserted)
+                            elif _recovery_claim:
+                                attempt_id = _unsettled_legacy_attempt(conn, file_id, vault_id)
+                                if attempt_id is not None:
+                                    conn.execute(
+                                        "UPDATE file_ingest_attempts SET job_id=? WHERE id=?",
+                                        (inserted, attempt_id),
+                                    )
                         if owned:
                             conn.commit()
+                        else:
+                            conn.execute("RELEASE SAVEPOINT ingest_attempt_enqueue")
                         return inserted
                     except BaseException:
                         if owned:
                             conn.rollback()
+                        else:
+                            conn.execute("ROLLBACK TO SAVEPOINT ingest_attempt_enqueue")
+                            conn.execute("RELEASE SAVEPOINT ingest_attempt_enqueue")
                         raise
 
             try:
@@ -4172,6 +4407,9 @@ class BackgroundProcessor:
             file_hash=file_hash,
             recovery_claim=_recovery_claim,
             job_id=job_id,
+            attempt_recorded=(
+                asyncio.Event() if job_id is None and file_id is not None and attempt_metadata is not None else None
+            ),
         )
         if job_insert_suppressed:
             # An equivalent non-terminal job already holds this path's
@@ -4189,6 +4427,15 @@ class BackgroundProcessor:
                 self.processor.clear_cancel(file_id)
             logger.debug(f"Enqueued file to jobs lease: {file_path} (job_id={job_id})")
             return True
+        if _recovery_claim and file_id is not None and self.processor.pool is not None:
+            def restore_attempt() -> int | None:
+                with self.processor.pool.connection() as attempt_conn:
+                    return _unsettled_legacy_attempt(attempt_conn, file_id, vault_id)
+
+            try:
+                task.user_attempt_id = await asyncio.to_thread(restore_attempt)
+            except Exception:
+                logger.warning("Could not restore ingestion attempt for file %s", file_id, exc_info=True)
         if file_id is not None:
             async with self._active_file_ids_lock:
                 self._mark_file_queued_locked(file_id)
@@ -4203,6 +4450,23 @@ class BackgroundProcessor:
             if reservation_added:
                 await self._release_recovery_file(file_id)
             raise
+        if file_id is not None and attempt_metadata is not None:
+            def _record_legacy_attempt() -> int:
+                with (
+                    nullcontext(conn) if conn is not None else self.processor.pool.connection()
+                ) as attempt_conn:
+                    owned = not attempt_conn.in_transaction
+                    try:
+                        attempt_id = _record_ingest_attempt(attempt_conn, file_id, vault_id, attempt_metadata, None)
+                        if owned:
+                            attempt_conn.commit()
+                        return attempt_id
+                    except BaseException:
+                        if owned and attempt_conn.in_transaction:
+                            attempt_conn.rollback()
+                        raise
+
+            await _finish_accepted_attempt(task, lambda: asyncio.to_thread(_record_legacy_attempt))
         logger.debug(f"Enqueued file: {file_path} (file_id={file_id})")
         return True
 
@@ -4770,7 +5034,9 @@ class BackgroundProcessor:
                     with self.processor.pool.connection() as conn:
                         return conn.execute(
                             "SELECT status, worker_id, progress_at,"
-                            " started_at, created_at FROM jobs WHERE id = ?",
+                            " started_at, created_at,"
+                            " strftime('%Y-%m-%d %H:%M:%f', 'now') AS observed_at"
+                            " FROM jobs WHERE id = ?",
                             (job_id,),
                         ).fetchone()
 
@@ -4804,7 +5070,11 @@ class BackgroundProcessor:
                 )
                 if watermark is None:
                     continue
-                age = _stall_watermark_age_seconds(str(watermark))
+                # Use the same SQLite time source as the watermark and
+                # janitor cutoff, in the same snapshot as the row.
+                age = _stall_watermark_age_seconds(
+                    str(watermark), str(probe["observed_at"])
+                )
                 if age is None:
                     continue
                 if age >= budget:
@@ -6607,6 +6877,8 @@ class BackgroundProcessor:
                         return
                     self._active_file_ids.add(leased_id)
                     lease_registered = True
+            if task.attempt_recorded is not None:
+                await task.attempt_recorded.wait()
             await self._process_task(task)
         finally:
             self.queue.task_done()
@@ -6677,6 +6949,28 @@ class BackgroundProcessor:
         )
         logger.debug(f"Successfully processed: {task.file_path}")
 
+    async def _settle_memory_ingest_attempt(self, task: TaskItem, cancelled: bool = False) -> None:
+        if task.user_attempt_id is None or self.processor.pool is None:
+            return
+
+        def settle() -> None:
+            with self.processor.pool.connection() as conn:
+                conn.execute(
+                    "UPDATE file_ingest_attempts SET settled_status = CASE WHEN ? THEN 'cancelled' "
+                    "ELSE (SELECT CASE WHEN status IN ('indexed', 'partial', 'error') THEN status END "
+                    "FROM files WHERE files.id = file_ingest_attempts.file_id "
+                    "AND files.vault_id = file_ingest_attempts.vault_id) END "
+                    "WHERE id = ? AND file_id = ? AND vault_id = ? AND settled_status IS NULL "
+                    "AND id = (SELECT MAX(id) FROM file_ingest_attempts WHERE file_id=? AND vault_id=?)",
+                    (cancelled, task.user_attempt_id, task.file_id, task.vault_id, task.file_id, task.vault_id),
+                )
+                conn.commit()
+
+        try:
+            await asyncio.to_thread(settle)
+        except Exception:
+            logger.warning("Could not settle ingestion attempt %s", task.user_attempt_id, exc_info=True)
+
     async def _process_task(self, task: TaskItem) -> None:
         """
         Process a single task with retry logic.
@@ -6704,6 +6998,7 @@ class BackgroundProcessor:
                 task.file_path,
                 task.file_id,
             )
+            await self._settle_memory_ingest_attempt(task, cancelled=True)
             return
         logger.info(
             f"Processing file (attempt {task.attempt},"
@@ -6720,6 +7015,7 @@ class BackgroundProcessor:
             # issue #783: user cancellation — unwind, never retry, never
             # land status='error'.
             await self._handle_cancellation(task, exc)
+            await self._settle_memory_ingest_attempt(task, cancelled=True)
         except DocumentProcessingError as e:
             logger.error(
                 f"Processing error (path_len={len(task.file_path)},"
@@ -6735,6 +7031,8 @@ class BackgroundProcessor:
             )
             logger.debug(f"Unexpected error processing {task.file_path}: {e}")
             await self._handle_failure(task, e)
+        else:
+            await self._settle_memory_ingest_attempt(task)
 
     async def _handle_failure(self, task: TaskItem, error: BaseException | str) -> None:
         """
@@ -6801,6 +7099,7 @@ class BackgroundProcessor:
                 classify_ingest_error(error),
             )
             self._mark_task_permanently_failed(task, error)
+            await self._settle_memory_ingest_attempt(task)
             return
 
         if task.attempt < self.max_retries or (
@@ -6846,6 +7145,7 @@ class BackgroundProcessor:
                 file_id=task.file_id,
                 file_hash=task.file_hash,
                 recovery_claim=task.recovery_claim,
+                user_attempt_id=task.user_attempt_id,
             )
             retry_scheduled = self._schedule_retry(
                 queue=self.queue, item=new_task, delay=delay
@@ -6930,6 +7230,7 @@ class BackgroundProcessor:
                 task.recovery_claim = False
         else:
             self._mark_task_permanently_failed(task, error)
+            await self._settle_memory_ingest_attempt(task)
 
     def _mark_task_permanently_failed(
         self, task: TaskItem, error: BaseException | str

@@ -104,6 +104,9 @@ from app.api.deps import (
 from app.config import settings
 from app.limiter import limiter
 from app.models.database import SQLiteConnectionPool
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.background_tasks import BackgroundProcessor
 from app.services.document_artifacts import RASTER_IMAGE_EXTENSIONS
@@ -378,10 +381,15 @@ def _map_storage_error(exc: DraftInputStorageError) -> DraftRoomHTTPError:
     return DraftRoomHTTPError(status_code, str(exc), exc.code)
 
 
-async def _run_store(func: Callable[[], T]) -> T:
-    """Run a blocking ``DraftStore`` call off the event loop, mapping its errors."""
+async def _run_store(conn: sqlite3.Connection, func: Callable[[], T]) -> T:
+    """Run a blocking ``DraftStore`` call off the event loop, mapping its errors.
+
+    Issue #1292: the store writes through the request-scoped connection, so the
+    work takes a worker token on that connection's lease. Without it a
+    cancellation would let ``get_db`` release and requeue a handle the store is
+    still using."""
     try:
-        return await asyncio.to_thread(func)
+        return await to_thread_on_connection(conn, func)
     except DraftStoreError as exc:
         raise _map_store_error(exc) from exc
 
@@ -1463,7 +1471,7 @@ async def _build_summary(
     evaluate: Callable,
     user: dict,
 ) -> DraftSummary:
-    extras = await asyncio.to_thread(_sync_summary_extras, conn, store, draft)
+    extras = await to_thread_on_connection(conn, _sync_summary_extras, conn, store, draft)
     vault_access = await _vault_access_label(evaluate, user, draft.vault_id)
     return DraftSummary(
         id=draft.id,
@@ -1497,7 +1505,7 @@ async def _build_detail(
     evaluate: Callable,
     user: dict,
 ) -> DraftDetail:
-    extras = await asyncio.to_thread(_sync_detail_extras, conn, store, draft)
+    extras = await to_thread_on_connection(conn, _sync_detail_extras, conn, store, draft)
     vault_access = await _vault_access_label(evaluate, user, draft.vault_id)
     current = extras["current"]
     active_job = extras["active_job"]
@@ -2124,7 +2132,9 @@ async def _provider_reachable(base_url: str) -> bool:
 
 async def _preflight_providers(sensitive: bool) -> None:
     """Fail fast when a provider the compile will call is unreachable."""
-    _assert_provider_policy(sensitive=sensitive)
+    # Issue #1289: `_assert_provider_policy` reaches DNS for every logical
+    # mode, so the whole gate runs on a worker thread instead of the loop.
+    await asyncio.to_thread(_assert_provider_policy, sensitive=sensitive)
     for logical_mode in ("thinking", "instant", "editorial"):
         base_url = _provider_base_url_for_mode(logical_mode)
         if not base_url:
@@ -2971,7 +2981,11 @@ def _sync_mark_ready(
 
 
 async def _assert_waiver_text_unchanged(
-    store: DraftStore, draft_id: int, owner_id: int, finding: DraftFindingRecord
+    conn: sqlite3.Connection,
+    store: DraftStore,
+    draft_id: int,
+    owner_id: int,
+    finding: DraftFindingRecord,
 ) -> None:
     """A waiver is only valid against unchanged text (SPEC section 8.2/12.5.6).
 
@@ -2986,7 +3000,7 @@ async def _assert_waiver_text_unchanged(
         or finding.span_text_sha256 is None
     ):
         return
-    revision = await _run_store(
+    revision = await _run_store(conn,
         lambda: store.get_revision(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -3111,7 +3125,7 @@ async def create_draft(
     await _require_vault_read(evaluate, user, body.vault_id)
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(
+    draft = await _run_store(db,
         lambda: store.create_draft(
             vault_id=body.vault_id,
             created_by=owner_id,
@@ -3138,7 +3152,7 @@ async def list_drafts(
 ) -> PaginatedResponse[DraftSummary]:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    drafts, total = await _run_store(
+    drafts, total = await _run_store(db,
         lambda: store.list_drafts(
             owner_id=owner_id,
             vault_id=vault_id,
@@ -3164,12 +3178,13 @@ async def get_draft_detail(
 ) -> DraftDetail:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
     return await _build_detail(db, store, draft, evaluate, user)
 
 
 @router.patch("/drafts/{draft_id}", response_model=DraftSummary)
+@router.post("/drafts/{draft_id}", response_model=DraftSummary, include_in_schema=False)
 async def update_draft(
     draft_id: int,
     body: DraftUpdateRequest,
@@ -3181,14 +3196,14 @@ async def update_draft(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
     brief_json = None
     if body.brief is not None:
         brief_json = json.dumps(
             body.brief.model_dump(), sort_keys=True, separators=(",", ":")
         )
-    updated = await _run_store(
+    updated = await _run_store(db,
         lambda: store.update_draft(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -3213,9 +3228,9 @@ async def archive_draft(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    updated = await _run_store(
+    updated = await _run_store(db,
         lambda: store.archive_draft(
             draft_id=draft_id, owner_id=owner_id, lock_version=body.lock_version
         )
@@ -3235,9 +3250,9 @@ async def restore_draft(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    updated = await _run_store(
+    updated = await _run_store(db,
         lambda: store.restore_draft(
             draft_id=draft_id, owner_id=owner_id, lock_version=body.lock_version
         )
@@ -3259,7 +3274,7 @@ async def delete_draft(
     owner_id = int(user["id"])
     store = DraftStore(db)
     # Ownership check first: a draft owned by someone else is 404, never 403.
-    await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     deletion = DraftDeletionService(storage)
 
     # Issue #1068: the deletion service's store-internal commits and the
@@ -3269,7 +3284,7 @@ async def delete_draft(
     # storage error mapping stays verbatim INSIDE the unit.
     async def _unit() -> None:
         try:
-            await asyncio.to_thread(
+            await to_thread_on_connection(db,
                 deletion.delete_draft, store, draft_id=draft_id, owner_id=owner_id
             )
         except DraftStoreError as exc:
@@ -3342,7 +3357,7 @@ async def upload_draft_input(
 
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
 
     # Issue #911: refuse the upload BEFORE staging any bytes or reserving any
@@ -3354,7 +3369,7 @@ async def upload_draft_input(
     # Cheap pre-check on count before streaming bytes (SPEC section 6.2); the
     # byte-total limit is re-checked atomically inside reserve_input once the
     # upload's real size is known.
-    existing_inputs = await _run_store(
+    existing_inputs = await _run_store(db,
         lambda: store.list_inputs(draft_id=draft_id, owner_id=owner_id)
     )
     if len(existing_inputs) >= settings.draft_max_inputs:
@@ -3378,7 +3393,7 @@ async def upload_draft_input(
         raise _map_storage_error(exc) from exc
 
     try:
-        input_record = await _run_store(
+        input_record = await _run_store(db,
             lambda: store.reserve_input(
                 draft_id=draft_id,
                 owner_id=owner_id,
@@ -3481,7 +3496,7 @@ async def upload_draft_input(
             async with db_pool.connection_async() as commit_conn:
                 commit_store = DraftStore(commit_conn)
                 try:
-                    return await _run_store(
+                    return await _run_store(commit_conn,
                         lambda: commit_store.enqueue_parse_job(
                             draft_id=draft_id,
                             owner_id=owner_id,
@@ -3615,6 +3630,7 @@ async def upload_draft_input(
 
 
 @router.patch("/drafts/{draft_id}/inputs/{input_id}", response_model=DraftInput)
+@router.post("/drafts/{draft_id}/inputs/{input_id}", response_model=DraftInput, include_in_schema=False)
 async def update_draft_input(
     draft_id: int,
     input_id: int,
@@ -3627,19 +3643,19 @@ async def update_draft_input(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
 
     locked_spans_json = None
     if body.locked_spans is not None:
-        parsed_text = await _run_store(
+        parsed_text = await _run_store(db,
             lambda: store.get_input_parsed_text(
                 draft_id=draft_id, owner_id=owner_id, input_id=input_id
             )
         )
         locked_spans_json = _validate_locked_spans(body.locked_spans, parsed_text)
 
-    updated = await _run_store(
+    updated = await _run_store(db,
         lambda: store.update_input_metadata(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -3651,7 +3667,7 @@ async def update_draft_input(
             locked_spans_json=locked_spans_json,
         )
     )
-    active_job_id, last_job_id = await asyncio.to_thread(
+    active_job_id, last_job_id = await to_thread_on_connection(db,
         lambda: (
             store.get_active_parse_job_id(input_id),
             store.get_last_parse_job_id(input_id),
@@ -3672,12 +3688,12 @@ async def get_draft_input_content(
 ) -> DraftInputContent:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    record = await _run_store(
+    record = await _run_store(db,
         lambda: store.get_input(draft_id=draft_id, owner_id=owner_id, input_id=input_id)
     )
-    parsed_text = await _run_store(
+    parsed_text = await _run_store(db,
         lambda: store.get_input_parsed_text(
             draft_id=draft_id, owner_id=owner_id, input_id=input_id
         )
@@ -3700,11 +3716,11 @@ async def delete_draft_input(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
     deletion = DraftDeletionService(storage)
     try:
-        await asyncio.to_thread(
+        await to_thread_on_connection(db,
             deletion.delete_input,
             store,
             draft_id=draft_id,
@@ -3733,9 +3749,9 @@ async def list_draft_jobs(
 ) -> PaginatedResponse[DraftJob]:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    jobs, total = await _run_store(
+    jobs, total = await _run_store(db,
         lambda: store.list_jobs(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -3760,9 +3776,9 @@ async def get_draft_job(
 ) -> DraftJob:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    job = await _run_store(
+    job = await _run_store(db,
         lambda: store.get_job(draft_id=draft_id, owner_id=owner_id, job_id=job_id)
     )
     return _to_job(job)
@@ -3789,14 +3805,14 @@ async def list_draft_job_stages(
     """
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
     # Resolve the job through its owning draft first: a child ID alone is
     # never sufficient authorization (SPEC section 9.1 rule 5).
-    await _run_store(
+    await _run_store(db,
         lambda: store.get_job(draft_id=draft_id, owner_id=owner_id, job_id=job_id)
     )
-    stages, total = await _run_store(
+    stages, total = await _run_store(db,
         lambda: (
             store.list_stages(
                 job_id=job_id, limit=per_page, offset=max(page - 1, 0) * per_page
@@ -3835,7 +3851,7 @@ async def cancel_draft_job(
     # is absorbed until the audit row is written, then re-raised.
     async def _unit() -> None:
         nonlocal job
-        job = await _run_store(
+        job = await _run_store(db,
             lambda: store.request_job_cancel(
                 draft_id=draft_id, owner_id=owner_id, job_id=job_id
             )
@@ -3885,9 +3901,9 @@ async def retry_draft_job(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    parent = await _run_store(
+    parent = await _run_store(db,
         lambda: store.get_job(draft_id=draft_id, owner_id=owner_id, job_id=job_id)
     )
 
@@ -3902,7 +3918,7 @@ async def retry_draft_job(
         # poll loop as uploads — refuse it when no live worker can claim it
         # (after the ownership fetch above, before any new row).
         _require_draft_worker(draft_worker)
-        job = await _run_store(
+        job = await _run_store(db,
             lambda: store.retry_parse_job(
                 draft_id=draft_id,
                 owner_id=owner_id,
@@ -3951,7 +3967,7 @@ async def retry_draft_job(
             "normalized": normalized,
         }
 
-    prepared = await _run_store(_prepare_retry)
+    prepared = await _run_store(db, _prepare_retry)
     current_revision = prepared["current_revision"]
     base_revision_id = current_revision.id if current_revision else None
     fingerprint = _request_fingerprint(
@@ -3968,7 +3984,7 @@ async def retry_draft_job(
     # Provider preflight runs before any job row exists, but a genuine
     # Idempotency-Key replay returns the stored job and must not depend on a
     # live provider probe.
-    if not await _run_store(
+    if not await _run_store(db,
         lambda: _sync_is_idempotent_replay(
             db,
             draft_id=draft_id,
@@ -3989,7 +4005,7 @@ async def retry_draft_job(
     # written, then re-raised.
     async def _unit() -> None:
         nonlocal job
-        new_job_id, created = await _run_store(
+        new_job_id, created = await _run_store(db,
             lambda: _sync_enqueue_compile(
                 db,
                 draft_id=draft_id,
@@ -4007,7 +4023,7 @@ async def retry_draft_job(
                 worker_available=worker_ok,
             )
         )
-        job = await _run_store(
+        job = await _run_store(db,
             lambda: store.get_job(
                 draft_id=draft_id, owner_id=owner_id, job_id=new_job_id
             )
@@ -4064,7 +4080,7 @@ async def compile_draft(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
     if (getattr(draft, "mode", "") or "") == "rewrite":
         _assert_rewrite_has_manuscript(draft_id, db)
@@ -4093,7 +4109,7 @@ async def compile_draft(
             "normalized": normalized,
         }
 
-    prepared = await _run_store(_prepare_compile)
+    prepared = await _run_store(db, _prepare_compile)
     fingerprint = _request_fingerprint(
         operation="compile",
         draft=draft,
@@ -4105,7 +4121,7 @@ async def compile_draft(
     # Provider preflight runs before any job row exists, but a genuine
     # Idempotency-Key replay returns the stored job and must not depend on a
     # live provider probe.
-    if not await _run_store(
+    if not await _run_store(db,
         lambda: _sync_is_idempotent_replay(
             db,
             draft_id=draft_id,
@@ -4129,7 +4145,7 @@ async def compile_draft(
     # along inside the unit unchanged.
     async def _unit() -> None:
         nonlocal job
-        job_id, created = await _run_store(
+        job_id, created = await _run_store(db,
             lambda: _sync_enqueue_compile(
                 db,
                 draft_id=draft_id,
@@ -4147,7 +4163,7 @@ async def compile_draft(
                 worker_available=worker_ok,
             )
         )
-        job = await _run_store(
+        job = await _run_store(db,
             lambda: store.get_job(draft_id=draft_id, owner_id=owner_id, job_id=job_id)
         )
         if created:
@@ -4174,7 +4190,7 @@ async def compile_draft(
             # Idempotent replay. The job's request snapshot is a large body, so it
             # is fetched explicitly through the store's dedicated accessor rather
             # than being carried on the DraftJob summary (SPEC section 8.2).
-            stored = await _run_store(
+            stored = await _run_store(db,
                 lambda: store.get_job_json_field(job_id=job_id, field="input_json")
             )
             await drain_audit(
@@ -4286,9 +4302,9 @@ async def list_draft_revisions(
 ) -> PaginatedResponse[DraftRevisionSummary]:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    revisions, total = await _run_store(
+    revisions, total = await _run_store(db,
         lambda: store.list_revisions(
             draft_id=draft_id, owner_id=owner_id, page=page, per_page=per_page
         )
@@ -4313,9 +4329,9 @@ async def get_draft_revision(
 ) -> DraftRevisionDetail:
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    revision = await _run_store(
+    revision = await _run_store(db,
         lambda: store.get_revision(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -4340,9 +4356,9 @@ async def create_draft_revision(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    revision = await _run_store(
+    revision = await _run_store(db,
         lambda: store.create_manual_revision(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -4394,7 +4410,7 @@ async def mark_revision_ready(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
 
     # Issue #1068: _sync_mark_ready's store-internal commit and the
@@ -4402,7 +4418,7 @@ async def mark_revision_ready(
     # delivered exactly at the commit await (after the commit work completed)
     # is absorbed until the audit row is written, then re-raised.
     async def _unit() -> None:
-        audit = await _run_store(
+        audit = await _run_store(db,
             lambda: _sync_mark_ready(
                 db,
                 draft_id=draft_id,
@@ -4423,7 +4439,7 @@ async def mark_revision_ready(
         )
 
     await drained_unit(_unit())
-    updated = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    updated = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     return await _build_summary(db, store, updated, evaluate, user)
 
 
@@ -4467,9 +4483,9 @@ async def export_draft_revision(
         )
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    revision = await _run_store(
+    revision = await _run_store(db,
         lambda: store.get_revision(
             draft_id=draft_id,
             owner_id=owner_id,
@@ -4503,7 +4519,7 @@ async def export_draft_revision(
     else:
         tag = "REVIEW"
     approval_status = "ready" if is_ready else "not_ready"
-    open_blockers = await _run_store(
+    open_blockers = await _run_store(db,
         lambda: store.count_open_blockers(
             draft_id=draft_id, owner_id=owner_id, revision_id=revision.id
         )
@@ -4516,7 +4532,7 @@ async def export_draft_revision(
     # delivered exactly at the commit await (after the commit work completed)
     # is absorbed until the audit row is written, then re-raised.
     async def _unit() -> None:
-        await _run_store(
+        await _run_store(db,
             lambda: store.record_event(
                 draft_id=draft_id,
                 owner_id=owner_id,
@@ -4812,7 +4828,7 @@ async def promote_draft_source(
 
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_write(evaluate, user, draft.vault_id)
 
     if draft.status == "archived":
@@ -4833,7 +4849,7 @@ async def promote_draft_source(
     # effect (copied bytes, `files` row, `draft_promotions` row, enqueue) —
     # see `_validate_promotion_organization` for why this must run first.
     if body.folder_id is not None or body.tag_ids:
-        await asyncio.to_thread(
+        await to_thread_on_connection(db,
             _validate_promotion_organization,
             db,
             vault_id=draft.vault_id,
@@ -4857,7 +4873,7 @@ async def promote_draft_source(
     async def _unit() -> None:
         nonlocal result, revision_fact_status, was_ready_revision
         if body.source_type == "input":
-            input_record = await _run_store(
+            input_record = await _run_store(db,
                 lambda: store.get_input(
                     draft_id=draft_id, owner_id=owner_id, input_id=body.source_id
                 )
@@ -4883,7 +4899,7 @@ async def promote_draft_source(
                 draft_id=draft_id,
             )
         else:
-            revision_record = await _run_store(
+            revision_record = await _run_store(db,
                 lambda: store.get_revision(
                     draft_id=draft_id,
                     owner_id=owner_id,
@@ -4922,7 +4938,7 @@ async def promote_draft_source(
         organization_error: Optional[str] = None
         if body.folder_id is not None or body.tag_ids:
             try:
-                await asyncio.to_thread(
+                await to_thread_on_connection(db,
                     _apply_promotion_organization,
                     db,
                     vault_id=draft.vault_id,
@@ -4950,7 +4966,7 @@ async def promote_draft_source(
         # never happened.
         draft_event_error: Optional[str] = None
         try:
-            await _run_store(
+            await _run_store(db,
                 lambda: store.record_event(
                     draft_id=draft_id,
                     owner_id=owner_id,
@@ -5051,17 +5067,17 @@ async def list_draft_evidence(
     """
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
 
     if job_id is not None:
         # Resolve through the owning draft before the evidence query.
-        await _run_store(
+        await _run_store(db,
             lambda: store.get_job(draft_id=draft_id, owner_id=owner_id, job_id=job_id)
         )
         resolved_job_id: Optional[int] = job_id
     else:
-        current = await _run_store(
+        current = await _run_store(db,
             lambda: store.get_current_revision(draft_id=draft_id, owner_id=owner_id)
         )
         resolved_job_id = current.job_id if current else None
@@ -5070,7 +5086,7 @@ async def list_draft_evidence(
             items=[], total=0, page=page, per_page=per_page
         )
 
-    records, total = await _run_store(
+    records, total = await _run_store(db,
         lambda: (
             store.list_evidence(
                 job_id=resolved_job_id,
@@ -5110,12 +5126,12 @@ async def list_draft_claims(
         )
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
 
     if revision_id is not None:
         # Constrain the revision through the owning draft before reading claims.
-        revision = await _run_store(
+        revision = await _run_store(db,
             lambda: store.get_revision(
                 draft_id=draft_id,
                 owner_id=owner_id,
@@ -5124,7 +5140,7 @@ async def list_draft_claims(
             )
         )
     else:
-        revision = await _run_store(
+        revision = await _run_store(db,
             lambda: store.get_current_revision(draft_id=draft_id, owner_id=owner_id)
         )
     if revision is None:
@@ -5143,8 +5159,8 @@ async def list_draft_claims(
             per_page=per_page,
         )
 
-    claims, total = await _run_store(_load)
-    sources = await _run_store(
+    claims, total = await _run_store(db, _load)
+    sources = await _run_store(db,
         lambda: {
             claim.id: store.list_claim_sources(
                 claim_id=claim.id, limit=_MAX_CLAIM_SOURCES
@@ -5189,7 +5205,7 @@ async def list_draft_findings(
         )
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
 
     # The disposition flags must agree with the disposition route (issue
@@ -5199,7 +5215,7 @@ async def list_draft_findings(
     # ONE store hop and never re-read the drafts row (issue #901 AC3);
     # authorization order is unchanged — ownership, then vault read, then
     # child reads (SPEC 9.1 rule 2).
-    current_revision_id, has_active_compile, findings, total = await _run_store(
+    current_revision_id, has_active_compile, findings, total = await _run_store(db,
         lambda: store.findings_page_after_authorization(
             draft_id=draft_id,
             revision_id=revision_id,
@@ -5272,9 +5288,9 @@ async def dispose_draft_finding(
     _require_enabled()
     owner_id = int(user["id"])
     store = DraftStore(db)
-    draft = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    draft = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     await _require_vault_read(evaluate, user, draft.vault_id)
-    finding = await _run_store(
+    finding = await _run_store(db,
         lambda: _sync_get_finding(
             db, draft_id=draft_id, owner_id=owner_id, finding_id=finding_id
         )
@@ -5298,7 +5314,7 @@ async def dispose_draft_finding(
     async def _unit() -> None:
         nonlocal new_revision
         if body.action == "apply":
-            revision_id = await _run_store(
+            revision_id = await _run_store(db,
                 lambda: _sync_apply_finding(
                     db,
                     draft_id=draft_id,
@@ -5309,7 +5325,7 @@ async def dispose_draft_finding(
                     note=body.note,
                 )
             )
-            new_revision = await _run_store(
+            new_revision = await _run_store(db,
                 lambda: store.get_revision(
                     draft_id=draft_id,
                     owner_id=owner_id,
@@ -5325,7 +5341,7 @@ async def dispose_draft_finding(
                     "valid waiver",
                     "blocker_not_dismissable",
                 )
-            await _run_store(
+            await _run_store(db,
                 lambda: store.dismiss_finding(
                     draft_id=draft_id,
                     finding_id=finding_id,
@@ -5343,8 +5359,10 @@ async def dispose_draft_finding(
                 )
             if not finding.waivable:
                 raise _conflict("this finding is not waivable", "finding_not_waivable")
-            await _assert_waiver_text_unchanged(store, draft_id, owner_id, finding)
-            await _run_store(
+            await _assert_waiver_text_unchanged(
+                db, store, draft_id, owner_id, finding
+            )
+            await _run_store(db,
                 lambda: store.waive_finding(
                     draft_id=draft_id,
                     finding_id=finding_id,
@@ -5391,12 +5409,12 @@ async def dispose_draft_finding(
         )
 
     await drained_unit(_unit())
-    updated = await _run_store(
+    updated = await _run_store(db,
         lambda: _sync_get_finding(
             db, draft_id=draft_id, owner_id=owner_id, finding_id=finding_id
         )
     )
-    refreshed = await _run_store(lambda: store.get_draft(draft_id, owner_id))
+    refreshed = await _run_store(db, lambda: store.get_draft(draft_id, owner_id))
     # The response's currency clause must use the same input the list route
     # uses (issue #901 AC2): the draft's CURRENT revision. Apply already
     # holds it — the splice just created it — so only dismiss/waive pay for
@@ -5404,7 +5422,7 @@ async def dispose_draft_finding(
     current_revision = (
         new_revision
         if new_revision is not None
-        else await _run_store(
+        else await _run_store(db,
             lambda: store.get_current_revision(draft_id=draft_id, owner_id=owner_id)
         )
     )
@@ -5417,7 +5435,7 @@ async def dispose_draft_finding(
                 else (current_revision.id if current_revision is not None else None)
             ),
             draft_status=refreshed.status,
-            has_active_compile=await _run_store(
+            has_active_compile=await _run_store(db,
                 lambda: store.has_active_compile_job(draft_id)
             ),
         ),

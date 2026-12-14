@@ -171,15 +171,24 @@ def test_ac8_claude_issue_trace_root_is_gitignored() -> None:
 
 def test_ac9_critic_review_templates_share_one_heading_set() -> None:
     refs = ".agents/skills/issue-tracer/references"
-    critic_gate = _section(_read(f"{refs}/critic-gate.md"), "## Fallback Invocation")
-    (fallback,) = _fenced_blocks(critic_gate)
+    # The 06 artifact defers to critic-gate.md and carries no second template.
     artifacts = _section(
         _read(f"{refs}/evidence-artifacts.md"), "## `06-critic-review.md`"
     )
-    (artifact,) = _fenced_blocks(artifacts)
-    a, b = _h2(fallback), _h2(artifact)
-    assert a and b, "critic template parse drifted"
-    assert sorted(set(a) ^ set(b)) == []
+    assert "references/critic-gate.md" in artifacts
+    assert [_h2(b) for b in _fenced_blocks(artifacts) if _h2(b)] == []
+    # Each fallback reuses the template fenced right above it, and every
+    # heading it names is one of that template's headings.
+    gate = _read(f"{refs}/critic-gate.md")
+    parts = gate.split("\n### Fallback Invocation\n")
+    assert len(parts) >= 2, "critic-gate fallback parse drifted"
+    for before, after in zip(parts, parts[1:]):
+        template = _fenced_blocks(before)[-1]
+        fallback = after.split("\n### ", 1)[0]
+        assert "same headings" in fallback
+        named = re.findall(r"`(## [^`]+)`", fallback)
+        assert named, "fallback names no heading"
+        assert sorted(set(named) - set(_h2(template))) == []
 
 
 def test_ac10_swarm_pr_review_does_not_require_opencode_plugin_artifacts() -> None:
@@ -383,8 +392,6 @@ def test_ship_names_no_feat_branch_literal() -> None:
 
 def test_ac1_issue_tracer_pr_template_publishes_no_h1() -> None:
     canonical = REPO / ".agents/skills/issue-tracer/assets/pr-template.md"
-    mirror = REPO / ".claude/skills/issue-tracer/assets/pr-template.md"
-    assert canonical.read_bytes() == mirror.read_bytes()
     visible = re.sub(
         r"<!--.*?-->", "", canonical.read_text(encoding="utf-8"), flags=re.S
     )

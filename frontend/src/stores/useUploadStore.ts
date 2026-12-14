@@ -94,6 +94,7 @@ export interface UploadFile {
   status: UploadStatus;
   error?: string;
   documentId?: string;
+  batchId?: string;
   /** Backend chunk count once indexing succeeds (informational). */
   chunkCount?: number | null;
   /** Raw backend phase string, e.g. "embedding". */
@@ -119,6 +120,18 @@ export interface UploadFile {
   pollingStopped?: boolean;
   /** True once the long-running banner should be shown (>= 30 min processing). */
   longRunning?: boolean;
+}
+
+function uploadBatchId(): string | undefined {
+  const browserCrypto = globalThis.crypto;
+  if (!browserCrypto) return undefined;
+  if (browserCrypto.randomUUID) return browserCrypto.randomUUID();
+  // getRandomValues is also available on non-secure LAN origins.
+  const bytes = browserCrypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
 }
 
 interface UploadState {
@@ -324,17 +337,15 @@ export const useUploadStore = create<UploadState>((set, get) => {
   const runTransfer = async (
     uploadId: string,
     file: File,
-    vaultId: number | null
+    vaultId: number | null,
+    batchId?: string
   ): Promise<void> => {
     const generation = uploadGeneration;
     try {
-      const uploadResult = await uploadDocument(
-        file,
-        (progress) => {
-          get().updateUploadProgress(uploadId, progress);
-        },
-        vaultId ?? undefined
-      );
+      const onProgress = (progress: number) => get().updateUploadProgress(uploadId, progress);
+      const uploadResult = batchId
+        ? await uploadDocument(file, onProgress, vaultId ?? undefined, batchId)
+        : await uploadDocument(file, onProgress, vaultId ?? undefined);
 
       if (generation !== uploadGeneration) return;
       // Network upload finished. Don't claim "indexed" — the backend
@@ -401,9 +412,11 @@ export const useUploadStore = create<UploadState>((set, get) => {
       };
 
       const now = Date.now();
+      const batchId = acceptedFiles.length > 1 ? uploadBatchId() : undefined;
       const newUploads: UploadFile[] = acceptedFiles.map((file) => ({
         id: generateId(file),
         file,
+        batchId,
         uploadProgress: 0,
         progress: 0,
         processingProgress: null,
@@ -584,7 +597,7 @@ export const useUploadStore = create<UploadState>((set, get) => {
           return;
         }
         get().setStatus(next.id, "uploading");
-        void runTransfer(next.id, next.file, activeVaultId);
+        void runTransfer(next.id, next.file, activeVaultId, next.batchId);
       }
     },
 

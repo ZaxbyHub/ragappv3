@@ -412,6 +412,11 @@ export function WikiPageDetail({ page, onBack, onEdit, onDelete }: WikiPageDetai
         <div className="flex gap-2 flex-wrap">
           <Badge variant="default" className="capitalize">{page.page_type}</Badge>
           <Badge variant="default" className="capitalize">{page.status}</Badge>
+          {page.source_memory_missing && (
+            <Badge variant="outline" aria-label="Source memory removed">
+              Source memory removed
+            </Badge>
+          )}
           {page.confidence > 0 && (
             <Badge variant="default" className="capitalize">confidence: {(page.confidence * 100).toFixed(0)}%</Badge>
           )}

@@ -31,6 +31,12 @@ def _table_mock():
     t = MagicMock()
     t.count_rows = AsyncMock(return_value=0)
     t.list_indices = AsyncMock(return_value=[])
+    metadata_probe = MagicMock()
+    metadata_probe.where.return_value = metadata_probe
+    metadata_probe.select.return_value = metadata_probe
+    metadata_probe.limit.return_value = metadata_probe
+    metadata_probe.to_list = AsyncMock(return_value=[])
+    t.query.return_value = metadata_probe
     # Single-scale path: table.search → query with chainable limit().to_list()
     query_mock = MagicMock()
     query_mock.distance_type.return_value = query_mock
@@ -207,7 +213,7 @@ class TestAdversarialScaleStringParsing(unittest.IsolatedAsyncioTestCase):
         store.db = mock_db
         store.table = _table_mock()
 
-        # Scale string with duplicates - code doesn't deduplicate, tests behavior
+        # Duplicate scale entries should trigger only one query per unique scale.
         with patch("app.services.vector_store.settings") as mock_settings:
             mock_settings.multi_scale_indexing_enabled = True
             mock_settings.multi_scale_chunk_sizes = "512,512,1024,1024"
@@ -215,8 +221,7 @@ class TestAdversarialScaleStringParsing(unittest.IsolatedAsyncioTestCase):
 
             await store.search(embedding=[0.0] * self.embedding_dim, limit=10)
 
-        # Code should search all 4 entries (no deduplication)
-        self.assertEqual(len(queried_scales), 4)
+        self.assertEqual(queried_scales, ["512", "1024"])
 
     @pytest.mark.asyncio
     async def test_empty_strings_filtered_out(self):

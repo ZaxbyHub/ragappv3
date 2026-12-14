@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import apiClient, { withMethodOverride } from "@/lib/api";
+import apiClient from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -262,7 +262,7 @@ function VaultGroupAccessPanelState({
       await apiClient.post(
         `/vaults/${vaultId}/group-access/${groupId}`,
         { permission: newPermission },
-        withMethodOverride({ signal: token.controller.signal })
+        { signal: token.controller.signal }
       );
       if (!isCurrentMutation(token)) return;
       toast.success("Permission updated");
