@@ -3631,7 +3631,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1836                 cursor = conn.execute(\n1837                     f\"\"\"\n1838                     UPDATE files\n1839                     SET enrichment_status = {status_sql},\n1840                         enrichment_error = ?,\n1841                         enrichment_updated_at = ?\n1842                     {where}\n1843                     \"\"\",\n1844                     params,\n",
+      "code": "1864                 cursor = conn.execute(\n1865                     f\"\"\"\n1866                     UPDATE files\n1867                     SET enrichment_status = {status_sql},\n1868                         enrichment_error = ?,\n1869                         enrichment_updated_at = ?\n1870                     {where}\n1871                     \"\"\",\n1872                     params,\n",
       "col_offset": 20,
       "end_col_offset": 23,
       "filename": "backend/app/services/document_processor.py",
@@ -3642,22 +3642,22 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1837,
+      "line_number": 1865,
       "line_range": [
-        1837,
-        1838,
-        1839,
-        1840,
-        1841,
-        1842,
-        1843
+        1865,
+        1866,
+        1867,
+        1868,
+        1869,
+        1870,
+        1871
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2673                     conn.execute(\n2674                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2675                         clear_ids,\n",
+      "code": "2701                     conn.execute(\n2702                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2703                         clear_ids,\n",
       "col_offset": 24,
       "end_col_offset": 81,
       "filename": "backend/app/services/document_processor.py",
@@ -3668,9 +3668,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2674,
+      "line_number": 2702,
       "line_range": [
-        2674
+        2702
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
