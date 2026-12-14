@@ -1,0 +1,19 @@
+# escape=`
+FROM mcr.microsoft.com/windows/servercore:ltsc2022@sha256:0b20e2a69f6596cccca3921b52c6d7c3590fe462885b33c9b2e65f5205357764
+SHELL ["powershell", "-NoLogo", "-NoProfile", "-Command", "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue';"]
+ENV NODE_URL=https://nodejs.org/dist/v22.22.2/node-v22.22.2-win-x64.zip `
+    NODE_SHA256=7c93e9d92bf68c07182b471aa187e35ee6cd08ef0f24ab060dfff605fcc1c57c `
+    npm_config_cache=C:\npm-cache
+RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\npm-cache | Out-Null; `
+    Invoke-WebRequest -UseBasicParsing $env:NODE_URL -OutFile C:\Tools\node.zip; `
+    if ((Get-FileHash C:\Tools\node.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:NODE_SHA256) { throw 'Node digest mismatch' }; `
+    Expand-Archive C:\Tools\node.zip C:\Tools\node-dist; Move-Item C:\Tools\node-dist\node-v22.22.2-win-x64 C:\Tools\node; Remove-Item C:\Tools\node.zip
+ENV PATH=C:\Tools\node;${PATH}
+WORKDIR C:\src
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --engine-strict --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+COPY frontend/ .
+RUN icacls C:\src /grant 'ContainerUser:(OI)(CI)M' /T /C | Out-Null; `
+    icacls C:\npm-cache /grant 'ContainerUser:(OI)(CI)M' /T /C | Out-Null; node --version; npm --version
+USER ContainerUser
+CMD ["npm", "run", "test:coverage"]
