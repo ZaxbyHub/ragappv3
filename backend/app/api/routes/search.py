@@ -33,6 +33,13 @@ from app.limiter import limiter
 from app.models.db_lease import (
     to_thread_on_connection,
 )
+from app.services.admission import (
+    AdmissionClass,
+    AdmissionRejected,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.document_retrieval import (
     _strip_reupload_hash,
     sanitize_wire_filename,
@@ -180,7 +187,14 @@ async def search(
 
     try:
         # Generate embedding for the query
-        query_embedding = await embedding_service.embed_single(body.query)
+        async with get_admission_controller().admit(
+            AdmissionClass.EMBEDDING,
+            deadline=bounded_embedding_deadline(
+                settings.admission_deadline_seconds
+            ),
+        ) as lease:
+            with mark_embedding_admission(lease):
+                query_embedding = await embedding_service.embed_single(body.query)
 
         # Initialize vector store table only when it is not already open
         # (issue #718): init_table unconditionally acquires the store write
@@ -241,7 +255,7 @@ async def search(
 
         return SearchResponse(results=results)
 
-    except SearchSemaphoreTimeoutError:
+    except (SearchSemaphoreTimeoutError, AdmissionRejected):
         raise HTTPException(status_code=503, detail="Search temporarily unavailable")
     except EmbeddingError as e:
         # Log the underlying error server-side; return a generic message so

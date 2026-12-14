@@ -32,6 +32,7 @@ from app.services.admission import (
     AdmissionClass,
     AdmissionRejected,
     get_admission_controller,
+    mark_embedding_admission,
 )
 from app.services.memory_store import MemoryRecord, MemoryStore, MemoryStoreError
 
@@ -654,8 +655,9 @@ async def _perform_memory_search(
             async with asyncio.timeout(settings.memory_embed_budget_seconds):
                 async with get_admission_controller().admit(
                     AdmissionClass.EMBEDDING
-                ):
-                    query_embedding = await memory_store.embed_query(query)
+                ) as lease:
+                    with mark_embedding_admission(lease):
+                        query_embedding = await memory_store.embed_query(query)
         except asyncio.TimeoutError:
             # asyncio.timeout's TimeoutError carries no message, so name
             # the budget explicitly (swarm-review F-003).

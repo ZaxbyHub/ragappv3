@@ -40,6 +40,13 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    embedding_admission_held,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.agentic_tools import ToolResult, WikiReadTool
 
 logger = logging.getLogger(__name__)
@@ -335,7 +342,17 @@ async def _run_retrieval(
                 return ToolResult(
                     output="", sources=[], success=False, error="retrieval unavailable"
                 )
-            embedding = await embedding_service.embed_single(query)
+            if embedding_admission_held():
+                embedding = await embedding_service.embed_single(query)
+            else:
+                async with get_admission_controller().admit(
+                    AdmissionClass.EMBEDDING,
+                    deadline=bounded_embedding_deadline(
+                        settings.admission_deadline_seconds
+                    ),
+                ) as lease:
+                    with mark_embedding_admission(lease):
+                        embedding = await embedding_service.embed_single(query)
             (
                 vector_results,
                 _relevance_hint,
@@ -377,7 +394,17 @@ async def _run_retrieval(
             return ToolResult(
                 output="", sources=[], success=False, error="retrieval unavailable"
             )
-        embedding = await embedding_service.embed_single(query)
+        if embedding_admission_held():
+            embedding = await embedding_service.embed_single(query)
+        else:
+            async with get_admission_controller().admit(
+                AdmissionClass.EMBEDDING,
+                deadline=bounded_embedding_deadline(
+                    settings.admission_deadline_seconds
+                ),
+            ) as lease:
+                with mark_embedding_admission(lease):
+                    embedding = await embedding_service.embed_single(query)
         results = await vector_store.search(
             embedding,
             limit=settings.retrieval_top_k,

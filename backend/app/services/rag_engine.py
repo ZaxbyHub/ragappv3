@@ -31,6 +31,7 @@ from app.services.admission import (
     AdmissionRejected,
     chat_gate_held,
     get_admission_controller,
+    mark_embedding_admission,
 )
 from app.services.answer_contract import build_answer_contract
 from app.services.citation_validator import (
@@ -1403,16 +1404,8 @@ class RAGEngine:
                         if await self.memory_store.memory_embedding_is_null(
                             memory.id
                         ):
-                            # Admitted + budgeted (r2 review F-004): the
-                            # same admit(EMBEDDING) + budget-window pattern
-                            # the query-side precompute and the healer use,
-                            # so a re-sent directive cannot hold an
-                            # unbudgeted provider call inside the chat SSE
-                            # (the client's 60s timeout previously pinned
-                            # the "Memory stored" frame AND a CHAT admission
-                            # slot). Budget expiry / a saturated budget
-                            # degrade to the same three-healer WARNING as
-                            # any other failed outcome.
+                            # Admitted + budgeted (r2 review F-004): bound
+                            # admission and provider work on the chat SSE path.
                             from app.config import settings as _settings
 
                             try:
@@ -1421,14 +1414,23 @@ class RAGEngine:
                                 ):
                                     async with get_admission_controller().admit(
                                         AdmissionClass.EMBEDDING
-                                    ):
-                                        outcome = await (
-                                            self.memory_store.embed_and_store(
-                                                memory.id, memory_content
+                                    ) as lease:
+                                        with mark_embedding_admission(lease):
+                                            outcome = await (
+                                                self.memory_store.embed_and_store(
+                                                    memory.id, memory_content
+                                                )
                                             )
-                                        )
                             except asyncio.TimeoutError:
-                                outcome = "deferred:budget"
+                                # The write may have committed before lease
+                                # cleanup exhausted the remaining budget.
+                                outcome = (
+                                    "deferred:budget"
+                                    if await self.memory_store.memory_embedding_is_null(
+                                        memory.id
+                                    )
+                                    else "stored"
+                                )
                             except AdmissionRejected:
                                 outcome = "deferred:admission"
                             if outcome != "stored":
@@ -1645,12 +1647,13 @@ class RAGEngine:
                             ):
                                 async with get_admission_controller().admit(
                                     AdmissionClass.EMBEDDING
-                                ):
-                                    query_embedding = (
-                                        await self.memory_store.embed_query(
-                                            user_input
+                                ) as lease:
+                                    with mark_embedding_admission(lease):
+                                        query_embedding = (
+                                            await self.memory_store.embed_query(
+                                                user_input
+                                            )
                                         )
-                                    )
                         except asyncio.TimeoutError:
                             # asyncio.timeout's TimeoutError carries no
                             # message (str() is empty), so name the budget

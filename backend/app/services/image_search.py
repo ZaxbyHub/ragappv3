@@ -22,6 +22,13 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional
 
+from app.config import settings
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.image_processor import ImageProcessingResult, process_image
 
 if TYPE_CHECKING:
@@ -142,7 +149,15 @@ async def embed_image_content(
         Embedding vector as a list of floats.
     """
     text = build_searchable_text(result, filename)
-    return await embedding_service.embed_single(text)
+    async with get_admission_controller().admit(
+        AdmissionClass.EMBEDDING,
+        deadline=bounded_embedding_deadline(
+            settings.admission_deadline_seconds
+        ),
+        foreground=False,
+    ) as lease:
+        with mark_embedding_admission(lease):
+            return await embedding_service.embed_single(text)
 
 
 async def prepare_image_for_indexing(
