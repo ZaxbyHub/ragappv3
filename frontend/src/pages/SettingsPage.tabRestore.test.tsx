@@ -16,7 +16,7 @@
 // writes the active tab back to the URL).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -258,5 +258,66 @@ describe("SettingsPage direct-link tab restoration (AC33)", () => {
       urlNamesTab("retrieval"),
       `the URL must reflect the active tab (browser: "${window.location.search}", router: "${routerState.search}", history: ${JSON.stringify(historyUrls)})`,
     ).toBe(true);
+  });
+
+  it("opens Maintenance for a stuckRecord deep link even when ?tab names another tab", async () => {
+    // Merge-resolution contract: `stuckRecord` wins over `tab` on mount.
+    renderSettingsPage("?tab=models&stuckRecord=draft-job:21");
+    await screen.findByRole("tab", { name: /overview/i });
+    await waitFor(() =>
+      expect(tabTrigger("Maintenance")).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(tabTrigger("Models")).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("drops stuckRecord from the URL when the user leaves Maintenance", async () => {
+    renderSettingsPage("?tab=maintenance&stuckRecord=draft-job:21");
+    await screen.findByRole("tab", { name: /overview/i });
+    expect(tabTrigger("Maintenance")).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.click(tabTrigger("Models"));
+
+    await waitFor(() => expect(routerState.search).toContain("tab=models"));
+    expect(routerState.search).not.toContain("stuckRecord");
+    // The deep link must not yank the user back to Maintenance afterwards.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(tabTrigger("Models")).toHaveAttribute("aria-selected", "true");
+    expect(tabTrigger("Maintenance")).toHaveAttribute("aria-selected", "false");
+  });
+
+  describe("without a router", () => {
+    function renderWithoutRouter() {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <SettingsPage />
+        </QueryClientProvider>,
+      );
+    }
+
+    it("seeds the tab from window.location and mirrors changes via replaceState", async () => {
+      window.history.replaceState({}, "", "/settings?tab=models");
+      renderWithoutRouter();
+      await screen.findByRole("tab", { name: /overview/i });
+      expect(tabTrigger("Models")).toHaveAttribute("aria-selected", "true");
+      expect(tabTrigger("Overview")).toHaveAttribute("aria-selected", "false");
+
+      fireEvent.click(tabTrigger("Retrieval"));
+
+      expect(tabTrigger("Retrieval")).toHaveAttribute("aria-selected", "true");
+      expect(window.location.search).toContain("tab=retrieval");
+      expect(window.location.search).not.toContain("tab=models");
+    });
+
+    it("falls back to Overview for an unknown tab id", async () => {
+      window.history.replaceState({}, "", "/settings?tab=bogus");
+      renderWithoutRouter();
+      await screen.findByRole("tab", { name: /overview/i });
+      expect(tabTrigger("Overview")).toHaveAttribute("aria-selected", "true");
+    });
   });
 });
