@@ -207,6 +207,8 @@ class ParsedDocument:
     asset_payloads: dict[str, bytes] = field(
         default_factory=dict, compare=False, repr=False
     )
+    # Set when parsing selects a different generation from the caller.
+    generation_hash: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
