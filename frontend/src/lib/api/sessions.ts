@@ -399,6 +399,7 @@ export function chatStream(
     onMemories: guardCallback(callbacks.onMemories),
     onWiki: guardCallback(callbacks.onWiki),
     onKMS: guardCallback(callbacks.onKMS),
+    onPublishedKmsInContext: guardCallback(callbacks.onPublishedKmsInContext),
     onCitationValidation: guardCallback(callbacks.onCitationValidation),
     onFinalContent: guardCallback(callbacks.onFinalContent),
     onCitationConfidence: guardCallback(callbacks.onCitationConfidence),
