@@ -12,7 +12,7 @@ import pytest
 
 from app.config import settings
 from app.models.database import get_pool, init_db, run_migrations
-from app.services.chunking import SemanticChunker
+from app.services.chunking import SemanticChunker, partition_plain_text
 from app.services.document_artifacts import parse_elements_to_atoms
 from app.services.document_extraction import build_extraction_diagnostics
 from app.services.document_processor import (
@@ -150,9 +150,9 @@ async def test_b1315_ac01(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     parser = DocumentParser()
     expected = {
         ".md": (
-            "# Meridian heading\nMarkdown body",
+            "# Meridian heading\n\nFirst Markdown paragraph.\n\nSecond Markdown paragraph.",
             "Meridian heading",
-            "Markdown body",
+            "Second Markdown paragraph.",
         ),
         ".txt": ("Plain text body — café", "Plain text body", "café"),
         ".py": ("# Python note\nprint('Meridian')", "Python note", "print('Meridian')"),
@@ -184,6 +184,11 @@ async def test_b1315_ac01(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             assert any(
                 getattr(element, "category", "") == "Title" for element in elements
             )
+            assert [
+                str(element)
+                for element in elements
+                if getattr(element, "category", "") == "NarrativeText"
+            ] == ["First Markdown paragraph.", "Second Markdown paragraph."]
 
     identity_dir = tmp_path / "identity"
     identity_dir.mkdir()
@@ -234,9 +239,9 @@ def test_b1315_ac02(chunk_size_chars: int, monkeypatch: pytest.MonkeyPatch) -> N
     text = "\n\n".join(
         f"section-{index:02d} " + (chr(97 + index % 26) * 63) for index in range(80)
     )
-    element = _FixtureElement(text)
+    elements = partition_plain_text(text)
 
-    for chunks in (chunker.chunk_elements([element]), chunker.chunk_text(text)):
+    for chunks in (chunker.chunk_elements(elements), chunker.chunk_text(text)):
         assert chunks
         assert "section-00" in chunks[0].text
         assert "section-79" in chunks[-1].text
@@ -245,6 +250,58 @@ def test_b1315_ac02(chunk_size_chars: int, monkeypatch: pytest.MonkeyPatch) -> N
         assert all(f"section-{index:02d}" in combined for index in range(80))
         positions = [combined.index(f"section-{index:02d}") for index in range(80)]
         assert positions == sorted(positions)
+
+
+def test_b1315_plain_chunker_packs_consecutive_headings_by_section(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _block_optional_parser(monkeypatch)
+    text = (
+        "# Inventory\n## Produce\nProduce details fit in this section.\n\n"
+        "# Shipping\nShipping details fit in the next section."
+    )
+    elements = partition_plain_text(text, markdown=True, filename="fixture.md")
+    chunker = SemanticChunker(chunk_size_chars=64, chunk_overlap_chars=0)
+
+    chunks = chunker.chunk_elements(elements)
+
+    assert len(chunks) == 2
+    assert chunks[0].text.index("# Inventory") < chunks[0].text.index("## Produce")
+    assert "Produce details" in chunks[0].text
+    assert chunks[0].metadata["section_title"] == "Produce"
+    assert chunks[1].text.startswith("# Shipping")
+    assert "Shipping details" in chunks[1].text
+    assert chunks[1].metadata["section_title"] == "Shipping"
+    assert all(len(chunk.text) <= 64 for chunk in chunks)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a" * 16 + "\n" + "b" * 80, "a" * 96],
+    ids=["early-line-break", "hard-boundary"],
+)
+def test_b1315_plain_chunker_clamps_high_overlap(text: str) -> None:
+    chunker = SemanticChunker(chunk_size_chars=20, chunk_overlap_chars=19)
+
+    chunks = chunker.chunk_elements(partition_plain_text(text, filename="fixture.txt"))
+
+    assert chunks
+    assert len(chunks) <= 16
+    assert all(len(chunk.text) <= 20 for chunk in chunks)
+
+
+def test_b1315_invalid_utf8_is_a_typed_parse_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _block_optional_parser(monkeypatch)
+    path = tmp_path / "invalid.txt"
+    path.write_bytes(b"valid prefix\xffinvalid byte")
+
+    with pytest.raises(DocumentParseError) as exc_info:
+        DocumentParser().parse(str(path))
+
+    assert classify_ingest_error(exc_info.value) == "PARSE_FAILED"
+    assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
 
 
 @pytest.mark.parametrize("suffix", [".pdf", ".docx"])
@@ -410,3 +467,142 @@ async def test_b1315_ac05(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert len(rows) == 1
     assert rows[0][0] == second_generation
     assert rows[0][1] == file_hash
+
+
+@pytest.mark.asyncio
+async def test_embedding_fallback_keeps_parsed_markdown_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Document ingestion carries parsed headings into the embedding fallback."""
+    monkeypatch.setattr(settings, "multi_scale_indexing_enabled", False)
+    monkeypatch.setattr(settings, "semantic_chunking_strategy", "embedding")
+    _block_optional_parser(monkeypatch)
+    _, _, _, processor = _make_processor(tmp_path, monkeypatch)
+    source = tmp_path / "guide.md"
+    source.write_text("# Setup\nInstall the adapter.", encoding="utf-8")
+
+    chunks, _, parsed = await processor._process_document_file(str(source))
+
+    assert parsed.parser_fingerprint == FALLBACK_FINGERPRINT
+    assert len(chunks) == 1
+    assert chunks[0].text == "# Setup\nInstall the adapter."
+    assert chunks[0].metadata["semantic_chunk_fallback"] is True
+    assert chunks[0].metadata["section_title"] == "Setup"
+    assert chunks[0].metadata["source_file"] == "guide.md"
+
+
+@pytest.mark.parametrize("title_available", [True, False], ids=["rich-title", "no-title"])
+@pytest.mark.asyncio
+async def test_embedding_fallback_keeps_rich_elements_or_reports_missing_chunker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, title_available: bool
+) -> None:
+    """A rich parse never reaches the generic plain-text repartitioner."""
+    monkeypatch.setattr(settings, "multi_scale_indexing_enabled", False)
+    monkeypatch.setattr(settings, "semantic_chunking_strategy", "embedding")
+    _install_parser_stub(monkeypatch, "unused")
+    table = _FixtureElement("| Item | Count |\n| Apple | 3 |")
+    table.category = "Table"
+    table.metadata = SimpleNamespace(section="Inventory", page_number=2)
+    auto = sys.modules["unstructured.partition.auto"]
+    monkeypatch.setattr(auto, "partition", lambda **kwargs: [table])
+
+    def import_without_optional_modules(name, *args, **kwargs):
+        if name == "unstructured.partition.text" or (
+            not title_available and name == "unstructured.chunking.title"
+        ):
+            raise ImportError(f"{name} unavailable")
+        return _ORIGINAL_IMPORT(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_optional_modules)
+    _, _, _, processor = _make_processor(tmp_path, monkeypatch)
+    source = tmp_path / "inventory.pdf"
+    source.write_bytes(b"rich element fixture")
+
+    if not title_available:
+        with pytest.raises(ImportError) as error:
+            await processor._process_document_file(str(source))
+        assert classify_ingest_error(error.value) == "PARSER_UNAVAILABLE"
+        return
+
+    chunks, _, _ = await processor._process_document_file(str(source))
+    assert [chunk.text for chunk in chunks] == [table.text]
+    assert chunks[0].metadata["category"] == "Table"
+    assert chunks[0].metadata["page_number"] == 2
+    assert chunks[0].metadata["semantic_chunk_fallback"] is True
+
+
+
+def test_b1315_plain_chunker_packs_neighboring_short_sections() -> None:
+    text = "# Timing\nAsk dispatch.\n# Owner\nCall the lead.\n# Cost\nUse card."
+    elements = partition_plain_text(text, markdown=True, filename="handoff.md")
+    chunker = SemanticChunker(chunk_size_chars=64, chunk_overlap_chars=0)
+
+    chunks = chunker.chunk_elements(elements)
+
+    assert [chunk.text for chunk in chunks] == [text]
+    assert chunks[0].metadata["source_file"] == "handoff.md"
+    assert "section_title" not in chunks[0].metadata
+
+
+
+@pytest.mark.parametrize("toc_first", [True, False], ids=["before", "after"])
+@pytest.mark.parametrize("shared_title", [False, True], ids=["different-title", "same-title"])
+def test_b1315_plain_chunker_keeps_prose_next_to_table_of_contents(
+    toc_first: bool, shared_title: bool,
+) -> None:
+    contents = (
+        "# Contents\nOverview .... 1\nSetup .... 2\nReview .... 3\n"
+        "Support .... 4\nGlossary .... 5"
+    )
+    instructions = "# Instructions\nRestart the service."
+    if shared_title:
+        contents = contents.replace("# Contents", "# Instructions", 1)
+    text = "\n\n".join((contents, instructions) if toc_first else (instructions, contents))
+    chunker = SemanticChunker(chunk_size_chars=240, chunk_overlap_chars=0)
+
+    chunks = chunker.chunk_elements(partition_plain_text(text, markdown=True))
+
+    assert len(chunks) == 1
+    assert instructions in chunks[0].text
+    assert "...." not in chunks[0].text
+    assert chunks[0].metadata["total_chunks"] == 1
+    assert not chunker.chunk_elements(partition_plain_text(contents, markdown=True))
+
+
+
+@pytest.mark.parametrize("toc_first", [True, False], ids=["before", "after"])
+@pytest.mark.parametrize("same_element", [False, True], ids=["separate", "same-element"])
+def test_b1315_plain_chunker_preserves_prose_within_toc_heavy_section(
+    toc_first: bool, same_element: bool
+) -> None:
+    entries = "Overview .... 1\nSetup .... 2\nReview .... 3\nSupport .... 4\nGlossary .... 5"
+    prose = "Restart the service."
+    separator = "\n" if same_element else "\n\n"
+    body = separator.join((entries, prose) if toc_first else (prose, entries))
+    elements = partition_plain_text("# Guide\n" + body, markdown=True)
+    chunker = SemanticChunker(chunk_size_chars=240, chunk_overlap_chars=0)
+
+    chunks = chunker.chunk_elements(elements)
+
+    assert len(chunks) == 1
+    assert prose in chunks[0].text
+    assert ("Overview .... 1" in chunks[0].text) is same_element
+
+
+
+def test_b1315_plain_chunker_preserves_fenced_code_across_splits() -> None:
+    fenced = "```\n" + "a" * 15 + "\nA .... 1\nB .... 2\n```"
+    elements = partition_plain_text(fenced, markdown=True)
+    chunker = SemanticChunker(chunk_size_chars=20, chunk_overlap_chars=0)
+
+    chunks = chunker.chunk_elements(elements)
+
+    assert "".join(chunk.text for chunk in chunks) == fenced
+    assert all(len(chunk.text) <= 20 for chunk in chunks)
+
+
+def test_b1315_plain_chunker_suppresses_fragments_of_a_pure_toc() -> None:
+    contents = "Overview .... 1\nSetup .... 2\nReview .... 3"
+    chunker = SemanticChunker(chunk_size_chars=11, chunk_overlap_chars=0)
+
+    assert not chunker.chunk_elements(partition_plain_text(contents))

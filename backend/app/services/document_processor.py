@@ -4322,7 +4322,9 @@ class DocumentProcessor:
             if isinstance(active_chunker, EmbeddingSemanticChunker):
                 # Embedding-based chunking is async (it embeds sentence windows)
                 # and operates on the joined document text rather than elements.
-                chunks = await active_chunker.chunk_text(document_text)
+                chunks = await active_chunker.chunk_text(
+                    document_text, fallback_elements=elements
+                )
             else:
                 chunks = await asyncio.to_thread(
                     active_chunker.chunk_elements, elements

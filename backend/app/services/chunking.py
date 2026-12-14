@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Optional
 
-from app.services.content_classifiers import is_toc_text
+from app.services.content_classifiers import is_toc_only_text, is_toc_text
 from app.services.store_utils import cosine_similarity as _cosine_similarity_shared
 
 if TYPE_CHECKING:
@@ -50,7 +50,9 @@ class ProcessedChunk:
     chunk_position: Optional[int] = None
 
 
-def filter_toc_chunks(chunks: List[ProcessedChunk]) -> List[ProcessedChunk]:
+def filter_toc_chunks(
+    chunks: List[ProcessedChunk], *, toc_indices: Optional[set[int]] = None
+) -> List[ProcessedChunk]:
     """Drop table-of-contents chunks at FINAL-output granularity (issue #1162 AC5).
 
     A chunk whose text classifies wholly as a TOC block is not retrievable
@@ -61,7 +63,10 @@ def filter_toc_chunks(chunks: List[ProcessedChunk]) -> List[ProcessedChunk]:
     the filtered list. Existing files re-filter on their next
     recompile/reindex (no auto-rechunk).
     """
-    kept = [c for c in chunks if not is_toc_text(c.text)]
+    if toc_indices is None:
+        kept = [c for c in chunks if not is_toc_text(c.text)]
+    else:
+        kept = [c for c in chunks if c.chunk_index not in toc_indices]
     if len(kept) == len(chunks):
         return chunks
     renumbered = []
@@ -298,11 +303,9 @@ class SemanticChunker:
 
         if isinstance(elements[0], PlainTextElement):
             return self._chunk_plain_elements(elements)
-        # Lazy import to avoid blocking startup (unstructured downloads models)
-        try:
-            from unstructured.chunking.title import chunk_by_title
-        except ImportError:
-            return self._chunk_plain_elements(elements)
+        # Rich elements need the title chunker to preserve their structure.
+        # Its import failure maps to PARSER_UNAVAILABLE during ingestion.
+        from unstructured.chunking.title import chunk_by_title
 
         # Use unstructured's chunk_by_title for semantic chunking
         # This respects document structure (titles, headers) when creating chunks
@@ -344,6 +347,10 @@ class SemanticChunker:
         # yield nearly identical chunks while advancing only one character.
         overlap = max(0, min(self.overlap, limit // 2))
         chunks: List[ProcessedChunk] = []
+        toc_indices: set[int] = set()
+        previous_contains_body = False
+        previous_spans_sections = False
+        previous_is_fragment = False
 
         for element in elements:
             text = self._get_element_text(element)
@@ -351,18 +358,48 @@ class SemanticChunker:
                 continue
             metadata = self._get_element_metadata(element)
             previous = chunks[-1] if chunks else None
+            is_heading = metadata["category"] == "Title"
+            source_is_toc = is_toc_only_text(text)
             if (
                 previous is not None
-                and metadata["category"] == "NarrativeText"
-                and previous.metadata["category"] in ("Title", "NarrativeText")
                 and len(previous.text) + 1 + len(text) <= limit
                 and all(
                     metadata.get(key) == previous.metadata.get(key)
-                    for key in ("section_title", "source_file", "page_number", "chunk_bbox")
+                    for key in ("source_file", "page_number", "chunk_bbox")
                 )
             ):
-                previous.text += "\n" + text
-                continue
+                section = metadata.get("section_title")
+                section_changed = is_heading or section != previous.metadata.get("section_title")
+                spans_sections = previous_spans_sections or (
+                    previous_contains_body and section_changed
+                )
+                joined = previous.text + "\n" + text
+                incoming_toc = source_is_toc or (
+                    is_heading and section and is_toc_only_text(section)
+                )
+                previous_toc = previous.chunk_index in toc_indices
+                joins_toc = incoming_toc and (
+                    previous_toc
+                    or (
+                        not previous_contains_body
+                        and not previous_is_fragment
+                        and not section_changed
+                        and is_toc_only_text(joined)
+                    )
+                )
+                if joins_toc or not (incoming_toc or previous_toc):
+                    previous.text = joined
+                    if joins_toc or (not previous_is_fragment and is_toc_only_text(joined)):
+                        toc_indices.add(previous.chunk_index)
+                    if spans_sections:
+                        previous.metadata.pop("section_title", None)
+                    elif section:
+                        previous.metadata["section_title"] = section
+                    previous_contains_body = previous_contains_body or not is_heading
+                    previous_spans_sections = spans_sections
+                    continue
+            previous_contains_body = not is_heading
+            previous_spans_sections = False
             start = 0
             while start < len(text):
                 end = min(start + limit, len(text))
@@ -379,13 +416,18 @@ class SemanticChunker:
                 chunks.append(
                     ProcessedChunk(text[start:end], {**metadata, "chunk_index": index}, index)
                 )
+                # Classify the source element before splitting. A fragment can
+                # lose the opening fence or other context needed by the classifier.
+                if source_is_toc:
+                    toc_indices.add(index)
+                previous_is_fragment = start > 0 or end < len(text)
                 if end == len(text):
                     break
                 start = end - overlap
 
         for chunk in chunks:
             chunk.metadata["total_chunks"] = len(chunks)
-        return filter_toc_chunks(chunks)
+        return filter_toc_chunks(chunks, toc_indices=toc_indices)
 
     def _post_process_chunks(
         self, chunks: List[ProcessedChunk]
@@ -636,7 +678,11 @@ class EmbeddingSemanticChunker:
         return breakpoints
 
     async def chunk_text(
-        self, text: str, section_title: Optional[str] = None
+        self,
+        text: str,
+        section_title: Optional[str] = None,
+        *,
+        fallback_elements: Optional[List[Element]] = None,
     ) -> List[ProcessedChunk]:
         """
         Chunk plain text content using embeddings-based semantic chunking.
@@ -644,6 +690,8 @@ class EmbeddingSemanticChunker:
         Args:
             text: Text content to chunk
             section_title: Optional section title for metadata
+            fallback_elements: Parsed elements to reuse if embedding-based
+                chunking falls back, preserving structure and source metadata.
 
         Returns:
             List of ProcessedChunk objects
@@ -653,7 +701,7 @@ class EmbeddingSemanticChunker:
 
         if len(sentences) <= 1:
             # Not enough sentences for semantic chunking, use fallback
-            return self._fallback_chunk_text(text, section_title)
+            return self._fallback_chunk_text(text, section_title, fallback_elements)
 
         # Create windows of sentences for embedding
         windows = []
@@ -670,7 +718,7 @@ class EmbeddingSemanticChunker:
             logger.warning(
                 f"Failed to generate embeddings for semantic chunking: {e}. Using fallback chunker."
             )
-            return self._fallback_chunk_text(text, section_title)
+            return self._fallback_chunk_text(text, section_title, fallback_elements)
 
         # Calculate similarities between consecutive windows
         similarities = []
@@ -750,14 +798,17 @@ class EmbeddingSemanticChunker:
 
         # If no chunks were created, use fallback
         if not chunks:
-            return self._fallback_chunk_text(text, section_title)
+            return self._fallback_chunk_text(text, section_title, fallback_elements)
 
         # Issue #1162 AC5: final-output TOC filter on the assembly path; the
         # fallback paths filter inside SemanticChunker.chunk_elements.
         return filter_toc_chunks(chunks)
 
     def _fallback_chunk_text(
-        self, text: str, section_title: Optional[str] = None
+        self,
+        text: str,
+        section_title: Optional[str] = None,
+        elements: Optional[List[Element]] = None,
     ) -> List[ProcessedChunk]:
         """
         Fallback chunking using SemanticChunker.
@@ -765,11 +816,15 @@ class EmbeddingSemanticChunker:
         Args:
             text: Text content to chunk
             section_title: Optional section title for metadata
+            elements: Parsed document elements when available.
 
         Returns:
             List of ProcessedChunk objects
         """
-        chunks = self._fallback_chunker.chunk_text(text, section_title)
+        if elements is None:
+            chunks = self._fallback_chunker.chunk_text(text, section_title)
+        else:
+            chunks = self._fallback_chunker.chunk_elements(elements)
 
         # Update metadata to indicate fallback was used
         for chunk in chunks:
