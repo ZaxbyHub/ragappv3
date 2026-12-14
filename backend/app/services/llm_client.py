@@ -17,7 +17,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
 import httpx
 
-from app.config import settings
+from app.config import settings, settings_publication_lock
 from app.services.circuit_breaker import (
     BreakerNeutralError,
     CircuitBreakerError,
@@ -2202,8 +2202,16 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
     ``editorial_enable_thinking=True`` opts out (provider default governs),
     mirroring the instant lane.
     """
-    base_url = settings.editorial_chat_url or settings.ollama_chat_url
-    model = settings.editorial_chat_model or settings.chat_model
+    with settings_publication_lock:
+        editorial_url = settings.editorial_chat_url
+        base_url = editorial_url or settings.ollama_chat_url
+        model = settings.editorial_chat_model or settings.chat_model
+        api_key = settings.editorial_api_key if editorial_url else settings.chat_api_key
+        no_think = editorial_no_think_template_kwargs()
+        enable_thinking = settings.editorial_enable_thinking
+        default_timeout = settings.editorial_request_timeout_seconds
+        keep_alive = settings.ollama_keep_alive
+        num_ctx = settings.ollama_num_ctx
     if not base_url or not model:
         raise ModelNotConfiguredError(
             "Editorial chat model is not configured. Set "
@@ -2211,23 +2219,16 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
             "(OLLAMA_CHAT_URL + CHAT_MODEL) it falls back to, or configure "
             "them in Settings -> Models."
         )
-    no_think = editorial_no_think_template_kwargs()
     return LLMClient(
-        timeout=(
-            timeout
-            if timeout is not None
-            else settings.editorial_request_timeout_seconds
-        ),
+        timeout=timeout if timeout is not None else default_timeout,
         base_url=base_url,
         model=model,
         cb_name="llm_editorial",
-        chat_template_kwargs=(
-            None if settings.editorial_enable_thinking is True else no_think
-        ),
+        chat_template_kwargs=None if enable_thinking is True else no_think,
         no_think_template_kwargs=no_think,
-        keep_alive=settings.ollama_keep_alive,
-        num_ctx=settings.ollama_num_ctx,
-        api_key=settings.chat_api_key or None,
+        keep_alive=keep_alive,
+        num_ctx=num_ctx,
+        api_key=api_key or None,
     )
 
 

@@ -300,3 +300,54 @@ vi.mock("@/lib/api", async (importOriginal) => {
     toggleVaultMultimodalProvider: vi.fn(),
   };
 });
+
+describe("Editorial settings", () => {
+  const savedEditorialEndpoint = {
+    url: "https://editorial.example.test/v1",
+    model: "editorial-model",
+  };
+  const editorialForm = () => ({
+    ...formData(),
+    editorial_chat_url: savedEditorialEndpoint.url,
+    editorial_chat_model: savedEditorialEndpoint.model,
+    editorial_api_key: "",
+    editorial_api_key_set: true,
+  });
+
+  it("shows saved endpoint and write-only key controls to administrators", () => {
+    const onClearKey = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ModelsTab
+        isAdmin
+        savedEditorialEndpoint={savedEditorialEndpoint}
+        formData={editorialForm()}
+        errors={{}}
+        onChange={vi.fn()}
+        onClearKey={onClearKey}
+        effectiveSources={{ editorial_chat_url: "kv" }}
+      />,
+    );
+    expect(screen.getByText(/Saved Editorial endpoint/)).toHaveTextContent(
+      savedEditorialEndpoint.url,
+    );
+    expect(screen.getByLabelText("Editorial API key")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "Clear Editorial API key" }));
+    expect(onClearKey).toHaveBeenCalledWith("editorial_api_key");
+  });
+
+  it("hides endpoint identity, configuration fields and key status from members", () => {
+    render(
+      <ModelsTab
+        savedEditorialEndpoint={savedEditorialEndpoint}
+        formData={editorialForm()}
+        errors={{}}
+        onChange={vi.fn()}
+        effectiveSources={{ editorial_chat_url: "kv" }}
+      />,
+    );
+    expect(screen.queryByText(/Saved Editorial endpoint/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Editorial chat service URL")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Editorial API key")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear Editorial API key" })).not.toBeInTheDocument();
+  });
+});

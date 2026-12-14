@@ -62,8 +62,10 @@ export interface SettingsFormData {
   // flags drive the placeholder + Clear affordance.
   chat_api_key: string;
   instant_api_key: string;
+  editorial_api_key: string;
   chat_api_key_set: boolean;
   instant_api_key_set: boolean;
+  editorial_api_key_set: boolean;
   default_chat_mode: 'instant' | 'thinking';
   ingestion_llm_mode: 'instant' | 'thinking' | 'disabled';
   instant_initial_retrieval_top_k: number;
@@ -173,10 +175,12 @@ export const FIELD_TAB: Record<keyof SettingsFormData, SettingsTab> = {
   instant_chat_model: "models",
   chat_api_key: "models",
   instant_api_key: "models",
+  editorial_api_key: "models",
   // Presence flags are not user-editable (refreshed from the server on
   // save/clear); mapped to models so the Record stays exhaustive.
   chat_api_key_set: "models",
   instant_api_key_set: "models",
+  editorial_api_key_set: "models",
   default_chat_mode: "models",
   ingestion_llm_mode: "models",
   instant_initial_retrieval_top_k: "models",
@@ -354,8 +358,10 @@ const defaultFormData: SettingsFormData = {
   chat_model: "",
   chat_api_key: "",
   instant_api_key: "",
+  editorial_api_key: "",
   chat_api_key_set: false,
   instant_api_key_set: false,
+  editorial_api_key_set: false,
   instant_chat_url: "",
   instant_chat_model: "",
   default_chat_mode: "thinking",
@@ -512,8 +518,10 @@ function fromSettings(settings: SettingsResponse): SettingsFormData {
     // rotates, the Models tab Clear control clears via its own PUT.
     chat_api_key: "",
     instant_api_key: "",
+    editorial_api_key: "",
     chat_api_key_set: settings.chat_api_key_set ?? false,
     instant_api_key_set: settings.instant_api_key_set ?? false,
+    editorial_api_key_set: settings.editorial_api_key_set ?? false,
     instant_chat_url: decodeStr(settings.instant_chat_url ?? "", ""),
     instant_chat_model: decodeStr(settings.instant_chat_model ?? "", ""),
     default_chat_mode:
