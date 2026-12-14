@@ -20,7 +20,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
 from app.api.deps import get_embedding_service, get_rag_engine, require_admin_role
+from app.config import settings
 from app.security import csrf_protect
+from app.services.admission import (
+    AdmissionClass,
+    AdmissionRejected,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.embeddings import EmbeddingService
 from app.services.rag_engine import RAGEngine
 
@@ -405,8 +413,15 @@ async def _calculate_answer_similarity(
         return None
 
     try:
-        answer_embedding = await embedding_service.embed_single(answer)
-        truth_embedding = await embedding_service.embed_single(ground_truth)
+        async with get_admission_controller().admit(
+            AdmissionClass.EMBEDDING,
+            deadline=bounded_embedding_deadline(
+                settings.admission_deadline_seconds
+            ),
+        ) as lease:
+            with mark_embedding_admission(lease):
+                answer_embedding = await embedding_service.embed_single(answer)
+                truth_embedding = await embedding_service.embed_single(ground_truth)
 
         # Calculate cosine similarity
         import math
@@ -424,6 +439,9 @@ async def _calculate_answer_similarity(
         # near-perfect score into an HTTP 500.
         similarity = dot_product / (norm1 * norm2)
         return max(-1.0, min(1.0, similarity))
+    except (AdmissionRejected, TimeoutError) as e:
+        logger.warning("Embedding admission unavailable for evaluation: %s", e)
+        return None
     except Exception as e:
         logger.warning("Failed to calculate answer similarity: %s", e)
         return None

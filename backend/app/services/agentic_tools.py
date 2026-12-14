@@ -15,6 +15,14 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from app.config import settings
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
+
 if TYPE_CHECKING:
     from app.services.rag_engine import RAGEngine
 
@@ -174,7 +182,14 @@ class RetrievalTool(AgenticTool):
 
             # Build query embedding (same path as RAGEngine.query)
             embedding_service = engine.embedding_service
-            embedding = await embedding_service.embed_single(query)
+            async with get_admission_controller().admit(
+                AdmissionClass.EMBEDDING,
+                deadline=bounded_embedding_deadline(
+                    settings.admission_deadline_seconds
+                ),
+            ) as lease:
+                with mark_embedding_admission(lease):
+                    embedding = await embedding_service.embed_single(query)
             query_embeddings: List[tuple[str, List[float]]] = [("original", embedding)]
 
             # Execute retrieval. rerank_success is the 4th element of the
