@@ -135,24 +135,32 @@ export interface SettingsFormData {
 export type SettingsErrors = Partial<Record<keyof SettingsFormData, string>>;
 
 /**
- * Mapping of each form field to its tab. Used by ``dirtyByTab`` so the
- * SaveDiscardFooter can show a dot per tab with unsaved changes.
+ * Structural equality for form values: arrays compare by contents and
+ * scalar values compare with strict equality.
  */
+export function fieldEquals(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+  }
+  return a === b;
+}
+
+/** Mapping of each field to the tab where it is edited. */
 export const FIELD_TAB: Record<keyof SettingsFormData, SettingsTab> = {
   chunk_size_chars: "documents",
   chunk_overlap_chars: "documents",
   auto_scan_enabled: "documents",
   auto_scan_interval_minutes: "documents",
-  embedding_doc_prefix: "documents",
-  embedding_query_prefix: "documents",
-  embedding_batch_size: "documents",
+  embedding_doc_prefix: "retrieval",
+  embedding_query_prefix: "retrieval",
+  embedding_batch_size: "retrieval",
   retrieval_top_k: "retrieval",
   max_distance_threshold: "retrieval",
   retrieval_window: "retrieval",
   vector_metric: "retrieval",
   reranking_enabled: "retrieval",
-  reranker_url: "retrieval",
-  reranker_model: "retrieval",
+  reranker_url: "models",
+  reranker_model: "models",
   initial_retrieval_top_k: "retrieval",
   reranker_top_n: "retrieval",
   hybrid_search_enabled: "retrieval",
@@ -290,6 +298,15 @@ export interface SettingsState {
   setSaveStatus: (status: "idle" | "success" | "error") => void;
 
   initializeForm: (settings: SettingsResponse) => void;
+  /** Load re-initialization that preserves edits made since the request began.
+   * Returns false when the response is stale (a save or clear completed while
+   * the load was in flight) and neither the form nor the baseline was
+   * touched — callers must not apply the response to any other representation
+   * either (feedback F-003, Stage B R1). */
+  initializeFormAfterLoad: (
+    settings: SettingsResponse,
+    loadedSnapshot: SettingsFormData,
+  ) => boolean;
   /** Post-save re-initialization that preserves edits made while the save
    * request was in flight (UI-031): fields whose live value moved on from
    * ``submitSnapshot`` are re-applied over the server snapshot so they
@@ -321,19 +338,19 @@ const defaultFormData: SettingsFormData = {
   max_distance_threshold: 0.75,
   retrieval_window: 1,
   vector_metric: "cosine",
-  embedding_doc_prefix: "Passage: ",
-  embedding_query_prefix: "Query: ",
+  embedding_doc_prefix: "",
+  embedding_query_prefix: "",
   embedding_batch_size: 64,
   reranking_enabled: true,
   reranker_url: "",
-  reranker_model: "",
+  reranker_model: "BAAI/bge-reranker-v2-m3",
   initial_retrieval_top_k: 20,
   reranker_top_n: 7,
   hybrid_search_enabled: true,
   hybrid_alpha: 0.6,
-  ollama_embedding_url: "",
+  ollama_embedding_url: "http://harrier-embed:8080/v1/embeddings",
   ollama_chat_url: "",
-  embedding_model: "",
+  embedding_model: "microsoft/harrier-oss-v1-0.6b",
   chat_model: "",
   chat_api_key: "",
   instant_api_key: "",
@@ -476,14 +493,20 @@ function fromSettings(settings: SettingsResponse): SettingsFormData {
     embedding_batch_size: settings.embedding_batch_size ?? 64,
     reranking_enabled: settings.reranking_enabled ?? true,
     reranker_url: decodeStr(settings.reranker_url, ""),
-    reranker_model: decodeStr(settings.reranker_model, ""),
+    reranker_model: decodeStr(settings.reranker_model, "BAAI/bge-reranker-v2-m3"),
     initial_retrieval_top_k: settings.initial_retrieval_top_k ?? 20,
     reranker_top_n: settings.reranker_top_n ?? 7,
     hybrid_search_enabled: settings.hybrid_search_enabled ?? true,
     hybrid_alpha: settings.hybrid_alpha ?? 0.6,
-    ollama_embedding_url: decodeStr(settings.ollama_embedding_url, ""),
+    ollama_embedding_url: decodeStr(
+      settings.ollama_embedding_url,
+      "http://harrier-embed:8080/v1/embeddings"
+    ),
     ollama_chat_url: decodeStr(settings.ollama_chat_url, ""),
-    embedding_model: decodeStr(settings.embedding_model, ""),
+    embedding_model: decodeStr(
+      settings.embedding_model,
+      "microsoft/harrier-oss-v1-0.6b"
+    ),
     chat_model: decodeStr(settings.chat_model, ""),
     // Write-only on the wire (always "") — the form starts empty; typing
     // rotates, the Models tab Clear control clears via its own PUT.
@@ -917,7 +940,55 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       loadedFormData: next,
       loading: false,
       error: null,
+      errors: {},
     });
+  },
+
+  initializeFormAfterLoad: (settings, loadedSnapshot) => {
+    const serverSnapshot = fromSettings(settings);
+    const live = get().formData;
+    // A save or clear completed while this load was in flight: the response
+    // predates it, so adopting its baseline would resurrect pre-save state
+    // (feedback F-003, stale-GET-after-save). Keep the post-save form.
+    const baselineMoved = (
+      Object.keys(serverSnapshot) as Array<keyof SettingsFormData>
+    ).some((k) => !fieldEquals(get().loadedFormData[k], loadedSnapshot[k]));
+    if (baselineMoved) {
+      set({ loading: false, error: null });
+      return false;
+    }
+    const next = { ...serverSnapshot };
+    (Object.keys(live) as Array<keyof SettingsFormData>).forEach((k) => {
+      // Keep the live value only when it differs from the loaded baseline
+      // captured when the request started: that is exactly a user edit (made
+      // before or during the load) relative to the last known server state.
+      // A value equal to the baseline — an untouched field, or a draft the
+      // user discarded while the load was in flight — adopts the fresh
+      // server value instead of resurrecting stale state (feedback F-003
+      // discard case, FB-001).
+      if (!fieldEquals(live[k], loadedSnapshot[k])) {
+        (next as Record<string, unknown>)[k] = live[k];
+      }
+    });
+    // Re-derive validation against the MERGED form: retained edits keep
+    // their errors, stale errors for reset values clear, and fields whose
+    // validity depends on a retained edit (chunk overlap vs chunk size) are
+    // re-validated too (feedback F-007, Stage B R2).
+    const mergedErrors: SettingsErrors = {};
+    (Object.keys(FIELD_VALIDATORS) as Array<keyof SettingsFormData>).forEach(
+      (field) => {
+        const message = FIELD_VALIDATORS[field]?.(next);
+        if (message) mergedErrors[field] = message;
+      },
+    );
+    set({
+      formData: next,
+      loadedFormData: serverSnapshot,
+      loading: false,
+      error: null,
+      errors: mergedErrors,
+    });
+    return true;
   },
 
   initializeFormAfterSave: (settings, submitSnapshot) => {
@@ -926,11 +997,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const next = { ...serverSnapshot };
     (Object.keys(live) as Array<keyof SettingsFormData>).forEach((k) => {
       // The live value moved on from what was submitted — an edit made
-      // while the save was in flight. Re-apply it over the server
-      // snapshot so it survives and stays dirty (UI-031). (Same indexed
-      // write cast as SettingsPage's pickDirtyPayload — all fields are
-      // scalar, so the value type is preserved.)
-      if (live[k] !== submitSnapshot[k]) {
+      // while the save was in flight. Re-apply it over the server snapshot
+      // so it survives and stays dirty (UI-031).
+      if (!fieldEquals(live[k], submitSnapshot[k])) {
         (next as Record<string, unknown>)[k] = live[k];
       }
     });
@@ -939,6 +1008,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       loadedFormData: serverSnapshot,
       loading: false,
       error: null,
+      errors: {},
     });
   },
 
@@ -964,8 +1034,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     const { formData, loadedFormData } = get();
     const dirty = new Set<keyof SettingsFormData>();
     (Object.keys(formData) as Array<keyof SettingsFormData>).forEach((k) => {
-      // Direct equality is fine; all fields are scalar.
-      if (formData[k] !== loadedFormData[k]) {
+      if (!fieldEquals(formData[k], loadedFormData[k])) {
         dirty.add(k);
       }
     });

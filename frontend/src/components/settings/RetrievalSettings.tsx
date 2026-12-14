@@ -41,41 +41,22 @@ export function RetrievalSettings({
             </p>
           </div>
 
-          {/* Reranker URL */}
+          {/* Retrieval Top-K */}
           <div className="space-y-2">
-            <Label htmlFor="reranker-url">Reranker URL</Label>
+            <Label htmlFor="retrieval-top-k">Retrieval Top-K</Label>
             <Input
-              id="reranker-url"
-              type="text"
-              value={formData.reranker_url || ""}
-              onChange={(e) => onChange("reranker_url", e.target.value)}
-              placeholder="http://host.docker.internal:8082 or leave empty for local"
-              className={errors.reranker_url ? "border-destructive" : ""}
+              id="retrieval-top-k"
+              type="number"
+              min={1}
+              value={formData.retrieval_top_k}
+              onChange={(e) => onChange("retrieval_top_k", e.target.value)}
+              className={errors.retrieval_top_k ? "border-destructive" : ""}
             />
-            {errors.reranker_url && (
-              <p role="alert" className="text-xs text-destructive">{errors.reranker_url}</p>
+            {errors.retrieval_top_k && (
+              <p role="alert" className="text-xs text-destructive">{errors.retrieval_top_k}</p>
             )}
             <p className="text-xs text-muted-foreground">
-              URL to the reranking service (leave empty to use local reranker)
-            </p>
-          </div>
-
-          {/* Reranker Model */}
-          <div className="space-y-2">
-            <Label htmlFor="reranker-model">Reranker Model</Label>
-            <Input
-              id="reranker-model"
-              type="text"
-              value={formData.reranker_model || ""}
-              onChange={(e) => onChange("reranker_model", e.target.value)}
-              placeholder="BAAI/bge-reranker-v2-m3"
-              className={errors.reranker_model ? "border-destructive" : ""}
-            />
-            {errors.reranker_model && (
-              <p role="alert" className="text-xs text-destructive">{errors.reranker_model}</p>
-            )}
-            <p className="text-xs text-muted-foreground">
-              Model name for the reranking service
+              Maximum number of chunks to retrieve and include in context
             </p>
           </div>
 
@@ -105,7 +86,7 @@ export function RetrievalSettings({
               id="reranker-top-n"
               type="number"
               min={1}
-              value={formData.reranker_top_n ?? 5}
+              value={formData.reranker_top_n ?? 7}
               onChange={(e) => onChange("reranker_top_n", e.target.value)}
               className={errors.reranker_top_n ? "border-destructive" : ""}
             />
@@ -153,19 +134,21 @@ export function RetrievalSettings({
                 min={0}
                 max={1}
                 step={0.1}
-                value={formData.hybrid_alpha ?? 0.5}
+                value={formData.hybrid_alpha ?? 0.6}
+                disabled={!formData.hybrid_search_enabled}
                 onChange={(e) => onChange("hybrid_alpha", e.target.value)}
-                className={`w-24 ${errors.hybrid_alpha ? "border-destructive" : ""}`}
+                className={`w-24 accent-primary ${errors.hybrid_alpha ? "border-destructive" : ""}`}
               />
               <input
                 type="range"
                 min={0}
                 max={1}
                 step={0.1}
-                value={formData.hybrid_alpha ?? 0.5}
+                value={formData.hybrid_alpha ?? 0.6}
+                disabled={!formData.hybrid_search_enabled}
                 onChange={(e) => onChange("hybrid_alpha", e.target.value)}
                 aria-label="Hybrid Alpha"
-                className="flex-1"
+                className="flex-1 accent-primary"
               />
             </div>
             {errors.hybrid_alpha && (

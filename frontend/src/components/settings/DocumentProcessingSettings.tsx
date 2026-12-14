@@ -49,7 +49,7 @@ export function DocumentProcessingSettings({
           <Input
             id="chunk-overlap"
             type="number"
-            min={1}
+            min={0}
             value={formData.chunk_overlap_chars}
             onChange={(e) => onChange("chunk_overlap_chars", e.target.value)}
             className={errors.chunk_overlap_chars ? "border-destructive" : ""}
@@ -61,25 +61,6 @@ export function DocumentProcessingSettings({
             Number of overlapping characters between chunks (must be less than chunk size). Like chunk size, applies only when multi-scale indexing is disabled.
           </p>
           <ReindexFieldWarning />
-        </div>
-
-        {/* Retrieval Top-K */}
-        <div className="space-y-2">
-          <Label htmlFor="retrieval-top-k">Retrieval Top-K</Label>
-          <Input
-            id="retrieval-top-k"
-            type="number"
-            min={1}
-            value={formData.retrieval_top_k}
-            onChange={(e) => onChange("retrieval_top_k", e.target.value)}
-            className={errors.retrieval_top_k ? "border-destructive" : ""}
-          />
-          {errors.retrieval_top_k && (
-            <p role="alert" className="text-xs text-destructive">{errors.retrieval_top_k}</p>
-          )}
-          <p className="text-xs text-muted-foreground">
-            Maximum number of chunks to retrieve and include in context
-          </p>
         </div>
 
         {/* Auto Scan Enabled */}

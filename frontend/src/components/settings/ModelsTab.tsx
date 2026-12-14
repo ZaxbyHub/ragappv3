@@ -248,11 +248,12 @@ function OriginsField({
 }: OriginsFieldProps) {
   const value = formData[field];
   const [draft, setDraft] = useState(value.join(", "));
+  const [focused, setFocused] = useState(false);
   const err = errors[field];
 
   useEffect(() => {
-    setDraft(value.join(", "));
-  }, [value]);
+    if (!focused) setDraft(value.join(", "));
+  }, [focused, value]);
 
   return (
     <div className="space-y-2">
@@ -267,6 +268,7 @@ function OriginsField({
         type="text"
         placeholder={placeholder}
         value={draft}
+        onFocus={() => setFocused(true)}
         onChange={(e) => {
           setDraft(e.target.value);
           const parts = e.target.value
@@ -275,7 +277,10 @@ function OriginsField({
             .filter(Boolean);
           onChange(field, parts);
         }}
-        onBlur={() => setDraft(value.join(", "))}
+        onBlur={() => {
+          setFocused(false);
+          setDraft(value.join(", "));
+        }}
         aria-invalid={err ? true : undefined}
         className={err ? "border-destructive" : undefined}
       />
@@ -774,130 +779,137 @@ function ModelsTabContent({
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>Model endpoints</CardTitle>
-          <CardDescription>
-            All fields are runtime-editable. Saving overrides any env value
-            at runtime; env values seed defaults at startup but do not
-            enforce precedence.
-          </CardDescription>
+          <CardTitle>Embedding lane</CardTitle>
+          <CardDescription>Configure the embedding endpoint and model.</CardDescription>
         </CardHeader>
-        <CardContent className="space-y-6">
-          <StringField
-            field="ollama_embedding_url"
-            label="Embedding service URL"
-            placeholder="http://localhost:11434"
-            description="OpenAI-compatible / Ollama / TEI URL for embeddings."
-            type="url"
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.ollama_embedding_url}
-          />
-          <StringField
-            field="ollama_chat_url"
-            label="Thinking chat service URL"
-            placeholder="http://localhost:11434"
-            description="Endpoint for the Thinking chat model (any OpenAI-compatible server: Ollama, LM Studio, vLLM, or a remote API)."
-            type="url"
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.ollama_chat_url}
-          />
-          {!unified && (
+        <CardContent>
+          <div role="region" aria-label="Embedding" className="space-y-6">
             <StringField
-              field="instant_chat_url"
-              label="Instant chat service URL"
-              placeholder="http://your-inference-host:1234"
-              description="Endpoint for the smaller/faster Instant chat model, such as LM Studio on the host."
+              field="ollama_embedding_url"
+              label="Embedding service URL"
+              placeholder="http://localhost:11434"
+              description="OpenAI-compatible / Ollama / TEI URL for embeddings."
               type="url"
               formData={formData}
               errors={errors}
               onChange={onChange}
-              source={effectiveSources.instant_chat_url}
+              source={effectiveSources.ollama_embedding_url}
             />
-          )}
-          <StringField
-            field="reranker_url"
-            label="Reranker service URL"
-            placeholder="http://localhost:8082"
-            description="Reranker endpoint. Leave empty to use local sentence-transformers."
-            type="url"
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.reranker_url}
-          />
+            <StringField
+              field="embedding_model"
+              label="Embedding model"
+              placeholder="microsoft/harrier-oss-v1-0.6b"
+              description="Used for document embeddings."
+              formData={formData}
+              errors={errors}
+              onChange={onChange}
+              source={effectiveSources.embedding_model}
+            />
+          </div>
         </CardContent>
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>Model names</CardTitle>
-          <CardDescription>
-            Names are passed verbatim to the configured endpoints.
-          </CardDescription>
+          <CardTitle>{unified ? "Chat serves Thinking and Instant" : "Thinking lane"}</CardTitle>
+          <CardDescription>Configure the chat endpoint and model.</CardDescription>
         </CardHeader>
-        <CardContent className="space-y-6">
-          <StringField
-            field="embedding_model"
-            label="Embedding model"
-            placeholder="microsoft/harrier-oss-v1-0.6b"
-            description="Used for document embeddings."
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.embedding_model}
-          />
-          <StringField
-            field="chat_model"
-            label="Thinking chat model"
-            placeholder="e.g. gemma4:26b"
-            description={
-              unified
-                ? "Hybrid model used for both Thinking and Instant mode responses."
-                : "Larger model used for Thinking mode responses."
-            }
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.chat_model}
-          />
-          <div className="space-y-2">
-            <Label htmlFor="settings-chat-api-key">Thinking API key</Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="settings-chat-api-key"
-                type="password"
-                autoComplete="off"
-                placeholder={
-                  formData.chat_api_key_set
-                    ? "Stored — type a new key to replace it"
-                    : "Optional — for remote providers that require one"
-                }
-                value={formData.chat_api_key}
-                onChange={(e) => onChange("chat_api_key", e.target.value)}
-              />
-              {formData.chat_api_key_set && onClearKey && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={clearingKey !== null}
-                  aria-label="Clear thinking API key"
-                  onClick={() => void handleClearKey("chat_api_key")}
-                >
-                  Clear
-                </Button>
-              )}
+        <CardContent>
+          <div
+            role="region"
+            aria-label={unified ? "Chat serves Thinking and Instant" : "Thinking"}
+            className="space-y-6"
+          >
+            <StringField
+              field="ollama_chat_url"
+              label="Thinking chat service URL"
+              placeholder="http://localhost:11434"
+              description="Endpoint for the Thinking chat model (any OpenAI-compatible server: Ollama, LM Studio, vLLM, or a remote API)."
+              type="url"
+              formData={formData}
+              errors={errors}
+              onChange={onChange}
+              source={effectiveSources.ollama_chat_url}
+            />
+            <StringField
+              field="chat_model"
+              label="Thinking chat model"
+              placeholder="e.g. gemma4:26b"
+              description={
+                unified
+                  ? "Hybrid model used for both Thinking and Instant mode responses."
+                  : "Larger model used for Thinking mode responses."
+              }
+              formData={formData}
+              errors={errors}
+              onChange={onChange}
+              source={effectiveSources.chat_model}
+            />
+            <div className="space-y-2">
+              <Label htmlFor="settings-chat-api-key">Thinking API key</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="settings-chat-api-key"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={
+                    formData.chat_api_key_set
+                      ? "Stored — type a new key to replace it"
+                      : "Optional — for remote providers that require one"
+                  }
+                  value={formData.chat_api_key}
+                  onChange={(e) => onChange("chat_api_key", e.target.value)}
+                />
+                {formData.chat_api_key_set && onClearKey && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={clearingKey !== null}
+                    aria-label="Clear thinking API key"
+                    onClick={() => void handleClearKey("chat_api_key")}
+                  >
+                    Clear
+                  </Button>
+                )}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {formData.chat_api_key_set
+                  ? "A key is stored (write-only — it is never shown). Type a new key to rotate it, or use Clear to remove it."
+                  : "Sent as a Bearer token to the thinking endpoint. Leave empty for local servers."}
+              </p>
             </div>
-            <p className="text-xs text-muted-foreground">
-              {formData.chat_api_key_set
-                ? "A key is stored (write-only — it is never shown). Type a new key to rotate it, or use Clear to remove it."
-                : "Sent as a Bearer token to the thinking endpoint. Leave empty for local servers."}
-            </p>
           </div>
-          {!unified && (
-            <>
+        </CardContent>
+      </Card>
+      {!unified && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Instant lane</CardTitle>
+            <CardDescription>Configure the optional Instant endpoint and model.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div role="region" aria-label="Instant" className="space-y-6">
+              <StringField
+                field="instant_chat_url"
+                label="Instant chat service URL"
+                placeholder="http://your-inference-host:1234"
+                description="Endpoint for the smaller/faster Instant chat model, such as LM Studio on the host."
+                type="url"
+                formData={formData}
+                errors={errors}
+                onChange={onChange}
+                source={effectiveSources.instant_chat_url}
+              />
+              <StringField
+                field="instant_chat_model"
+                label="Instant chat model"
+                placeholder="e.g. minicpm5-2b"
+                description="Smaller/faster model used for Instant mode responses."
+                formData={formData}
+                errors={errors}
+                onChange={onChange}
+                source={effectiveSources.instant_chat_model}
+              />
               <div className="space-y-2">
                 <Label htmlFor="settings-instant-api-key">Instant API key</Label>
                 <div className="flex items-center gap-2">
@@ -932,33 +944,51 @@ function ModelsTabContent({
                     : "Sent as a Bearer token to the instant endpoint; defaults to the thinking endpoint's key."}
                 </p>
               </div>
-              <StringField
-                field="instant_chat_model"
-                label="Instant chat model"
-                placeholder="e.g. minicpm5-2b"
-                description="Smaller/faster model used for Instant mode responses."
-                formData={formData}
-                errors={errors}
-                onChange={onChange}
-                source={effectiveSources.instant_chat_model}
-              />
-            </>
-          )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+      <Card>
+        <CardHeader>
+          <CardTitle>Reranker lane</CardTitle>
+          <CardDescription>Configure the reranker endpoint and model.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div role="region" aria-label="Reranker" className="space-y-6">
+            <StringField
+              field="reranker_url"
+              label="Reranker service URL"
+              placeholder="http://localhost:8082"
+              description="Reranker endpoint. Leave empty to use local sentence-transformers."
+              type="url"
+              formData={formData}
+              errors={errors}
+              onChange={onChange}
+              source={effectiveSources.reranker_url}
+            />
+            <StringField
+              field="reranker_model"
+              label="Reranker model"
+              placeholder="BAAI/bge-reranker-v2-m3"
+              description="Cross-encoder model used by the reranker."
+              formData={formData}
+              errors={errors}
+              onChange={onChange}
+              source={effectiveSources.reranker_model}
+            />
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>Chat defaults</CardTitle>
+        </CardHeader>
+        <CardContent>
           <DefaultModeField
             formData={formData}
             errors={errors}
             onChange={onChange}
             source={effectiveSources.default_chat_mode}
-          />
-          <StringField
-            field="reranker_model"
-            label="Reranker model"
-            placeholder="BAAI/bge-reranker-v2-m3"
-            description="Cross-encoder model used by the reranker."
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.reranker_model}
           />
         </CardContent>
       </Card>
