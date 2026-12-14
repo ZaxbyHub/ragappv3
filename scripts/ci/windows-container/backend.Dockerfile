@@ -15,7 +15,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv,C:\npm-cache | O
     Expand-Archive C:\Tools\mingit.zip C:\Tools\MinGit; Remove-Item C:\Tools\mingit.zip,C:\Tools\node.zip; `
     python -m venv C:\venv; C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip
 ENV npm_config_cache=C:\npm-cache NODE_PATH=C:\Tools\h03-gate-ts\node_modules
-RUN setx /M PATH "C:\venv\Scripts;C:\Tools\node;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;$env:PATH" | Out-Null; `
+RUN $containerPath = 'C:\venv\Scripts;C:\Tools\node;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY backend/requirements-lock-ci.txt backend/requirements-dev.txt backend/

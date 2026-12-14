@@ -8,7 +8,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\npm-cache | Out-Null;
     Invoke-WebRequest -UseBasicParsing $env:NODE_URL -OutFile C:\Tools\node.zip; `
     if ((Get-FileHash C:\Tools\node.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:NODE_SHA256) { throw 'Node digest mismatch' }; `
     Expand-Archive C:\Tools\node.zip C:\Tools\node-dist; Move-Item C:\Tools\node-dist\node-v22.22.2-win-x64 C:\Tools\node; Remove-Item C:\Tools\node.zip
-RUN setx /M PATH "C:\Tools\node;$env:PATH" | Out-Null; `
+RUN $containerPath = 'C:\Tools\node;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY frontend/package.json frontend/package-lock.json ./
