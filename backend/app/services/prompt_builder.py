@@ -199,6 +199,60 @@ def missing_tag_declarations(content: str) -> List[str]:
     return [tag for tag in _BUILDER_WRAPPER_TAGS if tag not in declared]
 
 
+# Citation-label families a stored system prompt must teach (#1394 / #899
+# AC7): documents [S#] and memories [M#]. Wiki [W#] and KMS [K#] labels are
+# optional (the AC9 contract-complete prompt omits them); Draft Room [D#] is
+# out of scope (#899 AC13 is decision-gated).
+_REQUIRED_CITATION_FAMILIES: Tuple[str, ...] = ("S", "M")
+
+# An affirmative boundary clause STARTS a line (optionally as a list item or
+# in bold) — a mid-line, quoted or negated mention does not count (#1394).
+_SECURITY_BOUNDARY_CLAUSE = re.compile(
+    r"(?m)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?SECURITY BOUNDARY(?:\*\*|__)?:"
+)
+
+
+def _has_affirmative_security_boundary(content: str) -> bool:
+    """True when a line-start ``SECURITY BOUNDARY:`` clause's paragraph
+    marks wrapped content ``untrusted``; any one such clause suffices.
+
+    Splits once and checks only each paragraph's first clause (its tail
+    contains every later clause's tail), keeping this linear in content size.
+    """
+    for paragraph in re.split(r"\r?\n\r?\n", content):
+        match = _SECURITY_BOUNDARY_CLAUSE.search(paragraph)
+        if match and "untrusted" in paragraph[match.start():].lower():
+            return True
+    return False
+
+
+def prompt_contract_warning(content: str) -> Optional[str]:
+    """Return the admin-facing warning for a stored prompt that lacks the
+    contract markers downstream parsing depends on, or None when complete.
+
+    Names only the MISSING required citation families, plus the boundary
+    clause when no affirmative one is present (#1394). Never echoes content.
+    """
+    missing: List[str] = []
+    absent = [
+        f"[{family}#]"
+        for family in _REQUIRED_CITATION_FAMILIES
+        if not re.search(rf"\[{family}\d+\]", content)
+    ]
+    if absent:
+        missing.append("citation-label families " + "/".join(absent))
+    if not _has_affirmative_security_boundary(content):
+        missing.append("SECURITY BOUNDARY untrusted-tag directive")
+    if not missing:
+        return None
+    return (
+        "Stored content is missing the "
+        + " and ".join(missing)
+        + "; downstream citation parsing and the untrusted-tag security "
+        "boundary depend on them."
+    )
+
+
 def warn_missing_prompt_declarations(
     content: str, emitted_tags: List[str], *, once_key: Optional[str] = None
 ) -> None:

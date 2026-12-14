@@ -946,6 +946,27 @@ curl http://localhost:9090/api/prompts/v1 \
 
 All prompt endpoints require `admin:config` scope.
 
+**Prompt contract warnings.** Create (`POST /api/prompts`) and activate
+(`POST /api/prompts/{version}/activate`) responses carry an optional
+`warning` string (`null` when the content is complete). It is advisory —
+the version is still stored and activated — and names only what is missing:
+
+- the required citation-label families `[S#]` (documents) and `[M#]`
+  (memories); `[W#]` (wiki) and `[K#]` (KMS) labels are optional and never
+  reported, and Draft Room `[D#]` labels are not checked;
+- an affirmative `SECURITY BOUNDARY:` clause: a line that starts with
+  `SECURITY BOUNDARY:` (optionally as a `-`/`*`/`+` list item or in bold)
+  whose paragraph (up to the next empty line; a line holding only spaces
+  does not end it) contains the word `untrusted`. A mention mid-line,
+  inside quotes, in a `>` blockquote or after a negation on the same line
+  (`There is no SECURITY BOUNDARY: …`) does not count. This is a textual
+  heuristic, not a parser: it is case-sensitive, does not recognise code
+  fences, checks only for the word `untrusted` (so "not untrusted"
+  qualifies), ignores a negation on a preceding line, and any one
+  qualifying clause satisfies it.
+
+The warning never echoes the prompt content.
+
 ### Per-Org Prompt Overrides (FR-007 pt2)
 
 Organizations can override the global active prompt version with their own version. The override applies to all queries from users belonging to that organization.
@@ -979,6 +1000,11 @@ curl http://localhost:9090/api/organizations/1/prompt-override \
 ```
 
 Response includes `is_override: true` if the org has an active override, or `is_override: false` if using the global active version.
+
+PUT and GET responses also carry `warning`: the same prompt contract warning
+as `POST /api/prompts` (see above), computed from the org's override content.
+It is `null` when the override is complete, when the org has no override
+(the global active version is reported), and always on DELETE.
 
 Requires org admin or owner for PUT/DELETE; any org member can read the effective version.
 
