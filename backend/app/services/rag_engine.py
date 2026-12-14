@@ -1404,8 +1404,8 @@ class RAGEngine:
                         if await self.memory_store.memory_embedding_is_null(
                             memory.id
                         ):
-                            # Bound admission and provider work so re-sending
-                            # a directive cannot stall the chat SSE.
+                            # Admitted + budgeted (r2 review F-004): bound
+                            # admission and provider work on the chat SSE path.
                             from app.config import settings as _settings
 
                             try:

@@ -38,28 +38,37 @@ async def _case_ac03_cancelled_holder():
             await asyncio.Future()
 
     holder = asyncio.create_task(hold_admission())
-    await asyncio.wait_for(_wait_for_occupancy(store, "embedding", 1), timeout=1.0)
-    holder.cancel()
-    await asyncio.wait_for(release_started.wait(), timeout=1.0)
-
     try:
+        await asyncio.wait_for(_wait_for_occupancy(store, "embedding", 1), timeout=1.0)
+        holder.cancel()
+        await asyncio.wait_for(release_started.wait(), timeout=1.0)
+
         # Repeated cancellation must not let the caller finish while the
         # shielded store release still owns the admission slot.
         holder.cancel()
         await asyncio.sleep(0)
         completed_before_release = holder.done()
-    finally:
         finish_release.set()
 
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(holder, timeout=1.0)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(holder, timeout=1.0)
 
-    assert not completed_before_release, (
-        "cancelled cleanup finished before store release"
-    )
-    assert await store.occupancy("embedding") == 0
-    assert controller._active_leases == {}
-    assert controller._local_actives == set()
+        assert not completed_before_release, (
+            "cancelled cleanup finished before store release"
+        )
+        assert await store.occupancy("embedding") == 0
+        assert controller._active_leases == {}
+        assert controller._local_actives == set()
+    finally:
+        finish_release.set()
+        try:
+            if not holder.done():
+                holder.cancel()
+            done, _ = await asyncio.wait({holder}, timeout=1.0)
+            assert done, "AC3 holder did not stop during cleanup"
+            await asyncio.gather(holder, return_exceptions=True)
+        finally:
+            await controller.shutdown()
 
 
 async def _wait_for_occupancy(store, key, expected):

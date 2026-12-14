@@ -6,4 +6,11 @@ Memory startup and superadmin backfills that previously ran without an outer adm
 
 The new provider call sites bound each admission wait to at most 60 seconds. An unset `admission_deadline_seconds` uses a five-second wait at these sites; an explicit zero remains an immediate deadline, and a configured value above 60 seconds is capped there. This per-call bound also applies when the global setting otherwise permits no deadline.
 
+Direct document search shares the embedding budget with memory search.
+It returns HTTP 503 with "Search temporarily unavailable" if the queue is
+full or the admission deadline expires. Waiting for admission can add up
+to the configured deadline (five seconds when unset, capped at 60 seconds).
+MCP retrieval returns `success: false` with "retrieval unavailable" when
+embedding admission fails.
+
 Lease cleanup now waits for bounded store release after repeated cancellation, blocked waiters recheck an expired remote holder, and an unexpectedly cancelled Redis renewer signals the live holder while one replacement heartbeat protects its slot through cleanup. If release I/O exceeds its bound or that replacement is also cancelled, degraded state is recorded and the store TTL remains the recovery bound.
