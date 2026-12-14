@@ -105,6 +105,12 @@ one JSON object, so a multi-run JSONL file is not a valid input). Commit
 both artifacts per experiment so downstream consumers (F2 / #36) can
 re-derive comparisons.
 
+The eval POST routes (`/api/eval/live`, `/api/eval/heuristic` and the
+`/api/eval/ragas` alias) are CSRF-protected (issue #1296): a scripted
+client must send the CSRF cookie from `GET /api/csrf-token` together with
+the same value as the `X-CSRF-Token` header, even with a bearer token. See
+the reindex curl example in `README.md`.
+
 Live runs record the requested `top_k`, each query's `effective_top_k`,
 and `metric_version` in the response and stored reports. Effective depth
 counts the returned rank slots within the cutoff. The current engine
