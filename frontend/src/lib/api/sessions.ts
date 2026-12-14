@@ -393,7 +393,10 @@ export function chatStream(
   };
   const guardCallback = <Args extends unknown[]>(callback: ((...args: Args) => void) | undefined) =>
     (...args: Args): void => { if (isCurrent()) callback?.(...args); };
-  const ownedCallbacks: ChatStreamCallbacks = {
+  // Every callback except onRetired (called directly by retire) must be
+  // forwarded: Required<> makes a missing entry a compile error, so a new
+  // ChatStreamCallbacks member cannot be silently dropped here.
+  const ownedCallbacks: Required<Omit<ChatStreamCallbacks, "onRetired">> = {
     onMessage: guardCallback(callbacks.onMessage),
     onSources: guardCallback(callbacks.onSources),
     onMemories: guardCallback(callbacks.onMemories),

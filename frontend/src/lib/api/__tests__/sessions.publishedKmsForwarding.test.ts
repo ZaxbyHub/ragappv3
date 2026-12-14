@@ -84,19 +84,33 @@ describe("chatStream forwards published_kms_in_context", () => {
     const onPublishedKmsInContext = vi.fn();
     let cancel: () => void = () => undefined;
     let delivered = false;
+    // Precondition: the done frame must still be parsed after the cancel,
+    // otherwise the not-called assertion below proves nothing about the guard
+    // (e.g. if the parser stopped dispatching once aborted).
+    const parseSpy = vi.spyOn(JSON, "parse");
+    let parsesAtCancel = -1;
 
-    cancel = chatStream([{ role: "user", content: "q" }], {
-      onMessage: () => {
-        delivered = true;
-        cancel();
-      },
-      onError: vi.fn(),
-      onComplete: vi.fn(),
-      onPublishedKmsInContext,
-    });
+    try {
+      cancel = chatStream([{ role: "user", content: "q" }], {
+        onMessage: () => {
+          delivered = true;
+          cancel();
+          parsesAtCancel = parseSpy.mock.calls.length;
+        },
+        onError: vi.fn(),
+        onComplete: vi.fn(),
+        onPublishedKmsInContext,
+      });
 
-    await vi.waitFor(() => expect(delivered).toBe(true));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(onPublishedKmsInContext).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(delivered).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const doneParsedAfterCancel = parseSpy.mock.calls
+        .slice(parsesAtCancel)
+        .some(([text]) => typeof text === "string" && text.includes('"published_kms_in_context":true'));
+      expect(doneParsedAfterCancel).toBe(true);
+      expect(onPublishedKmsInContext).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });
