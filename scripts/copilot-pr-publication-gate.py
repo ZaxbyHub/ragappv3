@@ -1228,6 +1228,51 @@ def _closes_an_issue(body: str) -> bool:
     return bool(extract_close_refs(body))
 
 
+# Only a comment that starts a line (0-3 spaces; a CommonMark HTML block) can
+# hide a heading line, and it runs to `-->` or, unterminated, to the end of the
+# body (`<!-->` and `<!--->` are complete comments). A mid-line `<!--` is inline
+# raw HTML: a heading line interrupts its paragraph, so it hides nothing.
+HTML_COMMENT_RE = re.compile(r"^ {0,3}(?:<!---?>|<!--.*?(?:-->|\Z))", re.S | re.M)
+# The opener is 0-3 spaces, then optionally one list marker followed by 1-4
+# spaces or a tab (5+ make indented code, not a fence), then a fence run; group 1
+# is that prefix, whose length is the opener's column. A
+# backtick fence's info string may not contain a backtick (CommonMark), so
+# such a line is paragraph text, and a following `<!--` still opens a comment.
+FENCE_OPEN_RE = re.compile(
+    r"^( {0,3}(?:(?:[-*+]|\d{1,9}[.)])(?: {1,4}|\t))?)(?:(`{3,})(?=[^`]*$)|(~{3,}))"
+)
+
+
+def _strip_fenced_code(text: str) -> str:
+    """Drop fenced code blocks; as in CommonMark, an unclosed fence runs to the end."""
+    kept: list[str] = []
+    fence = None
+    column = 0
+    in_item = False
+    for line in text.split("\n"):
+        # Tabs advance to the next multiple of 4, as in CommonMark.
+        expanded = line.expandtabs(4)
+        if fence is not None and in_item and line.strip() and len(expanded) - len(expanded.lstrip(" ")) < column:
+            # A list item ends at a non-blank line indented less than its
+            # content column, and its fence ends with it.
+            fence = None
+        if fence is None:
+            match = FENCE_OPEN_RE.match(line)
+            if match:
+                fence = match.group(2) or match.group(3)
+                column = len(match.group(1).expandtabs(4))
+                in_item = bool(match.group(1).strip())
+            else:
+                kept.append(line)
+        elif re.match(
+            rf"^ {{0,{column + 3}}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line
+        ):
+            # A closer may sit up to 3 spaces past the opener's column, so a
+            # fence inside a list item closes at the item's content indent.
+            fence = None
+    return "\n".join(kept)
+
+
 def _has_section(body: str, heading: str) -> bool:
     return re.search(rf"^{re.escape(heading)}[ \t]*$", body, re.M) is not None
 
@@ -1235,8 +1280,12 @@ def _has_section(body: str, heading: str) -> bool:
 def _check_body(body: str, tool: str) -> str | None:
     """Return a deny message for one PR body, or None when it passes."""
     body = body.replace("\r\n", "\n")
-    missing = [s for s in REQUIRED_SECTIONS if not _has_section(body, s)]
-    if not _has_section(body, CLOSURE_SECTION) and _closes_an_issue(body):
+    # Headings inside fenced code or HTML comments are not rendered, so they
+    # do not count. A comment becomes a space, not nothing: GitHub renders
+    # `<!-- -->## X` as raw HTML, so the text after it must not start a line.
+    visible = HTML_COMMENT_RE.sub(" ", _strip_fenced_code(body))
+    missing = [s for s in REQUIRED_SECTIONS if not _has_section(visible, s)]
+    if not _has_section(visible, CLOSURE_SECTION) and _closes_an_issue(body):
         missing.append(CLOSURE_SECTION)
     if not missing:
         return None

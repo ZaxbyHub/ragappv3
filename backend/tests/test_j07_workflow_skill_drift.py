@@ -81,9 +81,21 @@ def test_ac1_issue_tracer_pr_template_carries_commit_pr_body_sections() -> None:
     assert missing == []
 
 
+# Shared by the self-test below and the gh-issues doc scan, so the scan's
+# pattern is the one the self-test pins.
+TOKEN_IN_URL_RE = re.compile(r"https://[^ ]*\$\{?GH_TOKEN\}?@")
+
+
+def test_ac2_token_url_regex_matches_braced_and_bare_forms() -> None:
+    unsafe = TOKEN_IN_URL_RE
+    assert unsafe.search("https://x-access-token:$GH_TOKEN@github.com/o/r")
+    assert unsafe.search("https://x-access-token:${GH_TOKEN}@github.com/o/r")
+    assert not unsafe.search("https://github.com/o/r")
+
+
 def test_ac2_gh_issues_never_clears_credential_helper_or_embeds_token_in_url() -> None:
     skill = _read(".claude/skills/gh-issues/SKILL.md")
-    unsafe = re.compile(r'credential\.helper ""|https://[^ ]*\$GH_TOKEN@')
+    unsafe = re.compile(r'credential\.helper ""|' + TOKEN_IN_URL_RE.pattern)
     hits = [
         f"{lineno}: {line.strip()}"
         for lineno, line in enumerate(skill.splitlines(), start=1)
@@ -158,15 +170,15 @@ def test_ac7_autonomous_loops_references_exist() -> None:
     assert sorted(missing) == []
 
 
-def test_ac8_claude_issue_trace_root_is_gitignored() -> None:
+def test_ac8_agent_issue_trace_root_matches_trace_init_script() -> None:
     agent = _read(".claude/agents/issue-tracer.md")
     match = re.search(r"`([\w./-]+)/<[^>]+>/`", agent)
     assert match, "trace root not found in .claude/agents/issue-tracer.md"
-    root = match.group(1)
-    result = _git("check-ignore", "--no-index", "-q", f"{root}/probe/01-intake.md")
-    assert result.returncode == 0, (
-        f"{root}/ is not gitignored ({result.stderr.strip()})"
-    )
+    script = _read(".agents/skills/issue-tracer/scripts/trace-init.sh")
+    script_root = re.search(r'trace_dir="\$root/([\w./-]+)/\$slug"', script)
+    assert script_root, "trace root not found in trace-init.sh"
+    assert match.group(1) == script_root.group(1) == ".agents/issue-traces"
+    assert ".claude/issue-traces" not in agent
 
 
 def test_ac9_critic_review_templates_share_one_heading_set() -> None:
@@ -301,6 +313,9 @@ def test_ac2_gh_issues_scrub_strips_only_userinfo_and_never_retargets() -> None:
             "remote.fork.url",
             f"https://u:{fake}@github.com/me/repo2.git",
         )
+        # A bare `user@` is indistinguishable from a token-only `<token>@`, so it
+        # is stripped too (username only, host and path kept).
+        git("config", "--add", "remote.fork.url", "https://someuser@github.com/me/plain.git")
         git(
             "config",
             "remote.origin.pushurl",
@@ -320,6 +335,7 @@ def test_ac2_gh_issues_scrub_strips_only_userinfo_and_never_retargets() -> None:
         assert git("config", "--get-all", "remote.fork.url").split() == [
             "https://git.example.com/me/repo.git",
             "https://github.com/me/repo2.git",
+            "https://github.com/me/plain.git",
         ]
 
 

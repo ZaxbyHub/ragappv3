@@ -172,14 +172,14 @@ Run these checks sequentially via exec:
    Store as BASE_BRANCH.
 
 3. **Verify remote access:**
-   First, whatever FORK_MODE is, scrub credentials from every remote earlier versions of this skill tokenized: they wrote `https://x-access-token:<token>@github.com/...` into `.git/config` for `origin` (non-fork runs) and for `fork` (fork runs). The loop below checks each URL key without printing it and, only for an `http(s)` URL (any letter case) that embeds credentials, removes the `user:token@` part and keeps every value's scheme, host and path, so no remote is pointed at a different repository. A missing remote or key is a no-op, and a key with several values keeps all of them:
+   First, whatever FORK_MODE is, scrub credentials from every remote earlier versions of this skill tokenized: they wrote `https://x-access-token:<token>@github.com/...` into `.git/config` for `origin` (non-fork runs) and for `fork` (fork runs). The loop below checks each URL key without printing it and, only for an `http(s)` URL (any letter case) that embeds userinfo (a user, a token or both), removes the `userinfo@` part and keeps every value's scheme, host and path, so no remote is pointed at a different repository. A missing remote or key is a no-op, and a key with several values keeps all of them:
    ```
    for key in remote.origin.url remote.origin.pushurl remote.fork.url remote.fork.pushurl; do
      vals=$(git config --get-all "$key" 2>/dev/null) || continue
      printf '%s\n' "$vals" | grep -Eq '^[Hh][Tt][Tt][Pp][Ss]?://[^/@]*@' || continue
      git config --unset-all "$key"
      printf '%s\n' "$vals" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]*@#\1#' | while IFS= read -r v; do git config --add "$key" "$v"; done
-     echo "$key: removed credentials from the URL (host and path kept)"
+     echo "$key: removed userinfo (user or token) from the URL (host and path kept)"
    done
    ```
    Never embed the token in a remote URL: `git remote add`/`set-url` persist the URL in `.git/config`. Authentication is supplied per push (see the sub-agent PUSH step).

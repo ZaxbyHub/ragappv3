@@ -685,6 +685,186 @@ def test_uninspectable_bodies_are_denied_with_a_specific_reason(tmp_path, comman
     assert needle in _deny_reason(_event("bash", command, tmp_path))
 
 
+def test_unreadable_body_file_is_denied(monkeypatch, capsys, tmp_path):
+    """An OSError while reading the body file denies instead of crashing or allowing."""
+    import io
+
+    gate = _load_gate()
+    body = tmp_path / "ok.md"
+    body.write_text(COMPLETE_BODY, encoding="utf-8")
+    real_open = Path.open
+
+    def flaky_open(self, *args, **kwargs):
+        if self.name == "ok.md":
+            raise PermissionError("synthetic read failure")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+    event = json.dumps(
+        {"toolName": "bash", "cwd": str(tmp_path), "toolArgs": {"command": "gh pr create -F ok.md"}}
+    )
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(event.encode("utf-8"))))
+    assert gate.main() == 2
+    reason = json.loads(capsys.readouterr().out)["permissionDecisionReason"]
+    assert "could not be read" in reason and "synthetic read failure" in reason
+
+
+def test_headings_only_inside_an_html_comment_do_not_count(tmp_path):
+    """A hidden `<!-- ## Test plan -->` is not a rendered section."""
+    body = "## Summary\n- fix\n\n<!--\n## Test plan\n- [x] pytest\n-->\n"
+    command = f"gh pr create --body {shlex.quote(body)}"
+    assert "## Test plan" in _deny_reason(_event("bash", command, tmp_path))
+    unterminated = "## Summary\n- fix\n\n<!--\n## Test plan\n- [x] pytest\n"
+    command = f"gh pr create --body {shlex.quote(unterminated)}"
+    assert "## Test plan" in _deny_reason(_event("bash", command, tmp_path))
+
+
+def test_text_right_after_an_html_comment_is_not_a_heading(tmp_path):
+    """GitHub renders `<!-- -->## X` as raw HTML, not as a heading."""
+    body = "<!-- -->## Summary\n- fix\n<!-- -->## Test plan\n- [x] pytest\n"
+    reason = _deny_reason(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+    assert "## Summary" in reason and "## Test plan" in reason
+
+
+@pytest.mark.parametrize(
+    "fence",
+    ["```", "```md", "~~~", "  ````"],
+)
+def test_headings_only_inside_fenced_code_do_not_count(tmp_path, fence):
+    closer = fence.strip().rstrip("md")
+    # No list before the fence: after `- fix` an indented fence belongs to
+    # the list item, which the column-0 heading would end.
+    body = f"## Summary\nfix\n\n{fence}\n## Test plan\n- [x] pytest\n{closer}\n"
+    command = f"gh pr create --body {shlex.quote(body)}"
+    assert "## Test plan" in _deny_reason(_event("bash", command, tmp_path))
+    unclosed = f"## Summary\nfix\n\n{fence}\n## Test plan\n"
+    command = f"gh pr create --body {shlex.quote(unclosed)}"
+    assert "## Test plan" in _deny_reason(_event("bash", command, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "opener, closer",
+    [("```", "```"), ("```md", "```"), ("~~~", "~~~"), ("  ````", "````")],
+)
+def test_a_closed_fence_stops_hiding_the_headings_after_it(tmp_path, opener, closer):
+    body = f"## Summary\n- fix\n\n{opener}\n## Test plan\n{closer}\n## Test plan\n- [x] pytest\n"
+    _assert_allowed(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+
+
+@pytest.mark.parametrize(
+    "opener, inner",
+    [("````", "```"), ("```", "~~~"), ("~~~", "```")],
+)
+def test_a_shorter_or_different_closer_does_not_end_the_fence(tmp_path, opener, inner):
+    body = f"## Summary\n- fix\n\n{opener}\n{inner}\n## Test plan\n- [x] pytest\n{opener}\n"
+    reason = _deny_reason(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+    assert "## Test plan" in reason
+
+
+def test_backtick_in_a_fence_info_string_does_not_open_a_fence(tmp_path):
+    """````a`b` is paragraph text, so the `<!--` after it hides the headings."""
+    body = "```a`b\n<!--\n```\n## Summary\n## Test plan\n-->\n"
+    reason = _deny_reason(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+    assert "## Summary" in reason and "## Test plan" in reason
+
+
+_S = "## Summary\n- fix\n\n"
+_T = "## Test plan\n- [x] pytest\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _S + "- Run:\n- ```bash\n  pytest\n  ```\n" + _T,
+        _S + "1. ```bash\n   pytest\n   ```\n" + _T,
+        _S + "1. Run:\n   ```\n   x\n    ```\n" + _T,
+        _S + "Strips `<!--` comments.\n" + _T,
+        _S + "use a <!-- marker\n" + _T,
+        _S + "<!-->\n" + _T,
+        _S + "<!--->\n" + _T,
+        _S + "- ```\n## Test plan\n- x\n```\n",
+        _S + "1. ```\n## Test plan\n- x\n",
+        _S + "- ```bash\n  pytest\nmore text\n" + _T,
+        _S + "- ~~~ not a fence\n" + _T,
+        _S + "- ~~~deprecated~~~ flag\n" + _T,
+        _S + "* ``` inline\n" + _T,
+        _S + "para\n- ```\n" + _T,
+        _S + "-     ```\n" + _T,
+        _S + "-    ~~~\n" + _T,
+        _S + "1. ```\n   x\n       ```\n" + _T,
+        _S + "- ```\n  x\n- ```\n" + _T,
+        _S + "text <!--\n## Test plan\n-->\n",
+        _S + "- ```make\n\tx\n  ```\n" + _T,
+        _S + "- ```\n\tcmd\n  ```\nok\n" + _T,
+        "## Summary\nx\n- ```\n\n  <!--\n## Test plan\n  ```\n",
+        "## Summary\nx\n1) ```\n   <!--\n## Test plan\n```\n",
+        "## Summary\nx\n```\n<!--\n```\n## Test plan\n",
+    ],
+    ids=[
+        "list-fence",
+        "numbered-list-fence",
+        "indented-closer",
+        "inline-code",
+        "mid-line",
+        "empty",
+        "dash",
+        "item-ends-at-heading",
+        "numbered-item-ends-at-heading",
+        "item-ends-at-text",
+        "tilde-not-a-fence",
+        "tilde-inline-run",
+        "star-inline-fence-text",
+        "paragraph-then-list-fence",
+        "five-spaces-is-indented-code",
+        "four-spaces-tilde-fence",
+        "indented-code-is-not-a-closer",
+        "next-item-ends-fence",
+        "mid-line-comment-cannot-span-heading",
+        "tab-indented-code-stays-in-item-fence",
+        "tab-indented-code-then-text",
+        "blank-line-stays-in-item-fence",
+        "paren-numbered-list-fence",
+        "comment-opener-inside-fence",
+    ],
+)
+def test_commonmark_rendered_headings_are_not_falsely_denied(tmp_path, body):
+    _assert_allowed(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+
+
+@pytest.mark.parametrize(
+    "body, missing",
+    [
+        (_S + "```\n" + _T, "## Test plan"),
+        (_S + "- ```\n  ## Test plan\n", "## Test plan"),
+        (_S + "- ```\n  ## Test plan\n  ```\n", "## Test plan"),
+        (_S + "- ```\nx\n```\n" + _T, "## Test plan"),
+        # A tab after the marker puts the item content at column 4, so the
+        # 2-space line ends the item and the 2-space fence is top-level.
+        (_S + "-\t```\n  x\n  ```\n" + _T, "## Test plan"),
+        ("<!--\n## Summary\n-->\n" + _T, "## Summary"),
+        (_S + "<!-- x -->## Test plan\n- x\n", "## Test plan"),
+        ("<!--\n" + _S + _T, "## Summary"),
+        (_S + "<!-- x\n" + _T, "## Test plan"),
+        # Not after the list item in _S: there CommonMark reads the indented
+        # line as part of the item, which ends at the heading.
+        ("## Summary\nfix\n\n  <!-- x\n" + _T, "## Test plan"),
+    ],
+)
+def test_hidden_headings_are_still_denied_after_the_commonmark_alignment(tmp_path, body, missing):
+    reason = _deny_reason(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+    assert missing in reason
+
+
+def test_real_headings_around_fenced_code_are_allowed(tmp_path):
+    body = COMPLETE_BODY + "\n```md\n## Not a section\n```\n"
+    _assert_allowed(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+
+
+def test_real_headings_with_an_unrelated_html_comment_are_allowed(tmp_path):
+    body = "<!-- reviewer note -->\n" + COMPLETE_BODY + "<!-- trailing -->\n"
+    _assert_allowed(_event("bash", f"gh pr create --body {shlex.quote(body)}", tmp_path))
+
+
 def test_powershell_variable_body_is_denied_with_a_specific_reason(tmp_path):
     reason = _deny_reason(_event("powershell", "$b = 'x'; gh pr create --body $b", tmp_path))
     assert "variable or command substitution" in reason
@@ -1999,7 +2179,7 @@ def _path_tree(tmp_path: Path) -> None:
 def test_words_that_only_contain_the_basename_do_not_reference_it(tmp_path, command):
     """F4: a word names the body file by its last path component, not a substring."""
     _path_tree(tmp_path)
-    _assert_allowed(_event("bash", command.format(t=tmp_path), tmp_path))
+    _assert_allowed(_event("bash", command.format(t=tmp_path.as_posix()), tmp_path))
 
 
 @pytest.mark.parametrize(

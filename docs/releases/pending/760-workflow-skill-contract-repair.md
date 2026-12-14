@@ -78,10 +78,11 @@
   `skills/verification-loop/` and the renamed `continuous-agent-loop` skill.
   NanoClaw and Verification Loop are now described as upstream ECC tools that
   this repo does not ship.
-- **`.gitignore`** ignores `.claude/issue-traces/`, the trace root of the
-  Claude Code issue-tracer agent, next to `.Codex/`. This PR's issue-tracer
-  SKILL.md edits are superseded by master's rewrite, whose scripts keep traces
-  under `.agents/issue-traces/`.
+- **issue-tracer agent trace root.** `.claude/agents/issue-tracer.md` now
+  writes artifacts under `.agents/issue-traces/`, the root that master's
+  `trace-init.sh` creates and adds to `.git/info/exclude` (it said
+  `.claude/issue-traces/`, which no script uses). This PR's issue-tracer
+  SKILL.md edits are superseded by master's rewrite.
 - **issue-tracer critic templates.** Master's rewrite already gives the
   critic artifacts one heading source: `references/evidence-artifacts.md`
   defers `06-critic-review.md` to `references/critic-gate.md` and carries no
@@ -121,7 +122,9 @@
   `## Summary` or `## Test plan` heading line (CRLF line endings are
   accepted), or lacks a `## Closure evidence` heading line while closing an
   issue (detected with `extract_close_refs` from
-  `scripts/check_closure_evidence.py`). It is a best-effort guardrail and the
+  `scripts/check_closure_evidence.py`). A heading that appears only inside an
+  HTML comment or a fenced code block does not count, because it is not
+  rendered as a section. It is a best-effort guardrail and the
   only automated check of these sections: no CI job checks `## Summary` or
   `## Test plan`, and the CI `Closure evidence` workflow checks closing PRs'
   evidence in warn mode by default. The descriptions in `.github/skills/commit-pr/SKILL.md` (which now links to the
@@ -217,14 +220,14 @@ installs. Each of these sent agents down a broken or unsafe path.
   of `.claude/skills/gh-issues/SKILL.md` wrote the token into a remote URL
   (`https://x-access-token:<token>@github.com/...`), which git saved in
   `.git/config`, and cleared the global credential helper. In every clone
-  where that skill ran, list the remotes whose URL carries credentials
-  without printing the token:
+  where that skill ran, list the remotes whose URL embeds userinfo (a user,
+  a token or both) without printing the token:
 
   ```
   git remote -v | grep -Ei '^[^[:space:]]+[[:space:]]+https?://[^/@]*@' | cut -f1 | sort -u
   ```
 
-  Then remove the credentials from every such URL and push URL, keeping
+  Then remove the `userinfo@` part from every such URL and push URL, keeping
   each value's scheme, host and path (a remote with several URL values keeps
   all of them; only the config key is printed):
 
@@ -235,7 +238,7 @@ installs. Each of these sent agents down a broken or unsafe path.
     printf '%s\n' "$vals" | grep -Eq '^[Hh][Tt][Tt][Pp][Ss]?://[^/@]*@' || continue
     git config --unset-all "$key"
     printf '%s\n' "$vals" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]*@#\1#' | while IFS= read -r v; do git config --add "$key" "$v"; done
-    echo "$key: removed credentials from the URL (host and path kept)"
+    echo "$key: removed userinfo (user or token) from the URL (host and path kept)"
   done; done
   ```
 
@@ -243,8 +246,9 @@ installs. Each of these sent agents down a broken or unsafe path.
   `git config --global credential.helper` is now empty, restore the helper you
   used before. Treat any token that was saved this way as exposed and rotate
   it.
-- Any trace artifacts under `.claude/issue-traces/` that were already written
-  locally are now ignored rather than shown as untracked.
+- Trace artifacts an earlier issue-tracer agent run wrote under
+  `.claude/issue-traces/` are not ignored and still show as untracked. Move
+  them under `.agents/issue-traces/` or delete them.
 
 ## Known caveats
 
@@ -254,6 +258,19 @@ installs. Each of these sent agents down a broken or unsafe path.
   persistent Copilot shell session, gh runs somewhere else and may read a
   different file than the gate did. Pass an absolute `--body-file` path, or
   an inline body, after changing directory in an earlier call.
+- **The heading check approximates CommonMark.** Headings that appear only
+  inside an HTML comment block (one that starts a line) or a fenced code
+  block do not count. It does not parse CommonMark fully, so a heading inside
+  a raw-HTML block (`<pre>`, `<details>`) still counts; a code fence inside a
+  list item that was opened on an indented line without its own list marker
+  (for example `- Example:`, a blank line, then an indented fence) is treated
+  as a top-level fence, so if it is left unclosed it hides the rest of the
+  body; an HTML comment block inside a list item is treated the same way;
+  and a code fence inside an HTML comment can hide later headings. Most of
+  these cases deny a body that GitHub renders correctly, with the
+  missing-section reason. A few (a fence inside an HTML comment or a
+  raw-HTML block, or the indented list-item fence above) can instead let a
+  heading that GitHub shows as code count, as every heading did before.
 - **`/unswarm` lasts until `/swarm`.** The gitignored
   `.claude/session/swarm-off` file stays in the clone, so swarm mode stays
   off in later sessions too until `/swarm` deletes it.
@@ -318,4 +335,5 @@ installs. Each of these sent agents down a broken or unsafe path.
   branch, and that the issue-tracer PR template publishes no `# ` heading.
   Apart from that scratch repository, the tests only read files and run
   read-only git commands (`ls-files`, `check-ignore`). AC13 is covered by
-  `backend/tests/test_copilot_pr_publication_gate.py`.
+  `backend/tests/test_copilot_pr_publication_gate.py`. No live Copilot client run
+  was performed; AC13 is closed on replayed hook events (maintainer decision).
