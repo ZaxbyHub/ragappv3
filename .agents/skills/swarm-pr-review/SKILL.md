@@ -489,7 +489,7 @@ The context pack must include, when available:
   },
   "obligations": [],
   "repo_graph": {
-    "source": ".swarm/repo-graph.json or fallback search",
+    "source": "fallback search",
     "changed_symbols": [],
     "callers": [],
     "callees": [],
@@ -521,7 +521,6 @@ The context pack must include, when available:
 
 - Diff-only review is allowed for quick orientation, but not enough to confirm nontrivial findings.
 - For every changed production file, identify at least one caller, consumer, import path, route entrypoint, or reason none exists.
-- If `.swarm/repo-graph.json` exists, use it to seed impact cones.
 - If no repo graph exists, build a shallow impact cone using imports, exports, symbol search, route registration, CLI registration, or test references.
 - Pull in relevant `.swarm/evidence/`, `.swarm/state`, `.swarm/knowledge`, or hive/project knowledge entries when present.
 - Historical knowledge may guide candidate generation but cannot confirm a finding by itself.
@@ -1090,7 +1089,6 @@ Use Swarm-native agents and artifacts when available. If exact agent names are u
 | `critic_hallucination_verifier` | external APIs, package claims, URLs, CLI flags, GitHub behavior, model/tool names | verify claims against source or mark as unverified |
 | `curator_phase` | before exploration and after synthesis | retrieve relevant lessons; write back confirmed true positives / false positives |
 | `test_engineer` | confirmed/borderline correctness, security, state, schema, or config findings | propose or run falsification probes and regression tests |
-| `.swarm/repo-graph.json` | all nontrivial code changes | build impact cones and sibling-pattern checks |
 | `.swarm/evidence/` | schema, phase, state, council, and guardrail changes | verify evidence compatibility and serialized provenance |
 | Tool-returned `.swarm/evidence/` artifacts | after synthesis | record review quality only at paths actually returned by invoked evidence tools; never invent a metrics path |
 

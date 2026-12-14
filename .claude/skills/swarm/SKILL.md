@@ -1,6 +1,6 @@
 ---
 name: swarm
-description: Enable a high-quality swarm-like workflow for the current session, and optionally execute a task immediately using that mode. Uses parallel subagents for breadth, independent reviewer validation for precision, and critic challenge for final confidence. Use when the user wants swarm-like behavior, higher review rigor, or maximum quality without sacrificing the agent runner's native speed. Adapter pointing to the canonical repo skill; refer to that for the full protocol.
+description: Enable a high-quality swarm-like workflow in this clone (it stays on across sessions until /unswarm), and optionally execute a task immediately using that mode. Uses parallel subagents for breadth, independent reviewer validation for precision, and critic challenge for final confidence. Use when the user wants swarm-like behavior, higher review rigor, or maximum quality without sacrificing the agent runner's native speed. Adapter pointing to the canonical repo skill; refer to that for the full protocol.
 metadata:
   adapter_for: ".agents/skills/swarm/SKILL.md"
 ---

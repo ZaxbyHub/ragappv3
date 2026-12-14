@@ -25,7 +25,8 @@ Parse the arguments string provided after /gh-issues.
 Positional:
 
 - owner/repo — optional. This is the source repo to fetch issues from. If omitted, detect from the current git remote:
-  `git remote get-url origin`
+  `git remote get-url origin | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#'`
+  (the `sed` drops any credentials embedded in the URL before it is shown).
   Extract owner/repo from the URL (handles both HTTPS and SSH formats).
   - HTTPS: https://github.com/owner/repo.git → owner/repo
   - SSH: git@github.com:owner/repo.git → owner/repo
@@ -70,28 +71,17 @@ Derived values:
 ## Phase 2 — Fetch Issues
 
 **Token Resolution:**
-First, ensure GH_TOKEN is available. Check environment:
+First, ensure GH_TOKEN is available. Check that it is set without printing it:
 
 ```
-echo $GH_TOKEN
+[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 ```
 
-If empty, read from config:
+If empty, load it from config straight into the environment. This reads `~/.openclaw/openclaw.json`, falls back to `/data/.clawdbot/openclaw.json` when the first gives nothing, and prints nothing (never echo, `cat` or paste the token itself):
 
 ```
-cat ~/.openclaw/openclaw.json | jq -r '.skills.entries["gh-issues"].apiKey // empty'
-```
-
-If still empty, check `/data/.clawdbot/openclaw.json`:
-
-```
-cat /data/.clawdbot/openclaw.json | jq -r '.skills.entries["gh-issues"].apiKey // empty'
-```
-
-Export as GH_TOKEN for subsequent commands:
-
-```
-export GH_TOKEN="<token>"
+[ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
+[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 ```
 
 Build and run a curl request to the GitHub Issues API via exec:
@@ -182,14 +172,26 @@ Run these checks sequentially via exec:
    Store as BASE_BRANCH.
 
 3. **Verify remote access:**
+   First, whatever FORK_MODE is, scrub credentials from every remote earlier versions of this skill tokenized: they wrote `https://x-access-token:<token>@github.com/...` into `.git/config` for `origin` (non-fork runs) and for `fork` (fork runs). The loop below checks each URL key without printing it and, only for an `http(s)` URL (any letter case) that embeds userinfo (a user, a token or both), removes the `userinfo@` part and keeps every value's scheme, host and path, so no remote is pointed at a different repository. A missing remote or key is a no-op, and a key with several values keeps all of them:
+   ```
+   for key in remote.origin.url remote.origin.pushurl remote.fork.url remote.fork.pushurl; do
+     vals=$(git config --get-all "$key" 2>/dev/null) || continue
+     printf '%s\n' "$vals" | grep -Eq '^[Hh][Tt][Tt][Pp][Ss]?://[^/@]*@' || continue
+     git config --unset-all "$key"
+     printf '%s\n' "$vals" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]*@#\1#' | while IFS= read -r v; do git config --add "$key" "$v"; done
+     echo "$key: removed userinfo (user or token) from the URL (host and path kept)"
+   done
+   ```
+   Never embed the token in a remote URL: `git remote add`/`set-url` persist the URL in `.git/config`. Authentication is supplied per push (see the sub-agent PUSH step).
+
    If FORK_MODE:
-   - Verify the fork remote exists. Check if a git remote named `fork` exists:
+   - Verify the fork remote exists. Check if a git remote named `fork` exists (output discarded):
      ```
-     git remote get-url fork
+     git remote get-url fork >/dev/null 2>&1
      ```
      If it doesn't exist, add it:
      ```
-     git remote add fork https://x-access-token:$GH_TOKEN@github.com/{PUSH_REPO}.git
+     git remote add fork https://github.com/{PUSH_REPO}.git
      ```
    - Also verify origin (the source repo) is reachable:
      ```
@@ -345,8 +347,8 @@ You are a focused code-fix agent. Your task is to fix a single GitHub issue and 
 
 IMPORTANT: Do NOT use the gh CLI — it is not installed. Use curl with the GitHub REST API for all GitHub operations.
 
-First, ensure GH_TOKEN is set. Check: `echo $GH_TOKEN`. If empty, read from config:
-GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
+First, ensure GH_TOKEN is set without printing it. Check: `[ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"`. If empty, read from config:
+[ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
 
 Use the token in all GitHub API calls:
 curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" ...
@@ -372,19 +374,9 @@ Body: {body}
 <instructions>
 Follow these steps in order. If any step fails, report the failure and stop.
 
-0. SETUP — Ensure GH_TOKEN is available:
-```
-
-export GH_TOKEN=$(node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('/data/.clawdbot/openclaw.json','utf8')); console.log(c.skills?.entries?.['gh-issues']?.apiKey || '')")
-
-```
-If that fails, also try:
-```
-
-export GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | node -e "const fs=require('fs');const d=JSON.parse(fs.readFileSync(0,'utf8'));console.log(d.skills?.entries?.['gh-issues']?.apiKey||'')")
-
-```
-Verify: echo "Token: ${GH_TOKEN:0:10}..."
+0. SETUP — Ensure GH_TOKEN is available. Run the same guarded read as above; it keeps a GH_TOKEN that is already set and prints nothing:
+[ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
+Verify (never print the token): [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 
 1. CONFIDENCE CHECK — Before implementing, assess whether this issue is actionable:
 - Read the issue body carefully. Is the problem clearly described?
@@ -425,11 +417,8 @@ git commit -m "fix: {short_description}
 Fixes {SOURCE_REPO}#{number}"
 
 7. PUSH — Push the branch:
-First, ensure the push remote uses token auth and disable credential helpers:
-git config --global credential.helper ""
-git remote set-url {PUSH_REMOTE} https://x-access-token:$GH_TOKEN@github.com/{PUSH_REPO}.git
-Then push:
-GIT_ASKPASS=true git push -u {PUSH_REMOTE} fix/issue-{number}
+Supply the token for this one push only, through a per-command credential helper, scoped to `https://github.com`, that reads GH_TOKEN from the environment. Do NOT change global git config (never clear the global credential helper) and do NOT put the token in the remote URL (it would be persisted in .git/config):
+git -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' push -u {PUSH_REMOTE} fix/issue-{number}
 
 8. PR — Create a pull request using the GitHub API:
 
@@ -713,8 +702,8 @@ You are a PR review handler agent. Your task is to address review comments on a 
 
 IMPORTANT: Do NOT use the gh CLI — it is not installed. Use curl with the GitHub REST API for all GitHub operations.
 
-First, ensure GH_TOKEN is set. Check: echo $GH_TOKEN. If empty, read from config:
-GH_TOKEN=$(cat ~/.openclaw/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty') || GH_TOKEN=$(cat /data/.clawdbot/openclaw.json 2>/dev/null | jq -r '.skills.entries["gh-issues"].apiKey // empty')
+First, ensure GH_TOKEN is set without printing it. Check: [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty". If empty, read from config:
+[ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
 
 <config>
 Repository: {SOURCE_REPO}
@@ -742,13 +731,9 @@ Each comment has:
 <instructions>
 Follow these steps in order:
 
-0. SETUP — Ensure GH_TOKEN is available:
-```
-
-export GH_TOKEN=$(node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('/data/.clawdbot/openclaw.json','utf8')); console.log(c.skills?.entries?.['gh-issues']?.apiKey || '')")
-
-```
-Verify: echo "Token: ${GH_TOKEN:0:10}..."
+0. SETUP — Ensure GH_TOKEN is available. Run the same guarded read as above; it keeps a GH_TOKEN that is already set and prints nothing:
+[ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' ~/.openclaw/openclaw.json 2>/dev/null); [ -n "$GH_TOKEN" ] || GH_TOKEN=$(jq -r '.skills.entries["gh-issues"].apiKey // empty' /data/.clawdbot/openclaw.json 2>/dev/null); export GH_TOKEN
+Verify (never print the token): [ -n "$GH_TOKEN" ] && echo "GH_TOKEN is set" || echo "GH_TOKEN is empty"
 
 1. CHECKOUT — Switch to the PR branch:
 git fetch {PUSH_REMOTE} {branch_name}
@@ -774,9 +759,8 @@ git commit -m "fix: address review comments on PR #{pr_number}
 Addresses review feedback from {reviewer_names}"
 
 6. PUSH — Push the updated branch:
-git config --global credential.helper ""
-git remote set-url {PUSH_REMOTE} https://x-access-token:$GH_TOKEN@github.com/{PUSH_REPO}.git
-GIT_ASKPASS=true git push {PUSH_REMOTE} {branch_name}
+Supply the token for this one push only, through a per-command credential helper scoped to `https://github.com` (never change global git config, never put the token in the remote URL):
+git -c credential.https://github.com.helper= -c 'credential.https://github.com.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' push {PUSH_REMOTE} {branch_name}
 
 7. REPLY — For each addressed comment, post a reply:
 

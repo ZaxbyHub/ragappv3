@@ -6,8 +6,7 @@ origin: ECC
 
 # 自主循环技能
 
-> 兼容性说明 (v1.8.0): `autonomous-loops` 保留一个发布周期。
-> 规范的技能名称现在是 `continuous-agent-loop`。新的循环指南应在此处编写，而此技能继续可用以避免破坏现有工作流。
+> 说明：此技能源自上游 ECC 项目。在本仓库中，`autonomous-loops` 是自主循环指南的唯一位置；本仓库不附带 ECC 的其他循环技能、脚本或命令。
 
 在循环中自主运行 Claude Code 的模式、架构和参考实现。涵盖从简单的 `claude -p` 管道到完整的 RFC 驱动的多智能体 DAG 编排的一切。
 
@@ -111,17 +110,11 @@ claude -p --allowedTools "Read,Write,Edit,Bash" "Implement the fixes from securi
 
 **ECC 内置的持久循环。** 一个具有会话感知的 REPL，它使用完整的对话历史同步调用 `claude -p`。
 
-```bash
-# Start the default session
-node scripts/claw.js
-
-# Named session with skill context
-CLAW_SESSION=my-project CLAW_SKILLS=tdd-workflow,security-review node scripts/claw.js
-```
+> 本仓库不附带 NanoClaw（没有对应的脚本或斜杠命令）。以下仅描述该模式；如需在本仓库中使用，请用顺序管道加一个会话文件来实现同样的效果。
 
 ### 工作原理
 
-1. 从 `~/.claude/claw/{session}.md` 加载对话历史
+1. 从一个 Markdown 会话文件加载对话历史
 2. 每个用户消息都连同完整历史记录作为上下文发送给 `claude -p`
 3. 响应被追加到会话文件中（Markdown 作为数据库）
 4. 会话在重启后持久存在
@@ -136,7 +129,7 @@ CLAW_SESSION=my-project CLAW_SKILLS=tdd-workflow,security-review node scripts/cl
 | 上下文累积 | 每轮增长 | 每个步骤都是新的 |
 | CI/CD 集成 | 差 | 优秀 |
 
-有关完整详情，请参阅 `/claw` 命令文档。
+有关完整详情，请参阅上游 ECC 项目的 NanoClaw 文档（本仓库未附带）。
 
 ***
 
@@ -579,7 +572,7 @@ evictionContext ─────────────────────�
 
 2. **连续 Claude + 去草率化** — 为每次迭代添加带有去草率化指令的 `--review-prompt`。
 
-3. **任何循环 + 验证** — 在提交前，使用 ECC 的 `/verify` 命令或 `verification-loop` 技能作为关卡。
+3. **任何循环 + 验证** — 在提交前，使用本仓库的 `qa-sweep` 或 `ci-compatibility-audit` 技能作为关卡。
 
 4. **Ralphinho 在简单循环中的分层方法** — 即使在顺序流水线中，你也可以将简单任务路由到 Haiku，复杂任务路由到 Opus：
    ```bash
@@ -617,5 +610,5 @@ evictionContext ─────────────────────�
 | Ralphinho | enitrat | credit: @enitrat |
 | Infinite Agentic Loop | disler | credit: @disler |
 | Continuous Claude | AnandChowdhary | credit: @AnandChowdhary |
-| NanoClaw | ECC | 此仓库中的 `/claw` 命令 |
-| Verification Loop | ECC | 此仓库中的 `skills/verification-loop/` |
+| NanoClaw | ECC | 上游 ECC 项目（本仓库未附带） |
+| Verification Loop | ECC | 上游 ECC 项目（本仓库未附带；本仓库的对应技能为 `qa-sweep`） |

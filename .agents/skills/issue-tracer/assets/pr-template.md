@@ -1,6 +1,17 @@
-# PR Description Template
+<!--
+PR Description Template
 
-This is a drafting aid. The published PR body must satisfy the repository's own publish contract (see the repo's commit/PR skill); do not invent a parallel format. Keep the issue-closing line the PR body's first line when the PR resolves an issue.
+Section headings include the commit-pr PR body contract
+(`.agents/skills/commit-pr/SKILL.md`, "PR Body Template"): `## Summary`,
+`## Test plan` and `## Closure evidence`. Add `## Review follow-up` (between
+`## Test plan` and `## Closure evidence`) only when addressing review feedback.
+-->
+
+This is a drafting aid. The published PR body must satisfy the repository's own publish contract (see the repo's commit/PR skill); do not invent a parallel format. Put the issue-closing line first under `## Closure evidence` when the PR resolves an issue.
+
+## Summary
+
+- [1-3 bullets: what changed and why]
 
 ## Root Cause
 
@@ -19,7 +30,7 @@ This is a drafting aid. The published PR body must satisfy the repository's own 
 - Sweep result: [count of hits and their dispositions]
 - Guardrail: [rung + how it was demonstrated to bite]
 
-## Tests
+## Test plan
 
 - Regression test: `[command]` -> PASS
 - Impacted suite: `[command]` -> PASS
@@ -68,6 +79,8 @@ Awaiting explicit user approval; not merged.
 PR head: [40-hex sha of the branch head this PR body describes]
 PR URL: [published GitHub pull request URL, required in the trace before merge admission]
 
-## Issue Closure
+## Closure evidence
 
 Closes #[issue-number]
+Closure evidence: backend/tests/test_[thing].py::test_[name] -- fails on the
+pre-fix commit, passes on this PR head (see `docs/ci/closure-evidence-gate.md`).
