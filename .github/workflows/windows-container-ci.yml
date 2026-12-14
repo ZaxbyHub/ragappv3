@@ -94,6 +94,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - if: github.run_attempt == '1'
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
