@@ -66,7 +66,7 @@ EOF
 <path-to-skill>/scripts/ship-init-state.sh \
   --feature "revoke-invite" \
   --spec "specs/revoke-invite/SPEC.md" \
-  --branch "feat/revoke-invite" \
+  --branch "claude/revoke-invite" \
   --scope "feature" \
   --test-cmd "pnpm test" \
   --typecheck-cmd "pnpm typecheck" \

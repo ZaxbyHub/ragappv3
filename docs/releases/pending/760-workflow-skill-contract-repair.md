@@ -6,23 +6,32 @@
   plus the byte-identical asset copy under `.claude/skills/issue-tracer/`) now
   carries the `## Summary`, `## Test plan` and `## Closure evidence` sections
   that commit-pr's PR body contract requires. The root-cause, fix, risk and
-  regression-protection content survives as `###` subsections. Its guidance
-  paragraph is an HTML comment, so a copied template does not publish it.
+  regression-protection content survives as `###` subsections. Its title and
+  guidance paragraph sit in an HTML comment, so a copied template publishes
+  neither an extra `# ` heading nor the guidance.
 - **gh-issues** (`.claude/skills/gh-issues/SKILL.md`) no longer tells agents to
   clear the global git credential helper or to embed `$GH_TOKEN` in a remote
   URL, where it would be saved in `.git/config`. Each push now gets the token
-  from a credential helper that applies to that one command and reads
-  `GH_TOKEN` from the environment. The fork remote is added without a token.
-  Whatever the fork mode, preflight now scrubs both remotes the old skill
-  tokenized (`origin` and `fork`): each URL or pushurl that embeds
-  credentials is reset with `git config --replace-all` (or removed with
-  `--unset-all`) without printing it. Token resolution (Phase 2 and both
-  sub-agent prompts) loads the token from
-  `~/.openclaw/openclaw.json`, falling back to `/data/.clawdbot/openclaw.json`
-  when the first yields nothing, straight into `GH_TOKEN` without printing
-  it, and token checks test that `GH_TOKEN` is set instead of echoing it.
-  The earlier `export A || export B` form never reached the fallback,
-  because `export` succeeds even when the first read fails.
+  from a credential helper that applies to that one command, is scoped to
+  `https://github.com` (`-c credential.https://github.com.helper=...`), and
+  reads `GH_TOKEN` from the environment. The fork remote is added without a
+  token. Whatever the fork mode, preflight now scrubs both remotes the old
+  skill tokenized (`origin` and `fork`): in each URL or pushurl value whose
+  `http(s)` scheme (any letter case) carries `user[:token]@`, only that
+  userinfo is removed; the scheme, host and path stay, so a remote is never
+  pointed at another repository, and nothing is printed but the config key.
+  Phase 1 now reads `origin` through a `sed` that drops embedded credentials
+  before the URL is shown. Token resolution (Phase 2 and both sub-agent
+  prompts, including their `0. SETUP` steps) runs only when `GH_TOKEN` is
+  empty, so a token that is already set is kept: it loads the token with
+  `jq` from `~/.openclaw/openclaw.json`, falling back to
+  `/data/.clawdbot/openclaw.json` when the first yields nothing, straight
+  into `GH_TOKEN` without printing it, and token checks test that
+  `GH_TOKEN` is set instead of echoing it. The sub-agent `0. SETUP` steps no
+  longer run an unconditional `export GH_TOKEN=$(node ...)` that replaced
+  the token with an empty value when `/data/.clawdbot/openclaw.json` was
+  missing. The earlier `export A || export B` form never reached the
+  fallback, because `export` succeeds even when the first read fails.
   PRs are still created through the REST API.
 - **ship** (`.claude/skills/ship/SKILL.md`) names only skills that exist in
   this repo. The old names map as follows: `/implement` → `/swarm-implement`,
@@ -40,7 +49,9 @@
   claims are gone, and `loop.md` is described as read by no hook (and no
   longer as a "ship loop"). `references/worktree-setup.md` now branches from
   `origin/master` (the repo has no `main`) and names branches with
-  commit-pr's runner prefix (`claude/` or `codex/`) instead of `feat/`.
+  commit-pr's runner prefix (`claude/` or `codex/`) instead of `feat/`,
+  including in its cleanup and troubleshooting commands and in the
+  `ship-init-state.sh` example in `references/state-initialization.md`.
 - **swarm** (`.agents/skills/swarm/SKILL.md`) no longer claims that it "does
   not permanently change project behavior". It now says that
   `.claude/session/swarm-mode.md` is tracked and turns swarm mode on by default
@@ -52,6 +63,10 @@
   not. `/unswarm` creates `.claude/session/swarm-off` (gitignored, so it
   never reaches a commit) instead of deleting the tracked marker, and
   `/swarm` removes it, restoring `swarm-mode.md` only if it is missing.
+  Because the off-switch is a file in the clone, `/unswarm` now says swarm
+  mode stays off in this clone, across sessions, until `/swarm` is run
+  (both skills and their `.claude` adapter descriptions used to say "for
+  the current session").
 - **swarm-pr-subscribe** (`.opencode/skills/swarm-pr-subscribe/SKILL.md`) now
   cites commit-pr's real Step 8 instead of the nonexistent Step 6a. Its
   swarm-pr-feedback link now resolves to the canonical
@@ -92,10 +107,14 @@
   here-strings, and `\` as a literal path character). Quoted separators stay
   inside their argument, unquoted `&&`, `||`, `;`, `|`, `&`, `(`, `)` and
   newlines end a command, and `#` starts a comment only at the start of a
-  word. It gates every `gh`, `gh.exe` or path-qualified gh invocation
+  word outside an open `${...}` or bash backtick span. It gates every `gh`, `gh.exe` or path-qualified gh invocation
   (`gh [flags] pr [flags] create|new|edit`, so `-R/--repo` before or after
-  `pr` is skipped), recurses into `bash|sh|zsh|dash -c CMD` and
-  `pwsh|powershell -Command CMD` up to three levels deep, and reads each
+  `pr` is skipped, as are other flags between `pr` and the subcommand), recurses into
+  `bash|sh|zsh|dash [options] -c CMD` and
+  `pwsh|powershell [parameters] -Command CMD` up to three levels deep (the
+  command flag counts only before the shell's first operand, `-` or `--`;
+  option values such as `-o pipefail` or `-ExecutionPolicy Bypass` are
+  skipped unless they start with `-`), and reads each
   invocation's last `--body`/`--body-file` flag (gh keeps the last), so a
   flag of another command such as `git checkout -b` or `git commit -F` is
   never taken as the PR body. It denies with the documented JSON
@@ -142,21 +161,58 @@ installs. Each of these sent agents down a broken or unsafe path.
   `bash -c '...'` / `pwsh -Command '...'` are gated the same way. Bodies the
   gate cannot inspect are denied with a reason that names the problem: a body
   from stdin (`--body-file -`) or from a variable or command substitution
-  (`"$BODY"`, `$body`, `$(cat pr.md)`); a body file that is missing,
-  unreadable, not a regular file (for example a FIFO) or larger than 256 KiB;
-  a body file that an earlier command in the same shell call writes or
-  references (the gate reads the file before the call runs, so write it in a
-  separate tool call); and a relative body file after an earlier `cd` whose
-  target is not literal (`$VAR`, `~`, `-`, `popd`). A literal `cd DIR`
-  earlier in the call is followed. A PowerShell body built with `` `n ``
+  (`"$BODY"`, `$body`, `$(cat pr.md)`); a body file path with a leading `~`,
+  a `$` (a variable or `$(...)`) or, in bash, a backtick (`~/pr.md`,
+  `"$TMPDIR/pr.md"`, `"$env:TEMP\pr.md"`), which the gate does not expand,
+  so the reason asks for a literal absolute or relative path; a body file
+  that is missing, unreadable, not a regular file (for example a FIFO) or
+  larger than 256 KiB; a body file that an earlier command in the same shell
+  call writes or references by name or glob, or that inline code
+  (`python -c`, `node -e`/`-p`/`--eval`/`--print`) might write (the gate
+  reads the file before the call runs, so write it in a separate tool call);
+  and a relative body file after an earlier `cd` the gate cannot follow (see
+  "Gate `cd` tracking" below). An earlier word names the body file when its
+  last path component, alone or after a `name=` prefix (`of=pr.md`), is the
+  file's basename, so `git add docs/release-notes.md` or
+  `git push -u origin fix/pr-gate` no longer blocks a `notes.md` or `pr` body
+  file; a redirection target (`>pr.md`, `2>pr.md`) is a word of its own. A
+  word with blanks or shell syntax (`eval "cp a pr.md"`) or starting with
+  `-` (`-opr.md`, `--output=pr.md`) names it when it contains the basename
+  anywhere, or holds a glob whose last component matches it. A glob word
+  (`*`, `?`, `[...]`, also after a `name=` prefix) names it when its last
+  component matches the basename and its directory, resolved against the
+  directory of that earlier command, is the body file's directory (the same
+  path, or the same existing directory), so `git add docs/*.md` no longer
+  blocks a body file outside `docs/`. A glob also names it when its
+  directory does not exist yet (the same call may create it, for example as
+  a symlink) or cannot be compared (it holds a glob, a `\` or a leading `~`, or
+  it is relative and follows a `cd` the gate cannot follow) or when its last
+  component or the basename is longer than 255 characters. A literal
+  `cd DIR` earlier in the call is followed, including `cd DIR || exit 1`. A PowerShell body built with `` `n ``
   escapes is not decoded; the deny reason says to use a here-string or
-  `--body-file`. A command that only mentions `gh pr create|new|edit` as text
-  outside any parseable command (for example inside `eval` or a commit
-  message) is denied. Other shell commands, including `gh pr ready`, are
-  unaffected. The hook first checks for a working Python 3
-  (`python3`/`python`, or `python`/`py` on PowerShell); when none runs (for
-  example the Windows Store `python` alias or the macOS Command Line Tools
-  stub), it lets the call through instead of failing every tool call closed.
+  `--body-file`. A command that only mentions `gh pr create|new|edit` as
+  data passes: a `#` comment, or a data command (`echo`, `printf`, `grep`,
+  `egrep`, `fgrep`; `rg` without `--pre`; `awk` without `system`, `getline`,
+  `|` or `>`; `sed -n` with one plain `/RE/p` or `s/…/…/` script;
+  `git commit|log|grep|show` without `-c`, `--ext-diff`, `--textconv` or
+  `git grep -O`; a non-publishing `gh` command other than `gh alias`,
+  `gh codespace` or `gh extension`; PowerShell `echo` only without an
+  `-OutVariable`-style parameter; `printf` only without `-v`) that sits
+  outside `( ... )`, has no `$(` or backtick, has no `VAR=x` assignment
+  mentioning the command, is in a call with no bash `exec` output redirection
+  and no `LESSOPEN`, `LESSCLOSE`, `PAGER`, `EDITOR`, `VISUAL` or
+  `EXTERNAL_DIFF` text, and sends its output only to files or to pure filter
+  stages (`grep`, `rg`, `wc`, `head`, `tail`, `sort`, `uniq`, `cat`, none
+  with `--pre`, `--compress-program` or an abbreviation of it, `$(`, a
+  backtick or braces). Any
+  other mention outside a parsed invocation (for example inside `eval`,
+  `iex`, `cmd /c`, `ssh` or a quote left open, or data piped into a shell)
+  is denied; the reason suggests `git commit -F FILE` or `grep -f FILE`.
+  Other shell commands, including `gh pr ready`, are unaffected. The hook first checks for a working Python 3.8
+  or later (`python3`/`python`, or `python`/`py` on PowerShell); when none
+  runs (for example the Windows Store `python` alias or the macOS Command
+  Line Tools stub) or only an older Python is found, it lets every call
+  through instead of failing every tool call closed.
   Other agent runners do not load the hook.
 - **Scrub tokens saved by the old gh-issues instructions.** Earlier versions
   of `.claude/skills/gh-issues/SKILL.md` wrote the token into a remote URL
@@ -166,20 +222,22 @@ installs. Each of these sent agents down a broken or unsafe path.
   without printing the token:
 
   ```
-  git remote -v | grep -E 'https?://[^/@]*@' | cut -f1 | sort -u
+  git remote -v | grep -Ei '^[^[:space:]]+[[:space:]]+https?://[^/@]*@' | cut -f1 | sort -u
   ```
 
-  For each remote it names, reset the URL (`--replace-all` also handles a
-  remote with several URL values, where `git remote set-url` fails):
+  Then remove the credentials from every such URL and push URL, keeping
+  each value's scheme, host and path (a remote with several URL values keeps
+  all of them; only the config key is printed):
 
   ```
-  git config --replace-all remote.<remote>.url https://github.com/<owner>/<repo>.git
-  ```
-
-  Then remove a push URL that carries credentials, again without printing it:
-
-  ```
-  git config --get-all remote.<remote>.pushurl | grep -Eq 'https?://[^/@]*@' && git config --unset-all remote.<remote>.pushurl
+  for r in $(git remote); do for k in url pushurl; do
+    key=remote.$r.$k
+    vals=$(git config --get-all "$key" 2>/dev/null) || continue
+    printf '%s\n' "$vals" | grep -Eq '^[Hh][Tt][Tt][Pp][Ss]?://[^/@]*@' || continue
+    git config --unset-all "$key"
+    printf '%s\n' "$vals" | sed -E 's#^([Hh][Tt][Tt][Pp][Ss]?://)[^/@]*@#\1#' | while IFS= read -r v; do git config --add "$key" "$v"; done
+    echo "$key: removed credentials from the URL (host and path kept)"
+  done; done
   ```
 
   If
@@ -197,11 +255,68 @@ installs. Each of these sent agents down a broken or unsafe path.
   persistent Copilot shell session, gh runs somewhere else and may read a
   different file than the gate did. Pass an absolute `--body-file` path, or
   an inline body, after changing directory in an earlier call.
+- **`/unswarm` lasts until `/swarm`.** The gitignored
+  `.claude/session/swarm-off` file stays in the clone, so swarm mode stays
+  off in later sessions too until `/swarm` deletes it.
+
+- **Gate heredoc support is limited to two shapes.** A body passed as
+  `--body "$(cat <<'EOF' ... EOF)"` (the ship recipe; blanks between `<<` or
+  `<<-` and the delimiter, as in `cat << 'EOF'`, are accepted like bash
+  accepts them) is read literally, and a `cat`/`tee` heredoc (blanks before
+  its delimiter accepted too) whose output is not piped or sent to a process
+  substitution is skipped to its exact terminator when every heredoc pending
+  on that line is such data, the command sits at paren depth 0 (not inside
+  `( )`, `$( )`, `<( )` or `>( )`), outside any `{` (function bodies
+  included), `if`, `while`, `until`, `for`, `select` or `case` and any
+  backtick span, and the call has no bash `exec` with an output redirection
+  (an unquoted delimiter whose lines hold `$(` or a backtick is scanned).
+  Any other whole-body `$(...)` or backtick substitution is denied as a
+  command substitution; a substitution mixed with literal text is checked as
+  written.
+- **Gate flag parsing follows gh 2.89.0.** Values of gh's value flags
+  (`--title`, `--label`, `--base`, `-R` and the rest) are skipped, combined
+  boolean shorthands such as `-db VALUE` set the body, `--remove-milestone`
+  takes no value, a body flag with no value is denied, and `--` ends the
+  flags (a body flag after it is positional, which gh rejects). Headings must
+  start in column 0 (maintainer decision: indented headings stay denied).
+- **Gate `cd` tracking.** In bash a `cd` inside `( ... )` is undone at the
+  `)`; PowerShell parentheses do not scope the location. Bash `cd` options
+  (`-P`, `-L`, `-e`, `-@`, `--`) are skipped, and `sl` is a `cd` only in
+  PowerShell. `cd DIR || exit|return|true|:` is followed. A `cd` the gate
+  cannot follow (`$VAR`, `~`, `-`, `popd`, not the first word of its
+  command, after `&&`, `||`, `|` or `&`, before `|`, `&` or any other `||`,
+  in PowerShell with a `-` argument other than `-Path`/`-LiteralPath`, or
+  before a stray or `case` `)`) makes a later relative body file
+  unresolvable, and the call is denied. `false && cd sub` is therefore
+  denied rather than assumed to run.
+- **Gate non-goals (maintainer decision).** The gate guards an honest agent
+  that forgets the sections, not a deliberate bypass: an agent that can
+  bypass it can also edit it. Not gated: `gh api` calls that create or edit
+  pull requests, `pwsh -EncodedCommand`, gh reached through `$IFS`, a
+  variable, an alias or a shell function, scripts run from files (including
+  a file or FIFO that another command of the same call executes), commands
+  started from `python` subprocesses, PowerShell block comments (only a `#>`
+  on the comment's own line is noticed) and smart quotes, and a body file
+  replaced between the gate's check and the gh run (FIFO or other race). A
+  call that mentions gh is denied outright as soon as the scanner finds its
+  1001st command, before any command is gated. The hook lets the call through when
+  `scripts/copilot-pr-publication-gate.py` is missing from its working
+  directory.
+
+## Tests
 
 - The runner-specific skills (gh-issues, ship, autonomous-loops) stay in their
   `.claude` tree (AC12, `backend/tests/test_skill_tree_collapse.py`).
-- New coverage: `backend/tests/test_j07_workflow_skill_drift.py`, with one test
-  per AC1–AC11. AC3 scans every `*.md` under `.claude/skills/ship/`, not
-  just SKILL.md. It only reads files and runs read-only git commands
-  (`ls-files`, `check-ignore`). AC13 is covered by
+- `backend/tests/test_j07_workflow_skill_drift.py` has one test per
+  AC1–AC11. AC3 scans every `*.md` under `.claude/skills/ship/`, not just
+  SKILL.md. Further tests pin the gh-issues token handling (every token read
+  is guarded by `[ -n "$GH_TOKEN" ] ||`, no `export GH_TOKEN=$(` or `node`
+  token read remains, both push helpers are scoped to `https://github.com`,
+  and the Phase 1 `origin` read is redacted), run the preflight scrub block
+  with `bash` against a scratch repository holding fake tokens (no token is
+  printed or left in `.git/config`, and every URL keeps its host and path),
+  check `/unswarm`/`/swarm` off-switch verbs, that ship names no `feat/`
+  branch, and that the issue-tracer PR template publishes no `# ` heading.
+  Apart from that scratch repository, the tests only read files and run
+  read-only git commands (`ls-files`, `check-ignore`). AC13 is covered by
   `backend/tests/test_copilot_pr_publication_gate.py`.

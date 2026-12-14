@@ -1,13 +1,13 @@
 ---
 name: swarm
-description: Enable a high-quality swarm-like workflow for the current session, and optionally execute a task immediately using that mode. Uses parallel subagents for breadth, independent reviewer validation for precision, and critic challenge for final confidence. Use when the user wants swarm-like behavior, higher review rigor, or maximum quality without sacrificing the agent runner's native speed.
+description: Enable a high-quality swarm-like workflow in this clone (it stays on across sessions until /unswarm), and optionally execute a task immediately using that mode. Uses parallel subagents for breadth, independent reviewer validation for precision, and critic challenge for final confidence. Use when the user wants swarm-like behavior, higher review rigor, or maximum quality without sacrificing the agent runner's native speed.
 disable-model-invocation: true
 argument-hint: "[optional task]"
 ---
 
 # /swarm
 
-Enable swarm mode for the current session.
+Enable swarm mode in this clone. It stays on across sessions until `/unswarm`.
 If arguments are provided, enable swarm mode first and then execute that task using the swarm-like implementation workflow.
 
 Argument handling:
@@ -84,10 +84,10 @@ Lower-risk work can use a lighter path if evidence is strong:
    tracked). If it is missing, restore it with
    `git restore .claude/session/swarm-mode.md`, or create `.claude/session/`
    and write the exact content below.
-4. Confirm that swarm mode is now enabled for this session.
+4. Confirm that swarm mode is now enabled (it stays on in this clone until `/unswarm`).
 5. For the user's next complex task, follow the swarm-mode contract automatically unless the user disables it.
 
-Write this exact file:
+Content to restore if missing:
 
 ```md
 # Swarm Mode Contract

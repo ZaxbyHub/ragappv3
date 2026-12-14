@@ -1,6 +1,6 @@
 ---
 name: unswarm
-description: Disable swarm mode for the current session and return to normal behavior. Adapter pointing to the canonical repo skill; refer to that for the full protocol.
+description: Disable swarm mode in this clone (it stays off across sessions until /swarm) and return to normal behavior. Adapter pointing to the canonical repo skill; refer to that for the full protocol.
 metadata:
   adapter_for: ".agents/skills/unswarm/SKILL.md"
 ---

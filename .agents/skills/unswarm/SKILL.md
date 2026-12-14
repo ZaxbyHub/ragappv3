@@ -1,12 +1,13 @@
 ---
 name: unswarm
-description: Disable swarm mode for the current session and return to normal behavior.
+description: Disable swarm mode in this clone (it stays off across sessions until /swarm) and return to normal behavior.
 disable-model-invocation: true
 ---
 
 # /unswarm
 
-Disable swarm mode for the current session.
+Disable swarm mode in this clone. It stays off across sessions until `/swarm`
+is run.
 
 ## Steps
 1. Create the empty file `.claude/session/swarm-off` (create

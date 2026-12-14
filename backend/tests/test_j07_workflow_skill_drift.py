@@ -3,15 +3,21 @@ practices and stale artifact templates.
 
 Each test pins one acceptance criterion (AC1-AC11; AC12 is pinned by
 ``test_skill_tree_collapse.py::test_runner_specific_skills_stay_in_their_tree``).
-The checks only read files and run read-only git commands (``ls-files``,
-``check-ignore``); nothing is published.
+The checks read files and run read-only git commands (``ls-files``,
+``check-ignore``) against the repository. The remote-URL scrub test also runs
+``git init`` / ``git remote add`` / ``git config`` and the skill's scrub block,
+but only inside a throwaway temporary repository. Nothing is published.
 """
 
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SKILL_TREES = (".claude/skills", ".agents/skills", ".opencode/skills")
@@ -221,3 +227,165 @@ def test_swarm_and_unswarm_use_the_marker_paths_claude_md_checks() -> None:
     ignored = _git("check-ignore", "--no-index", "-q", off_marker)
     assert ignored.returncode == 0, f"{off_marker} is not gitignored ({ignored.stderr.strip()})"
     assert _tracked(marker)
+
+
+GH_ISSUES = ".claude/skills/gh-issues/SKILL.md"
+_TOKEN_GUARD = '[ -n "$GH_TOKEN" ] || '
+
+
+def test_ac2_gh_issues_token_reads_are_guarded() -> None:
+    skill = _read(GH_ISSUES)
+    hits: list[str] = []
+    for lineno, line in enumerate(skill.splitlines(), start=1):
+        if "export GH_TOKEN=$(" in line:
+            hits.append(f"{lineno}: unconditional export: {line.strip()}")
+        if re.search(r"\bnode\b.*(?:openclaw|apiKey)", line):
+            hits.append(f"{lineno}: node token read: {line.strip()}")
+        for match in re.finditer(r"GH_TOKEN=\$\(", line):
+            if not line[: match.start()].endswith(_TOKEN_GUARD):
+                hits.append(f"{lineno}: token read not guarded: {line.strip()}")
+    assert hits == []
+    # Both sub-agent prompts still resolve the token in their SETUP step.
+    setups = re.findall(r"^0\. SETUP\b.*?(?=^1\. )", skill, re.M | re.S)
+    assert len(setups) == 2, f"expected two sub-agent SETUP steps, got {len(setups)}"
+    for setup in setups:
+        assert _TOKEN_GUARD + "GH_TOKEN=$(jq " in setup, setup
+
+
+def _scrub_block() -> str:
+    preflight = _section(_read(GH_ISSUES), "## Phase 4 — Pre-flight Checks")
+    blocks = [
+        b
+        for b in re.findall(r"^ *```\n(.*?)^ *```", preflight, re.M | re.S)
+        if "remote.origin" in b and "remote.fork" in b
+    ]
+    assert len(blocks) == 1, "credential scrub block parse drifted"
+    return blocks[0]
+
+
+def test_ac2_gh_issues_scrub_strips_only_userinfo_and_never_retargets() -> None:
+    block = _scrub_block()
+    assert "{SOURCE_REPO}" not in block and "{PUSH_REPO}" not in block, block
+    assert "github.com/" not in block, block
+    bash = shutil.which("bash")
+    if bash is None or shutil.which("git") is None:
+        pytest.skip("bash and git are required to run the scrub block")
+    fake = "ghp_FAKEtoken0123456789"
+    with tempfile.TemporaryDirectory() as tmp:
+
+        def git(*args: str) -> str:
+            return subprocess.run(
+                ["git", *args], cwd=tmp, capture_output=True, text=True, check=True
+            ).stdout
+
+        git("init", "-q")
+        git(
+            "remote",
+            "add",
+            "origin",
+            f"HTTPS://x-access-token:{fake}@github.com/up/repo.git",
+        )
+        git("remote", "add", "fork", f"https://{fake}@git.example.com/me/repo.git")
+        git(
+            "config",
+            "--add",
+            "remote.fork.url",
+            f"https://u:{fake}@github.com/me/repo2.git",
+        )
+        git(
+            "config",
+            "remote.origin.pushurl",
+            f"https://x:{fake}@github.com/up/push.git",
+        )
+        run = subprocess.run(
+            [bash, "-c", block], cwd=tmp, capture_output=True, text=True, check=False
+        )
+        assert fake not in run.stdout + run.stderr
+        assert fake not in (Path(tmp) / ".git" / "config").read_text(encoding="utf-8")
+        assert git("config", "--get-all", "remote.origin.url").split() == [
+            "HTTPS://github.com/up/repo.git"
+        ]
+        assert git("config", "--get-all", "remote.origin.pushurl").split() == [
+            "https://github.com/up/push.git"
+        ]
+        assert git("config", "--get-all", "remote.fork.url").split() == [
+            "https://git.example.com/me/repo.git",
+            "https://github.com/me/repo2.git",
+        ]
+
+
+def test_ac2_gh_issues_push_credential_helper_is_host_scoped() -> None:
+    skill = _read(GH_ISSUES)
+    pushes = [
+        line for line in skill.splitlines() if re.search(r"\bgit -c .*\bpush\b", line)
+    ]
+    assert len(pushes) == 2, pushes
+    for line in pushes:
+        assert "credential.helper" not in line, line
+        assert "-c credential.https://github.com.helper= " in line, line
+        assert "-c 'credential.https://github.com.helper=!f()" in line, line
+
+
+def test_ac2_gh_issues_phase1_origin_read_redacts_userinfo() -> None:
+    skill = _read(GH_ISSUES)
+    reads = re.findall(r"git remote get-url \w+[^`\n]*", skill)
+    assert reads, "git remote get-url parse drifted"
+    leaks = [
+        r
+        for r in reads
+        if ">/dev/null" not in r
+        and "| sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\\1#'" not in r
+    ]
+    assert leaks == []
+
+
+def _sentences(text: str) -> list[str]:
+    return [" ".join(s.split()) for s in re.split(r"(?<=[.:])\s+|\n\d+\. ", text)]
+
+
+def test_t12_swarm_off_switch_verbs() -> None:
+    off, marker = ".claude/session/swarm-off", ".claude/session/swarm-mode.md"
+    unswarm = _section(_read(".agents/skills/unswarm/SKILL.md"), "## Steps")
+    swarm = _section(_read(".agents/skills/swarm/SKILL.md"), "## Enablement steps")
+    creates_off = [
+        s for s in _sentences(unswarm) if re.match(r"Create\b", s) and off in s
+    ]
+    assert creates_off, "/unswarm must create the swarm-off file"
+    destructive = re.compile(r"\b(?:delete|remove|rm|edit|untrack)\b", re.I)
+    for text in (unswarm, _read(".agents/skills/swarm/SKILL.md")):
+        bad = [
+            s
+            for s in _sentences(text)
+            if marker in s
+            and destructive.search(s)
+            and not re.search(r"\b(?:Do not|never)\b", s)
+        ]
+        assert bad == [], "a skill tells the agent to delete/edit the tracked marker"
+    assert [s for s in _sentences(swarm) if re.search(r"\bdelete it\b", s) and off in s]
+    # The off-switch is a file in the clone: it outlives the session.
+    for path in (".agents/skills/unswarm/SKILL.md", ".agents/skills/swarm/SKILL.md"):
+        text = _read(path)
+        assert "current session" not in text, path
+    assert "until `/swarm`" in _read(".agents/skills/unswarm/SKILL.md")
+    assert "Write this exact file" not in _read(".agents/skills/swarm/SKILL.md")
+
+
+def test_ship_names_no_feat_branch_literal() -> None:
+    hits = [
+        f"{path.relative_to(REPO).as_posix()}:{lineno}"
+        for path in sorted((REPO / ".claude/skills/ship").rglob("*"))
+        if path.is_file()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if "feat/" in line
+    ]
+    assert hits == []
+
+
+def test_ac1_issue_tracer_pr_template_publishes_no_h1() -> None:
+    canonical = REPO / ".agents/skills/issue-tracer/assets/pr-template.md"
+    mirror = REPO / ".claude/skills/issue-tracer/assets/pr-template.md"
+    assert canonical.read_bytes() == mirror.read_bytes()
+    visible = re.sub(
+        r"<!--.*?-->", "", canonical.read_text(encoding="utf-8"), flags=re.S
+    )
+    assert re.findall(r"^# .*$", visible, re.M) == []

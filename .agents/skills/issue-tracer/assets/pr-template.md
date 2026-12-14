@@ -1,6 +1,6 @@
-# PR Description Template
-
 <!--
+PR Description Template
+
 Section headings follow the commit-pr PR body contract
 (`.agents/skills/commit-pr/SKILL.md`, "PR Body Template"). Add
 `## Review follow-up` (between `## Test plan` and `## Closure evidence`) only

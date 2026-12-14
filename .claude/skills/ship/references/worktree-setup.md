@@ -75,7 +75,7 @@ Use the commands discovered during capability detection, not hardcoded defaults.
 From the main repo:
 ```bash
 git worktree remove ../<feature-name>
-git branch -d feat/<feature-name>
+git branch -d <prefix><feature-name>
 git worktree prune
 ```
 
@@ -85,5 +85,5 @@ git worktree prune
 |---|---|---|
 | Lockfile config mismatch in CI | Wrong package manager version used in worktree | Delete lockfile, reinstall with pinned version |
 | Lockfile has unexpected changes | Major version mismatch (e.g., pnpm 9 vs 10) | Always use `npx <pm>@<pinned-version>` in worktrees |
-| `Cannot create worktree: branch already exists` | Stale branch from previous run | `git branch -D feat/<name>` then retry (confirm with user first) |
+| `Cannot create worktree: branch already exists` | Stale branch from previous run | `git branch -D <prefix><feature-name>` then retry (confirm with user first) |
 | Build fails in worktree but not in main | Missing env vars or config | Copy `.env` from main repo or create from `.env.example` |
