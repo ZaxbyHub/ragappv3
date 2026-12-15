@@ -28,7 +28,9 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
-        run: docker build --isolation process --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile .
+        run: |
+          $env:DOCKER_BUILDKIT = '1'
+          docker build --isolation process --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile .
       - name: Run documented backend suite and watchdog
         shell: pwsh
         run: |
@@ -68,7 +70,9 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:SERVERCORE_IMAGE
       - shell: pwsh
-        run: docker build --isolation process --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile .
+        run: |
+          $env:DOCKER_BUILDKIT = '1'
+          docker build --isolation process --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile .
       - name: Lint frontend
         shell: pwsh
         run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run lint
@@ -105,7 +109,9 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
-        run: docker build --isolation process --no-cache --pull --tag ragapp-quality-windows --file scripts/ci/windows-container/backend.Dockerfile .
+        run: |
+          $env:DOCKER_BUILDKIT = '1'
+          docker build --isolation process --no-cache --pull --tag ragapp-quality-windows --file scripts/ci/windows-container/backend.Dockerfile .
       - name: Run recorded quality-contract inventory
         shell: pwsh
         run: |

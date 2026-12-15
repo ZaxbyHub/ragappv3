@@ -1,0 +1,27 @@
+# CI-image context exclusions for the frontend lane (BuildKit per-Dockerfile
+# ignore). More permissive than the root .dockerignore because this image must
+# COPY the shared backend SSE fixture the contract test reads.
+frontend/node_modules
+frontend/dist
+frontend/.vite
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+.Python
+**/*.egg-info
+data/
+*.db
+*.db-journal
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+.swarm/
+.env
+*.env
+!.env.example
+nul
+*.zip

@@ -12,6 +12,8 @@ RUN $containerPath = 'C:\Tools\node;' + $env:PATH; setx /M PATH $containerPath |
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY frontend/package.json frontend/package-lock.json ./
+# The SSE contract test walks up to the repo root for the shared backend fixture.
+COPY backend/tests/fixtures/evidence_candidates_sse_line.txt backend/tests/fixtures/
 RUN npm ci --engine-strict --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY frontend/ .
 RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `
