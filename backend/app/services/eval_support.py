@@ -1,4 +1,4 @@
-﻿"""Conservative lexical claim-support verdicts for heuristic evaluation.
+"""Conservative lexical claim-support verdicts for heuristic evaluation.
 
 Token recall is never evidence of affirmative support. A claim is supported
 only by literal containment or a matching extracted assignment relation in one

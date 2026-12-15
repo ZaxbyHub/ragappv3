@@ -1,4 +1,4 @@
-﻿"""Focused guardrails for deterministic claim-level support verdicts."""
+"""Focused guardrails for deterministic claim-level support verdicts."""
 
 from app.services.eval_support import score_support, verdict_for_claim
 
