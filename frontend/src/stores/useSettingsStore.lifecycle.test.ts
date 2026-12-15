@@ -15,7 +15,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { mockSettings } from "@/fixtures/settings";
 import type { SettingsResponse } from "@/lib/api";
-import { useSettingsStore } from "@/stores/useSettingsStore";
+import { pickDirtyPayload } from "@/pages/SettingsPage";
+import { fieldEquals, useSettingsStore } from "@/stores/useSettingsStore";
 
 function settingsWithOrigins(origins: string[]): SettingsResponse {
   return {
@@ -60,6 +61,109 @@ describe("settings store lifecycle (AC4 / AC6)", () => {
     expect(
       useSettingsStore.getState().formData.multimodal_allowed_model_origins,
     ).toEqual(["https://server.example"]);
+  });
+
+  it("array field SAME LENGTH but different value is dirty, payload-bound, and survives re-init (r2 TINF-001)", () => {
+    // The unequal direction: a comparator that only checked lengths would
+    // pass every other array assertion in this file while silently dropping
+    // a changed allowlist entry from dirty tracking, the PATCH payload and
+    // the save/load keep loops.
+    expect(fieldEquals(["https://a.example"], ["https://b.example"])).toBe(
+      false,
+    );
+    expect(fieldEquals(["a"], ["b"])).toBe(false);
+    expect(fieldEquals(["a"], ["a"])).toBe(true);
+
+    useSettingsStore
+      .getState()
+      .initializeForm(settingsWithOrigins(["https://a.example"]));
+
+    // Same length (1), different content — must read dirty.
+    useSettingsStore
+      .getState()
+      .updateFormField("multimodal_allowed_model_origins", [
+        "https://b.example",
+      ]);
+    expect(
+      useSettingsStore.getState().dirtyFields().has("multimodal_allowed_model_origins"),
+    ).toBe(true);
+    expect(useSettingsStore.getState().hasChanges()).toBe(true);
+
+    // And it must be present in the save payload.
+    const payload = pickDirtyPayload(
+      useSettingsStore.getState().formData,
+      useSettingsStore.getState().loadedFormData,
+    );
+    expect(payload.multimodal_allowed_model_origins).toEqual([
+      "https://b.example",
+    ]);
+
+    // initializeFormAfterSave: a same-length in-flight edit differs from
+    // the submitted snapshot, so it must survive over the server value.
+    const live = useSettingsStore.getState().formData;
+    useSettingsStore
+      .getState()
+      .initializeFormAfterSave(
+        settingsWithOrigins(["https://server.example"]),
+        { ...live, multimodal_allowed_model_origins: ["https://a.example"] },
+      );
+    expect(
+      useSettingsStore.getState().formData.multimodal_allowed_model_origins,
+    ).toEqual(["https://b.example"]);
+
+    // initializeFormAfterLoad: a same-length live edit differs from the
+    // loaded baseline, so the keep loop must retain it.
+    useSettingsStore.getState().resetState();
+    useSettingsStore
+      .getState()
+      .initializeForm(settingsWithOrigins(["https://a.example"]));
+    useSettingsStore
+      .getState()
+      .updateFormField("multimodal_allowed_model_origins", [
+        "https://b.example",
+      ]);
+    const applied = useSettingsStore
+      .getState()
+      .initializeFormAfterLoad(
+        settingsWithOrigins(["https://server.example"]),
+        { ...useSettingsStore.getState().loadedFormData },
+      );
+    expect(applied).toBe(true);
+    expect(
+      useSettingsStore.getState().formData.multimodal_allowed_model_origins,
+    ).toEqual(["https://b.example"]);
+  });
+
+  it("initializeFormAfterSave re-derives errors for a retained invalid edit (r2 CON-002)", () => {
+    // Scenario: the user clicks Save with a valid form (validateForm passed,
+    // errors empty, PUT in flight), then types an invalid value. The keep
+    // loop retains it; the re-init must re-derive validation against the
+    // MERGED form instead of wiping errors to {} — which left the form
+    // invalid but showing no error with Save enabled until the next submit.
+    useSettingsStore.getState().initializeForm(mockSettings);
+    const submitted = { ...useSettingsStore.getState().formData }; // valid, captured at save click
+
+    // edit while the save request is in flight
+    useSettingsStore.getState().updateFormField("chunk_size_chars", 0);
+
+    useSettingsStore
+      .getState()
+      .initializeFormAfterSave(mockSettings, submitted);
+
+    // The retained invalid live value stays, AND its error is re-derived.
+    expect(useSettingsStore.getState().formData.chunk_size_chars).toBe(0);
+    expect(
+      useSettingsStore.getState().errors.chunk_size_chars,
+    ).toBeTruthy();
+
+    // A clean form still re-derives to no errors (no false positives).
+    useSettingsStore.getState().initializeForm(mockSettings);
+    useSettingsStore
+      .getState()
+      .initializeFormAfterSave(mockSettings, {
+        ...useSettingsStore.getState().formData,
+      });
+    expect(useSettingsStore.getState().errors).toEqual({});
   });
 
   it("initializeForm clears stale errors", () => {
