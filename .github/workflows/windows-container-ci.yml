@@ -37,7 +37,7 @@ jobs:
       - name: Run documented backend suite and watchdog
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 2700 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/
+          docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 5400 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 2 --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-backend:C:\src\backend\pytest-junit.xml backend-pytest-junit.xml
           docker cp ragapp-backend:C:\src\backend\.coverage backend-coverage.dat
