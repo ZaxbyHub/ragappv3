@@ -35,7 +35,10 @@ from app.models.db_lease import (
 )
 from app.services.document_retrieval import (
     _strip_reupload_hash,
+    exclude_superseded,
+    indexed_file_ids_for,
     sanitize_wire_filename,
+    superseded_file_ids_for,
     whitelist_metadata_for_wire,
 )
 from app.services.embeddings import EmbeddingError, EmbeddingService
@@ -133,6 +136,34 @@ def _coerce_int(value: Any) -> int | None:
         return None
 
 
+async def _apply_retrieval_visibility(
+    db: Any, rows: List[Any], vault_id: Optional[int]
+) -> List[Any]:
+    """Chat's retrieval visibility on POST /search results (issue #1343).
+
+    Rows of files that are not ``indexed`` (pending, processing, deleted
+    with leftover vectors) and of files superseded by a fully indexed
+    successor are dropped, through the same helpers query() uses. Fail-open:
+    when the lookup fails the rows are returned unfiltered, as chat does.
+    """
+    dict_rows = [row for row in rows if isinstance(row, dict)]
+    if not dict_rows:
+        return rows
+    try:
+        indexed = await to_thread_on_connection(db, indexed_file_ids_for, db, vault_id)
+        superseded = await to_thread_on_connection(
+            db, superseded_file_ids_for, db, vault_id
+        )
+    except Exception as exc:  # noqa: BLE001 — fail-open like the chat path
+        logger.warning("Search visibility lookup failed (filter disabled): %s", exc)
+        return rows
+    visible = exclude_superseded(dict_rows, superseded)
+    return [
+        row for row in visible
+        if not row.get("file_id") or str(row.get("file_id")) in indexed
+    ]
+
+
 @router.post("/search", response_model=SearchResponse)
 @limiter.limit(settings.search_rate_limit)
 async def search(
@@ -196,6 +227,7 @@ async def search(
         raw_results = await vector_store.search(
             embedding=query_embedding, limit=body.limit, vault_id=vault_id_str
         )
+        raw_results = await _apply_retrieval_visibility(db, raw_results, body.vault_id)
 
         # Transform results to response model
         results = []

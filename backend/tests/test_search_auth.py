@@ -464,12 +464,27 @@ class TestSearchAuth(unittest.TestCase):
                     {
                         "id": "chunk-leak",
                         "text": "content",
-                        "file_id": "file-1",
+                        "file_id": "77",
                         "chunk_index": 0,
                         "metadata": leaky_metadata,
                         "_distance": 0.4,
                     }
                 ]
+
+        # Issue #1343: /search drops rows of files that are not indexed, so
+        # the leaky row belongs to a real indexed file.
+        conn = self.test_pool.get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO files (id, file_name, file_path, file_size, status, chunk_count, vault_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (77, "secret.pdf", "/uploads/secret.pdf", 100, "indexed", 1, self.accessible_vault_id),
+            )
+            conn.commit()
+        finally:
+            self.test_pool.release_connection(conn)
 
         token = self._create_jwt_token(
             self.superadmin_user_id, "superadmin_user", "superadmin"

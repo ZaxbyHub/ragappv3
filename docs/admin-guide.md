@@ -741,6 +741,42 @@ AGENTIC_RAG_ENABLED=true
 
 Restart the container after changing the flag. When disabled (default), the standard single-step retrieval pipeline is used.
 
+### Supersession, retrieval visibility and evidence traces (issue #1343)
+
+**Marking a newer revision.** A vault admin can record that a document replaces an older one, either from the document detail page or through the API:
+
+```http
+PUT /api/documents/{file_id}/supersedes
+Content-Type: application/json
+X-CSRF-Token: <token>
+
+{"supersedes_file_id": 42}
+```
+
+Send `{"supersedes_file_id": null}` to clear the link. The call requires admin permission on the document's vault and returns the updated document. `GET /api/documents` and `GET /api/documents/{file_id}` report the link as `supersedes_file_id`. The request is refused with:
+
+- `404` when the document does not exist. A target that does not exist or is in another vault returns the same `404`, whether or not you can read that vault.
+- `400` when the target is the document itself or would create a cycle.
+- `403` without vault admin permission.
+
+Each change writes a `supersedes_set` or `supersedes_clear` row to the document action audit log.
+
+**What retrieval does with it.** Once the newer document is fully `indexed`, the older document is hidden from retrieval. While the newer document is still processing or only `partial`, the older one stays retrievable and answers keep showing the currency warning. A request that explicitly selects the older document (`document_ids`) still retrieves it.
+
+The same rules apply on every retrieval path: chat (both routes), the agentic retrieval tool, MCP retrieval, `POST /api/search`, and the retrieval evaluation helpers. Results from documents that are not `indexed` are dropped on all of these paths too. That includes pending or processing uploads, and deleted documents whose vectors were not purged. As a result, `POST /api/search` can return fewer results than `limit`. When the visibility lookup fails, results are returned unfiltered (fail-open), as chat already did.
+
+**Agentic `top_k`.** The agentic retrieval tool's `top_k` now applies to that one call only. Before, it changed the shared engine's `retrieval_top_k`, which could leak into concurrent chat requests.
+
+**Evidence traces.** With `RAG_TRACE_IN_RESPONSE=true`, the trace in the chat `done` payload (standard and agentic) gains three fields:
+
+- `evidence`, a per-stage ledger of which passages survived. The stages are `search`, `fuse`, `rerank`, `token_pack`, `top_k_cap`, `supersession`, `visibility`, `threshold`, `group_dedup`, `window_expand`, `feedback_rerank`, `distill`, `parent_expand`, `prompt_shed` and `cited`, plus the multi-query stages. For each passage it also names the first stage that dropped it.
+- `timings`, with `first_progress_ms`, `first_text_ms`, `first_supported_text_ms` and `completion_ms`.
+- `reference`, which records how a pronoun in the question was classified.
+
+Default logs carry only stage counts (`<redacted stage_counts=...>`) and a reference summary. No question text or passage text is logged.
+
+**Pronoun clarification.** The assistant never guesses who he, she, him, her, his or hers means: the question is searched as asked unless the user picked a name. When the conversation changed topic and two or more people named earlier could be meant, it does not search and asks instead (*Your question uses "her", which could refer to Avery Chen or Rowan. Which person do you mean?*). The `done` payload carries a `clarification` marker (`candidates`, `pending_question` and its SHA-256 `pending_question_hash`), stored on the assistant message. If the very next message is exactly one of the offered names, that name is put into the original question, which is then searched and answered; any other reply is a new question. The hash is a consistency check, not a signature. Nothing is asked when a word such as "the", "a", "my" or "every" plus a noun, or "someone", "anyone" or "whoever", precedes the pronoun (a plural noun right before it, as in "the employees she manages", does not count), when the question says "he or she" or "his/her", or for a "remember ..." instruction. Short follow-ups with these pronouns ("What about her limit?") skip the follow-up rewrite. The trace's `reference` records `unambiguous` (with the one person found), `needs_clarification` or `clarification_resolved`, and the earlier entities. Names are recognised by capitalisation, so one can be missed or another term taken for a name; this changes only whether a clarification is offered and the trace label. The startup migrations add the `chat_messages.clarification` column (older rows read `null`).
+
 ### Image Ingestion (issue #460)
 
 **Standalone raster images** can be uploaded and indexed through the normal

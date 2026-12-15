@@ -505,7 +505,13 @@ export function useSendMessage(
       };
 
       const chatMessages: ChatMessage[] = [
-        ...historyMessages.map((m) => ({ role: m.role, content: m.content })),
+        // Issue #1343: echo a stored clarification marker so the server can
+        // render the user's selected name into the pending question.
+        ...historyMessages.map((m) => ({
+          role: m.role,
+          content: m.content,
+          ...(m.clarification ? { clarification: m.clarification } : {}),
+        })),
         { role: "user", content },
       ];
 
@@ -698,6 +704,7 @@ export function useSendMessage(
             unverifiable_claims: assistantMsg.unverifiableClaims,
             currency_warnings: assistantMsg.currencyWarnings,
             citation_enforcement: assistantMsg.citationEnforcement,
+            clarification: assistantMsg.clarification,
           });
         }
         return { assistantMsg, messages };
@@ -1040,6 +1047,11 @@ export function useSendMessage(
           },
           onCitationEnforcement: (enforcement) => {
             updateMessage(assistantMessageId, { citationEnforcement: enforcement });
+          },
+          // Issue #1343: persisted with the turn (clarification column) and
+          // echoed on this history item with the next request.
+          onClarification: (clarification) => {
+            updateMessage(assistantMessageId, { clarification });
           },
           // Issue #573 (AC2): why the provider stopped generating. "length"
           // (max_tokens truncation) is surfaced on the message so the

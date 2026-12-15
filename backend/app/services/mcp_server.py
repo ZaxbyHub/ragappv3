@@ -41,6 +41,8 @@ from app.api.deps import (
 from app.config import settings
 from app.limiter import limiter
 from app.services.agentic_tools import ToolResult, WikiReadTool
+from app.services.document_retrieval import exclude_superseded
+from app.services.rag_engine import load_retrieval_visibility
 
 logger = logging.getLogger(__name__)
 
@@ -309,10 +311,10 @@ async def _run_retrieval(
 
     Engine-present path (production): mirrors RetrievalTool.execute
     without persisting any engine state — the engine's
-    operator-configured ``retrieval_top_k`` governs (with the pre-existing
-    caveat that ``RetrievalTool`` itself can overwrite
-    ``engine.retrieval_top_k`` on the shared engine, so a prior agentic
-    call in the same process can change what "configured" means here),
+    operator-configured ``retrieval_top_k`` governs (RetrievalTool passes
+    its own ``top_k`` as a per-call override and never mutates the shared
+    engine, issue #1343), the same visibility as chat applies (indexed
+    files only, superseded files hidden; fail-open, issue #1343),
     rerank status is propagated into ``filter_relevant`` exactly as the
     agentic path does, and no private ``_chunk_text`` channel is attached
     (this is a wire boundary). The one in-memory touch is
@@ -353,11 +355,15 @@ async def _run_retrieval(
                 query,
                 vault_id,
             )
+            indexed_file_ids, superseded_ids = await load_retrieval_visibility(
+                engine, vault_id
+            )
+            vector_results = exclude_superseded(vector_results, superseded_ids)
             engine._sync_document_retrieval_settings()
             relevant_chunks = await engine.document_retrieval.filter_relevant(
                 vector_results,
                 reranked=rerank_success if rerank_success is not None else False,
-                indexed_file_ids=None,
+                indexed_file_ids=indexed_file_ids,
             )
             sources = []
             for idx, chunk in enumerate(relevant_chunks):

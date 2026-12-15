@@ -13,7 +13,7 @@ import logging
 import xml.sax.saxutils
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 if TYPE_CHECKING:
     from app.services.rag_engine import RAGEngine
@@ -114,6 +114,7 @@ class RetrievalTool(AgenticTool):
         engine: Optional["RAGEngine"] = None,
         retrieval_mode: Optional[str] = None,
         filter_expr: Optional[str] = None,
+        selected_file_ids: Optional[Set[str]] = None,
     ) -> None:
         self._retrieval_top_k = retrieval_top_k
         self._engine = engine
@@ -123,6 +124,9 @@ class RetrievalTool(AgenticTool):
         # singleton instance state raced across concurrent requests).
         self._retrieval_mode = retrieval_mode
         self._filter_expr = filter_expr
+        # Explicitly selected files (document_ids) stay retrievable even when
+        # superseded (issue #1343 AC5, "Indexed only + retarget").
+        self._selected_file_ids = selected_file_ids
         # Cumulative global source labeling (issue #510 CITE-002): one tool
         # instance spans one planner run, so each execute() labels its
         # sources from the running counter and advances it. Rounds therefore
@@ -166,11 +170,11 @@ class RetrievalTool(AgenticTool):
         effective_top_k = top_k if top_k is not None else self._retrieval_top_k
 
         # Deferred import to avoid circular dependency with rag_engine.py
-        from app.services.rag_engine import RAGEngine
+        from app.services.document_retrieval import exclude_superseded
+        from app.services.rag_engine import RAGEngine, load_retrieval_visibility
 
         try:
             engine = self._engine if self._engine is not None else RAGEngine()
-            engine.retrieval_top_k = effective_top_k
 
             # Build query embedding (same path as RAGEngine.query)
             embedding_service = engine.embedding_service
@@ -199,6 +203,18 @@ class RetrievalTool(AgenticTool):
                 vault_id,
                 retrieval_mode=self._retrieval_mode,
                 filter_expr=self._filter_expr,
+                # Issue #1343: a per-call override — the shared engine's
+                # retrieval_top_k is never mutated.
+                override_top_k=effective_top_k,
+            )
+
+            # Issue #1343: the same visibility as query() — indexed files only
+            # and superseded files hidden (shared helper, fail-open).
+            indexed_file_ids, superseded_ids = await load_retrieval_visibility(
+                engine, vault_id
+            )
+            vector_results = exclude_superseded(
+                vector_results, superseded_ids, keep_file_ids=self._selected_file_ids
             )
 
             # Filter to relevant chunks and convert to source metadata
@@ -206,7 +222,7 @@ class RetrievalTool(AgenticTool):
             relevant_chunks = await engine.document_retrieval.filter_relevant(
                 vector_results,
                 reranked=rerank_success if rerank_success is not None else False,
-                indexed_file_ids=None,
+                indexed_file_ids=indexed_file_ids,
             )
 
             # AC8 (issue #800): snapshot the answer-time files.file_hash onto

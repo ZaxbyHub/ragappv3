@@ -3,7 +3,7 @@ import { useState, useMemo, useCallback, useEffect, useImperativeHandle, useLayo
 import type { RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion, useReducedMotion } from "framer-motion";
-import { Bot, AlertCircle, AlertTriangle, Brain, ChevronDown, ChevronUp, Sparkles, Zap } from "lucide-react";
+import { Bot, AlertCircle, AlertTriangle, Brain, ChevronDown, ChevronUp, HelpCircle, Sparkles, Zap } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import type { Message } from "@/stores/useChatStore";
@@ -443,7 +443,7 @@ export function AssistantMessage({
             {citationCount} document {citationCount === 1 ? "citation" : "citations"}
           </div>
         )}
-        {completedAnswer && citationCount === 0 && message.citationEnforcement?.status !== "missing_citations" && (
+        {completedAnswer && citationCount === 0 && message.citationEnforcement?.status !== "missing_citations" && !message.clarification && (
           <div data-testid="answer-not-grounded" className="mt-2 text-xs text-muted-foreground">
             Not grounded in your documents
           </div>
@@ -466,6 +466,31 @@ export function AssistantMessage({
                   {warning}
                 </p>
               ))}
+            </div>
+          </div>
+        )}
+
+        {/* Clarification (issue #1343): the assistant asked which person the
+            question meant instead of answering; list the candidates so the
+            user can reply with one of them. */}
+        {message.clarification && message.clarification.candidates.length > 0 && (
+          <div
+            data-testid="clarification-notice"
+            className="mt-3 flex items-start gap-2 rounded-sm border border-border bg-muted/50 px-3 py-2"
+            role="note"
+            aria-label="Clarification needed"
+          >
+            <HelpCircle className="h-4 w-4 shrink-0 text-muted-foreground mt-0.5" aria-hidden />
+            <div className="flex flex-col gap-1">
+              <p className="text-xs font-semibold">Clarification needed</p>
+              <p className="text-xs text-muted-foreground">
+                This question could refer to more than one person. Reply with the name you mean:
+              </p>
+              <ul className="list-disc pl-4 text-xs">
+                {message.clarification.candidates.map((name, i) => (
+                  <li key={`${i}:${name}`}>{name}</li>
+                ))}
+              </ul>
             </div>
           </div>
         )}

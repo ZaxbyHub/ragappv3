@@ -1,10 +1,23 @@
-import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf } from "./core";
+import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatClarification, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf } from "./core";
 import { setChatHistory as storageSetChatHistory, getChatHistory as storageGetChatHistory } from "../storage";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner, subscribeAuthPrincipal } from "./auth-lifecycle";
 
 // ============================================================================
 // SSE Streaming
 // ============================================================================
+
+// Issue #1343: the done payload's clarification marker is forwarded only
+// when it has the documented shape; anything else is dropped.
+function isChatClarification(value: unknown): value is ChatClarification {
+  if (value === null || typeof value !== "object") return false;
+  const c = value as Partial<ChatClarification>;
+  return (
+    Array.isArray(c.candidates) &&
+    c.candidates.every((name) => typeof name === "string") &&
+    typeof c.pending_question === "string" &&
+    typeof c.pending_question_hash === "string"
+  );
+}
 
 // Resume-state holder for fetch-based SSE reconnection (issue #555). A
 // fetch-based client gets none of EventSource's automatic last-event-id
@@ -285,6 +298,10 @@ export async function parseSSEStream(
             if (parsed.citation_enforcement && typeof parsed.citation_enforcement === "object") {
               callbacks.onCitationEnforcement?.(parsed.citation_enforcement as CitationEnforcement);
             }
+            // Issue #1343: a pending clarification marker (null when none).
+            if (isChatClarification(parsed.clarification)) {
+              callbacks.onClarification?.(parsed.clarification);
+            }
             if (eventType === "done") {
               // Issue #554: reasoning accounting rides the done event inside
               // llm_metrics (optional — older backends omit the keys).
@@ -405,6 +422,7 @@ export function chatStream(
     onUnverifiableClaims: guardCallback(callbacks.onUnverifiableClaims),
     onCurrencyWarnings: guardCallback(callbacks.onCurrencyWarnings),
     onCitationEnforcement: guardCallback(callbacks.onCitationEnforcement),
+    onClarification: guardCallback(callbacks.onClarification),
     onMode: guardCallback(callbacks.onMode),
     onStage: guardCallback(callbacks.onStage),
     onEvidenceCandidates: guardCallback(callbacks.onEvidenceCandidates),

@@ -3286,6 +3286,9 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
       strings (issue #510 AC-17: warnings persist across history reloads).
     - ``citation_enforcement`` TEXT — JSON object of the required-citations
       enforcement status (issue #510 UI-004).
+    - ``clarification`` TEXT — JSON object of a pending person-pronoun
+      clarification (issue #1343 AC4: candidates, pending question and its
+      hash), so the follow-up turn can resume after a history reload.
     - ``runner_id`` INTEGER — the user whose request produced the row (PR
       #1300): the author of the turn's personal memories, which every other
       viewer gets redacted. NULL on legacy rows (readers fall back to the
@@ -3306,7 +3309,7 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
             added_seq = True
         for name in (
             "turn_id", "status", "citation_confidence", "unverifiable_claims",
-            "currency_warnings", "citation_enforcement",
+            "currency_warnings", "citation_enforcement", "clarification",
         ):
             if name not in existing_msg_cols:
                 conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {name} TEXT")  # column names are a fixed literal set, not user input

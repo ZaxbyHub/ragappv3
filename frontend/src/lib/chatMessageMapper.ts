@@ -36,6 +36,7 @@ export function mapSessionMessage(m: ChatSessionMessage): Message {
     unverifiableClaims: m.unverifiable_claims ?? undefined,
     currencyWarnings: m.currency_warnings ?? undefined,
     citationEnforcement: m.citation_enforcement ?? undefined,
+    clarification: m.clarification ?? undefined,
     turnId: m.turn_id ?? undefined,
     status: m.status ?? "complete",
     seq: m.seq ?? null,
