@@ -5,8 +5,6 @@ mutating routes only — safe (GET) methods are exempt per
 docs/engineering/conventions.md.
 """
 
-import re
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -19,6 +17,7 @@ from app.models.db_lease import (
 )
 from app.security import admin_scope_fingerprint, csrf_protect, require_scope
 from app.services.ab_testing import ABTestingService
+from app.services.prompt_builder import prompt_contract_warning
 from app.services.prompt_store import PromptVersionStore
 
 router = APIRouter(prefix="/prompts", tags=["prompts"])
@@ -68,6 +67,7 @@ class ActivatePromptVersionResponse(BaseModel):
     id: int
     version: str
     is_active: bool
+    warning: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -148,21 +148,7 @@ async def create_prompt_version(
     # SECURITY BOUNDARY untrusted-tag contract). Replacing the default prompt
     # without those markers degrades citation enforcement and prompt-injection
     # defenses, so surface an explicit warning instead of failing silently.
-    warning: str | None = None
-    missing = []
-    if not re.search(r"\[[SWKM]\d+\]", payload.content):
-        missing.append(
-            "citation-label vocabulary ([S#]/[W#]/[K#]/[M#])"
-        )
-    if "SECURITY BOUNDARY" not in payload.content:
-        missing.append("SECURITY BOUNDARY untrusted-tag directive")
-    if missing:
-        warning = (
-            "Stored content is missing the "
-            + " and ".join(missing)
-            + "; downstream citation parsing and the untrusted-tag security "
-            "boundary depend on them."
-        )
+    warning = prompt_contract_warning(payload.content)
 
     pool = get_pool(str(settings.sqlite_path))
     conn = await pool.get_connection_async()
@@ -219,6 +205,9 @@ async def activate_prompt_version(
             id=activated.id,
             version=activated.version,
             is_active=activated.is_active,
+            # #1394: activating a stored version surfaces the same contract
+            # warning as create, computed from the stored content.
+            warning=prompt_contract_warning(activated.content),
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

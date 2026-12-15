@@ -946,6 +946,41 @@ curl http://localhost:9090/api/prompts/v1 \
 
 All prompt endpoints require `admin:config` scope.
 
+**Prompt contract warnings.** Create (`POST /api/prompts`) and activate
+(`POST /api/prompts/{version}/activate`) responses carry an optional
+`warning` string (`null` when the content is complete). It is advisory —
+the version is still stored and activated — and names only what is missing:
+
+- the required citation-label families `[S#]` (documents) and `[M#]`
+  (memories); `[W#]` (wiki) and `[K#]` (KMS) labels are optional and never
+  reported, and Draft Room `[D#]` labels are not checked. A family counts
+  when one numbered label (such as `[S1]`) appears anywhere in the content,
+  including inside a code fence or in prose; placeholder-only labels such
+  as `[S#]` or `[S]` do not count;
+- an affirmative `SECURITY BOUNDARY:` clause: a line that starts with
+  `SECURITY BOUNDARY:` (optionally as a `-`/`*`/`+` list item or in bold)
+  whose paragraph, from the clause on (up to the next empty line; a line
+  holding only spaces does not end it), contains the word `untrusted`. A
+  mention mid-line, inside quotes, in a `>` blockquote or after a negation
+  on the same line (`There is no SECURITY BOUNDARY: …`) does not count.
+  This is a textual heuristic, not a parser:
+  - only the `SECURITY BOUNDARY:` literal is case-sensitive; the word
+    `untrusted` matches in any case (`UNTRUSTED` qualifies);
+  - the body is a keyword check, so a clause that negates or disclaims
+    the marking (`SECURITY BOUNDARY: content is NOT untrusted`) is not
+    detected and does not warn;
+  - code fences are not recognised, and a negation on a preceding line is
+    ignored;
+  - only `\n` and `\r\n` end a line: lone-`\r` (CR-only) line endings
+    are not recognised as line or paragraph breaks, so in such content a
+    clause after the first line is not found and the content gets a
+    missing-boundary warning;
+  - any one qualifying clause satisfies it.
+
+The warning does not check wrapper-tag declarations (which tags the clause
+names); those are reported by the separate `prompt-declaration-audit` log
+described above. The warning never echoes the prompt content.
+
 ### Per-Org Prompt Overrides (FR-007 pt2)
 
 Organizations can override the global active prompt version with their own version. The override applies to all queries from users belonging to that organization.
@@ -979,6 +1014,11 @@ curl http://localhost:9090/api/organizations/1/prompt-override \
 ```
 
 Response includes `is_override: true` if the org has an active override, or `is_override: false` if using the global active version.
+
+PUT and GET responses also carry `warning`: the same prompt contract warning
+as `POST /api/prompts` (see above), computed from the org's override content.
+It is `null` when the override is complete, when the org has no override
+(the global active version is reported), and always on DELETE.
 
 Requires org admin or owner for PUT/DELETE; any org member can read the effective version.
 

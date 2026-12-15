@@ -1674,6 +1674,9 @@ class PromptOverrideResponse(BaseModel):
     content: str
     is_override: bool  # True if org has an override; False if using global active
     org_id: int
+    # #1394: contract warning for the org's OVERRIDE content (PUT/GET); None
+    # when the content is complete or no override is set (DELETE, global).
+    warning: str | None = None
 
 
 @router.put("/{org_id}/prompt-override")
@@ -1710,6 +1713,7 @@ async def set_prompt_override(
                 detail="Insufficient privileges. Organization admin or owner required",
             )
 
+        from app.services.prompt_builder import prompt_contract_warning
         from app.services.prompt_store import PromptVersionStore
 
         # Issue #1043 residual 1: the override upsert used to run on
@@ -1747,6 +1751,7 @@ async def set_prompt_override(
             content=effective.content,
             is_override=is_override,
             org_id=org_id,
+            warning=prompt_contract_warning(effective.content) if is_override else None,
         )
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
@@ -1856,6 +1861,7 @@ async def get_prompt_override(
                     detail="Access denied: not a member of this organization",
                 )
 
+        from app.services.prompt_builder import prompt_contract_warning
         from app.services.prompt_store import PromptVersionStore
 
         store = PromptVersionStore(conn)
@@ -1871,6 +1877,7 @@ async def get_prompt_override(
             content=effective.content,
             is_override=is_override,
             org_id=org_id,
+            warning=prompt_contract_warning(effective.content) if is_override else None,
         )
     finally:
         pass  # conn is the request-scoped Depends(get_db) connection;
