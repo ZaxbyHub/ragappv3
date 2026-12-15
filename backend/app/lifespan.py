@@ -15,7 +15,11 @@ from typing import Union, get_args, get_origin
 
 from fastapi import FastAPI
 
-from app.api.routes.settings import PERSISTED_FUNCTIONAL_FIELDS
+from app.api.routes.settings import (
+    PERSISTED_FUNCTIONAL_FIELDS,
+    SettingsUpdate,
+    _same_editorial_origin,
+)
 from app.config import Settings, canonicalize_vector_metric, settings
 from app.middleware.logging import SensitiveFieldFilter
 from app.models.database import SQLiteConnectionPool, get_pool, run_migrations
@@ -311,6 +315,7 @@ def _validation_key(key: str) -> str:
 # PERSISTED_FUNCTIONAL_FIELDS when either contract changes.
 _PERSISTED_VALIDATION_GROUPS = (
     ("chunk_size_chars", "chunk_overlap_chars"),
+    ("editorial_chat_url", "editorial_api_key"),
     (
         "jobs_heartbeat_interval_seconds",
         "jobs_lease_reclaim_timeout_seconds",
@@ -432,6 +437,7 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             # key survives restart (mirror of PERSISTED_FUNCTIONAL_FIELDS).
             "chat_api_key",
             "instant_api_key",
+            "editorial_api_key",
             "default_chat_mode",
             "ingestion_llm_mode",
             "instant_initial_retrieval_top_k",
@@ -581,6 +587,34 @@ def _load_persisted_settings(sqlite_path: str) -> None:
                 converted_pairs[key] = converted
             except Exception:
                 logger.warning("Failed to restore persisted setting %s", key)
+        editorial_fields = ("editorial_chat_url", "editorial_api_key")
+        editorial_values = {
+            name: converted_pairs[name] for name in editorial_fields
+            if name in converted_pairs
+        }
+        if editorial_values:
+            try:
+                editorial = SettingsUpdate(**editorial_values)
+                if editorial.editorial_chat_url:
+                    assert_url_safe(editorial.editorial_chat_url)
+                    if (
+                        editorial.editorial_api_key is None
+                        and settings.editorial_api_key
+                        and not _same_editorial_origin(
+                            editorial.editorial_chat_url, settings.editorial_chat_url
+                        )
+                    ):
+                        # A database-only URL cannot borrow an environment key
+                        # configured for a different provider.
+                        converted_pairs["editorial_api_key"] = ""
+                elif editorial.editorial_api_key and "editorial_chat_url" not in editorial_values:
+                    # A saved credential without its destination is ambiguous.
+                    converted_pairs.pop("editorial_api_key")
+                    logger.warning("Ignoring persisted Editorial credential without its endpoint")
+            except (ValueError, URLBlocked):
+                for name in editorial_fields:
+                    converted_pairs.pop(name, None)
+                logger.warning("Persisted Editorial endpoint or credential failed validation")
         if converted_pairs and _batch_validate_persisted(converted_pairs):
             for key, converted in converted_pairs.items():
                 setattr(settings, key, converted)

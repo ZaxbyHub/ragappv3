@@ -60,13 +60,15 @@ export interface ModelsTabProps {
     value: SettingsFormData[K],
   ) => void;
   effectiveSources: Record<string, "kv" | "env" | "default">;
+  isAdmin?: boolean;
+  savedEditorialEndpoint?: { url: string; model: string };
   /**
    * Issue #622: keys are write-only (GET returns ""), so clearing cannot go
    * through the dirty-payload save path — an empty form field equals the
    * loaded "" and is never sent. The Clear control PUTs an explicit empty
    * string through this handler instead.
    */
-  onClearKey?: (field: "chat_api_key" | "instant_api_key") => Promise<void>;
+  onClearKey?: (field: "chat_api_key" | "instant_api_key" | "editorial_api_key") => Promise<void>;
 }
 
 function SourceBadge({
@@ -611,6 +613,8 @@ function ModelsTabContent({
   errors,
   onChange: originalOnChange,
   effectiveSources,
+  isAdmin = false,
+  savedEditorialEndpoint,
   vaultId = null,
   onClearKey,
   scope,
@@ -717,7 +721,7 @@ function ModelsTabContent({
 
   const canToggleMultimodal = vaultMultimodal?.current_user_permission === "admin";
 
-  const handleClearKey = async (field: "chat_api_key" | "instant_api_key") => {
+  const handleClearKey = async (field: "chat_api_key" | "instant_api_key" | "editorial_api_key") => {
     if (!onClearKey || clearingKey || clearPendingRef.current || !isLive()) return;
     const lease = mountedLeaseRef.current;
     const intent = Symbol("models-clear");
@@ -1124,27 +1128,60 @@ function ModelsTabContent({
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
-          <StringField
-            field="editorial_chat_url"
-            label="Editorial chat service URL"
-            placeholder="Empty = Thinking chat service URL"
-            description="OpenAI-compatible endpoint for the editorial model. Empty falls back to the Thinking URL."
-            type="url"
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.editorial_chat_url}
-          />
-          <StringField
-            field="editorial_chat_model"
-            label="Editorial chat model"
-            placeholder="Empty = Thinking chat model"
-            description="Model name passed verbatim to the editorial endpoint. Empty falls back to the Thinking model."
-            formData={formData}
-            errors={errors}
-            onChange={onChange}
-            source={effectiveSources.editorial_chat_model}
-          />
+          {isAdmin && (
+            <>
+              <StringField
+                field="editorial_chat_url"
+                label="Editorial chat service URL"
+                placeholder="Empty = Thinking chat service URL"
+                description="OpenAI-compatible endpoint for the editorial model. Empty falls back to the Thinking URL."
+                type="url"
+                formData={formData}
+                errors={errors}
+                onChange={onChange}
+                source={effectiveSources.editorial_chat_url}
+              />
+              <StringField
+                field="editorial_chat_model"
+                label="Editorial chat model"
+                placeholder="Empty = Thinking chat model"
+                description="Model name passed verbatim to the editorial endpoint. Empty falls back to the Thinking model."
+                formData={formData}
+                errors={errors}
+                onChange={onChange}
+                source={effectiveSources.editorial_chat_model}
+              />
+            </>
+          )}
+          {isAdmin && (
+            <div className="space-y-2">
+              <Label htmlFor="editorial-api-key">Editorial API key</Label>
+              <Input id="editorial-api-key" type="password" autoComplete="new-password"
+                aria-describedby="editorial-api-key-help"
+                value={formData.editorial_api_key}
+                onChange={(event) => onChange("editorial_api_key", event.target.value)}
+                placeholder={formData.editorial_api_key_set ? "Saved key. Enter to replace." : "Optional provider key"} />
+              <p id="editorial-api-key-help" className="text-xs text-muted-foreground">
+                Set the Editorial URL before saving its key. When changing providers, replace or clear the
+                current key. Clearing the URL uses Thinking and retains the Editorial key.
+              </p>
+              {formData.editorial_api_key_set && onClearKey && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={clearingKey !== null}
+                  onClick={() => void handleClearKey("editorial_api_key")}
+                >
+                  Clear Editorial API key
+                </Button>
+              )}
+              <p className="text-sm text-muted-foreground">
+                Saved Editorial endpoint: {savedEditorialEndpoint?.url || "Not configured"}
+                {" · "}
+                {savedEditorialEndpoint?.model || "No model configured"}
+              </p>
+            </div>
+          )}
           <div className="space-y-2">
             <div className="flex items-center space-x-2">
               <Checkbox

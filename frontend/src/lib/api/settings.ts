@@ -30,8 +30,10 @@ export interface SettingsResponse {
   // signals (safe to read at any role, unlike the redacted value fields).
   chat_api_key?: string;
   instant_api_key?: string;
+  editorial_api_key?: string;
   chat_api_key_set?: boolean;
   instant_api_key_set?: boolean;
+  editorial_api_key_set?: boolean;
   chat_configured?: boolean;
   instant_configured?: boolean;
   default_chat_mode?: 'instant' | 'thinking';
@@ -195,6 +197,7 @@ export interface UpdateSettingsRequest {
   // settings_kv; an empty string clears a stored key.
   chat_api_key?: string;
   instant_api_key?: string;
+  editorial_api_key?: string;
   default_chat_mode?: 'instant' | 'thinking';
   ingestion_llm_mode?: 'instant' | 'thinking' | 'disabled';
   instant_initial_retrieval_top_k?: number;

@@ -16,7 +16,7 @@
  * /settings; the backend rejects (422) curator-enabled bodies missing
  * url/model.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useInRouterContext, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -38,6 +38,7 @@ import {
 import type { ConnectionTestResult, UpdateSettingsRequest } from "@/lib/api";
 import { useTestMode } from "@/fixtures/TestModeContext";
 import { mockSettings } from "@/fixtures/settings";
+import { captureAuthPrincipalRole, subscribeAuthPrincipal } from "@/lib/api/auth-lifecycle";
 import {
   useSettingsStore,
   type SettingsFormData,
@@ -124,6 +125,11 @@ function SettingsPageContent({
   activeTab: SettingsTab;
   onActiveTabChange: (value: string) => void;
 }) {
+  const principalRole = useSyncExternalStore(
+    subscribeAuthPrincipal,
+    captureAuthPrincipalRole,
+    captureAuthPrincipalRole,
+  );
   const testMode = useTestMode();
   const {
     settings,
@@ -383,7 +389,7 @@ function SettingsPageContent({
   // loaded "" and is never sent). The Clear control PUTs an explicit empty
   // string, which the backend defines as "clear this key".
   const handleClearKey = async (
-    field: "chat_api_key" | "instant_api_key",
+    field: "chat_api_key" | "instant_api_key" | "editorial_api_key",
   ): Promise<void> => {
     setError(null);
     try {
@@ -546,6 +552,11 @@ function SettingsPageContent({
               effectiveSources as Record<string, "kv" | "env" | "default">
             }
             onClearKey={handleClearKey}
+            isAdmin={principalRole === "admin" || principalRole === "superadmin"}
+            savedEditorialEndpoint={{
+              url: loadedFormData.editorial_chat_url || loadedFormData.ollama_chat_url,
+              model: loadedFormData.editorial_chat_model || loadedFormData.chat_model,
+            }}
           />
         </TabsContent>
 
