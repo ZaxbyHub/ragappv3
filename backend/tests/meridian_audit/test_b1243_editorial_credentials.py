@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Event, Lock
 
+import httpx
 import pytest
 import test_b1243
 from fastapi.exceptions import RequestValidationError
@@ -33,8 +34,36 @@ def test_explicit_url_even_when_matching_thinking_uses_its_own_key(editorial_set
     assert llm_client.create_editorial_client().api_key == _KEY
 
 
+def test_editorial_credential_origin_uses_the_transport_hostname():
+    url = "https://bücher.example.test:8443/v1"
+    transport_url = httpx.URL(url)
+    assert settings_routes._editorial_origin(url) == (
+        transport_url.scheme,
+        transport_url.raw_host,
+        transport_url.port,
+    )
+    assert settings_routes._same_editorial_origin(
+        url, "https://xn--bcher-kva.example.test:8443/other"
+    )
+    assert not settings_routes._same_editorial_origin(
+        url, "https://books.example.test:8443/v1"
+    )
+
+
+def test_editorial_credential_origin_uses_transport_parser_result(monkeypatch):
+    endpoint = "https://editorial.example.test:8443/v1"
+    parsed = httpx.URL("https://canonical.example.test:8443/v1")
+
+    def parse_url(url):
+        assert url == endpoint
+        return parsed
+
+    monkeypatch.setattr(settings_routes.httpx, "URL", parse_url)
+    assert settings_routes._editorial_origin(endpoint) == ("https", parsed.raw_host, 8443)
+
+
 def test_provider_change_requires_explicit_key_choice(settings_api):
-    client, _, _ = settings_api
+    client, conn, _ = settings_api
     assert client.put(
         "/api/settings", json={"editorial_chat_url": _EDITORIAL_URL, "editorial_api_key": _KEY}
     ).status_code == 200
@@ -46,6 +75,9 @@ def test_provider_change_requires_explicit_key_choice(settings_api):
     assert current["editorial_api_key_set"] is True
     assert client.put("/api/settings", json={"editorial_chat_url": ""}).status_code == 200
     assert client.put("/api/settings", json={"editorial_chat_url": _NEW_URL}).status_code == 422
+    assert test_b1243._kv(conn, "editorial_chat_url") == ""
+    assert test_b1243._kv(conn, "editorial_api_key") == _KEY
+    assert not conn.in_transaction
     saved = client.put(
         "/api/settings", json={"editorial_chat_url": _NEW_URL, "editorial_api_key": ""}
     )
@@ -104,14 +136,25 @@ async def test_validation_omits_editorial_key_from_error_input():
 def test_factory_waits_for_consistent_live_settings(editorial_settings, monkeypatch):
     writer_entered, reader_waiting, publish = Event(), Event(), Event()
     native_lock = Lock()
+    writing = Event()
+    assign = type(editorial_settings).__setattr__
+
+    def check_publication(instance, field, value):
+        if instance is editorial_settings and field in {"editorial_chat_url", "editorial_api_key"}:
+            assert writing.is_set()
+        assign(instance, field, value)
+
+    monkeypatch.setattr(type(editorial_settings), "__setattr__", check_publication)
 
     class WriterLock:
         def __enter__(self):
             assert native_lock.acquire(timeout=5)
             writer_entered.set()
             assert publish.wait(timeout=5)
+            writing.set()
 
         def __exit__(self, *_error):
+            writing.clear()
             native_lock.release()
 
     class ReaderLock:
@@ -173,6 +216,22 @@ def test_restart_keeps_environment_key_at_its_configured_origin(
     assert editorial_settings.editorial_api_key == expected_key
 
 
+@pytest.mark.parametrize("endpoint_update", [{}, {"editorial_chat_url": ""}])
+def test_key_requires_an_explicit_editorial_endpoint(settings_api, editorial_settings, endpoint_update):
+    client, conn, _ = settings_api
+    assert not editorial_settings.editorial_chat_url
+
+    response = client.put("/api/settings", json={"editorial_api_key": _KEY, **endpoint_update})
+    assert response.status_code == 422
+    assert conn.execute("SELECT key FROM settings_kv").fetchall() == []
+    assert not conn.in_transaction
+    assert not editorial_settings.editorial_api_key
+
+    assert client.put("/api/settings", json={"editorial_chat_url": _EDITORIAL_URL}).status_code == 200
+    assert client.put("/api/settings", json={"editorial_api_key": _KEY}).status_code == 200
+    assert test_b1243._kv(conn, "editorial_api_key") == _KEY
+
+
 def test_key_only_save_pins_restart_endpoint(
     settings_api, editorial_settings, monkeypatch, tmp_path
 ):
@@ -198,8 +257,16 @@ def test_key_only_save_rejects_stale_worker_origin(settings_api, editorial_setti
     editorial_settings.editorial_chat_url = _EDITORIAL_URL
     response = client.put("/api/settings", json={"editorial_api_key": _KEY})
     assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "Reload settings and verify the saved endpoint" in detail
+    assert "restart the stale worker" in detail
     assert test_b1243._kv(conn, "editorial_chat_url") == _NEW_URL
     assert conn.execute(
         "SELECT value FROM settings_kv WHERE key = 'editorial_api_key'"
     ).fetchone() is None
     assert not conn.in_transaction
+
+    # A restarted worker reads the saved endpoint before handling the retry.
+    editorial_settings.editorial_chat_url = _NEW_URL
+    assert client.put("/api/settings", json={"editorial_api_key": _KEY}).status_code == 200
+    assert test_b1243._kv(conn, "editorial_api_key") == _KEY

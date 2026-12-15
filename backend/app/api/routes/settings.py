@@ -2232,17 +2232,18 @@ def get_settings(
 _SETTINGS_SAVE_LOCK = threading.Lock()
 
 
-def _editorial_origin(url: str) -> tuple[str, str, int] | None:
+def _editorial_origin(url: str) -> tuple[str, bytes, int] | None:
     if not url:
         return None
-    scheme, host, port = _parse_strict_origin(url, allow_path=True)
-    return scheme, host.rstrip(".").encode("idna").decode("ascii"), port
+    scheme, _, port = _parse_strict_origin(url, allow_path=True)
+    # Use the same hostname normalization as the HTTP transport.
+    return scheme, httpx.URL(url).raw_host.rstrip(b"."), port
 
 
 def _same_editorial_origin(left: str, right: str) -> bool:
     try:
         return _editorial_origin(left) == _editorial_origin(right)
-    except (ProviderPolicyError, ValueError):
+    except (ProviderPolicyError, ValueError, httpx.InvalidURL):
         return False
 
 
@@ -2253,6 +2254,7 @@ def _prepare_editorial_settings_write(
     if update.editorial_chat_url is None and update.editorial_api_key is None:
         return
     if not conn.in_transaction:
+        # Serialize the origin read and write across independent SQLite connections.
         conn.execute("BEGIN IMMEDIATE")
     stored = dict(conn.execute(
         "SELECT key, value FROM settings_kv WHERE key IN "
@@ -2267,6 +2269,12 @@ def _prepare_editorial_settings_write(
             stored_url = raw_url
 
     current_url = settings.editorial_chat_url
+    destination = current_url if update.editorial_chat_url is None else update.editorial_chat_url
+    if update.editorial_api_key and not destination:
+        raise HTTPException(
+            status_code=422,
+            detail="Configure the Editorial endpoint before saving its API key.",
+        )
     if update.editorial_api_key and update.editorial_chat_url is None:
         if stored_url is not None and (
             not isinstance(stored_url, str)
@@ -2274,7 +2282,11 @@ def _prepare_editorial_settings_write(
         ):
             raise HTTPException(
                 status_code=409,
-                detail="The saved Editorial provider changed. Submit the endpoint with the new key.",
+                detail=(
+                    "The saved Editorial provider changed. Reload settings and verify "
+                    "the saved endpoint before entering its key again. If this conflict "
+                    "persists, ask your operator to restart the stale worker before retrying."
+                ),
             )
         # Persist the current destination with the key so an environment
         # change on a later boot cannot redirect the credential.
@@ -2287,7 +2299,6 @@ def _prepare_editorial_settings_write(
         stored_key_set = bool(json.loads(raw_key)) if raw_key is not None else False
     except (TypeError, ValueError):
         stored_key_set = True
-    destination = update.editorial_chat_url
     if (
         settings.editorial_api_key and not _same_editorial_origin(destination, current_url)
     ) or (

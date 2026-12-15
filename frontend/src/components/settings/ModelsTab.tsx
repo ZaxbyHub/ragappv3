@@ -1157,11 +1157,13 @@ function ModelsTabContent({
             <div className="space-y-2">
               <Label htmlFor="editorial-api-key">Editorial API key</Label>
               <Input id="editorial-api-key" type="password" autoComplete="new-password"
+                aria-describedby="editorial-api-key-help"
                 value={formData.editorial_api_key}
                 onChange={(event) => onChange("editorial_api_key", event.target.value)}
                 placeholder={formData.editorial_api_key_set ? "Saved key. Enter to replace." : "Optional provider key"} />
-              <p className="text-xs text-muted-foreground">
-                When changing providers with a saved key, enter its replacement or clear the key first. Clearing the Editorial URL uses Thinking and retains this key.
+              <p id="editorial-api-key-help" className="text-xs text-muted-foreground">
+                Set the Editorial URL before saving its key. When changing providers, replace or clear the
+                current key. Clearing the URL uses Thinking and retains the Editorial key.
               </p>
               {formData.editorial_api_key_set && onClearKey && (
                 <Button

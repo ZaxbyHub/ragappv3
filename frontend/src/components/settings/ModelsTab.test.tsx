@@ -330,7 +330,9 @@ describe("Editorial settings", () => {
     expect(screen.getByText(/Saved Editorial endpoint/)).toHaveTextContent(
       savedEditorialEndpoint.url,
     );
-    expect(screen.getByLabelText("Editorial API key")).toHaveValue("");
+    const keyField = screen.getByLabelText("Editorial API key");
+    expect(keyField).toHaveValue("");
+    expect(keyField).toHaveAccessibleDescription(/set the editorial url before saving its key/i);
     fireEvent.click(screen.getByRole("button", { name: "Clear Editorial API key" }));
     expect(onClearKey).toHaveBeenCalledWith("editorial_api_key");
   });
