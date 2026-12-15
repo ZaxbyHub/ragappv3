@@ -270,9 +270,12 @@ class TestRetrievalTool:
 
     @pytest.mark.asyncio
     async def test_execute_uses_top_k_param(self):
-        """top_k parameter overrides the default retrieval_top_k."""
+        """top_k is a per-call override; the shared engine is never mutated
+        (issue #1343: the old mutation pinned the shared engine's top_k)."""
         mock_engine = MagicMock(spec=RAGEngine)
-        mock_engine.retrieval_top_k = 0  # will be set to 20 by execute
+        mock_engine.retrieval_top_k = 0  # must stay untouched by execute
+        mock_engine._get_indexed_file_ids = MagicMock(return_value=None)
+        mock_engine._get_superseded_file_ids = MagicMock(return_value=set())
         mock_engine.embedding_service = MagicMock()
         mock_engine.embedding_service.embed_single = AsyncMock(return_value=[0.1] * 768)
         mock_engine._execute_retrieval = AsyncMock(
@@ -288,9 +291,10 @@ class TestRetrievalTool:
         ) as mock_constructor:
             await self.tool.execute(query="Test", top_k=20)
 
-        # Verify engine was constructed and retrieval_top_k was set
+        # The override reaches _execute_retrieval; the engine keeps its value.
         mock_constructor.assert_called_once()
-        assert mock_engine.retrieval_top_k == 20
+        assert mock_engine._execute_retrieval.await_args.kwargs["override_top_k"] == 20
+        assert mock_engine.retrieval_top_k == 0
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +315,10 @@ class _RealDRSEngineFactory:
         from app.services.document_retrieval import DocumentRetrievalService
 
         mock_engine = MagicMock(spec=RAGEngine)
+        # Issue #1343: RetrievalTool now applies the shared visibility lookup;
+        # a spec'd MagicMock would otherwise return a mock "indexed set".
+        mock_engine._get_indexed_file_ids = MagicMock(return_value=None)
+        mock_engine._get_superseded_file_ids = MagicMock(return_value=set())
         mock_engine.embedding_service = MagicMock()
         mock_engine.embedding_service.embed_single = AsyncMock(return_value=[0.1] * 3)
         mock_engine._execute_retrieval = AsyncMock(

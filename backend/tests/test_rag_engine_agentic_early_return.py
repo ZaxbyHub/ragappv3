@@ -293,9 +293,15 @@ class TestAgenticRAGEarlyReturnBehavior(unittest.TestCase):
         self.assertTrue(asyncio.run(run()))
 
     @patch('app.services.rag_engine.settings')
-    def test_agentic_branch_does_not_yield_trace(self, mock_settings):
-        """When agentic_rag_enabled, done message must not contain trace."""
+    def test_agentic_branch_yields_reduced_trace(self, mock_settings):
+        """When agentic_rag_enabled, the done trace is the reduced agentic one.
+
+        Issue #1343 gives the agentic path a trace (sources, evidence ledger,
+        timings) when rag_trace_in_response is on; full trace assembly
+        (citation repair fields) is still skipped.
+        """
         mock_settings.agentic_rag_enabled = True
+        mock_settings.rag_trace_in_response = True
         # PRR-003 gate: bare-Mock maintenance_mode is truthy and would block
         # the agentic branch — pin it False (default in real Settings).
         mock_settings.maintenance_mode = False
@@ -315,11 +321,13 @@ class TestAgenticRAGEarlyReturnBehavior(unittest.TestCase):
                     events.append(ev)
 
             done_event = events[-1]
-            self.assertNotIn(
-                'trace',
-                done_event,
-                'agentic branch must NOT produce trace (full trace assembly skipped)',
-            )
+            trace = done_event['trace']
+            self.assertEqual(trace['answer_source_mode'], 'agentic')
+            self.assertIn('evidence', trace)
+            self.assertIn('completion_ms', trace['timings'])
+            # Full trace assembly (citation repair) is still skipped.
+            self.assertEqual(trace['invalid_citations'], [])
+            self.assertEqual(trace['citation_confidence'], {})
             return True
 
         self.assertTrue(asyncio.run(run()))
@@ -421,9 +429,12 @@ class TestAgenticRAGEarlyReturnBehavior(unittest.TestCase):
         self.assertTrue(asyncio.run(run()))
 
     @patch('app.services.rag_engine.settings')
-    def test_agentic_branch_returns_before_trace_log(self, mock_settings):
-        """Verify agentic branch returns before reaching trace.log() at line 1453."""
+    def test_agentic_branch_omits_trace_when_response_trace_disabled(self, mock_settings):
+        """With rag_trace_in_response off, the agentic done event has no trace."""
         mock_settings.agentic_rag_enabled = True
+        # Issue #1343: the agentic trace is attached only when
+        # rag_trace_in_response is on (a bare Mock attribute is truthy).
+        mock_settings.rag_trace_in_response = False
         # PRR-003 gate: bare-Mock maintenance_mode is truthy and would block
         # the agentic branch — pin it False (default in real Settings).
         mock_settings.maintenance_mode = False
@@ -443,9 +454,7 @@ class TestAgenticRAGEarlyReturnBehavior(unittest.TestCase):
                     events.append(ev)
 
             done_event = events[-1]
-            # trace is only embedded in done when rag_trace_in_response is True AND
-            # trace.log() has been called. Since we return early, trace.log() is
-            # never called, so no trace in done.
+            # trace is only embedded in done when rag_trace_in_response is True.
             self.assertNotIn('trace', done_event)
             return True
 

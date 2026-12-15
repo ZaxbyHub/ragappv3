@@ -345,6 +345,9 @@ def _populated_trace() -> RAGTrace:
     trace.followup_rewrite = "C05QUERY rewritten followup"
     trace.query_plan = ["C05QUERY facet one", "C05QUERY facet two"]
     trace.unverifiable_claims = ["the C05UC claim has no citation"]
+    # Issue #1343: ledger ids and reference entity names are summarized too.
+    trace.evidence = {"stages": {"search": [{"chunk_id": "C05CHUNK_a", "file_id": "1", "rank": 1}]}}
+    trace.reference = {"status": "needs_clarification", "candidates": ["C05Avery", "C05Rowan"]}
     return trace
 
 
@@ -432,6 +435,8 @@ def test_trace_fields_fully_classified_for_logging():
         "followup_rewrite",
         "query_plan",
         "unverifiable_claims",
+        "evidence",
+        "reference",
     }, "the redacted set is pinned: it is exactly the user-derived text fields"
 
 

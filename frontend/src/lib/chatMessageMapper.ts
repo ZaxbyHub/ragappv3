@@ -1,5 +1,6 @@
 import type { ChatSessionMessage, UsedMemory } from "@/lib/api";
 import type { Message } from "@/stores/useChatStore";
+import { isChatClarification } from "@/lib/clarification";
 
 /** Shown in place of a personal memory the viewer did not author (PR #1300). */
 export const REDACTED_MEMORY_TEXT = "Personal memory (hidden)";
@@ -36,6 +37,8 @@ export function mapSessionMessage(m: ChatSessionMessage): Message {
     unverifiableClaims: m.unverifiable_claims ?? undefined,
     currencyWarnings: m.currency_warnings ?? undefined,
     citationEnforcement: m.citation_enforcement ?? undefined,
+    // Issue #1343: a stored marker of the wrong shape is dropped, as on SSE.
+    clarification: isChatClarification(m.clarification) ? m.clarification : undefined,
     turnId: m.turn_id ?? undefined,
     status: m.status ?? "complete",
     seq: m.seq ?? null,

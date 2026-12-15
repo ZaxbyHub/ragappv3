@@ -142,6 +142,28 @@ named in `detail`). The response is flagged, never silently returned as an
 ordinary uncited answer. With zero citable evidence offered, the status is
 `satisfied` (there is nothing citations could be required against).
 
+## Pronoun clarification (`clarification`, issue #1343)
+
+Present on both the stream done payload and the non-stream `ChatResponse`;
+`null` on every turn that is not a clarification, the error `done` frames
+included. On a clarification turn (`answer_source_mode: "clarification"`
+in the trace) it is:
+
+```json
+{"candidates": ["Avery Chen", "Rowan"], "pending_question": "…", "pending_question_hash": "<64 hex>"}
+```
+
+- `candidates`: at most 5 names, each at most 100 characters;
+  `pending_question`: at most 2000 characters (the same bounds validate an
+  echoed marker).
+- `pending_question_hash` is the server's HMAC-SHA256 over the asking user,
+  the pending question and the candidates. A client cannot mint one, and a
+  marker issued to one user never resumes for another.
+- The marker is stored on the assistant message (`chat_messages.clarification`)
+  and returned by history reads and forks. A client echoes it on the last
+  history item only (`messages[].clarification` / `history[].clarification`);
+  it applies when the next user message is exactly one of the candidates.
+
 ## Request controls
 
 On `POST /chat` and `POST /chat/stream` (all optional; defaults preserve

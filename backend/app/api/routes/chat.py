@@ -17,7 +17,18 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -57,6 +68,11 @@ from app.services.llm_client import (
     thinking_endpoint_configured,
 )
 from app.services.metadata_filter import MetadataFilter
+from app.services.query_transformer import (
+    CLARIFICATION_MAX_CANDIDATE_CHARS,
+    CLARIFICATION_MAX_CANDIDATES,
+    CLARIFICATION_MAX_QUESTION_CHARS,
+)
 from app.services.rag_engine import RAGEngine, RAGEngineError
 from app.services.telemetry import (
     current_turn_id,
@@ -836,6 +852,26 @@ def require_mode_configured(mode: Optional[str]) -> None:
         )
 
 
+class ClarificationMarker(BaseModel):
+    """Pending person-pronoun clarification (issue #1343 AC4).
+
+    Emitted on the done payload of a clarification turn, stored with the
+    assistant message, and echoed back by the client on that message in the
+    next request's history so the engine can render the name the user picks
+    into the pending question. Untrusted client input on the way back in:
+    bounded here. The engine uses it only for the immediately following
+    reply and only when ``pending_question_hash`` is the server's HMAC for
+    the asking user, the pending question and the candidates
+    (``clarification_marker_digest``).
+    """
+
+    candidates: List[Annotated[str, Field(max_length=CLARIFICATION_MAX_CANDIDATE_CHARS)]] = Field(
+        max_length=CLARIFICATION_MAX_CANDIDATES
+    )
+    pending_question: str = Field(max_length=CLARIFICATION_MAX_QUESTION_CHARS)
+    pending_question_hash: str = Field(max_length=64)
+
+
 class ChatResponse(BaseModel):
     """Response model for non-streaming chat endpoint."""
 
@@ -872,12 +908,16 @@ class ChatResponse(BaseModel):
     # SC-017: A/B experiment metadata for outcome comparison
     ab_experiment_id: Optional[int] = Field(default=None)
     ab_variant: Optional[str] = Field(default=None)
+    # Issue #1343 AC4: set when the turn asks which person a pronoun means.
+    clarification: Optional[ClarificationMarker] = None
 
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     name: Optional[str] = None
+    # Issue #1343 AC4: echoed from the stored assistant message.
+    clarification: Optional[ClarificationMarker] = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -941,6 +981,8 @@ class AddMessageRequest(BaseModel):
     # warnings persist across reloads (same bounded-payload approach).
     currency_warnings: Optional[List[str]] = Field(default=None, max_length=50)
     citation_enforcement: Optional[Dict[str, Any]] = None
+    # Issue #1343 AC4: pending clarification marker of an assistant turn.
+    clarification: Optional[ClarificationMarker] = None
 
 
 class BatchAddMessagesRequest(BaseModel):
@@ -1535,13 +1577,15 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
     )
     mode = payload.get("mode")
     runner_id = payload.get("runner_id")
-    has_published_kms_column = any(
-        row[1] == "published_kms_in_context"
-        for row in conn.execute("PRAGMA table_info(chat_messages)")
+    message_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(chat_messages)")
+    }
+    clarification_json = (
+        json.dumps(payload["clarification"]) if payload.get("clarification") else None
     )
 
     def save_published_kms_context(message_id: int) -> None:
-        if has_published_kms_column:
+        if "published_kms_in_context" in message_columns:
             conn.execute(
                 "UPDATE chat_messages SET published_kms_in_context = ? WHERE id = ?",
                 (
@@ -1549,6 +1593,13 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                     else int(payload["published_kms_in_context"] is True),
                     message_id,
                 ),
+            )
+        # Issue #1343 AC4: the clarification marker (column added by
+        # migrate_add_chat_turn_columns; probed like the column above).
+        if "clarification" in message_columns:
+            conn.execute(
+                "UPDATE chat_messages SET clarification = ? WHERE id = ?",
+                (clarification_json, message_id),
             )
 
     existing = conn.execute(
@@ -1685,6 +1736,20 @@ def _redact_llm_metrics(
     return redacted
 
 
+def _trace_for_caller(
+    trace: Dict[str, Any], *, is_admin: bool
+) -> Dict[str, Any]:
+    """The opted-in trace as this caller may see it (issue #1343).
+
+    ``evidence`` (the per-stage ledger: chunk and file ids of every row the
+    search surfaced, including rows later hidden by visibility or
+    supersession) is admin-only. Other callers keep the count-only trace.
+    """
+    if is_admin or "evidence" not in trace:
+        return trace
+    return {key: value for key, value in trace.items() if key != "evidence"}
+
+
 def _canonical_done_content(
     full_content: str, repaired_content: Optional[str]
 ) -> Tuple[str, bool]:
@@ -1795,6 +1860,7 @@ def stream_chat_response(
             "unverifiable_claims": None,
             "currency_warnings": None,
             "citation_enforcement": None,
+            "clarification": None,
             # PR #1300: the user whose request runs this turn.
             "runner_id": user_id,
         },
@@ -1832,6 +1898,7 @@ def stream_chat_response(
         # Issue #510 honesty fields (parity with the nonstream capture)
         currency_warnings: Optional[list] = None
         citation_enforcement: Optional[dict] = None
+        clarification: Optional[dict] = None
         # rag_trace_in_response (issue #688): the engine attaches its RAGTrace
         # to the done message only when the flag is on; the route forwards it
         # under the same flag so `trace` stays absent otherwise.
@@ -1915,7 +1982,7 @@ def stream_chat_response(
                         if error_code == "ADMISSION_REJECTED" and turn_state.get("prewrite_ok"):
                             error_code = "ADMISSION_REJECTED_PREWRITTEN"
                         yield f"data: {json.dumps({'type': 'error', 'message': 'Chat stream failed', 'code': error_code})}\n\n"
-                        yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
                         return
                     elif chunk_type == "fallback":
                         content = chunk.get("content", "")
@@ -1962,6 +2029,7 @@ def stream_chat_response(
                         unverifiable_claims = chunk.get("unverifiable_claims")
                         currency_warnings = chunk.get("currency_warnings")
                         citation_enforcement = chunk.get("citation_enforcement")
+                        clarification = chunk.get("clarification")
                         trace_payload = chunk.get("trace")
                         answer_contract = chunk.get("answer_contract")
                         # Non-admin callers never receive the configured
@@ -1982,6 +2050,7 @@ def stream_chat_response(
                             "unverifiable_claims": unverifiable_claims,
                             "currency_warnings": currency_warnings,
                             "citation_enforcement": citation_enforcement,
+                            "clarification": clarification,
                         })
             finally:
                 # Client disconnect or terminal return: drop the pending
@@ -2013,7 +2082,7 @@ def stream_chat_response(
             turn_state["status"] = _TURN_STATUS_FAILED
             error_msg = "Chat processing failed"
             yield f"data: {json.dumps({'type': 'error', 'message': error_msg, 'code': 'CHAT_PROCESSING_FAILED'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
         except SearchSemaphoreTimeoutError as exc:
             logger.warning(
@@ -2022,7 +2091,7 @@ def stream_chat_response(
             turn_state["status"] = _TURN_STATUS_FAILED
             error_msg = "Search temporarily unavailable"
             yield f"data: {json.dumps({'type': 'error', 'message': error_msg, 'code': 'SEARCH_UNAVAILABLE'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
         except Exception as e:
             logger.exception(
@@ -2043,7 +2112,7 @@ def stream_chat_response(
             # ENH-016: every terminal path must emit the protocol completion
             # marker, or clients treating transport close as protocol EOF will
             # classify the failure as a stalled/interrupted stream.
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
 
         # Citation validation pass: parse the assembled assistant content and
@@ -2126,13 +2195,17 @@ def stream_chat_response(
             done_payload["currency_warnings"] = currency_warnings
         if citation_enforcement is not None:
             done_payload["citation_enforcement"] = citation_enforcement
+        # Issue #1343 AC4: always present (null when not a clarification
+        # turn), matching ChatResponse.clarification.
+        done_payload["clarification"] = clarification
         # Issue #688: forward the engine's opted-in trace. The flag gate is
         # defense in depth — the engine already attaches `trace` only when
         # rag_trace_in_response is on, and the constraint is that `trace`
         # stays absent unless the flag is (even for an engine that always
         # attaches one).
+        # Issue #1343: the evidence ledger is admin-only.
         if settings.rag_trace_in_response and trace_payload is not None:
-            done_payload["trace"] = trace_payload
+            done_payload["trace"] = _trace_for_caller(trace_payload, is_admin=is_admin)
         yield f"data: {json.dumps(done_payload)}\n\n"
 
         # Enqueue post-answer wiki compile job (non-blocking).
@@ -2646,6 +2719,7 @@ async def non_stream_chat_response(
     # consumer reads, so both response shapes carry identical metadata.
     citation_confidence = None
     unverifiable_claims = None
+    clarification = None
 
     # Keep the JSON response contract while using the provider's per-chunk
     # read timeout for thinking requests.
@@ -2697,6 +2771,7 @@ async def non_stream_chat_response(
                 citation_confidence = chunk.get("citation_confidence")
                 unverifiable_claims = chunk.get("unverifiable_claims")
                 answer_contract = chunk.get("answer_contract")
+                clarification = chunk.get("clarification")
                 # Non-admin callers never receive configured provider URLs
                 # (issue #717). is_admin defaults False = redact (fail-closed),
                 # matching the stream path's polarity.
@@ -2779,6 +2854,7 @@ async def non_stream_chat_response(
         citation_enforcement=citation_enforcement,
         citation_confidence=citation_confidence,
         unverifiable_claims=unverifiable_claims,
+        clarification=clarification,
     )
 
 
@@ -3338,6 +3414,21 @@ async def get_session(
                 None if value is None else value == 1
             )
 
+    # Issue #1343 AC4: the pending-clarification marker survives history
+    # reload; the client echoes it on the message in the next request.
+    if "clarification" in col_names:
+        clarification_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, clarification FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(
+            conn, clarification_result.fetchall
+        ):
+            turn_info_by_id.setdefault(message_id, {})["clarification"] = (
+                _safe_json_loads(value)
+            )
+
     # Parse messages with JSON sources, memories, wiki_refs, and kms_refs.
     messages = []
     for msg_row in message_rows:
@@ -3612,6 +3703,20 @@ async def fork_session(
             row[0] for row in await to_thread_on_connection(conn, source_context_result.fetchall)
         ][: len(forked_rows)]
 
+    # Issue #1343 AC4: copy the clarification marker positionally too, so a
+    # fork taken at a clarification turn can still be resumed.
+    source_clarification: List[Optional[str]] = []
+    if "clarification" in fork_col_names:
+        source_clarification_result = await to_thread_on_connection(
+            conn, conn.execute,
+            f"SELECT clarification FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is a fixed literal
+            anchor_params,
+        )
+        source_clarification = [
+            row[0]
+            for row in await to_thread_on_connection(conn, source_clarification_result.fetchall)
+        ][: len(forked_rows)]
+
     # Side-fetch durable turn-lifecycle fields (issue #507, extended by
     # issue #510 AC-17/UI-004) in row order so the fork preserves turn
     # linkage, terminal status, assessment evidence, and the honesty fields.
@@ -3758,6 +3863,15 @@ async def fork_session(
                         new_id,
                     ),
                 )
+            if (
+                pos - 1 < len(source_clarification)
+                and source_clarification[pos - 1] is not None
+            ):
+                await to_thread_on_connection(
+                    conn, conn.execute,
+                    "UPDATE chat_messages SET clarification = ? WHERE id = ?",
+                    (source_clarification[pos - 1], new_id),
+                )
             turn_vals = (
                 source_turn_rows[pos - 1]
                 if pos - 1 < len(source_turn_rows)
@@ -3875,6 +3989,19 @@ async def fork_session(
         for message_id, value in await to_thread_on_connection(conn, fork_context_result.fetchall):
             fork_turn_by_id.setdefault(message_id, {})["published_kms_in_context"] = (
                 None if value is None else value == 1
+            )
+
+    if "clarification" in fork_col_names:
+        fork_clarification_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, clarification FROM chat_messages WHERE session_id = ?",
+            (new_session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(
+            conn, fork_clarification_result.fetchall
+        ):
+            fork_turn_by_id.setdefault(message_id, {})["clarification"] = (
+                _safe_json_loads(value)
             )
 
     messages = []
@@ -4272,6 +4399,21 @@ async def add_message(
             (kms_refs_json, message_id),
         )
 
+    # Issue #1343 AC4: the assistant turn's pending-clarification marker.
+    clarification_out = (
+        body.clarification.model_dump()
+        if body.clarification is not None and body.role == "assistant"
+        else None
+    )
+    if "clarification" in col_names_add and clarification_out is not None:
+        await to_thread_on_connection(conn,
+            conn.execute,
+            "UPDATE chat_messages SET clarification = ? WHERE id = ?",
+            (json.dumps(clarification_out), message_id),
+        )
+    elif "clarification" not in col_names_add:
+        clarification_out = None
+
     # PR #1300: the caller is the row's author (whose personal memories its
     # citations may resolve to; every other viewer gets them redacted).
     if "runner_id" in col_names_add:
@@ -4400,6 +4542,7 @@ async def add_message(
         "unverifiable_claims": body.unverifiable_claims,
         "currency_warnings": body.currency_warnings,
         "citation_enforcement": body.citation_enforcement,
+        "clarification": clarification_out,
     }
 
 
@@ -4480,6 +4623,12 @@ async def add_messages_batch(
                 "claims_json": json.dumps(item.unverifiable_claims) if item.unverifiable_claims else None,
                 "currency_json": json.dumps(item.currency_warnings) if item.currency_warnings else None,
                 "enforcement_json": json.dumps(item.citation_enforcement) if item.citation_enforcement else None,
+                # Issue #1343 AC4: assistant rows only (see add_message).
+                "clarification_json": (
+                    json.dumps(item.clarification.model_dump())
+                    if item.clarification is not None and item.role == "assistant"
+                    else None
+                ),
                 "existing_id": existing_id,
             }
         )
@@ -4542,7 +4691,10 @@ async def add_messages_batch(
                     "UPDATE chat_messages SET content = ?, sources = ?, memories = ?, "
                     "wiki_refs = ?, status = ?, citation_confidence = ?, "
                     "unverifiable_claims = ?, currency_warnings = ?, "
-                    "citation_enforcement = ?, mode = ?, kms_refs = ?, runner_id = ? "
+                    "citation_enforcement = ?, mode = ?, kms_refs = ?, runner_id = ?, "
+                    # A client that omits the marker (a restore path or an
+                    # older bundle) never clears a server-written one.
+                    "clarification = COALESCE(?, clarification) "
                     "WHERE id = ? AND (status IS NULL OR status != 'complete')",
                     (
                         row["content"],
@@ -4560,6 +4712,7 @@ async def add_messages_batch(
                         # the row's runner — a legacy row it reconciles is
                         # no longer legacy.
                         user["id"],
+                        row["clarification_json"],
                         existing_id,
                     ),
                 )
@@ -4589,7 +4742,7 @@ async def add_messages_batch(
                 "UPDATE chat_messages SET seq = (SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?), "
                 "turn_id = ?, status = ?, citation_confidence = ?, unverifiable_claims = ?, "
                 "currency_warnings = ?, citation_enforcement = ?, "
-                "mode = ?, kms_refs = ?, runner_id = ? WHERE id = ?",
+                "mode = ?, kms_refs = ?, runner_id = ?, clarification = ? WHERE id = ?",
                 (
                     session_id,
                     row["turn_id"],
@@ -4601,6 +4754,7 @@ async def add_messages_batch(
                     row["mode"],
                     row["kms_refs_json"],
                     user["id"],
+                    row["clarification_json"],
                     new_id,
                 ),
             )
@@ -4660,7 +4814,7 @@ async def add_messages_batch(
         f"""
         SELECT id, role, content, sources, memories, wiki_refs, kms_refs, mode,
                created_at, seq, turn_id, status, citation_confidence, unverifiable_claims,
-               currency_warnings, citation_enforcement
+               currency_warnings, citation_enforcement, clarification
         FROM chat_messages WHERE id IN ({placeholders}) ORDER BY seq ASC, id ASC
         """,  # nosec B608 — placeholders is a fixed '?,?,...' literal, values are bound
         (*saved_ids,),
@@ -4687,6 +4841,7 @@ async def add_messages_batch(
                 "unverifiable_claims": _safe_json_loads(row[13]),
                 "currency_warnings": _safe_json_loads(row[14]),
                 "citation_enforcement": _safe_json_loads(row[15]),
+                "clarification": _safe_json_loads(row[16]),
             }
         )
 

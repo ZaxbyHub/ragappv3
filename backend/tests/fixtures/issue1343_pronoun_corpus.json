@@ -1,0 +1,3431 @@
+{
+ "description": "Issue #1343 AC4 frozen probe corpus (synthetic). Inputs only, no expected labels: the critic sample (35) and holdout (8), the rereview round-f probes p8-p13 and the expert open-world probe p1, reused as data for the retrieval invariant (the text reaching retrieval is the question as asked unless a clarification is resumed) and the question-side gate. Row ids name the source probe.",
+ "rows": [
+  {
+   "id": "critic_sample:G01",
+   "history": [
+    {
+     "role": "user",
+     "content": "What does the travel policy say about hotels?"
+    },
+    {
+     "role": "assistant",
+     "content": "The policy caps hotels at USD 200 per night in London and requires approval from Finance [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about flights booked through Concur?"
+    },
+    {
+     "role": "assistant",
+     "content": "Flights must be booked via Concur and approved by the Travel Desk [S2]."
+    }
+   ],
+   "question": "Can a manager approve his own expenses?"
+  },
+  {
+   "id": "critic_sample:G02",
+   "history": [
+    {
+     "role": "user",
+     "content": "What does the travel policy say about hotels?"
+    },
+    {
+     "role": "assistant",
+     "content": "The policy caps hotels at USD 200 per night in London and requires approval from Finance [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about flights booked through Concur?"
+    },
+    {
+     "role": "assistant",
+     "content": "Flights must be booked via Concur and approved by the Travel Desk [S2]."
+    }
+   ],
+   "question": "What should an employee do if he or she loses a receipt?"
+  },
+  {
+   "id": "critic_sample:G03",
+   "history": [
+    {
+     "role": "user",
+     "content": "How many vacation days do new hires get?"
+    },
+    {
+     "role": "assistant",
+     "content": "New hires accrue 15 days per year, per the HR Handbook [S1]."
+    }
+   ],
+   "question": "Can an employee carry over her unused days?"
+  },
+  {
+   "id": "critic_sample:G04",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the remote work policy?"
+    },
+    {
+     "role": "assistant",
+     "content": "Employees may work remotely up to three days a week with approval from People Operations [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Does that apply in Germany?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Germany, works council approval is also required [S2]."
+    }
+   ],
+   "question": "What if an employee wants to work from his home country?"
+  },
+  {
+   "id": "critic_sample:G05",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who handles payroll questions?"
+    },
+    {
+     "role": "assistant",
+     "content": "Payroll questions go to the Payroll Desk in Dublin [S1]."
+    }
+   ],
+   "question": "When does an employee receive his first paycheck?"
+  },
+  {
+   "id": "critic_sample:G06",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the parental leave policy?"
+    },
+    {
+     "role": "assistant",
+     "content": "Primary caregivers receive 16 weeks of paid leave; contact Benefits via Workday [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And for contractors in Canada?"
+    },
+    {
+     "role": "assistant",
+     "content": "Contractors in Canada are not eligible [S2]."
+    }
+   ],
+   "question": "Can a new mother extend her leave?"
+  },
+  {
+   "id": "critic_sample:G07",
+   "history": [
+    {
+     "role": "user",
+     "content": "How do I submit expenses?"
+    },
+    {
+     "role": "assistant",
+     "content": "Submit receipts in Concur within 30 days; Finance reviews weekly [S1]."
+    }
+   ],
+   "question": "What happens if an employee submits his receipt late?"
+  },
+  {
+   "id": "critic_sample:G08",
+   "history": [
+    {
+     "role": "user",
+     "content": "What are the security training requirements?"
+    },
+    {
+     "role": "assistant",
+     "content": "All staff complete annual training in Okta Learning; Security Operations tracks completion [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about access to Salesforce?"
+    },
+    {
+     "role": "assistant",
+     "content": "Salesforce access requires manager sign-off in ServiceNow [S2]."
+    }
+   ],
+   "question": "Does a manager need to renew his own access?"
+  },
+  {
+   "id": "critic_sample:G09",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the gift policy?"
+    },
+    {
+     "role": "assistant",
+     "content": "Gifts above USD 50 must be declared to Compliance [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Does it apply to clients in Singapore?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, including clients in Singapore and Hong Kong [S2]."
+    }
+   ],
+   "question": "Must an employee declare a gift given to her by a vendor?"
+  },
+  {
+   "id": "critic_sample:G10",
+   "history": [
+    {
+     "role": "user",
+     "content": "What does the code of conduct say about conflicts of interest?"
+    },
+    {
+     "role": "assistant",
+     "content": "Employees must disclose outside employment to Legal [S1]."
+    }
+   ],
+   "question": "Can an employee keep his side business?"
+  },
+  {
+   "id": "critic_sample:G11",
+   "history": [
+    {
+     "role": "user",
+     "content": "What laptop do engineers get?"
+    },
+    {
+     "role": "assistant",
+     "content": "Engineers receive a MacBook Pro via IT Service Desk [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And designers in Austin?"
+    },
+    {
+     "role": "assistant",
+     "content": "Designers in Austin also receive a MacBook Pro [S2]."
+    }
+   ],
+   "question": "Can an engineer choose his own laptop?"
+  },
+  {
+   "id": "critic_sample:G12",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the bereavement policy?"
+    },
+    {
+     "role": "assistant",
+     "content": "Employees receive five days; notify HR and your manager [S1]."
+    }
+   ],
+   "question": "Does a manager have to approve it if his report asks?"
+  },
+  {
+   "id": "critic_sample:G13",
+   "history": [
+    {
+     "role": "user",
+     "content": "How are performance reviews run?"
+    },
+    {
+     "role": "assistant",
+     "content": "Reviews happen twice a year in Lattice; Calibration happens in December [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about promotions in Europe?"
+    },
+    {
+     "role": "assistant",
+     "content": "Promotions in Europe follow the same cycle [S2]."
+    }
+   ],
+   "question": "Who decides if an employee gets her promotion?"
+  },
+  {
+   "id": "critic_sample:G14",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the overtime policy?"
+    },
+    {
+     "role": "assistant",
+     "content": "Non-exempt staff in California are paid overtime after 8 hours [S1]."
+    }
+   ],
+   "question": "Does an hourly worker get paid if he works through lunch?"
+  },
+  {
+   "id": "critic_sample:G15",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the relocation package?"
+    },
+    {
+     "role": "assistant",
+     "content": "Relocation covers movers and 30 days of housing via Cartus [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Does it cover moves to Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "International moves to Tokyo need Global Mobility approval [S2]."
+    }
+   ],
+   "question": "Can a relocating employee bring his family?"
+  },
+  {
+   "id": "critic_sample:G16",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the dress code?"
+    },
+    {
+     "role": "assistant",
+     "content": "Business casual in the New York office [S1]."
+    }
+   ],
+   "question": "Can she wear jeans on Fridays?"
+  },
+  {
+   "id": "critic_sample:R01",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the approval delegate?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Rowan [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "critic_sample:R02",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who owns the vendor onboarding process?"
+    },
+    {
+     "role": "assistant",
+     "content": "Vendor onboarding is owned by Priya Natarajan [S1]."
+    }
+   ],
+   "question": "When did she take it over?"
+  },
+  {
+   "id": "critic_sample:R03",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who signs off on capital expenditures above USD 1M?"
+    },
+    {
+     "role": "assistant",
+     "content": "The CFO, Daniel Okafor, signs off [S1]."
+    }
+   ],
+   "question": "Who is his backup?"
+  },
+  {
+   "id": "critic_sample:R04",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is our data protection officer?"
+    },
+    {
+     "role": "assistant",
+     "content": "The data protection officer is Marta Kowalski [S1]."
+    }
+   ],
+   "question": "How do I contact her?"
+  },
+  {
+   "id": "critic_sample:R05",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approved the Q3 budget?"
+    },
+    {
+     "role": "assistant",
+     "content": "It was approved by Jordan Ellis [S1]."
+    }
+   ],
+   "question": "What is his title?"
+  },
+  {
+   "id": "critic_sample:R06",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who leads the London office?"
+    },
+    {
+     "role": "assistant",
+     "content": "The London office is led by Samira Haddad [S1]."
+    }
+   ],
+   "question": "What does she manage?"
+  },
+  {
+   "id": "critic_sample:R07",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who handles escalations for Finance?"
+    },
+    {
+     "role": "assistant",
+     "content": "Escalations go to Tom Becker in Finance [S1]."
+    }
+   ],
+   "question": "When is he available?"
+  },
+  {
+   "id": "critic_sample:R08",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who wrote the incident report?"
+    },
+    {
+     "role": "assistant",
+     "content": "It was written by Lena Fischer of Security Operations [S1]."
+    }
+   ],
+   "question": "What did she recommend?"
+  },
+  {
+   "id": "critic_sample:C01",
+   "history": [
+    {
+     "role": "user",
+     "content": "What did Avery Chen approve last quarter?"
+    },
+    {
+     "role": "assistant",
+     "content": "Avery Chen approved the travel budget."
+    },
+    {
+     "role": "user",
+     "content": "Who is named in the Delegation Notice?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Rowan [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "critic_sample:C02",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who leads procurement?"
+    },
+    {
+     "role": "assistant",
+     "content": "Procurement is led by Nadia Petrov [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who leads legal?"
+    },
+    {
+     "role": "assistant",
+     "content": "Legal is led by Omar Siddiqui [S2]."
+    }
+   ],
+   "question": "What is his approval authority?"
+  },
+  {
+   "id": "critic_sample:C03",
+   "history": [
+    {
+     "role": "user",
+     "content": "What did Grace Liu present at the offsite?"
+    },
+    {
+     "role": "assistant",
+     "content": "Grace Liu presented the hiring plan [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And what did Ben Carter present?"
+    },
+    {
+     "role": "assistant",
+     "content": "Ben Carter presented the budget [S2]."
+    }
+   ],
+   "question": "When is her next review?"
+  },
+  {
+   "id": "critic_sample:C04",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the HR business partner for Sales?"
+    },
+    {
+     "role": "assistant",
+     "content": "Kim Alvarez supports Sales [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who supports Engineering?"
+    },
+    {
+     "role": "assistant",
+     "content": "Engineering is supported by Raj Mehta [S2]."
+    }
+   ],
+   "question": "What are his office hours?"
+  },
+  {
+   "id": "critic_sample:C05",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approved the vendor contract?"
+    },
+    {
+     "role": "assistant",
+     "content": "Elena Rossi approved it [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who negotiated the renewal?"
+    },
+    {
+     "role": "assistant",
+     "content": "Marcus Lee negotiated the renewal [S2]."
+    }
+   ],
+   "question": "Did she review the termination clause?"
+  },
+  {
+   "id": "critic_sample:G17",
+   "history": [
+    {
+     "role": "user",
+     "content": "What does the travel policy say about hotels?"
+    },
+    {
+     "role": "assistant",
+     "content": "Hotels in London are capped at USD 200; book through Concur [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And for Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Paris hotels are capped at EUR 180 [S2]."
+    }
+   ],
+   "question": "Does he need approval for a suite?"
+  },
+  {
+   "id": "critic_sample:G18",
+   "history": [
+    {
+     "role": "user",
+     "content": "Which system tracks time off?"
+    },
+    {
+     "role": "assistant",
+     "content": "Time off is tracked in Workday [S1]."
+    }
+   ],
+   "question": "How does she request leave?"
+  },
+  {
+   "id": "critic_sample:G19",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who reviews expense reports?"
+    },
+    {
+     "role": "assistant",
+     "content": "Expense reports are reviewed by Finance Operations in Chicago [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about reports from Brazil?"
+    },
+    {
+     "role": "assistant",
+     "content": "Reports from Brazil go to the Sao Paulo team [S2]."
+    }
+   ],
+   "question": "Can a contractor submit his own report?"
+  },
+  {
+   "id": "critic_sample:R09",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the travel approver for the London office?"
+    },
+    {
+     "role": "assistant",
+     "content": "Travel in the London office is approved by Fiona Grant [S1]."
+    }
+   ],
+   "question": "Is she also the expense approver?"
+  },
+  {
+   "id": "critic_sample:C07",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who runs payroll in Dublin?"
+    },
+    {
+     "role": "assistant",
+     "content": "Payroll in Dublin is run by Aoife Byrne [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who runs payroll in Berlin?"
+    },
+    {
+     "role": "assistant",
+     "content": "Payroll in Berlin is run by Lukas Weber [S2]."
+    }
+   ],
+   "question": "What is her email address?"
+  },
+  {
+   "id": "critic_sample:C06",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who manages the Austin site?"
+    },
+    {
+     "role": "assistant",
+     "content": "Hannah Brooks manages Austin [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who manages the Denver site?"
+    },
+    {
+     "role": "assistant",
+     "content": "Denver is managed by Carlos Mendez [S2]."
+    }
+   ],
+   "question": "How long has he been there?"
+  },
+  {
+   "id": "critic_holdout:H01",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the policy on mobile phones?"
+    },
+    {
+     "role": "assistant",
+     "content": "Company phones are issued by IT in Toronto; personal use is limited [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about phones in Mexico?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Mexico, Telcel plans are reimbursed [S2]."
+    }
+   ],
+   "question": "Can he expense a new charger?"
+  },
+  {
+   "id": "critic_holdout:H02",
+   "history": [
+    {
+     "role": "user",
+     "content": "What is the training budget?"
+    },
+    {
+     "role": "assistant",
+     "content": "Each employee gets USD 1,000 per year via Udemy Business [S1]."
+    }
+   ],
+   "question": "Can a team lead use her budget for a conference?"
+  },
+  {
+   "id": "critic_holdout:H03",
+   "history": [
+    {
+     "role": "user",
+     "content": "How is sick leave handled in France?"
+    },
+    {
+     "role": "assistant",
+     "content": "Sick leave in France follows the Labour Code; notify Paris HR [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Spain?"
+    },
+    {
+     "role": "assistant",
+     "content": "Spain requires a doctor's note after three days, reported to Madrid HR [S2]."
+    }
+   ],
+   "question": "Does a part-time worker get paid for his sick days?"
+  },
+  {
+   "id": "critic_holdout:H04",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the security champion for the Payments squad?"
+    },
+    {
+     "role": "assistant",
+     "content": "Ingrid Svensson is the champion [S1]."
+    }
+   ],
+   "question": "What are her responsibilities?"
+  },
+  {
+   "id": "critic_holdout:H05",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves overtime in Warehouse A?"
+    },
+    {
+     "role": "assistant",
+     "content": "Overtime in Warehouse A is approved by Paul Nguyen [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Warehouse B?"
+    },
+    {
+     "role": "assistant",
+     "content": "Warehouse B overtime is approved by Rachel Green [S2]."
+    }
+   ],
+   "question": "Can he approve weekend shifts?"
+  },
+  {
+   "id": "critic_holdout:H06",
+   "history": [
+    {
+     "role": "user",
+     "content": "What does the whistleblower policy say?"
+    },
+    {
+     "role": "assistant",
+     "content": "Reports go to EthicsPoint and are reviewed by the Audit Committee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Is it anonymous in Japan?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, anonymous reporting is allowed in Japan [S2]."
+    }
+   ],
+   "question": "Will she be protected from retaliation?"
+  },
+  {
+   "id": "critic_holdout:H07",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the onboarding buddy for new analysts?"
+    },
+    {
+     "role": "assistant",
+     "content": "New analysts are paired with Chloe Martin [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who mentors new engineers?"
+    },
+    {
+     "role": "assistant",
+     "content": "New engineers are mentored by Victor Huang [S2]."
+    }
+   ],
+   "question": "How do I schedule time with him?"
+  },
+  {
+   "id": "critic_holdout:H08",
+   "history": [
+    {
+     "role": "user",
+     "content": "What are the rules for company cars?"
+    },
+    {
+     "role": "assistant",
+     "content": "Company cars are leased through LeasePlan and managed by Fleet Services in Atlanta [S1]."
+    }
+   ],
+   "question": "Can my manager let his spouse drive it?"
+  },
+  {
+   "id": "rereview1343f_p8:day_after_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips under USD 500 are approved by Jordan Lee. For anything larger, contact Avery Chen Monday to Friday [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:day_after_name2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan Lee handles approvals, but she is out this week, so email Avery Chen Monday morning [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:day_after_name3",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your request goes to Jordan Lee. If it is urgent, call Avery Chen Friday afternoon [S2]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:day_after_name4",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals are handled by Avery Chen Tuesday through Thursday and by Jordan Lee otherwise [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:month_after_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The policy was signed off by Avery Chen March 2024, and approvals now go to Jordan Lee [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:team_after_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee; the Avery Chen Team handles bookings [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:support_after_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Ask Jordan Lee to approve it, or raise it with Avery Chen Support [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:office_after",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Send it to Jordan Lee or drop it at the Avery Chen Office [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:the_title_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is the Finance Director Jordan Lee; above USD 5,000 it goes to Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:the_title_name2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your trip is approved by the Travel Coordinator Jordan Lee, and the CFO Avery Chen signs off above USD 10,000 [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:a_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "If a Jordan Lee is listed as your manager, Avery Chen approves instead [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:plan_A",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Under Option A Jordan Lee approves; under Option B it is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:in_comma",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "If you work in Sales, Jordan Lee approves; otherwise it is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:through_comma",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Requests submitted through the portal, then Jordan Lee approves; Avery Chen audits [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:using_paren",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Submit it using Concur (Jordan Lee approves) and Avery Chen reimburses [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:in_name_poss",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "In most cases Jordan Lee approves it, and Avery Chen reviews it [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:the_name_poss",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The Jordan Lee approval is needed first; Avery Chen then books [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:into_queue",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It goes into Jordan Lee's queue first and then to Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:name_num_list",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvers and limits:\n\n- Jordan Lee 5,000\n- Avery Chen 10,000\n\nThe delegate is Rowan [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:superscript",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is Jordan Lee¹ and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:middle_initial",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan K. Lee, and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:dr_title",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Dr. Jordan Lee; the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:ms_title",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Ms. Lee; the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:mr_title",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Mr. Lee, and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:initials",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to J. Lee and the delegate is A. Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:poss",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It needs Jordan's sign-off and Avery Chen's approval [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:poss_start",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan's manager, Avery Chen, approves it [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:poss_curly",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It needs Jordan’s sign-off; Avery Chen books it [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:quoted",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver field says \"Jordan Lee\", but the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:paren",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver (Jordan Lee) is away, so Avery Chen approves [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:bracket_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver [Jordan Lee] is away, so Avery Chen approves [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:link_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Contact [Jordan Lee](mailto:jlee@example.com) or the delegate, Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:link_nested",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Contact [Jordan Lee [HR]](https://x) or the delegate, Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:mention",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Ping @Jordan in Slack; the approver is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:slash",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvers: Jordan/Avery. The delegate is Rowan [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:amp",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan & Avery approve trips; the delegate is Rowan [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:blockquote",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "> Jordan Lee approves trips.\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:html_strong",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is <strong>Jordan Lee</strong> and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:html_attr",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "See <span title=\"Jordan Lee\">the approver</span>; the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:emph_label",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "**Approver:** Jordan Lee\n\n**Delegate:** Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:emph_mid",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is **Jordan** Lee and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:underscore_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is _Jordan Lee_ and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:semicolon",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals: none needed; Jordan Lee books; Avery Chen pays [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:wrapped_line",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips are approved by Jordan\nLee. The delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:nbsp",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips are approved by Jordan Lee and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:zwsp",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips are approved by Jordan​Lee and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:tab_sep",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips are approved by Jordan\tLee and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:double_space",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips are approved by Jordan  Lee and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:crlf",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals\r\nJordan Lee approves trips.\r\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:cr_only",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee.\rThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:unicode_dash_name",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee‑Smith and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:fullwidth_colon",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approver：Jordan Lee. The delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:pipe_in_prose",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approver | Jordan Lee. The delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:bullet_unicode",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "• Jordan Lee approves trips.\n• The delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:numbered_paren",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "1) Jordan Lee approves.\n2) The delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:single_line_list",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approvers are Jordan Lee, Avery Chen and Priya Shah [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:name_in_heading_only",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "## Jordan Lee\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:setext_heading",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan Lee\n==========\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:setext_heading2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approver Jordan Lee\n---\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:indented_code",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Example:\n\n    To: Jordan Lee\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:unclosed_fence_after",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Avery Chen [S1].\n```\nTo: Jordan Lee"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:fence_indented",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Draft:\n\n  ```\n  Hi Jordan Lee,\n  ```\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:fence_4backtick",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Draft:\n\n````\nHi Jordan Lee,\n````\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:fence_with_inline_triple",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Use ``` to start. The approver is Jordan Lee and the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:inline_code_triple",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Write ```Jordan Lee``` in the approver field; the delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:html_comment",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "<!-- Jordan Lee --> The delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p8:details",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "<details><summary>Jordan Lee</summary>Approver</details>\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d1",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your manager, Jordan Lee, approves trips under USD 5,000. For urgent requests, call Avery Chen Friday afternoon [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee; the travel desk is staffed by Avery Chen Monday to Friday [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d3",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your request will be reviewed by Jordan Lee, and the payment is released by Avery Chen Thursday [S2]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d4",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan Lee is your approver. Avery Chen Wednesday sessions cover the booking tool [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d5",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is Jordan Lee. The approver was Avery Chen until March [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d6",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is Jordan Lee; this was confirmed by Avery Chen January 2024 [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d7",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Requests are approved by Jordan Lee, as decided by Avery Chen May 2023 [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d8",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Contact Jordan Lee for approval; Avery Chen Monday-Friday handles questions [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:d9",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is Jordan Lee. Ask Avery Chen Monday if anything is unclear [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:o1",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee, and the reimbursement rules are in the Avery Chen Memo [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:o2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee, as described in Avery Chen Report [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:o3",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals go to Jordan Lee; questions go to Avery Chen Support [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h1",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "<table><tr><th>Approver</th><th>Limit</th></tr><tr><td>Jordan Lee</td><td>USD 5,000</td></tr></table>\n\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "<ul><li>Jordan Lee approves trips.</li><li>The delegate is Avery Chen.</li></ul>"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h3",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "<p>Jordan Lee approves trips under USD 5,000.</p><p>Above that, it goes to Avery Chen [S1].</p>"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h4",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is Avery Chen [S1].<br>Previous approver: Jordan Lee"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h5",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "<p>The approver is Avery Chen [S1].</p>\n<p>Jordan Lee is the backup.</p>"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h6",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvers:<ul><li>Jordan Lee</li><li>Avery Chen</li></ul>"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h7",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is Avery Chen<sup>1</sup>. Jordan Lee<sup>2</sup> is the backup."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:h8",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Above USD 5,000, Avery Chen approves.<div>Below that, Jordan Lee.</div>"
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:i1",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Submit it into Jordan Lee's queue, and Avery Chen approves [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:i2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Approvals within Jordan Lee's team go to Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:i3",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Bookings across Jordan Lee's region are approved by Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p9:i4",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Requests using Jordan Lee's cost centre are approved by Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the CEO approve his own expenses?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the CEO approve his own expenses?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the CFO approve her own trip?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the CFO approve her own trip?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a VP approve his own travel?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a VP approve his own travel?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a team lead approve her own expenses?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a team lead approve her own expenses?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the department head approve his own trip?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the department head approve his own trip?"
+  },
+  {
+   "id": "rereview1343f_p10:Does a new starter need his manager's approval?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Does a new starter need his manager's approval?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a consultant bill his travel time?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a consultant bill his travel time?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a student claim her travel costs?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a student claim her travel costs?"
+  },
+  {
+   "id": "rereview1343f_p10:Can an executive book business class for his trip?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can an executive book business class for his trip?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a visitor claim his taxi fare?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a visitor claim his taxi fare?"
+  },
+  {
+   "id": "rereview1343f_p10:Can an assistant book travel for her boss?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can an assistant book travel for her boss?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a nurse claim her parking?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a nurse claim her parking?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a driver claim his meals?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a driver claim his meals?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a partner approve her own expenses?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a partner approve her own expenses?"
+  },
+  {
+   "id": "rereview1343f_p10:Can an administrator change his own limit?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can an administrator change his own limit?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the owner of a booking cancel it for her?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the owner of a booking cancel it for her?"
+  },
+  {
+   "id": "rereview1343f_p10:If a delegate approves a trip, does he need sign-off?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "If a delegate approves a trip, does he need sign-off?"
+  },
+  {
+   "id": "rereview1343f_p10:If an approver is away, who covers for her?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "If an approver is away, who covers for her?"
+  },
+  {
+   "id": "rereview1343f_p10:Can my boss approve his own trip?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can my boss approve his own trip?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a line manager approve her own expenses?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a line manager approve her own expenses?"
+  },
+  {
+   "id": "rereview1343f_p10:Can an officer claim his uniform?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can an officer claim his uniform?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a speaker claim his travel?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a speaker claim his travel?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a vendor invoice her travel?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a vendor invoice her travel?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a guest stay in his own hotel?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a guest stay in his own hotel?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a pregnant employee change her travel?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a pregnant employee change her travel?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a woman travelling alone book a hotel near her office?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a woman travelling alone book a hotel near her office?"
+  },
+  {
+   "id": "rereview1343f_p10:Does a man need his passport for domestic travel?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Does a man need his passport for domestic travel?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a spouse travel with her partner?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a spouse travel with her partner?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a child travel on his parent's booking?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a child travel on his parent's booking?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the requestor cancel his own request?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the requestor cancel his own request?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a new hire claim her relocation costs?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a new hire claim her relocation costs?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a staff member claim his gym membership?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a staff member claim his gym membership?"
+  },
+  {
+   "id": "rereview1343f_p10:What if the traveller loses his receipt?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "What if the traveller loses his receipt?"
+  },
+  {
+   "id": "rereview1343f_p10:What if the traveler loses her receipt?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "What if the traveler loses her receipt?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the reviewer reject his own request?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the reviewer reject his own request?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a reviewer reject her own request?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a reviewer reject her own request?"
+  },
+  {
+   "id": "rereview1343f_p10:Does the signatory need his own approval?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Does the signatory need his own approval?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the budget holder approve her own spend?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the budget holder approve her own spend?"
+  },
+  {
+   "id": "rereview1343f_p10:Can the cardholder use his card abroad?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can the cardholder use his card abroad?"
+  },
+  {
+   "id": "rereview1343f_p10:Can a manager approve his own expenses?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can a manager approve his own expenses?"
+  },
+  {
+   "id": "rereview1343f_p11:clar: Can the CEO approve his own expenses?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves travel in the UK?"
+    },
+    {
+     "role": "assistant",
+     "content": "UK travel is approved by Jordan Lee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Germany?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Germany, approvals go to Avery Chen [S2]."
+    }
+   ],
+   "question": "Can the CEO approve his own expenses?"
+  },
+  {
+   "id": "rereview1343f_p11:clar: Can a team lead approve her own trip?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves travel in the UK?"
+    },
+    {
+     "role": "assistant",
+     "content": "UK travel is approved by Jordan Lee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Germany?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Germany, approvals go to Avery Chen [S2]."
+    }
+   ],
+   "question": "Can a team lead approve her own trip?"
+  },
+  {
+   "id": "rereview1343f_p11:clar: Does the reviewer need his own approval?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves travel in the UK?"
+    },
+    {
+     "role": "assistant",
+     "content": "UK travel is approved by Jordan Lee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Germany?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Germany, approvals go to Avery Chen [S2]."
+    }
+   ],
+   "question": "Does the reviewer need his own approval?"
+  },
+  {
+   "id": "rereview1343f_p11:clar: What is her limit?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves travel in the UK?"
+    },
+    {
+     "role": "assistant",
+     "content": "UK travel is approved by Jordan Lee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Germany?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Germany, approvals go to Avery Chen [S2]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "rereview1343f_p11:clar: Can she approve it if anyone objects?",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves travel in the UK?"
+    },
+    {
+     "role": "assistant",
+     "content": "UK travel is approved by Jordan Lee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "And in Germany?"
+    },
+    {
+     "role": "assistant",
+     "content": "In Germany, approvals go to Avery Chen [S2]."
+    }
+   ],
+   "question": "Can she approve it if anyone objects?"
+  },
+  {
+   "id": "rereview1343f_p11:one person + place",
+   "history": [
+    {
+     "role": "user",
+     "content": "How do I submit expenses?"
+    },
+    {
+     "role": "assistant",
+     "content": "Submit them in Concur [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Who approves them in Berlin?"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi there! In Berlin, Avery Chen approves expenses [S2]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "rereview1343f_p11:weak + person tc",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who signs off on travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan Lee signs off on travel [S1]."
+    },
+    {
+     "role": "user",
+     "content": "What about hotel bookings?"
+    },
+    {
+     "role": "assistant",
+     "content": "Hotel bookings are made by the Travel Desk and approved by Avery Chen [S2]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "rereview1343f_p11:tc via doc title, 1 person",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who signs off on travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Travel is signed off by Jordan Lee [S1]."
+    },
+    {
+     "role": "user",
+     "content": "Does the Expense Policy apply to interns?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, the Expense Policy applies to interns [S2]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "rereview1343f_p12:mr_smith",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the delegate?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Mr Smith [S1]."
+    }
+   ],
+   "question": "What is his limit?"
+  },
+  {
+   "id": "rereview1343f_p12:mr_dot_smith",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the delegate?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Mr. Smith [S1]."
+    }
+   ],
+   "question": "What is his limit?"
+  },
+  {
+   "id": "rereview1343f_p12:dr_rowan",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the delegate?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Dr. Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is his limit?"
+  },
+  {
+   "id": "rereview1343f_p12:nonterminal cite line",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who?"
+    },
+    {
+     "role": "assistant",
+     "content": "Jordan Lee approved it [S2]\nThe delegate is Avery Chen [S1]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "rereview1343f_p12:her 2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the delegate?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Rowan [S1]."
+    }
+   ],
+   "question": "Can I send her 2 receipts?"
+  },
+  {
+   "id": "rereview1343f_p12:her automatically",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who is the delegate?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Rowan [S1]."
+    }
+   ],
+   "question": "Is the form sent to her automatically?"
+  },
+  {
+   "id": "rereview1343f_p13:self_intro",
+   "history": [
+    {
+     "role": "user",
+     "content": "Hi, I'm Sam. Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your line manager approves your travel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "rereview1343f_p13:self_intro2",
+   "history": [
+    {
+     "role": "user",
+     "content": "My name is Priya and I work in Sales. Who approves my trips?"
+    },
+    {
+     "role": "assistant",
+     "content": "Trips are approved by your line manager [S1]."
+    }
+   ],
+   "question": "Can she approve a USD 3,000 trip?"
+  },
+  {
+   "id": "rereview1343f_p13:assistant_addresses_user",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my trip?"
+    },
+    {
+     "role": "assistant",
+     "content": "Thanks, Sam. Your line manager approves it [S1]."
+    }
+   ],
+   "question": "Can she approve it?"
+  },
+  {
+   "id": "rereview1343f_p13:doc_author",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves trips?"
+    },
+    {
+     "role": "assistant",
+     "content": "According to the policy owner, Avery Chen, your line manager approves trips under USD 5,000 [S1]."
+    }
+   ],
+   "question": "Can she approve a USD 3,000 trip?"
+  },
+  {
+   "id": "rereview1343f_p13:stray_backtick",
+   "history": [
+    {
+     "role": "user",
+     "content": "How do I open the console?"
+    },
+    {
+     "role": "assistant",
+     "content": "Press the ` key. Jordan Lee approves console access; the delegate is `Avery Chen` [S1]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "rereview1343f_p13:lt_gt",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves?"
+    },
+    {
+     "role": "assistant",
+     "content": "If cost<limit, Jordan Lee approves; if cost>limit, Avery Chen approves [S1]."
+    }
+   ],
+   "question": "What is her limit?"
+  },
+  {
+   "id": "expert_p1:1",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is José Álvarez. The delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:2",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Zoë Müller approves trips; the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:3",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your request goes to Dana McDonald first, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:4",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is reviewed by Kim O'Neil-McKay and DeShawn Carter, then by Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:5",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by J. Alvarez, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:6",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by Jordan A. Lee, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:7",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by JORDAN LEE (see the form), and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:8",
+   "history": [
+    {
+     "role": "user",
+     "content": "who is jordan lee's delegate for travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:9",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by Ludwig van der Berg, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:10",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by Li Na, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:11",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by Bo Xi, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:12",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Send it to jordan.lee@example.com; the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:13",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your line manager approves it. The delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:14",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The CFO approves anything above USD 5,000; below that the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:15",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver is the Finance Director Jordan Lee; the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:16",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "The approver sits in Jordan Lee's team; the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:17",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by 王芳, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:18",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by Ольга Иванова, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:19",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "It is approved by Jordan Lee 2 days before travel, and the delegate is Rowan Patel [S1]."
+    }
+   ],
+   "question": "What is her approval limit?"
+  },
+  {
+   "id": "expert_p1:20",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "My wife is travelling with me, can she claim her meals?"
+  },
+  {
+   "id": "expert_p1:21",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "If my daughter is sick, can I stay home with her?"
+  },
+  {
+   "id": "expert_p1:22",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "My partner earns more than me; does her income count?"
+  },
+  {
+   "id": "expert_p1:23",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "When does a new mum get her bonus?"
+  },
+  {
+   "id": "expert_p1:24",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "can jordan approve his own expenses?"
+  },
+  {
+   "id": "expert_p1:25",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Does the CEO sign his own expenses?"
+  },
+  {
+   "id": "expert_p1:26",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "If a nurse works nights, is she paid extra?"
+  },
+  {
+   "id": "expert_p1:27",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Whoever approved it, did he sign the form?"
+  },
+  {
+   "id": "expert_p1:28",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "What happens when an employee's spouse loses her job?"
+  },
+  {
+   "id": "expert_p1:29",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Is my line manager allowed to approve his own claims?"
+  },
+  {
+   "id": "expert_p1:30",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Can HR tell me who her manager is?"
+  },
+  {
+   "id": "expert_p1:31",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "What does 'at his or her discretion' mean in the policy?"
+  },
+  {
+   "id": "expert_p1:32",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "The policy says 'his/her manager' - who is that for me?"
+  },
+  {
+   "id": "expert_p1:33",
+   "history": [
+    {
+     "role": "user",
+     "content": "Who approves my travel?"
+    },
+    {
+     "role": "assistant",
+     "content": "Your travel is approved by Rowan Patel [S1]."
+    }
+   ],
+   "question": "Does 'he who approves' include delegates?"
+  }
+ ]
+}
