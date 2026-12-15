@@ -43,6 +43,7 @@ import {
 // read below is not hostage to barrel mocks in the test suites.
 import { httpStatusOf } from "@/lib/api/core";
 import { mapSessionMessage } from "@/lib/chatMessageMapper";
+import { restoredClarification } from "@/lib/clarification";
 import { toast } from "sonner";
 import type { Message } from "@/stores/useChatStore";
 
@@ -820,6 +821,7 @@ export function TranscriptPane({ className, onSessionCreated }: TranscriptPanePr
             const payload: AddMessageRequest[] = restoreRows.map((m) => ({
               role: m.role === "assistant" ? "assistant" : "user",
               content: typeof m.content === "string" ? m.content : "",
+              ...restoredClarification(m),
             }));
             const saved = await addChatMessagesBatch(parseInt(activeChatId), payload);
             toast.error("Retry cancelled — a newer message was sent. Your original turn was kept.");

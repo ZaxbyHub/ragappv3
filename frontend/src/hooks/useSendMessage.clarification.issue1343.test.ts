@@ -9,7 +9,8 @@ import { useChatStore } from "@/stores/useChatStore";
 import { useChatModeStore } from "@/stores/useChatModeStore";
 import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useLlmHealthStore } from "@/stores/useLlmHealthStore";
-import type { ChatClarification, ChatMessage } from "@/lib/api";
+import type { AddMessageRequest, ChatClarification, ChatMessage } from "@/lib/api";
+import type { Message } from "@/stores/useChatStore";
 
 const apiMocks = vi.hoisted(() => ({
   createChatSession: vi.fn(),
@@ -39,6 +40,7 @@ const MARKER: ChatClarification = {
 
 type Handlers = {
   onMessage: (chunk: string) => void;
+  onError?: (error: Error) => void;
   onClarification?: (c: ChatClarification) => void;
   onComplete: () => Promise<void> | void;
 };
@@ -171,5 +173,79 @@ describe("useSendMessage clarification marker (issue #1343)", () => {
     const sent = apiMocks.chatStream.mock.calls[0][0] as ChatMessage[];
     expect(sent[1]).toEqual({ role: "assistant", content: "Which Alex?", clarification: MARKER });
     expect(sent[0]).not.toHaveProperty("clarification");
+  });
+
+  it("echoes only the last history entry's marker", async () => {
+    apiMocks.chatStream.mockImplementationOnce((_messages: unknown, handlers: Handlers) => {
+      handlers.onMessage("Alex Moreno approved it.");
+      void handlers.onComplete();
+      return vi.fn();
+    });
+    const older: ChatClarification = { ...MARKER, pending_question: "When did he sign it?" };
+    useChatStore.setState({
+      messageIds: ["10", "11", "12", "13"],
+      messagesById: {
+        "10": { id: "10", role: "user", content: "When did he sign it?" },
+        "11": { id: "11", role: "assistant", content: "Which Alex?", clarification: older },
+        "12": { id: "12", role: "user", content: "When did he approve it?" },
+        "13": { id: "13", role: "assistant", content: "Which Alex?", clarification: MARKER },
+      },
+      input: "Alex Moreno",
+    });
+    const { result } = renderHook(() => useSendMessage(7, vi.fn().mockResolvedValue(undefined)));
+
+    await act(async () => {
+      await result.current.handleSend();
+    });
+
+    const sent = apiMocks.chatStream.mock.calls[0][0] as ChatMessage[];
+    expect(sent.map((m) => m.clarification)).toEqual([undefined, undefined, undefined, MARKER, undefined]);
+  });
+
+  const restoreRows: Message[] = [
+    { id: "1", role: "user", content: "When did he approve the expense?" },
+    { id: "2", role: "assistant", content: "Which Alex?", clarification: MARKER },
+  ];
+
+  function restorePayload(): AddMessageRequest[] {
+    return apiMocks.addChatMessagesBatch.mock.calls[0][1] as AddMessageRequest[];
+  }
+
+  it("a dropped revision re-appends the turn with its marker", async () => {
+    useChatStore.setState({ isStreaming: true });
+    const { result } = renderHook(() => useSendMessage(7, vi.fn().mockResolvedValue(undefined)));
+
+    await act(async () => {
+      await result.current.sendDirect("replacement", [], { restoreRows });
+    });
+
+    expect(apiMocks.chatStream).not.toHaveBeenCalled();
+    expect(restorePayload()).toEqual([
+      { role: "user", content: "When did he approve the expense?" },
+      { role: "assistant", content: "Which Alex?", clarification: MARKER },
+    ]);
+  });
+
+  it("an admission-rejected revision restores the turn with its marker", async () => {
+    apiMocks.chatStream.mockImplementationOnce((_messages: unknown, handlers: Handlers) => {
+      const rejected = new Error("Chat capacity is saturated; retry shortly");
+      (rejected as { code?: string }).code = "ADMISSION_REJECTED";
+      handlers.onError?.(rejected);
+      void handlers.onComplete();
+      return vi.fn();
+    });
+    const { result } = renderHook(() => useSendMessage(7, vi.fn().mockResolvedValue(undefined)));
+
+    await act(async () => {
+      await result.current.sendDirect("replacement", [], { restoreRows });
+    });
+
+    await waitFor(() => {
+      expect(apiMocks.addChatMessagesBatch).toHaveBeenCalledTimes(1);
+    });
+    expect(restorePayload()).toEqual([
+      { role: "user", content: "When did he approve the expense?" },
+      { role: "assistant", content: "Which Alex?", clarification: MARKER },
+    ]);
   });
 });

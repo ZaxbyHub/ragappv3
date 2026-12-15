@@ -74,7 +74,11 @@ from app.services.llm_client import (
     thinking_endpoint_configured,
 )
 from app.services.memory_store import MemoryStore
-from app.services.prompt_builder import PromptBuilderService, calculate_primary_count
+from app.services.prompt_builder import (
+    CHAT_HISTORY_WINDOW,
+    PromptBuilderService,
+    calculate_primary_count,
+)
 from app.services.query_transformer import QueryPlanner, QueryTransformer
 from app.services.rag_trace import RAGTrace
 from app.services.retrieval_evaluator import RetrievalEvaluator
@@ -1212,15 +1216,20 @@ class RAGEngine:
         # trace label only and the question is searched as asked.
         from app.services.query_transformer import (
             analyze_pronoun_reference,
+            clarification_marker_digest,
             clarification_prompt,
-            clarification_question_hash,
             resolve_pending_clarification,
         )
 
-        reference = resolve_pending_clarification(user_input, pending_clarification)
+        reference = resolve_pending_clarification(
+            user_input, pending_clarification, user_id=user_id
+        )
         memory_directive = False
         if reference is None:
-            reference = analyze_pronoun_reference(user_input, chat_history)
+            # Only the turns the prompt builder sends can be the antecedent.
+            reference = analyze_pronoun_reference(
+                user_input, (chat_history or [])[-CHAT_HISTORY_WINDOW:]
+            )
             if reference is not None and reference["status"] == "needs_clarification":
                 # A "remember ..." directive is stored, not answered: it must
                 # not be swallowed by a clarification.
@@ -1250,7 +1259,9 @@ class RAGEngine:
                 "clarification": {
                     "candidates": list(reference["candidates"]),
                     "pending_question": user_input,
-                    "pending_question_hash": clarification_question_hash(user_input),
+                    "pending_question_hash": clarification_marker_digest(
+                        user_id, user_input, reference["candidates"]
+                    ),
                 },
                 # Not an answer: the contract records an abstention and no
                 # citation enforcement applies to this turn.
@@ -1679,9 +1690,10 @@ class RAGEngine:
         # Follow-up rewriting: when the latest user message is a short or
         # referential follow-up ("try again", "continue", "expand on that"),
         # retrieve against a self-contained rewrite of the question so the
-        # retrieval signal isn't lost. The ORIGINAL ``user_input`` is still
-        # threaded into ``build_messages`` below so the conversation flow stays
-        # natural in the prompt.
+        # retrieval signal isn't lost. ``effective_input`` (the question as
+        # asked, or the pending question with a user-selected name on a
+        # resolved clarification) is threaded into ``build_messages`` below,
+        # not this rewrite, so the conversation flow stays natural in the prompt.
         retrieval_query = user_input
         from app.services.query_transformer import has_person_pronoun, is_followup_query
         skip_followup_rewrite = (

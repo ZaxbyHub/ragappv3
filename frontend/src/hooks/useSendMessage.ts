@@ -25,6 +25,7 @@ import { useChatShellStore } from "@/stores/useChatShellStore";
 import { useLlmHealthStore } from "@/stores/useLlmHealthStore";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import { readFeedbackVote, writeFeedbackVote } from "@/lib/chatFeedbackStorage";
+import { restoredClarification } from "@/lib/clarification";
 import { computeEffectiveChatMode, isLlmHealthKnown, resolveChatModeInputs } from "@/lib/chatMode";
 import type { UsedMemory } from "@/lib/api";
 // Issue #1078: direct core-module import (not the barrel) so the status
@@ -505,12 +506,13 @@ export function useSendMessage(
       };
 
       const chatMessages: ChatMessage[] = [
-        // Issue #1343: echo a stored clarification marker so the server can
-        // render the user's selected name into the pending question.
-        ...historyMessages.map((m) => ({
+        // Issue #1343: echo the stored clarification marker so the server can
+        // render the user's selected name into the pending question. Only
+        // the last history entry's marker can apply, so only it is sent.
+        ...historyMessages.map((m, i) => ({
           role: m.role,
           content: m.content,
-          ...(m.clarification ? { clarification: m.clarification } : {}),
+          ...(i === historyMessages.length - 1 ? restoredClarification(m) : {}),
         })),
         { role: "user", content },
       ];
@@ -854,6 +856,7 @@ export function useSendMessage(
           const payload: AddMessageRequest[] = rows.map((m) => ({
             role: m.role === "assistant" ? "assistant" : "user",
             content: typeof m.content === "string" ? m.content : "",
+            ...restoredClarification(m),
           }));
           const saved = await addChatMessagesBatch(sessionId, payload);
           const storeState = useChatStore.getState();
@@ -1328,6 +1331,7 @@ export function useSendMessage(
           const payload: AddMessageRequest[] = opts.restoreRows.map((m) => ({
             role: m.role === "assistant" ? "assistant" : "user",
             content: typeof m.content === "string" ? m.content : "",
+            ...restoredClarification(m),
           }));
           const saved = await addChatMessagesBatch(sessionId, payload);
           for (const row of opts.restoreRows) {

@@ -66,4 +66,26 @@ describe("clarification marker (issue #1343)", () => {
     expect(mapSessionMessage(row).clarification).toEqual(MARKER);
     expect(mapSessionMessage({ ...row, clarification: null }).clarification).toBeUndefined();
   });
+
+  it("drops a stored marker of the wrong shape on history reload", () => {
+    const row: ChatSessionMessage = {
+      id: 9,
+      role: "assistant",
+      content: "Which Alex do you mean?",
+      sources: null,
+      created_at: "2026-12-14T00:00:00Z",
+    };
+    for (const stored of [
+      { candidates: "Alex", pending_question: "q", pending_question_hash: "h" },
+      { ...MARKER, candidates: ["Alex", 7] },
+      { candidates: ["Alex"], pending_question: "q" },
+      "not a marker",
+    ]) {
+      const message = mapSessionMessage({
+        ...row,
+        clarification: stored as unknown as ChatClarification,
+      });
+      expect(message.clarification).toBeUndefined();
+    }
+  });
 });

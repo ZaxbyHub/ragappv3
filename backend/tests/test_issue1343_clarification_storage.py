@@ -16,13 +16,14 @@ from starlette.requests import Request
 
 from app.api.routes import chat as chat_routes
 from app.models.database import init_db, run_migrations
-from app.services.query_transformer import clarification_question_hash
+from app.services.query_transformer import clarification_marker_digest
 
 QUESTION = "What is her approval limit?"
+CANDIDATES = ["Avery Chen", "Rowan"]
 MARKER = {
-    "candidates": ["Avery Chen", "Rowan"],
+    "candidates": CANDIDATES,
     "pending_question": QUESTION,
-    "pending_question_hash": clarification_question_hash(QUESTION),
+    "pending_question_hash": clarification_marker_digest(1, QUESTION, CANDIDATES),
 }
 
 
@@ -218,3 +219,170 @@ async def test_streaming_route_persists_marker_on_the_durable_turn(tmp_path):
     finally:
         conn.close()
         pool.close_all()
+
+
+@pytest.mark.asyncio
+async def test_fork_by_another_user_carries_a_marker_that_does_not_resolve_for_them(conn):
+    """M1-prompt-01: a marker is bound to the user it was issued to. A
+    co-member can read and fork the session (shared links), and the copy
+    keeps the marker so the owner's own fork still resumes, but the forking
+    user's reply never resolves it. The same user's fork and reload do."""
+    from app.services.query_transformer import resolve_pending_clarification
+
+    session_id = _session(conn)
+    await chat_routes.add_messages_batch(
+        _request(), session_id,
+        chat_routes.BatchAddMessagesRequest(messages=[
+            {"role": "user", "content": QUESTION, "turn_id": "turn-1"},
+            {
+                "role": "assistant", "content": "Which person do you mean?",
+                "turn_id": "turn-1", "status": "complete", "clarification": MARKER,
+            },
+        ]),
+        conn, {"id": 1}, evaluate=_allow, rag_engine=None, _csrf_token="t",
+    )
+    reloaded = await chat_routes.get_session(session_id, conn, {"id": 1}, evaluate=_allow)
+    reload_marker = reloaded["messages"][-1]["clarification"]
+    assert resolve_pending_clarification("Rowan", reload_marker, user_id=1)["resolved"] == "Rowan"
+
+    for forker, resolves in ((1, True), (2, False)):
+        forked = await chat_routes.fork_session(
+            _request(), session_id, chat_routes.ForkSessionRequest(message_index=1),
+            conn, {"id": forker}, evaluate=_allow,
+        )
+        fork_marker = forked["messages"][1]["clarification"]
+        assert fork_marker == MARKER
+        result = resolve_pending_clarification("Rowan", fork_marker, user_id=forker)
+        assert (result is not None) is resolves
+
+
+@pytest.mark.asyncio
+async def test_batch_reconcile_keeps_the_server_marker_when_the_client_omits_it(conn):
+    """L5-11: a reconcile from a client that sends no marker (a restore path
+    or an older bundle) must not null the durable row's marker."""
+    session_id = _session(conn)
+    chat_routes._upsert_assistant_turn(conn, {
+        "session_id": session_id, "turn_id": "turn-r", "status": "partial",
+        "content": "Which person do you mean?", "clarification": MARKER, "runner_id": 1,
+    })
+    conn.commit()
+    row_id = conn.execute(
+        "SELECT id FROM chat_messages WHERE turn_id = 'turn-r' AND role = 'assistant'"
+    ).fetchone()[0]
+    saved = await chat_routes.add_messages_batch(
+        _request(), session_id,
+        chat_routes.BatchAddMessagesRequest(messages=[{
+            "role": "assistant", "content": "Which person do you mean?",
+            "turn_id": "turn-r", "status": "complete",
+        }]),
+        conn, {"id": 1}, evaluate=_allow, rag_engine=None, _csrf_token="t",
+    )
+    assert saved["messages"][0]["id"] == row_id  # the reconcile branch ran
+    assert conn.execute(
+        "SELECT status FROM chat_messages WHERE id = ?", (row_id,)
+    ).fetchone()[0] == "complete"
+    assert _stored_marker(conn, row_id) == MARKER
+
+
+@pytest.mark.asyncio
+async def test_fork_writes_the_marker_only_for_rows_that_have_one(conn):
+    """L6-08: no per-row marker UPDATE for a copied row without a marker."""
+    session_id = _session(conn)
+    await chat_routes.add_messages_batch(
+        _request(), session_id,
+        chat_routes.BatchAddMessagesRequest(messages=[
+            {"role": "user", "content": "Hello", "turn_id": "turn-1"},
+            {"role": "assistant", "content": "Hi", "turn_id": "turn-1", "status": "complete"},
+            {"role": "user", "content": QUESTION, "turn_id": "turn-2"},
+            {
+                "role": "assistant", "content": "Which person do you mean?",
+                "turn_id": "turn-2", "status": "complete", "clarification": MARKER,
+            },
+        ]),
+        conn, {"id": 1}, evaluate=_allow, rag_engine=None, _csrf_token="t",
+    )
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        forked = await chat_routes.fork_session(
+            _request(), session_id, chat_routes.ForkSessionRequest(message_index=3),
+            conn, {"id": 1}, evaluate=_allow,
+        )
+    finally:
+        conn.set_trace_callback(None)
+    marker_writes = [s for s in statements if "SET clarification" in s]
+    assert len(marker_writes) == 1
+    assert [m["clarification"] for m in forked["messages"]] == [None, None, None, MARKER]
+
+
+def test_turn_column_migration_tolerates_a_column_added_concurrently(tmp_path, monkeypatch):
+    """L3-06: another startup may add a column between this process's schema
+    read and its ALTER; the duplicate-column error is tolerated."""
+    from app.models import database
+
+    path = tmp_path / "race.db"
+    init_db(str(path))
+    run_migrations(str(path))
+    real_connect = sqlite3.connect
+
+    class StaleSchemaRead:
+        """The first PRAGMA read misses ``clarification`` (the racing
+        process added it just after)."""
+
+        def __init__(self, inner):
+            self._inner = inner
+            self._stale = True
+
+        def execute(self, sql, *args):
+            cursor = self._inner.execute(sql, *args)
+            if self._stale and sql.strip() == "PRAGMA table_info(chat_messages)":
+                self._stale = False
+                rows = [row for row in cursor.fetchall() if row[1] != "clarification"]
+                return MagicMock(fetchall=lambda: rows)
+            return cursor
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(
+        database.sqlite3, "connect",
+        lambda *args, **kwargs: StaleSchemaRead(real_connect(*args, **kwargs)),
+    )
+    database.migrate_add_chat_turn_columns(str(path))
+    monkeypatch.undo()
+    check = sqlite3.connect(str(path))
+    try:
+        columns = [row[1] for row in check.execute("PRAGMA table_info(chat_messages)")]
+    finally:
+        check.close()
+    assert columns.count("clarification") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["engine_error", "unexpected", "error_chunk"])
+async def test_error_done_frames_carry_a_null_clarification(failure):
+    """M2-03: every terminal done frame carries ``clarification`` (null when
+    the turn is not a clarification), like ChatResponse.clarification."""
+    import json
+
+    from app.services.rag_engine import RAGEngineError
+
+    async def query(*args, **kwargs):
+        if failure == "error_chunk":
+            yield {"type": "error", "message": "boom", "code": "X"}
+            return
+        yield {"type": "content", "content": "partial"}
+        raise RAGEngineError("boom") if failure == "engine_error" else RuntimeError("boom")
+
+    engine = MagicMock()
+    engine.query = query
+    engine.llm_client = None
+    response = chat_routes.stream_chat_response(QUESTION, [], engine, vault_id=1)
+    frames = []
+    async for frame in response.body_iterator:
+        text = frame if isinstance(frame, str) else frame.decode()
+        frames += [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+    assert any(f["type"] == "error" for f in frames)
+    done = frames[-1]
+    assert done["type"] == "done"
+    assert "clarification" in done and done["clarification"] is None

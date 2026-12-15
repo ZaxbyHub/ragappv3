@@ -860,8 +860,9 @@ class ClarificationMarker(BaseModel):
     next request's history so the engine can render the name the user picks
     into the pending question. Untrusted client input on the way back in:
     bounded here. The engine uses it only for the immediately following
-    reply and only when ``pending_question_hash`` matches the pending
-    question; the hash is a consistency check, not a signature.
+    reply and only when ``pending_question_hash`` is the server's HMAC for
+    the asking user, the pending question and the candidates
+    (``clarification_marker_digest``).
     """
 
     candidates: List[Annotated[str, Field(max_length=CLARIFICATION_MAX_CANDIDATE_CHARS)]] = Field(
@@ -1967,7 +1968,7 @@ def stream_chat_response(
                         if error_code == "ADMISSION_REJECTED" and turn_state.get("prewrite_ok"):
                             error_code = "ADMISSION_REJECTED_PREWRITTEN"
                         yield f"data: {json.dumps({'type': 'error', 'message': 'Chat stream failed', 'code': error_code})}\n\n"
-                        yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
                         return
                     elif chunk_type == "fallback":
                         content = chunk.get("content", "")
@@ -2067,7 +2068,7 @@ def stream_chat_response(
             turn_state["status"] = _TURN_STATUS_FAILED
             error_msg = "Chat processing failed"
             yield f"data: {json.dumps({'type': 'error', 'message': error_msg, 'code': 'CHAT_PROCESSING_FAILED'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
         except SearchSemaphoreTimeoutError as exc:
             logger.warning(
@@ -2076,7 +2077,7 @@ def stream_chat_response(
             turn_state["status"] = _TURN_STATUS_FAILED
             error_msg = "Search temporarily unavailable"
             yield f"data: {json.dumps({'type': 'error', 'message': error_msg, 'code': 'SEARCH_UNAVAILABLE'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
         except Exception as e:
             logger.exception(
@@ -2097,7 +2098,7 @@ def stream_chat_response(
             # ENH-016: every terminal path must emit the protocol completion
             # marker, or clients treating transport close as protocol EOF will
             # classify the failure as a stalled/interrupted stream.
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
 
         # Citation validation pass: parse the assembled assistant content and
@@ -3847,7 +3848,10 @@ async def fork_session(
                         new_id,
                     ),
                 )
-            if pos - 1 < len(source_clarification):
+            if (
+                pos - 1 < len(source_clarification)
+                and source_clarification[pos - 1] is not None
+            ):
                 await to_thread_on_connection(
                     conn, conn.execute,
                     "UPDATE chat_messages SET clarification = ? WHERE id = ?",
@@ -4673,7 +4677,9 @@ async def add_messages_batch(
                     "wiki_refs = ?, status = ?, citation_confidence = ?, "
                     "unverifiable_claims = ?, currency_warnings = ?, "
                     "citation_enforcement = ?, mode = ?, kms_refs = ?, runner_id = ?, "
-                    "clarification = ? "
+                    # A client that omits the marker (a restore path or an
+                    # older bundle) never clears a server-written one.
+                    "clarification = COALESCE(?, clarification) "
                     "WHERE id = ? AND (status IS NULL OR status != 'complete')",
                     (
                         row["content"],

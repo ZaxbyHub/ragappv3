@@ -1,23 +1,11 @@
-import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatClarification, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf } from "./core";
+import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf } from "./core";
 import { setChatHistory as storageSetChatHistory, getChatHistory as storageGetChatHistory } from "../storage";
+import { isChatClarification } from "../clarification";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner, subscribeAuthPrincipal } from "./auth-lifecycle";
 
 // ============================================================================
 // SSE Streaming
 // ============================================================================
-
-// Issue #1343: the done payload's clarification marker is forwarded only
-// when it has the documented shape; anything else is dropped.
-function isChatClarification(value: unknown): value is ChatClarification {
-  if (value === null || typeof value !== "object") return false;
-  const c = value as Partial<ChatClarification>;
-  return (
-    Array.isArray(c.candidates) &&
-    c.candidates.every((name) => typeof name === "string") &&
-    typeof c.pending_question === "string" &&
-    typeof c.pending_question_hash === "string"
-  );
-}
 
 // Resume-state holder for fetch-based SSE reconnection (issue #555). A
 // fetch-based client gets none of EventSource's automatic last-event-id

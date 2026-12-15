@@ -36,6 +36,10 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 # sheds: a date, a code, or a one-line rule).
 _SHORT_FACT_MAX_CHARS = 120
 
+# Prior turns sent with each prompt (the last N history entries). The
+# pronoun-reference detector reads the same window (issue #1343 AC4).
+CHAT_HISTORY_WINDOW = 20
+
 # Floor for the total prompt budget so a misconfigured
 # model_context_tokens - prompt_reserve_output_tokens can never go negative
 # or absurdly small.
@@ -568,9 +572,8 @@ class PromptBuilderService:
         # sees and pins the interpolation (review PRR-006), and via
         # _header_escape so line/paragraph-separator code points cannot
         # spoof lines inside the wrapper region (review PRR-017/F-5).
-        max_history = 20
         history_messages: List[Dict[str, Any]] = []
-        for entry in chat_history[-max_history:]:
+        for entry in chat_history[-CHAT_HISTORY_WINDOW:]:
             safe_entry = dict(entry)
             safe_entry["content"] = (
                 f"<user_message>{_header_escape(str(safe_entry.get('content') or ''))}</user_message>"

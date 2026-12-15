@@ -1,6 +1,7 @@
 """Query transformation and planning services."""
 
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -601,6 +602,10 @@ def analyze_pronoun_reference(question: str, history: List[dict]) -> Optional[di
     """
     if not question or len(question) > CLARIFICATION_MAX_QUESTION_CHARS:
         return None
+    try:
+        question.encode("utf-8")
+    except UnicodeEncodeError:
+        return None  # a lone surrogate: no marker can be emitted or echoed
     matches = _person_pronoun_matches(question)
     if not matches or extract_person_candidates(question):
         return None
@@ -643,9 +648,16 @@ def analyze_pronoun_reference(question: str, history: List[dict]) -> Optional[di
         topic_change = bool(earlier) and any(
             entity not in earlier_set for entity in _entities(turn_runs[latest])
         )
+    offered = candidates
+    if len(candidates) > CLARIFICATION_MAX_CANDIDATES:
+        # Certain names first (stable), so the slice never drops the certain
+        # name that lets the clarification gate below pass.
+        offered = [c for c in candidates if c in certain] + [
+            c for c in candidates if c not in certain
+        ]
     base = {
         "pronouns": list(dict.fromkeys(pronouns)),
-        "candidates": candidates[:CLARIFICATION_MAX_CANDIDATES],
+        "candidates": offered[:CLARIFICATION_MAX_CANDIDATES],
         "topic_change": topic_change,
         "earlier_entities": earlier,
     }
@@ -660,11 +672,30 @@ def analyze_pronoun_reference(question: str, history: List[dict]) -> Optional[di
     return None
 
 
-def clarification_question_hash(pending_question: str) -> str:
-    """Unkeyed SHA-256 of the pending question: a consistency check that the
-    echoed marker was not garbled, not a signature (a client can recompute
-    it for any text it sends)."""
-    return hashlib.sha256(pending_question.encode("utf-8")).hexdigest()
+_CLARIFICATION_MARKER_CONTEXT = b"ragapp:clarification-marker:v1"
+
+
+def clarification_marker_digest(user_id, pending_question: str, candidates: List[str]) -> str:
+    """HMAC-SHA256 (64 hex chars) binding a clarification marker to the user
+    it was issued to.
+
+    Keyed by a per-purpose subkey of the deployment secret
+    (``derive_audit_key``: a changed ``JWT_SECRET_KEY``, else
+    ``ADMIN_SECRET_TOKEN``), so a client cannot mint a marker, and a marker
+    issued to one user (copied into another user's fork, for example) never
+    verifies for another. The session is deliberately not bound: the same
+    user's fork or reload still resumes. Rotating the secret invalidates
+    pending markers; the reply is then handled as a fresh question.
+    """
+    from app.services.audit_keys import derive_audit_key
+
+    key = hmac.new(derive_audit_key(), _CLARIFICATION_MARKER_CONTEXT, hashlib.sha256).digest()
+    message = json.dumps(
+        [None if user_id is None else str(user_id), pending_question, list(candidates)],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return hmac.new(key, message.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def clarification_prompt(pronoun: str, candidates: List[str]) -> str:
@@ -680,13 +711,16 @@ def _normalise_reply(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def resolve_pending_clarification(reply: str, marker: Optional[dict]) -> Optional[dict]:
+def resolve_pending_clarification(
+    reply: str, marker: Optional[dict], *, user_id
+) -> Optional[dict]:
     """Resolve the pending question of a clarification turn with the reply.
 
     ``marker`` is the ``clarification`` echoed on the assistant message that
-    immediately precedes ``reply`` (untrusted client input). Its hash is a
-    consistency check only (see ``clarification_question_hash``). The
-    marker applies only when the whole reply, normalised, is exactly one of
+    immediately precedes ``reply`` (untrusted client input). It is honoured
+    only when its ``pending_question_hash`` is the HMAC this server issued to
+    ``user_id`` for exactly that question and those candidates (see
+    ``clarification_marker_digest``). The marker applies only when the whole reply, normalised, is exactly one of
     the offered candidates ("Rowan", "rowan."); the user-selected name is
     then rendered into the pending question. Any other reply (a new
     question, "not Rowan", "Rowan or Avery Chen", "Row") selects no one:
@@ -696,18 +730,32 @@ def resolve_pending_clarification(reply: str, marker: Optional[dict]) -> Optiona
         return None
     pending = marker.get("pending_question")
     digest = marker.get("pending_question_hash")
-    candidates = [c for c in marker.get("candidates") or [] if isinstance(c, str) and c]
-    if not isinstance(pending, str) or not pending or digest != clarification_question_hash(pending):
+    candidates = marker.get("candidates")
+    if (
+        not isinstance(pending, str)
+        or not pending
+        or not isinstance(digest, str)
+        or not isinstance(candidates, list)
+        or not all(isinstance(c, str) and c for c in candidates)
+    ):
+        return None
+    expected = clarification_marker_digest(user_id, pending, candidates)
+    if not hmac.compare_digest(digest.encode("utf-8", "surrogatepass"), expected.encode("ascii")):
         return None
     wanted = _normalise_reply(reply)
     named = [c for c in candidates if _normalise_reply(c) == wanted] if wanted else []
     if len(named) != 1:
         return None
+    rewritten = substitute_person_pronouns(pending, named[0])
+    # Pronoun-to-name expansion must not lift the question past the bounds
+    # every live message obeys.
+    if len(rewritten) > min(CLARIFICATION_MAX_QUESTION_CHARS, settings.chat_message_max_chars):
+        return None
     return {
         "status": "clarification_resolved",
         "candidates": candidates,
         "resolved": named[0],
-        "rewritten_query": substitute_person_pronouns(pending, named[0]),
+        "rewritten_query": rewritten,
     }
 
 
