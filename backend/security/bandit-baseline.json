@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 117087,
+      "loc": 117493,
       "nosec": 0,
       "skipped_tests": 76
     },
@@ -140,7 +140,7 @@
       "SEVERITY.LOW": 15,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 973,
+      "loc": 987,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -231,7 +231,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 586,
+      "loc": 592,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -374,7 +374,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 562,
+      "loc": 565,
       "nosec": 0,
       "skipped_tests": 1
     },
@@ -400,7 +400,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 2158,
+      "loc": 2238,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -478,7 +478,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1953,
+      "loc": 1956,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -491,7 +491,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1369,
+      "loc": 1400,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -712,7 +712,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 978,
+      "loc": 987,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -738,7 +738,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 514,
+      "loc": 517,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -881,7 +881,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 547,
+      "loc": 718,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -920,7 +920,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 187,
+      "loc": 200,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -933,7 +933,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 413,
+      "loc": 416,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -972,7 +972,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 367,
+      "loc": 368,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -998,7 +998,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 2,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4979,
+      "loc": 5025,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1102,7 +1102,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3990,
+      "loc": 3993,
       "nosec": 0,
       "skipped_tests": 3
     },
@@ -1362,7 +1362,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 164,
+      "loc": 167,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1427,7 +1427,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1689,
+      "loc": 1690,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1466,7 +1466,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 446,
+      "loc": 451,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1479,7 +1479,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1125,
+      "loc": 1130,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1609,7 +1609,7 @@
       "SEVERITY.LOW": 19,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4007,
+      "loc": 4013,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -2439,7 +2439,7 @@
       "test_name": "try_except_pass"
     },
     {
-      "code": "1061         \"access_token\": access_token,\n1062         \"token_type\": \"bearer\",\n1063         \"expires_in\": 15 * 60,\n1064     }\n1065 \n1066 \n1067 @router.get(\"/sessions\")\n",
+      "code": "1061         \"access_token\": access_token,\n1062         \"token_type\": \"bearer\",\n1063         \"expires_in\": 15 * 60,\n1064     }\n1065 \n1066 \n1067 @router.get(\"/sessions\", responses={401: {\"description\": \"Authentication required\"}})\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2463,7 +2463,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1156                         db.rollback()\n1157                     except Exception:\n1158                         pass\n1159                     raise\n",
+      "code": "1157                         db.rollback()\n1158                     except Exception:\n1159                         pass\n1160                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2474,17 +2474,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1157,
+      "line_number": 1158,
       "line_range": [
-        1157,
-        1158
+        1158,
+        1159
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1245                         db.rollback()\n1246                     except Exception:\n1247                         pass\n1248                     raise\n",
+      "code": "1259                         db.rollback()\n1260                     except Exception:\n1261                         pass\n1262                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2495,17 +2495,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1246,
+      "line_number": 1260,
       "line_range": [
-        1246,
-        1247
+        1260,
+        1261
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1285         \"access_token\": access_token,\n1286         \"token_type\": \"bearer\",\n1287         \"expires_in\": 15 * 60,\n1288     }\n",
+      "code": "1299         \"access_token\": access_token,\n1300         \"token_type\": \"bearer\",\n1301         \"expires_in\": 15 * 60,\n1302     }\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2516,13 +2516,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1286,
+      "line_number": 1300,
       "line_range": [
-        1284,
-        1285,
-        1286,
-        1287,
-        1288
+        1298,
+        1299,
+        1300,
+        1301,
+        1302
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
