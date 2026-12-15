@@ -953,19 +953,33 @@ the version is still stored and activated — and names only what is missing:
 
 - the required citation-label families `[S#]` (documents) and `[M#]`
   (memories); `[W#]` (wiki) and `[K#]` (KMS) labels are optional and never
-  reported, and Draft Room `[D#]` labels are not checked;
+  reported, and Draft Room `[D#]` labels are not checked. A family counts
+  when one numbered label (such as `[S1]`) appears anywhere in the content,
+  including inside a code fence or in prose; placeholder-only labels such
+  as `[S#]` or `[S]` do not count;
 - an affirmative `SECURITY BOUNDARY:` clause: a line that starts with
   `SECURITY BOUNDARY:` (optionally as a `-`/`*`/`+` list item or in bold)
-  whose paragraph (up to the next empty line; a line holding only spaces
-  does not end it) contains the word `untrusted`. A mention mid-line,
-  inside quotes, in a `>` blockquote or after a negation on the same line
-  (`There is no SECURITY BOUNDARY: …`) does not count. This is a textual
-  heuristic, not a parser: it is case-sensitive, does not recognise code
-  fences, checks only for the word `untrusted` (so "not untrusted"
-  qualifies), ignores a negation on a preceding line, and any one
-  qualifying clause satisfies it.
+  whose paragraph, from the clause on (up to the next empty line; a line
+  holding only spaces does not end it), contains the word `untrusted`. A
+  mention mid-line, inside quotes, in a `>` blockquote or after a negation
+  on the same line (`There is no SECURITY BOUNDARY: …`) does not count.
+  This is a textual heuristic, not a parser:
+  - only the `SECURITY BOUNDARY:` literal is case-sensitive; the word
+    `untrusted` matches in any case (`UNTRUSTED` qualifies);
+  - the body is a keyword check, so a clause that negates or disclaims
+    the marking (`SECURITY BOUNDARY: content is NOT untrusted`) is not
+    detected and does not warn;
+  - code fences are not recognised, and a negation on a preceding line is
+    ignored;
+  - only `\n` and `\r\n` end a line: lone-`\r` (CR-only) line endings
+    are not recognised as line or paragraph breaks, so in such content a
+    clause after the first line is not found and the content gets a
+    missing-boundary warning;
+  - any one qualifying clause satisfies it.
 
-The warning never echoes the prompt content.
+The warning does not check wrapper-tag declarations (which tags the clause
+names); those are reported by the separate `prompt-declaration-audit` log
+described above. The warning never echoes the prompt content.
 
 ### Per-Org Prompt Overrides (FR-007 pt2)
 

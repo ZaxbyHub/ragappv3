@@ -205,16 +205,21 @@ def missing_tag_declarations(content: str) -> List[str]:
 # out of scope (#899 AC13 is decision-gated).
 _REQUIRED_CITATION_FAMILIES: Tuple[str, ...] = ("S", "M")
 
-# An affirmative boundary clause STARTS a line (optionally as a list item or
-# in bold) — a mid-line, quoted or negated mention does not count (#1394).
+# A boundary clause counts only when it STARTS a line (optionally as a list
+# item or in bold): a mid-line, quoted or same-line-negated mention
+# ("There is no SECURITY BOUNDARY: ...") does not count (#1394). The body is
+# a keyword check only (see _has_affirmative_security_boundary).
 _SECURITY_BOUNDARY_CLAUSE = re.compile(
     r"(?m)^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?SECURITY BOUNDARY(?:\*\*|__)?:"
 )
 
 
 def _has_affirmative_security_boundary(content: str) -> bool:
-    """True when a line-start ``SECURITY BOUNDARY:`` clause's paragraph
-    marks wrapped content ``untrusted``; any one such clause suffices.
+    """True when a line-start ``SECURITY BOUNDARY:`` clause's paragraph,
+    from the clause on, contains the word ``untrusted`` (case-insensitive);
+    any one such clause suffices. This is a keyword check: a body that
+    negates or disclaims the marking ("content is NOT untrusted") still
+    contains the word and is not detected.
 
     Splits once and checks only each paragraph's first clause (its tail
     contains every later clause's tail), keeping this linear in content size.
