@@ -14,7 +14,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv,C:\npm-cache | O
     if ((Get-FileHash C:\Tools\mingit.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:MINGIT_SHA256) { throw 'MinGit digest mismatch' }; `
     Expand-Archive C:\Tools\mingit.zip C:\Tools\MinGit; Remove-Item C:\Tools\mingit.zip,C:\Tools\node.zip; `
     python -m venv C:\venv; C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip
-ENV npm_config_cache=C:\npm-cache NODE_PATH=C:\Tools\h03-gate-ts\node_modules
+ENV npm_config_cache=C:\npm-cache NODE_PATH=C:\Tools\node-app\node_modules
 RUN $containerPath = 'C:\venv\Scripts;C:\Tools\node;C:\Tools\MinGit\cmd;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
@@ -23,7 +23,7 @@ RUN python -m pip install --no-cache-dir --require-hashes -r backend/requirement
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip install --no-cache-dir -r backend/requirements-dev.txt pytest-xdist==3.8.0 py-spy==0.4.3; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
-    npm install --prefix C:\Tools\h03-gate-ts typescript@6.0.3; `
+    npm install --prefix C:\Tools\node-app --ignore-scripts typescript@6.0.3; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     python -m pip check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY . .

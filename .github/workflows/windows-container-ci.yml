@@ -71,21 +71,21 @@ jobs:
         run: docker build --isolation process --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile .
       - name: Lint frontend
         shell: pwsh
-        run: docker run --rm --isolation process ragapp-frontend-windows npm run lint
+        run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run lint
       - name: Typecheck frontend
         shell: pwsh
-        run: docker run --rm --isolation process ragapp-frontend-windows npm run typecheck
+        run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run typecheck
       - name: Run frontend coverage suite
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-frontend ragapp-frontend-windows npm run test:coverage
+          docker run --isolation process --name ragapp-frontend ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run test:coverage
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-frontend:C:\src\coverage frontend-coverage
           docker rm ragapp-frontend | Out-Null
           exit $nativeExit
       - name: Build frontend
         shell: pwsh
-        run: docker run --rm --isolation process ragapp-frontend-windows npm run build
+        run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run build
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
