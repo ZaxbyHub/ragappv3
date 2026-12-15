@@ -37,7 +37,12 @@ jobs:
           docker cp ragapp-backend:C:\src\backend\pytest-junit.xml backend-pytest-junit.xml
           docker cp ragapp-backend:C:\src\backend\.coverage backend-coverage.dat
           docker rm ragapp-backend | Out-Null
-          exit $nativeExit
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if (-not (Test-Path backend-pytest-junit.xml)) { throw 'junit receipt missing' }
+          [xml]$j = Get-Content backend-pytest-junit.xml
+          $tot = [int]$j.testsuites.tests
+          Write-Host "backend_pytest_total=$tot floor=1000"
+          if ($tot -lt 1000) { throw "backend test count floor violated: $tot < 1000 (tighten from first green run)" }
       - name: Lint backend
         shell: pwsh
         run: docker run --rm --isolation process -w C:\src\backend ragapp-backend-windows ruff check .
