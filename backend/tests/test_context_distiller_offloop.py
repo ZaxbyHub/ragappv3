@@ -20,8 +20,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.services.admission import AdmissionClass, AdmissionController
 from app.services.context_distiller import ContextDistiller, DistillResult
 from app.services.rag_engine import RAGSource
+
+
+@pytest.fixture(autouse=True)
+def _isolated_admission(monkeypatch):
+    controller = AdmissionController(
+        budgets={"embedding": 1},
+        class_budgets={AdmissionClass.EMBEDDING: "embedding"},
+    )
+    monkeypatch.setattr(
+        "app.services.context_distiller.get_admission_controller",
+        lambda: controller,
+    )
 
 
 def make_vector(i: int, dim: int = 8):
@@ -85,6 +98,7 @@ class TestDedupOffEventLoop:
         from app.services.context_distiller import _greedy_dedup
 
         with patch("app.config.settings") as mock_settings:
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
             mock_settings.context_distillation_synthesis_enabled = False
             # No int cap under a MagicMock: the cap code must tolerate it
@@ -188,6 +202,7 @@ class TestSentenceCap:
             logging.INFO, logger="app.services.context_distiller"
         ):
             mock_settings.context_distiller_max_sentences = cap
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
             mock_settings.context_distillation_synthesis_enabled = False
 
@@ -234,6 +249,7 @@ class TestSentenceCap:
 
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distiller_max_sentences = 600
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
             mock_settings.context_distillation_synthesis_enabled = False
 
@@ -272,6 +288,7 @@ class TestSentenceCap:
     async def test_cap_equal_to_input_no_truncation(self, embedder):
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distiller_max_sentences = 2
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
             mock_settings.context_distillation_synthesis_enabled = False
 
@@ -290,6 +307,7 @@ class TestSentenceCap:
         """Existing suites patch app.config.settings with a bare MagicMock
         (no int cap attribute value). The cap read must tolerate that."""
         with patch("app.config.settings") as mock_settings:
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
             mock_settings.context_distillation_synthesis_enabled = False
             # context_distiller_max_sentences left as MagicMock attribute.

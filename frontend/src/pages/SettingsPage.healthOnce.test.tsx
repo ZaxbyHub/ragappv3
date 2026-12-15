@@ -201,7 +201,10 @@ describe("SettingsPage service health (AC19)", () => {
     renderSettingsPage();
     await screen.findByRole("tab", { name: /overview/i });
     const loadingCard = serviceHealthCard();
-    expect(within(loadingCard).getAllByText(/^checking$/).length).toBeGreaterThanOrEqual(1);
+    // Exact per-service count: every one of the three services must show
+    // its own "checking" word while loading (PC-6; r2 TINF-003 — the old
+    // >=1 lower bound let a single checking row pass).
+    expect(within(loadingCard).getAllByText(/^checking$/).length).toBe(3);
 
     // restore the snapshot for any later consumer of this module state
     cleanup();

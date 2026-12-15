@@ -44,6 +44,13 @@ from app.api.deps import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    embedding_admission_held,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.agentic_tools import (
     OMISSION_REASONS,
     ToolResult,
@@ -539,7 +546,17 @@ async def _collect_evidence(
         embedding_service = getattr(engine, "embedding_service", None)
         if embedding_service is None:
             return None
-        embedding = await embedding_service.embed_single(query)
+        if embedding_admission_held():
+            embedding = await embedding_service.embed_single(query)
+        else:
+            async with get_admission_controller().admit(
+                AdmissionClass.EMBEDDING,
+                deadline=bounded_embedding_deadline(
+                    settings.admission_deadline_seconds
+                ),
+            ) as lease:
+                with mark_embedding_admission(lease):
+                    embedding = await embedding_service.embed_single(query)
         ledger = EvidenceLedger()
         with bind_ledger(ledger):
             (
@@ -617,7 +634,17 @@ async def _collect_evidence(
     embedding_service = await _resolve_embedding_service(request)
     if embedding_service is None:
         return None
-    embedding = await embedding_service.embed_single(query)
+    if embedding_admission_held():
+        embedding = await embedding_service.embed_single(query)
+    else:
+        async with get_admission_controller().admit(
+            AdmissionClass.EMBEDDING,
+            deadline=bounded_embedding_deadline(
+                settings.admission_deadline_seconds
+            ),
+        ) as lease:
+            with mark_embedding_admission(lease):
+                embedding = await embedding_service.embed_single(query)
     results = await vector_store.search(
         embedding,
         limit=settings.retrieval_top_k,
