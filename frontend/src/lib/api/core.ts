@@ -851,6 +851,8 @@ export interface Document {
   vault_name?: string | null;
   /** Detail route only (issue #1166 X3): who uploaded it; null when not recorded. */
   uploaded_by?: { username: string; full_name: string } | null;
+  /** Id of the same-vault document this one supersedes (issue #1343); null when none. */
+  supersedes_file_id?: number | null;
 }
 
 export interface Folder {
@@ -966,9 +968,23 @@ export interface ScanDocumentsResponse {
   errors: string[];
 }
 
+/**
+ * Pending clarification marker (issue #1343): the assistant asked which of
+ * several people the question meant instead of answering. Stored with the
+ * assistant turn and echoed back on that history item with the next request
+ * so the server can render the user's selected name into the pending question.
+ */
+export interface ChatClarification {
+  candidates: string[];
+  pending_question: string;
+  pending_question_hash: string;
+}
+
 export interface ChatMessage {
   role: "user" | "assistant" | "system";
   content: string;
+  /** Echo of the stored assistant turn's clarification marker (issue #1343). */
+  clarification?: ChatClarification;
 }
 
 export interface Source {
@@ -1155,6 +1171,8 @@ export interface ChatStreamCallbacks {
   onCurrencyWarnings?: (warnings: string[]) => void;
   /** Citation-mode enforcement outcome from the done event (issue #510 UI-004). */
   onCitationEnforcement?: (enforcement: CitationEnforcement) => void;
+  /** Pending clarification marker from the done event (issue #1343). */
+  onClarification?: (clarification: ChatClarification) => void;
   /** Resolved chat mode reported by the backend at the start of the stream. */
   onMode?: (mode: "instant" | "thinking") => void;
   /** Pipeline stage event (Searching / Reading / Drafting) before content streams. */
@@ -1242,6 +1260,8 @@ export interface ChatSessionMessage {
   currency_warnings?: string[] | null;
   /** Required-citations enforcement status persisted with the answer (issue #510). */
   citation_enforcement?: CitationEnforcement | null;
+  /** Pending clarification marker persisted with the answer (issue #1343). */
+  clarification?: ChatClarification | null;
 }
 
 export interface ChatSessionDetail extends ChatSession {
@@ -1273,6 +1293,8 @@ export interface AddMessageRequest {
   currency_warnings?: string[];
   /** Required-citations enforcement status persisted with the answer (issue #510). */
   citation_enforcement?: CitationEnforcement;
+  /** Pending clarification marker persisted with the answer (issue #1343). */
+  clarification?: ChatClarification;
 }
 
 export async function listDocuments(options: ListDocumentsOptions = {}): Promise<ListDocumentsResponse> {
@@ -1475,6 +1497,20 @@ export async function getArtifactRawBlob(
       signal,
     }
   );
+  return response.data;
+}
+
+/**
+ * Record which same-vault document this one supersedes, or clear it with
+ * null (issue #1343). Vault admin only; returns the updated document.
+ */
+export async function setDocumentSupersedes(
+  fileId: string | number,
+  supersedesFileId: number | null
+): Promise<Document> {
+  const response = await apiClient.put<Document>(`/documents/${fileId}/supersedes`, {
+    supersedes_file_id: supersedesFileId,
+  });
   return response.data;
 }
 

@@ -1,6 +1,7 @@
 """Query transformation and planning services."""
 
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -147,6 +148,615 @@ def is_followup_query(query: str) -> bool:
         if re.match(r"^what\s+about\b", short, re.IGNORECASE):
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Issue #1343 AC4: person-pronoun reference analysis.
+#
+# Deterministic and person-only by maintainer decision: fires only on
+# he/she/him/her/his/hers (never they/their/it, and never an all-caps
+# "SHE"/"HE", which are acronyms).
+#
+# Each turn is first normalised to prose lines (``_turn_runs``), so markdown
+# structure cannot yield a person: a fenced code line, a table row (header
+# row included), a heading and any line (other than the turn's last) without
+# sentence-terminal punctuation is structure. From
+# the rest, list markers and enumerators ("- ", "1.", "b)", "iv.",
+# "Step 1 -"), emphasis, inline code (with its content), HTML tags and
+# link targets are removed and smart quotes, dashes and ellipses become ASCII.
+# Each line start is a sentence start.
+#
+# In prose, a person candidate is a run of TitleCase tokens that contains no
+# organisation/department/product/document/day/month word, is not followed by
+# a digit (product versions), is not part of a CamelCase word ("ServiceNow")
+# and does not follow a place/system preposition ("in London", "via Concur")
+# or an article ("the London office"). A run whose last token is such a
+# listed word ("Okta Support", "Travel Desk") is not name-like; a run with a
+# listed word before its last token may name a person after a title or a
+# month first name ("Finance Director Jordan Lee", "June Park"), so it is
+# uncertain. A single first name counts ("The delegate is Rowan", "the cost
+# falls on Rowan"). A leading sentence function word is dropped ("Is Rowan
+# ..."). A multi-word run at a sentence start is
+# *weak*: an imperative ("Notify Rowan", "See Approvals") looks exactly like a
+# subject ("Avery Chen approved"); a listed leading imperative is dropped
+# ("Email Rowan" -> weak "Rowan"). A weak run can be listed in a
+# clarification next to a non-weak candidate but is never the resolved name.
+#
+# The analysis only classifies; it never changes the retrieval query
+# (maintainer decision "Ask, never guess"). A name enters retrieval only when
+# the user picks it in reply to a clarification (``resolve_pending_clarification``).
+#
+# Strict gate (maintainer decision): the ``unambiguous`` trace label needs
+# exactly one name-like phrase in the whole history. Every TitleCase run that no
+# non-name rule above excludes is name-like: candidates, weak runs, runs
+# after "for" or a dash, labels ("Jordan Lee:"), runs with a listed word
+# before their last token, every run of a structure line (titles, table
+# cells and fenced code included), and a lone sentence-start word unless
+# it is a listed function, sentence-start, imperative or non-person word
+# ("The", "However", "Yesterday", "Please", "Finance"). The label is given
+# only when one candidate is certain and every name-like phrase is that name
+# or a part of it ("Rowan" next to "Rowan Patel"). Only certain and weak runs
+# are offered in a clarification, and never a run that another mention marks
+# as a place, system or organisation ("the Austin site"). Every TitleCase run
+# except a lone sentence-start word counts as an entity for topic-change
+# detection.
+#
+# Question-side gate (closed classes only): before the first pronoun, a
+# determiner, possessive or quantifier followed by a word ("Can the CEO
+# approve his ...", "My wife ... can she ..."), or an indefinite pronoun
+# (someone, anyone, whoever, ...), may be the antecedent, so nothing is
+# analysed; so is a generic pair ("he or she", "his/her", "s/he") anywhere.
+# A determiner directly followed by a plural-looking noun and then the
+# pronoun ("Do the employees she manages ...") cannot be the antecedent of
+# he/she, and neither can a phrase with a plural-only determiner ("these",
+# "many", ...): neither suppresses. (Only that two-word shape: in "the
+# traveller loses his" the "-s" word is a verb.)
+# ---------------------------------------------------------------------------
+_PERSON_PRONOUN_RE = re.compile(r"\b(he|she|him|her|his|hers)\b", re.IGNORECASE)
+_TITLE_RUN_RE = re.compile(r"[A-Z][a-z]+(?:[-'][A-Za-z][a-z]+)*(?: [A-Z][a-z]+(?:[-'][A-Za-z][a-z]+)*)*")
+_NON_PERSON_WORDS = frozenset(
+    {
+        # Organisation suffixes.
+        "Inc", "Ltd", "Llc", "Corp", "Corporation", "Company", "Co", "Group",
+        "Bank", "Council", "Department", "Agency", "University", "Foundation",
+        "Partners", "Holdings", "Team", "Office", "Committee", "Board",
+        # Department / function names.
+        "Finance", "Legal", "Sales", "Engineering", "Compliance", "Security",
+        "Operations", "Payroll", "Benefits", "Procurement", "Marketing",
+        "Desk", "Mobility", "Calibration", "Support",
+        # Product words.
+        "Systems", "Software", "Cloud", "Suite", "Pro", "Plus", "Server",
+        "Platform", "App", "Portal", "Edition",
+        # Document words (a named document is not a person).
+        "Policy", "Notice", "Memo", "Report", "Guide", "Handbook", "Manual",
+        "Agreement", "Contract", "Procedure", "Standard", "Form", "Invoice",
+        "Section",
+        # Days and months.
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        "Sunday", "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    }
+)
+# Capitalized only because they start a sentence; the rest of the run keeps
+# the word as its preceder ("Is Rowan ...", "The Travel Desk", "For Rowan").
+_SENTENCE_FUNCTION_WORDS = frozenset(
+    {"The", "A", "An", "What", "Who", "Whom", "Whose", "When", "Where", "Why",
+     "How", "Which", "Did", "Does", "Do", "Is", "Are", "Was", "Were", "Can",
+     "Could", "Should", "Would", "Will", "And", "But", "Or", "If", "In", "On",
+     "At", "For", "To", "From", "With", "By"}
+)
+# Leading imperative, address or determiner words: dropped from a weak run so
+# "Email Rowan" and a later "Rowan" are one candidate.
+_IMPERATIVE_LEADS = frozenset(
+    {"Please", "Thanks", "Yes", "No", "Tell", "Show", "List", "Ask", "Email",
+     "Contact", "Call", "See", "Use", "Visit", "Submit", "Send", "Check",
+     "Refer", "Note", "Read", "Talk", "Reach", "Message", "Ping", "Open", "Go",
+     "Click", "Select", "Review", "Follow", "Find", "Our", "My", "Your",
+     "Their", "His", "Her", "This", "That", "These", "Those"}
+)
+# Closed-class words that start a sentence on their own ("However, ...",
+# "Yesterday, ...", "It is ..."): never a name.
+_SENTENCE_START_WORDS = frozenset(
+    {"It", "Its", "They", "Them", "We", "Us", "You", "He", "She", "Him",
+     "There", "Here", "Someone", "Anyone", "Everyone", "Nobody", "Nothing",
+     "Something", "Everything", "All", "Both", "Each", "Every", "Some", "Any",
+     "Most", "Many", "Much", "More", "Few", "Several", "Other", "Others",
+     "Another", "Such", "Either", "Neither", "None", "However", "Also",
+     "Then", "So", "Yet", "Otherwise", "Therefore", "Thus", "Hence",
+     "Instead", "Additionally", "Moreover", "Furthermore", "Finally", "First",
+     "Firstly", "Second", "Secondly", "Third", "Next", "Lastly", "Overall",
+     "Generally", "Typically", "Usually", "Normally", "Alternatively",
+     "Meanwhile", "Afterwards", "Only", "Not", "Just", "Even", "Still",
+     "Again", "Already", "Because", "Since", "Although", "Though", "While",
+     "Whereas", "Unless", "Until", "Once", "Before", "After", "As", "Per",
+     "Under", "Over", "Above", "Below", "Between", "Without", "About", "Upon",
+     "Of", "Like", "Unlike", "Despite", "During", "Except", "Besides",
+     "Regarding", "Following", "Including", "Yesterday", "Today", "Tomorrow",
+     "Now", "Currently", "Recently", "Previously", "Later", "Soon", "Always",
+     "Never", "Often", "Sometimes", "Sure", "Okay", "Ok", "Hi", "Hello",
+     "Unfortunately", "Fortunately", "Certainly", "Absolutely", "Has", "Have",
+     "Had", "Must", "Might", "Shall", "Be", "Being", "Been"}
+)
+# Characters after which the next word starts a sentence ("]" ends a
+# citation such as "[S1]").
+_SENTENCE_BREAKS = ".?!:\"'(]"
+# A TitleCase run right after one of these names a place, system or noun
+# phrase, not a person: place/system prepositions ("in London", "via
+# Concur") and articles ("the London office", "a MacBook Pro").
+_PLACE_SYSTEM_PRECEDERS = frozenset(
+    {"in", "via", "through", "into", "across", "within", "using",
+     "the", "a", "an"}
+)
+# A TitleCase run right after one of these may name a person ("for Rowan")
+# or a place ("for Paris"), so it is uncertain.
+_UNCERTAIN_PRECEDERS = frozenset({"for"})
+# Question-side gate (see the section comment). Determiners that may
+# introduce a singular noun phrase; the first group is singular only.
+_SINGULAR_DETERMINERS = frozenset({"a", "an", "every", "each", "another", "this", "that"})
+_DETERMINERS = _SINGULAR_DETERMINERS | frozenset(
+    {"the", "my", "your", "our", "their", "some", "no", "any"}
+)
+_INDEFINITE_ANTECEDENT_RE = re.compile(
+    r"\b(?:someone|somebody|anyone|anybody|everyone|everybody|nobody|whoever|whomever)\b",
+    re.IGNORECASE,
+)
+_GENERIC_PAIR_RE = re.compile(
+    r"\b(?:he|she|his|her|him)\s*(?:/|or)\s*(?:he|she|his|her|him|hers)\b|\bs/he\b",
+    re.IGNORECASE,
+)
+_GATE_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]*")
+# Words after "her" that make it an object pronoun rather than a possessive
+# (used only to render a user-selected name into a pending question).
+_OBJECT_FOLLOWERS = frozenset(
+    {"about", "to", "for", "with", "from", "by", "in", "on", "at", "and", "or",
+     "if", "that", "the", "a", "an", "again", "now", "today", "yesterday",
+     "directly", "via", "as", "before", "after", "when", "during", "back",
+     "first", "here", "there", "tomorrow", "later", "soon", "tonight",
+     "my", "your", "our", "their", "this", "these", "those", "what", "why",
+     "how", "where", "who", "whether", "which", "know", "into", "through",
+     "until", "because", "but"}
+)
+# A listed follower that is an ordinal before a noun ("her first trip" is the
+# possessive; "tell her first" is the object).
+_ORDINAL_FOLLOWERS = frozenset({"first"})
+_PERSON_SHAPED = frozenset({"person", "weak", "uncertain"})
+# Markdown/HTML normalisation of one line (each pattern is linear: its
+# negated class stops at the next delimiter).
+_FENCE_RE = re.compile(r"\s*(?:```|~~~)")
+_HEADING_RE = re.compile(r"\s*#{1,6}(?:\s|$)")
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_CODE_SPAN_RE = re.compile(r"`+[^`]*`+")
+_IMAGE_RE = re.compile(r"!\[[^\[\]]*\]\([^()]*\)")
+_LINK_RE = re.compile(r"\[([^\[\]]*)\]\([^()]*\)")
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
+_EMPHASIS_RE = re.compile(r"[*_]+|~~")
+_TYPOGRAPHY = str.maketrans(
+    {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+     "\u2013": " - ", "\u2014": " - ", "\u2026": "...", "\u00a0": " "}
+)
+# A list enumerator after the leading marker characters: "1.", "1)", "b)",
+# "iv)", "IV.", "Step 1 -".
+_ENUMERATOR_RE = re.compile(
+    r"(?:(?i:step)\s+\d{1,3}|\d{1,3}|[A-Za-z]|[ivx]{2,6}|[IVX]{2,6})(?:[.)]|\s+-)\s+"
+)
+# Sentence-terminal punctuation at the end of a line, optionally followed by
+# closing quotes/brackets and citations ("... [S1].", "... approved [S2]").
+_TERMINAL_RE = re.compile(r"[.?!][\"')\]]*(?:\s*\[[^\[\]]{1,40}\][\"')\]]*)*\s*$")
+_TERMINAL_WINDOW = 200
+# Bounds shared with the ChatMessage/AddMessageRequest ``clarification``
+# models: a marker the engine emits always validates when echoed back.
+CLARIFICATION_MAX_CANDIDATES = 5
+CLARIFICATION_MAX_CANDIDATE_CHARS = 100
+CLARIFICATION_MAX_QUESTION_CHARS = 2000
+
+
+def _title_runs(text: str) -> List[Tuple[str, str]]:
+    """TitleCase runs in one prose line as ``(run, kind)``.
+
+    ``kind`` is ``person``, ``weak`` (a multi-word run at a sentence start:
+    subject or imperative), ``uncertain`` (after "for" or a dash, a label
+    followed by ":", or a listed non-person word before the last token),
+    ``lone`` (a lone sentence-start word that is no listed non-name word) or
+    ``other`` (not name-like).
+    """
+    runs: List[Tuple[str, str]] = []
+    for match in _TITLE_RUN_RE.finditer(text):
+        start, end = match.span()
+        if (start and text[start - 1].isalpha()) or text[end:end + 1].isalpha():
+            continue  # part of a CamelCase word ("ServiceNow", "MacBook")
+        tokens = match.group(0).split(" ")
+        # Skip the whitespace gap on each side by index: each gap is scanned
+        # at most twice in total, so the loop stays linear.
+        left = start
+        while left and text[left - 1].isspace():
+            left -= 1
+        right = end
+        while right < len(text) and text[right].isspace():
+            right += 1
+        weak = label = False
+        if not left or text[left - 1] in _SENTENCE_BREAKS:
+            # Sentence start: a lone capitalized word may be a name
+            # ("Jordan approves ...") or a common word ("Receipts are ..."),
+            # so unless it is a listed non-name word it only blocks.
+            if len(tokens) == 1:
+                word = tokens[0]
+                if not (
+                    word in _SENTENCE_FUNCTION_WORDS
+                    or word in _SENTENCE_START_WORDS
+                    or word in _IMPERATIVE_LEADS
+                    or word in _NON_PERSON_WORDS
+                    or word.lower() in _PLACE_SYSTEM_PRECEDERS
+                ):
+                    runs.append((word, "lone"))
+                continue
+            # A run followed by ":" is a label ("Jordan Lee:", "Short Answer:").
+            label = text[right:right + 1] == ":"
+            preceder = ""
+            if tokens[0] in _SENTENCE_FUNCTION_WORDS or tokens[0].lower() in _PLACE_SYSTEM_PRECEDERS:
+                preceder = tokens[0].lower()
+                tokens = tokens[1:]
+            else:
+                weak = True
+                if tokens[0] in _IMPERATIVE_LEADS:
+                    tokens = tokens[1:]
+        else:
+            # Last word before the run, from a bounded 32-char window.
+            words = re.findall(r"[A-Za-z]+", text[max(0, left - 32):left])
+            preceder = words[-1].lower() if words else ""
+        listed = [i for i, token in enumerate(tokens) if token in _NON_PERSON_WORDS]
+        if (
+            (listed and listed[-1] == len(tokens) - 1)
+            or text[right:right + 1].isdigit()
+            or preceder in _PLACE_SYSTEM_PRECEDERS
+        ):
+            kind = "other"
+        elif listed or label or preceder in _UNCERTAIN_PRECEDERS or (left and text[left - 1] == "-"):
+            # A listed word before the last token (a title or month first
+            # name before a name: "Finance Director Jordan Lee", "June
+            # Park"), a label ("Jordan Lee:", "Short Answer:"), or a run
+            # after "for" or after a dash, which may open a new clause ("Key
+            # facts - Receipts are required") or a list of names.
+            kind = "uncertain"
+        elif weak:
+            kind = "weak"
+        else:
+            kind = "person"
+        runs.append((" ".join(tokens), kind))
+    return runs
+
+
+def _normalise_inline(line: str) -> str:
+    """Typography to ASCII; drop inline code, images, HTML tags and emphasis;
+    a markdown link becomes its text."""
+    line = line.translate(_TYPOGRAPHY)
+    if "`" in line:
+        line = _CODE_SPAN_RE.sub("", line)
+    if "[" in line:
+        line = _LINK_RE.sub(r"\1", _IMAGE_RE.sub("", line))
+    if "<" in line:
+        line = _HTML_TAG_RE.sub("", line)
+    return _EMPHASIS_RE.sub("", line)
+
+
+def _strip_line_lead(line: str) -> str:
+    """Drop leading marker characters and one list enumerator."""
+    i, n = 0, len(line)
+    while i < n and not line[i].isalnum():
+        i += 1
+    enumerator = _ENUMERATOR_RE.match(line, i)
+    if enumerator:
+        i = enumerator.end()
+        while i < n and not line[i].isalnum():
+            i += 1
+    return line[i:]
+
+
+def _turn_runs(text: str) -> List[Tuple[str, str]]:
+    """TitleCase runs of one turn as ``(run, kind)`` after normalising it to
+    prose lines (see the section comment)."""
+    lines = _BR_TAG_RE.sub("\n", text or "").split("\n")
+    last = len(lines) - 1
+    while last > 0 and not lines[last].strip():
+        last -= 1
+    runs: List[Tuple[str, str]] = []
+
+    def _block_only(segment: str) -> None:
+        # Structure text: a person-shaped run blocks but is never offered.
+        runs.extend(
+            (run, "uncertain" if kind in _PERSON_SHAPED else kind)
+            for run, kind in _title_runs(_strip_line_lead(segment))
+        )
+
+    in_fence = False
+    for index, raw in enumerate(lines):
+        if not raw or raw.isspace():
+            continue
+        if _FENCE_RE.match(raw):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            _block_only(raw)  # fenced code: a draft email or template
+            continue
+        heading = _HEADING_RE.match(raw) is not None
+        line = _normalise_inline(raw)
+        if "|" in line:
+            # A table row, header included ("| Limit | Jordan Lee |").
+            for cell in line.split("|"):
+                _block_only(cell)
+            continue
+        line = _strip_line_lead(line)
+        structure = heading or (
+            index != last and not _TERMINAL_RE.search(line[-_TERMINAL_WINDOW:])
+        )
+        for run, kind in _title_runs(line):
+            if structure and kind in _PERSON_SHAPED:
+                kind = "uncertain"
+            runs.append((run, kind))
+    return runs
+
+
+def _is_acronym(word: str) -> bool:
+    """An all-caps "SHE" or "HE" is an acronym, not a pronoun.
+
+    All-caps HIS/HER/HIM/HERS stay pronouns: they read as emphasis, not acronyms.
+    """
+    return word in ("HE", "SHE")
+
+
+def _person_pronoun_matches(text: str) -> List["re.Match[str]"]:
+    return [m for m in _PERSON_PRONOUN_RE.finditer(text) if not _is_acronym(m.group(0))]
+
+
+def has_person_pronoun(text: str) -> bool:
+    """True when ``text`` uses he/she/him/her/his/hers (an all-caps "HE" or
+    "SHE" is an acronym and does not count)."""
+    return bool(text) and bool(_person_pronoun_matches(text))
+
+
+def _plural_looking(word: str) -> bool:
+    word = word.lower()
+    return len(word) > 3 and word.endswith("s") and word[-2] not in "siu'"
+
+
+def _question_antecedent(question: str, first: int) -> bool:
+    """True when the question itself may hold the antecedent of the pronoun
+    starting at ``first`` (question-side gate, see the section comment)."""
+    if _GENERIC_PAIR_RE.search(question):
+        return True  # "he or she", "his/her", "s/he"
+    prefix = question[:first]
+    if _INDEFINITE_ANTECEDENT_RE.search(prefix):
+        return True  # "If someone loses his badge, ..."
+    words = _GATE_WORD_RE.findall(prefix)
+    for index, word in enumerate(words[:-1]):
+        determiner = word.lower()
+        if determiner not in _DETERMINERS:
+            continue
+        if (
+            index == len(words) - 2
+            and determiner not in _SINGULAR_DETERMINERS
+            and _plural_looking(words[-1])
+            and prefix.rstrip().endswith(words[-1])
+        ):
+            continue  # "Do the employees she manages ...": plural, not the antecedent
+        return True  # "Can the CEO approve his ...", "My wife ... can she ..."
+    return False
+
+
+def extract_person_candidates(text: str) -> List[str]:
+    """Person-name candidates (weak ones included) in ``text``, in
+    first-mention order."""
+    return list(
+        dict.fromkeys(run for run, kind in _turn_runs(text) if kind in ("person", "weak"))
+    )
+
+
+def _entities(runs: List[Tuple[str, str]]) -> List[str]:
+    return list(dict.fromkeys(run.lower() for run, kind in runs if kind != "lone"))
+
+
+def substitute_person_pronouns(question: str, name: str) -> str:
+    """Replace he/she/him/her/his/hers with ``name`` (possessives get 's).
+
+    Used only to render the name a user selected in reply to a clarification
+    into the pending question.
+    """
+
+    def _sub(match: "re.Match[str]") -> str:
+        if _is_acronym(match.group(0)):
+            return match.group(0)
+        word = match.group(0).lower()
+        if word in ("his", "hers"):
+            return f"{name}'s"
+        if word == "her":
+            follower = re.match(r"\s+([A-Za-z]+)(?:\s+([A-Za-z]+))?", question[match.end():])
+            if follower:
+                after = follower.group(1).lower()
+                noun = (follower.group(2) or "").lower()
+                if after not in _OBJECT_FOLLOWERS or (
+                    after in _ORDINAL_FOLLOWERS and noun and noun not in _OBJECT_FOLLOWERS
+                ):
+                    return f"{name}'s"
+        return name
+
+    return _PERSON_PRONOUN_RE.sub(_sub, question)
+
+
+def analyze_pronoun_reference(question: str, history: List[dict]) -> Optional[dict]:
+    """Classify a person pronoun in ``question`` against prior turns.
+
+    Returns ``None`` when nothing triggers (no person pronoun, or the
+    question names a person itself). Otherwise a dict with ``status``:
+
+    * ``needs_clarification`` — the latest prior user turn changed topic
+      and two or more person candidates, at least one of them not weak, are
+      in the conversation;
+    * ``unambiguous`` — strict gate: one certain (not weak) candidate and
+      every name-like phrase in the history (candidates, weak, uncertain and
+      lone runs) is that name or a part of it; ``resolved`` names it. This is
+      a trace label only: the question is still searched as asked.
+
+    ``candidates`` lists every person candidate (the earlier entity stays in
+    the trace); ``earlier_entities`` the entities before the topic change.
+    Nothing is analysed when the question itself may hold the antecedent
+    (question-side gate, see the section comment).
+    """
+    if not question or len(question) > CLARIFICATION_MAX_QUESTION_CHARS:
+        return None
+    try:
+        question.encode("utf-8")
+    except UnicodeEncodeError:
+        return None  # a lone surrogate: no marker can be emitted or echoed
+    matches = _person_pronoun_matches(question)
+    if not matches or extract_person_candidates(question):
+        return None
+    if _question_antecedent(question, matches[0].start()):
+        return None
+    pronouns = [m.group(0).lower() for m in matches]
+    turns = [
+        (str(entry.get("role", "")), str(entry.get("content") or ""))
+        for entry in history or []
+        if isinstance(entry, dict)
+    ]
+    turn_runs = [_turn_runs(content) for _, content in turns]
+    candidates: List[str] = []
+    certain: set = set()
+    phrases: set = set()  # every name-like phrase in the history
+    for runs in turn_runs:
+        for run, kind in runs:
+            if kind != "other":
+                phrases.add(run)
+            if kind in ("person", "weak"):
+                candidates.append(run)
+                if kind == "person":
+                    certain.add(run)
+    # A run that another mention marks as a place, system or organisation
+    # ("Who manages the Austin site?") is not a person.
+    not_person = {run for runs in turn_runs for run, kind in runs if kind == "other"}
+    candidates = [
+        c for c in dict.fromkeys(candidates)
+        if len(c) <= CLARIFICATION_MAX_CANDIDATE_CHARS and c not in not_person
+    ]
+    user_indexes = [i for i, (role, _) in enumerate(turns) if role == "user"]
+    topic_change = False
+    earlier: List[str] = []
+    if user_indexes:
+        latest = user_indexes[-1]
+        for runs in turn_runs[:latest]:
+            earlier.extend(_entities(runs))
+        earlier = list(dict.fromkeys(earlier))
+        earlier_set = set(earlier)  # linear membership on uncapped history
+        topic_change = bool(earlier) and any(
+            entity not in earlier_set for entity in _entities(turn_runs[latest])
+        )
+    offered = candidates
+    if len(candidates) > CLARIFICATION_MAX_CANDIDATES:
+        # Certain names first (stable), so the slice never drops the certain
+        # name that lets the clarification gate below pass.
+        offered = [c for c in candidates if c in certain] + [
+            c for c in candidates if c not in certain
+        ]
+    base = {
+        "pronouns": list(dict.fromkeys(pronouns)),
+        "candidates": offered[:CLARIFICATION_MAX_CANDIDATES],
+        "topic_change": topic_change,
+        "earlier_entities": earlier,
+    }
+    if topic_change and len(candidates) >= 2 and certain.intersection(candidates):
+        return {**base, "status": "needs_clarification", "resolved": None}
+    sure = [c for c in candidates if c in certain]
+    if sure:
+        name = max(sure, key=lambda c: len(c.split()))  # first longest
+        tokens = set(name.split())
+        if all(tokens.issuperset(phrase.split()) for phrase in phrases):
+            return {**base, "status": "unambiguous", "resolved": name}
+    return None
+
+
+_CLARIFICATION_MARKER_CONTEXT = b"ragapp:clarification-marker:v1"
+
+
+def clarification_marker_digest(user_id, pending_question: str, candidates: List[str]) -> str:
+    """HMAC-SHA256 (64 hex chars) binding a clarification marker to the user
+    it was issued to.
+
+    Keyed by a per-purpose subkey of the deployment secret
+    (``derive_audit_key``: a changed ``JWT_SECRET_KEY``, else
+    ``ADMIN_SECRET_TOKEN``), so a client cannot mint a marker, and a marker
+    issued to one user (copied into another user's fork, for example) never
+    verifies for another. The session is deliberately not bound: the same
+    user's fork or reload still resumes. Rotating the secret invalidates
+    pending markers; the reply is then handled as a fresh question.
+    """
+    from app.services.audit_keys import derive_audit_key
+
+    key = hmac.new(derive_audit_key(), _CLARIFICATION_MARKER_CONTEXT, hashlib.sha256).digest()
+    message = json.dumps(
+        [None if user_id is None else str(user_id), pending_question, list(candidates)],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    return hmac.new(key, message.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def clarification_prompt(pronoun: str, candidates: List[str]) -> str:
+    """The short question returned instead of an answer when ambiguous."""
+    names = ", ".join(candidates[:-1]) + f" or {candidates[-1]}"
+    return f'Your question uses "{pronoun}", which could refer to {names}. Which person do you mean?'
+
+
+def _normalise_reply(text: str) -> str:
+    """Casefolded text with outer quotes/punctuation dropped and whitespace
+    collapsed ("  rowan. " -> "rowan")."""
+    text = text.translate(_TYPOGRAPHY).strip().strip("\"'.,;:!?()")
+    return " ".join(text.split()).casefold()
+
+
+def resolve_pending_clarification(
+    reply: str, marker: Optional[dict], *, user_id
+) -> Optional[dict]:
+    """Resolve the pending question of a clarification turn with the reply.
+
+    ``marker`` is the ``clarification`` echoed on the assistant message that
+    immediately precedes ``reply`` (untrusted client input). It is honoured
+    only when its ``pending_question_hash`` is the HMAC this server issued to
+    ``user_id`` for exactly that question and those candidates (see
+    ``clarification_marker_digest``). The marker applies only when the whole reply, normalised, is exactly one of
+    the offered candidates ("Rowan", "rowan."); the user-selected name is
+    then rendered into the pending question. Any other reply (a new
+    question, "not Rowan", "Rowan or Avery Chen", "Row") selects no one:
+    the marker is dropped and the reply is handled as a fresh question.
+    """
+    if not isinstance(marker, dict) or not isinstance(reply, str):
+        return None
+    pending = marker.get("pending_question")
+    digest = marker.get("pending_question_hash")
+    candidates = marker.get("candidates")
+    if (
+        not isinstance(pending, str)
+        or not pending
+        or not isinstance(digest, str)
+        or not isinstance(candidates, list)
+        or not all(isinstance(c, str) and c for c in candidates)
+    ):
+        return None
+    expected = clarification_marker_digest(user_id, pending, candidates)
+    if not hmac.compare_digest(digest.encode("utf-8", "surrogatepass"), expected.encode("ascii")):
+        return None
+    wanted = _normalise_reply(reply)
+    named = [c for c in candidates if _normalise_reply(c) == wanted] if wanted else []
+    if len(named) != 1:
+        return None
+    rewritten = substitute_person_pronouns(pending, named[0])
+    # Pronoun-to-name expansion must not lift the question past the bounds
+    # every live message obeys.
+    if len(rewritten) > min(CLARIFICATION_MAX_QUESTION_CHARS, settings.chat_message_max_chars):
+        return None
+    return {
+        "status": "clarification_resolved",
+        "candidates": candidates,
+        "resolved": named[0],
+        "rewritten_query": rewritten,
+    }
 
 
 # Trailing sentence punctuation only. str.rstrip on this set is exactly

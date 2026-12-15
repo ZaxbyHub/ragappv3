@@ -246,6 +246,12 @@ class _AllKeysEngine:
             "prompt_version": "pv-1",
             "ab_experiment_id": 7,
             "ab_variant": "b",
+            # Issue #1343 AC4: pending person-pronoun clarification marker.
+            "clarification": {
+                "candidates": ["Avery Chen", "Rowan"],
+                "pending_question": "q",
+                "pending_question_hash": "h",
+            },
         }
 
 
@@ -299,6 +305,10 @@ class TestDonePayloadParity:
         )
         assert model.citation_confidence == {"S1": 0.9}
         assert model.unverifiable_claims == ["u1"]
+        # Issue #1343: the stream forwards the engine's clarification marker
+        # in the shape ChatResponse validates.
+        marker = ChatResponse(content="answer", clarification=done["clarification"]).clarification
+        assert marker is not None and marker.candidates == ["Avery Chen", "Rowan"]
 
     @pytest.mark.asyncio
     async def test_stream_done_supplies_no_unmirrored_contract_keys(self):
