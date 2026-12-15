@@ -270,6 +270,11 @@ def draft_endpoints(monkeypatch):
         "editorial_chat_model": "m-editorial",
         "instant_chat_url": "http://instant.dns.test:8080",
         "instant_chat_model": "m-instant",
+        "draft_allowed_model_origins": [
+            "http://thinking.dns.test:8080",
+            "http://editorial.dns.test:8080",
+            "http://instant.dns.test:8080",
+        ],
     }.items():
         monkeypatch.setattr(settings, field, value)
 
