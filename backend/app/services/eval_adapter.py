@@ -44,6 +44,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import uuid
 from dataclasses import dataclass, field
@@ -55,11 +56,12 @@ from app.config import settings
 
 # Metric primitives — imported at top level so the pure eval functions are
 # available before any service class is instantiated.
-from app.services.eval_compare import environment_fingerprint
+from app.services.eval_compare import environment_fingerprint, load_run_report
 from app.services.eval_metrics import FILE_RANK_METRIC_VERSION
 from app.services.eval_metrics import mean_reciprocal_rank as _mrr
 from app.services.eval_metrics import ndcg_at_k as _ndcg
 from app.services.eval_metrics import recall_at_k as _recall
+from app.services.evidence_trace import EvidenceLedger, bind_ledger, first_divergence
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +132,8 @@ class RetrievedRanking:
     artifact_ids: List[str] = field(default_factory=list)
     status: str = "ok"  # "ok" | "partial" | "unavailable"
     file_rank_slots: tuple[str | None, ...] | None = None
+    # Issue #1343: serialized per-query evidence ledger (None = none recorded).
+    evidence: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -161,6 +165,10 @@ class QueryMetrics:
     artifact_ids: List[str] = field(default_factory=list)
     status: str = "ok"  # "ok" | "partial" | "unavailable"
     effective_top_k: int | None = None
+    # Issue #1343: the retrieved file ids (top_k) and the serialized evidence
+    # ledger, so a later run can attribute a regression against this one.
+    retrieved_ids: List[str] = field(default_factory=list)
+    evidence: Optional[Dict[str, Any]] = None
 
 
 # Issue #718: module-level persistence lock — one lock per adapter instance
@@ -194,10 +202,14 @@ class RunResult:
     recall_mean: Optional[float] = None
     progress_events: List[ProgressEvent] = field(default_factory=list)
     metric_version: str = FILE_RANK_METRIC_VERSION
+    # Issue #1343: the vault the live run retrieved from (None = all vaults);
+    # a baseline comparison is only meaningful within the same scope.
+    vault_id: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "run_id": self.run_id,
+            "vault_id": self.vault_id,
             "timestamp": self.timestamp,
             "release_id": self.release_id,
             "top_k": self.top_k,
@@ -423,6 +435,8 @@ class LiveEvalAdapter:
                     artifact_ids=list(ranking.artifact_ids) if ranking else [],
                     status=ranking.status if ranking else "unavailable",
                     effective_top_k=min(len(slots), requested_top_k) if not_outage else None,
+                    retrieved_ids=list(ranking.retrieved_ids[:requested_top_k]) if ranking else [],
+                    evidence=ranking.evidence if ranking else None,
                 )
             )
 
@@ -489,12 +503,16 @@ class LiveEvalAdapter:
             # back to the legacy file_ids call for mocks that only implement it.
             outcome = getattr(rag_engine, "retrieve_eval_results", None)
             file_rank_slots = None
+            # Issue #1343: the retrieval records its stages into this
+            # per-query ledger (bound around a single non-yielding await).
+            ledger = EvidenceLedger()
             if outcome is not None:
-                res = await outcome(
-                    query=item.query,
-                    vault_id=vault_id,
-                    top_k=requested_top_k,
-                )
+                with bind_ledger(ledger):
+                    res = await outcome(
+                        query=item.query,
+                        vault_id=vault_id,
+                        top_k=requested_top_k,
+                    )
                 retrieved_ids = list(res.retrieved_ids)
                 artifact_ids = list(res.artifact_ids)
                 status = res.status
@@ -502,11 +520,12 @@ class LiveEvalAdapter:
                 if isinstance(raw_slots, tuple):
                     file_rank_slots = raw_slots
             else:
-                retrieved_ids = await rag_engine.query_retrieve_only(
-                    query=item.query,
-                    vault_id=vault_id,
-                    top_k=requested_top_k,
-                )
+                with bind_ledger(ledger):
+                    retrieved_ids = await rag_engine.query_retrieve_only(
+                        query=item.query,
+                        vault_id=vault_id,
+                        top_k=requested_top_k,
+                    )
                 artifact_ids = []
                 status = "ok"
 
@@ -519,6 +538,7 @@ class LiveEvalAdapter:
                     artifact_ids=artifact_ids,
                     status=status,
                     file_rank_slots=file_rank_slots,
+                    evidence=ledger.to_dict() if ledger.stages or ledger.gate else None,
                 )
             )
 
@@ -537,6 +557,8 @@ class LiveEvalAdapter:
             top_k_override=requested_top_k,
             release_id=release_id,
         )
+
+        result.vault_id = vault_id
 
         # Persist; surface the outcome so the route can report
         # ``persisted`` (issue #718: a silent persistence failure must not
@@ -621,9 +643,104 @@ class LiveEvalAdapter:
             return None
 
 
+# ---------------------------------------------------------------------------
+# Baseline regression attribution (issue #1343)
+# ---------------------------------------------------------------------------
+
+#: Shape of a run id minted by ``score_run`` (``uuid4()`` prefix).
+_RUN_ID_RE = re.compile(r"[0-9a-f]{8}")
+
+
+class InvalidRunId(ValueError):
+    """The run id does not have the shape ``score_run`` mints."""
+
+
+class BaselineScopeMismatch(ValueError):
+    """The stored run retrieved from a different vault scope."""
+
+
+def load_run_query_metrics(
+    run_id: str, *, vault_id: Optional[int] = None
+) -> Dict[str, Dict[str, Any]]:
+    """Per-query metric records of a stored run, keyed by benchmark item id.
+
+    Raises ``InvalidRunId`` for an id that is not 8 lowercase hex characters
+    (so it can never name a path outside the runs directory) and
+    ``FileNotFoundError`` when no ``runs-<run_id>.json`` report exists.
+    ``load_run_report`` validates the report envelope first. Raises
+    ``BaselineScopeMismatch`` when the stored run records a different
+    ``vault_id`` (a record from before #1343 has none and no ledgers, so it
+    loads and attributes nothing).
+    """
+    if not _RUN_ID_RE.fullmatch(run_id):
+        raise InvalidRunId(run_id)
+    path = _get_runs_dir() / f"runs-{run_id}.json"
+    if not path.is_file():
+        raise FileNotFoundError(path.name)
+    load_run_report(path)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if "vault_id" in report and report["vault_id"] != vault_id:
+        raise BaselineScopeMismatch(run_id)
+    records = report.get("query_metrics") or []
+    return {
+        str(record["query_id"]): record
+        for record in records
+        if isinstance(record, dict) and "query_id" in record
+    }
+
+
+def _ledger(record: Optional[Dict[str, Any]]) -> Optional[EvidenceLedger]:
+    evidence = record.get("evidence") if record else None
+    if not isinstance(evidence, dict):
+        return None
+    try:
+        return EvidenceLedger.from_dict(evidence)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        logger.warning("eval baseline: unreadable evidence ledger ignored")
+        return None
+
+
+def attribute_regressions(
+    benchmark: Sequence[BenchmarkItem],
+    baseline: Dict[str, Dict[str, Any]],
+    candidate: RunResult,
+) -> Dict[str, Optional[List[Dict[str, Optional[str]]]]]:
+    """Attribute each baseline-to-candidate retrieval regression to a stage.
+
+    For every benchmark item present in both runs, each relevant id the
+    baseline retrieved (within its top_k) and the candidate did not gets
+    ``{"file_id", "stage"}``, the stage from :func:`first_divergence`
+    (``None`` when the ledgers agree). An item missing from the baseline, or
+    without a ledger on either side, maps to ``None``.
+    """
+    candidates = {query.query_id: query for query in candidate.query_metrics}
+    attributed: Dict[str, Optional[List[Dict[str, Optional[str]]]]] = {}
+    for item in benchmark:
+        record = baseline.get(item.id)
+        query = candidates.get(item.id)
+        if query is None:
+            continue
+        base_ledger = _ledger(record)
+        cand_ledger = _ledger({"evidence": query.evidence})
+        if base_ledger is None or cand_ledger is None:
+            attributed[item.id] = None
+            continue
+        base_ids = {str(file_id) for file_id in record.get("retrieved_ids") or []}
+        attributed[item.id] = [
+            {
+                "file_id": file_id,
+                "stage": first_divergence(base_ledger, cand_ledger, file_id=file_id),
+            }
+            for file_id in dict.fromkeys(item.relevant_ids)
+            if file_id in base_ids and file_id not in query.retrieved_ids
+        ]
+    return attributed
+
+
 __all__ = [
     "ALL_STAGES",
     "BenchmarkItem",
+    "InvalidRunId",
     "LiveEvalAdapter",
     "ProgressEvent",
     "QueryMetrics",
@@ -632,4 +749,6 @@ __all__ = [
     "STAGE_DRAFTING",
     "STAGE_READING",
     "STAGE_SEARCHING",
+    "attribute_regressions",
+    "load_run_query_metrics",
 ]

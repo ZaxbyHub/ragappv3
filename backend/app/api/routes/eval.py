@@ -601,6 +601,14 @@ class LiveEvalRequest(BaseModel):
         le=200,
         description="Override recall@k / nDCG@k k value (issue #718: ceiling)",
     )
+    baseline_run_id: Optional[str] = Field(
+        None,
+        description=(
+            "Issue #1343: a stored run to compare against; each relevant id it "
+            "retrieved and this run did not is attributed to the first "
+            "evidence-ledger stage where the two runs diverge"
+        ),
+    )
 
     @model_validator(mode="after")
     def _reject_duplicate_benchmark_ids(self) -> "LiveEvalRequest":
@@ -623,7 +631,11 @@ class LiveEvalResponse(BaseModel):
     top_k: int = Field(description="Requested cutoff for recall and nDCG")
     metric_version: str = Field(description="Version of the file-ranking metrics")
     query_metrics: List[Dict[str, Any]] = Field(
-        description="Per-query metrics including effective_top_k (scored rank slots)"
+        description=(
+            "Per-query metrics including effective_top_k (scored rank slots), "
+            "retrieved_ids, the evidence ledger and, with baseline_run_id, "
+            "divergence"
+        )
     )
     mrr_mean: Optional[float] = Field(None, description="Mean Reciprocal Rank")
     ndcg_mean: Optional[float] = Field(None, description="Mean nDCG@k")
@@ -664,11 +676,27 @@ async def live_eval(
     Returns:
         LiveEvalResponse with run metadata and computed metrics.
 
+    With ``baseline_run_id``, each per-query record also carries
+    ``divergence``: for every relevant id the baseline run retrieved and this
+    run did not, ``{"file_id", "stage"}`` with the first evidence-ledger stage
+    where the two runs diverge (``stage`` is null when the ledgers agree).
+    ``divergence`` is null for an item missing from the baseline run or
+    without a ledger on either side.
+
     Raises:
-        HTTPException: 501 if eval is disabled, 500 on internal failure.
+        HTTPException: 501 if eval is disabled, 400 for a malformed or
+        unreadable baseline run, 404 for an unknown one, 500 on internal
+        failure.
     """
     from app.config import settings
-    from app.services.eval_adapter import BenchmarkItem, LiveEvalAdapter
+    from app.services.eval_adapter import (
+        BaselineScopeMismatch,
+        BenchmarkItem,
+        InvalidRunId,
+        LiveEvalAdapter,
+        attribute_regressions,
+        load_run_query_metrics,
+    )
 
     if not settings.eval_enabled:
         raise HTTPException(
@@ -678,6 +706,23 @@ async def live_eval(
                 "Set EVAL_ENABLED=true to enable."
             ),
         )
+
+    baseline: Optional[Dict[str, Dict[str, Any]]] = None
+    if request.baseline_run_id is not None:
+        try:
+            baseline = load_run_query_metrics(
+                request.baseline_run_id, vault_id=request.vault_id
+            )
+        except InvalidRunId:
+            raise HTTPException(status_code=400, detail="Invalid baseline_run_id")
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Baseline run not found")
+        except BaselineScopeMismatch:
+            raise HTTPException(
+                status_code=400, detail="Baseline run used a different vault_id"
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Baseline run report is unreadable")
 
     try:
         # Build the adapter
@@ -711,13 +756,19 @@ async def live_eval(
                 "Live eval run %s completed but the run record was NOT persisted",
                 result.run_id,
             )
+        query_metrics = [dict(qm.__dict__) for qm in result.query_metrics]
+        if baseline is not None:
+            divergence = attribute_regressions(benchmark_items, baseline, result)
+            for record in query_metrics:
+                if record["query_id"] in divergence:
+                    record["divergence"] = divergence[record["query_id"]]
         return LiveEvalResponse(
             run_id=result.run_id,
             timestamp=result.timestamp,
             release_id=result.release_id,
             top_k=result.top_k,
             metric_version=result.metric_version,
-            query_metrics=[qm.__dict__ for qm in result.query_metrics],
+            query_metrics=query_metrics,
             mrr_mean=result.mrr_mean,
             ndcg_mean=result.ndcg_mean,
             recall_mean=result.recall_mean,

@@ -5294,6 +5294,12 @@ class RAGEngine:
         # Fetch indexed file IDs for atomic visibility filter (Issue #13) and
         # the superseded set (issue #1343 AC5) through the shared helper.
         indexed_file_ids, superseded_ids = await load_retrieval_visibility(self, vault_id)
+        # Issue #1343: the live eval runner binds a per-query ledger.
+        ledger = active_ledger()
+        if ledger is not None:
+            ledger.indexed_file_ids = (
+                set(indexed_file_ids) if indexed_file_ids is not None else None
+            )
 
         try:
             # Build query embeddings (shared with retrieve_sources' document
@@ -5317,6 +5323,8 @@ class RAGEngine:
             # failure) must be `unavailable`, not an empty result that looks like
             # zero recall (and not an exception that aborts the eval run).
             logger.warning("retrieve_eval: retrieval unavailable (%s)", exc)
+            if ledger is not None:
+                ledger.gate = "search_error"
             return RetrievalOutcome(status="unavailable")
 
         vector_results = exclude_superseded(vector_results, superseded_ids)

@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 119645,
+      "loc": 119845,
       "nosec": 0,
       "skipped_tests": 77
     },
@@ -231,7 +231,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 592,
+      "loc": 641,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1245,7 +1245,7 @@
       "SEVERITY.LOW": 3,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 457,
+      "loc": 549,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1297,7 +1297,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 220,
+      "loc": 272,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1622,7 +1622,7 @@
       "SEVERITY.LOW": 19,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4274,
+      "loc": 4281,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -3853,7 +3853,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "46 import os\n47 import subprocess\n48 import uuid\n",
+      "code": "47 import re\n48 import subprocess\n49 import uuid\n",
       "col_offset": 0,
       "end_col_offset": 17,
       "filename": "backend/app/services/eval_adapter.py",
@@ -3864,16 +3864,16 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Consider possible security implications associated with the subprocess module.",
-      "line_number": 47,
+      "line_number": 48,
       "line_range": [
-        47
+        48
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_imports.html#b404-import-subprocess",
       "test_id": "B404",
       "test_name": "blacklist"
     },
     {
-      "code": "238     try:\n239         result = subprocess.run(\n240             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n241             capture_output=True,\n242             text=True,\n243             timeout=10,\n244             cwd=settings.data_dir.parent,  # repo root\n245         )\n246         # A successful git with non-empty output is the release id. An empty\n",
+      "code": "250     try:\n251         result = subprocess.run(\n252             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n253             capture_output=True,\n254             text=True,\n255             timeout=10,\n256             cwd=settings.data_dir.parent,  # repo root\n257         )\n258         # A successful git with non-empty output is the release id. An empty\n",
       "col_offset": 17,
       "end_col_offset": 9,
       "filename": "backend/app/services/eval_adapter.py",
@@ -3884,22 +3884,22 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Starting a process with a partial executable path",
-      "line_number": 239,
+      "line_number": 251,
       "line_range": [
-        239,
-        240,
-        241,
-        242,
-        243,
-        244,
-        245
+        251,
+        252,
+        253,
+        254,
+        255,
+        256,
+        257
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b607_start_process_with_partial_path.html",
       "test_id": "B607",
       "test_name": "start_process_with_partial_path"
     },
     {
-      "code": "238     try:\n239         result = subprocess.run(\n240             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n241             capture_output=True,\n242             text=True,\n243             timeout=10,\n244             cwd=settings.data_dir.parent,  # repo root\n245         )\n246         # A successful git with non-empty output is the release id. An empty\n",
+      "code": "250     try:\n251         result = subprocess.run(\n252             [\"git\", \"rev-parse\", \"--short\", \"HEAD\"],\n253             capture_output=True,\n254             text=True,\n255             timeout=10,\n256             cwd=settings.data_dir.parent,  # repo root\n257         )\n258         # A successful git with non-empty output is the release id. An empty\n",
       "col_offset": 17,
       "end_col_offset": 9,
       "filename": "backend/app/services/eval_adapter.py",
@@ -3910,15 +3910,15 @@
       },
       "issue_severity": "LOW",
       "issue_text": "subprocess call - check for execution of untrusted input.",
-      "line_number": 239,
+      "line_number": 251,
       "line_range": [
-        239,
-        240,
-        241,
-        242,
-        243,
-        244,
-        245
+        251,
+        252,
+        253,
+        254,
+        255,
+        256,
+        257
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b603_subprocess_without_shell_equals_true.html",
       "test_id": "B603",

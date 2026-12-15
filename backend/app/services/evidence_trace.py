@@ -28,6 +28,10 @@ else ``scope`` for a file outside ``scope_file_ids``; else the
 ``indexed_file_ids``, otherwise ``absent``. Comparing that per-target answer
 across the payloads of two paths (chat, selected chat, agent, POST /search)
 gives the stage where they first diverge for that target.
+
+:func:`first_divergence` makes that comparison on two ledgers (rebuilt with
+:meth:`EvidenceLedger.from_dict`); the live eval runner uses it to attribute a
+baseline-to-candidate retrieval regression to a stage.
 """
 
 from __future__ import annotations
@@ -204,6 +208,28 @@ class EvidenceLedger:
         stages = [stage for stage in stages if stage in order]
         return max(stages, key=order.__getitem__) if stages else None
 
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "EvidenceLedger":
+        """Rebuild a ledger from :meth:`to_dict` output (``omissions`` is
+        derived, so it is recomputed rather than read)."""
+        ledger = cls()
+        for stage, entries in data["stages"].items():
+            ledger.record(
+                stage, ((entry["chunk_id"], entry["file_id"]) for entry in entries)
+            )
+        ledger.gate = data.get("gate")
+        for name in ("scope_file_ids", "indexed_file_ids"):
+            value = data.get(name)
+            setattr(ledger, name, set(value) if value is not None else None)
+        ledger.labels = dict(data.get("labels") or {})
+        ledger.revisions = {
+            key: dict(value) for key, value in (data.get("revisions") or {}).items()
+        }
+        ledger.children = {
+            key: cls.from_dict(child) for key, child in (data.get("children") or {}).items()
+        }
+        return ledger
+
     def to_dict(self) -> Dict[str, Any]:
         first = next(iter(self.stages.values()), [])
         return {
@@ -234,6 +260,36 @@ def _file_id_from_chunk(chunk_id: Optional[str]) -> Optional[str]:
     return chunk_id.split("_", 1)[0] if chunk_id and "_" in chunk_id else None
 
 
+def first_divergence(
+    reference: EvidenceLedger,
+    other: EvidenceLedger,
+    *,
+    chunk_id: Optional[str] = None,
+    file_id: Optional[str] = None,
+) -> Optional[str]:
+    """First canonical stage where the target's presence differs between two runs.
+
+    Gates compare first; afterwards only stages recorded on BOTH ledgers are
+    compared (a stage one path never runs is not applicable there). A
+    divergence at a merge stage (``subquery_fuse``/``agent_rounds``) is
+    attributed, like :meth:`EvidenceLedger.first_omission`, to the latest
+    child stage that dropped the target on the side that lost it.
+    """
+    file_id = file_id or _file_id_from_chunk(chunk_id)
+    for gate in GATE_STAGES:
+        if reference._gate_blocks(gate, file_id) != other._gate_blocks(gate, file_id):
+            return gate
+    for stage in CANONICAL_STAGES[len(GATE_STAGES):]:
+        if stage in reference.stages and stage in other.stages:
+            kept = reference._contains(stage, chunk_id, file_id)
+            if kept != other._contains(stage, chunk_id, file_id):
+                if stage in _MERGE_STAGES:
+                    lost = other if kept else reference
+                    return lost._child_omission(chunk_id, file_id) or stage
+                return stage
+    return None
+
+
 def active_ledger() -> Optional[EvidenceLedger]:
     return _ACTIVE_LEDGER.get()
 
@@ -262,6 +318,7 @@ __all__ = [
     "active_ledger",
     "bind_ledger",
     "chunk_hash8",
+    "first_divergence",
     "record_stage",
     "row_identity",
 ]
