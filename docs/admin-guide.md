@@ -1254,6 +1254,49 @@ implemented (the `service_accounts` table carries scopes, not vault
 bindings); the unified-search chat arm is the one exception and never
 returns other users' chat-session rows to an SA key.
 
+**MCP `retrieval` pages (#1348).** `retrieval` requires `query` and
+`vault_id` and accepts three optional arguments; any other key, including
+`top_k`, is a `400`.
+
+- `max_bytes` caps the whole response body. The default and ceiling is 16384
+  bytes. The minimum is the envelope floor, which `GET /api/mcp/tools`
+  publishes as the schema `minimum`. Values outside that range are a `400`.
+  The floor is the smallest budget that fits every fixed error result and
+  one result whose chunk id is at most 128 bytes (the app generates far
+  shorter ids). A stored row whose id is too long to fit even with an empty
+  preview is skipped and counted under `omitted.budget`.
+- `cursor` continues from a previous page (`result.metadata.cursor`). A
+  cursor for another query or vault, or with an offset past the end of its
+  result set, is a `400`.
+- `open` takes a result's chunk id and returns that passage as a span
+  bounded by the budget, with its source label and revision. Pass the page's
+  `result.metadata.page_cursor` to get the label back. A missing chunk, a
+  chunk in another vault and a chunk the caller cannot read all return the
+  same `success: false` result. A readable match that cannot fit the budget
+  even with an empty span returns `error: "match exceeds max_bytes"`.
+
+Each result row has a byte-clipped `preview` and a `revision` (`file_hash`,
+`chunk_hash8`). `result.metadata` reports:
+
+- `status`: `complete`, `empty`, `incomplete` (retrieval degraded; `degraded`
+  names why), `clipped` (the budget withheld rows or shortened a preview) or
+  `stale`.
+- `considered`, `unique_documents`, `eligible`, `offset`, `returned` and
+  `remaining`, and `omitted`, a count per reason: `rank_cap`, `token_pack`,
+  `group_dedup`, `rerank_cut`, `threshold`, `visibility`, `supersession` or
+  `budget`.
+- `next_action`: `continue`, `open_match`, `narrow_query`, `restart` or
+  `none`.
+
+Cursors are unsigned and hold no server state. A continuation runs the
+search again, and if the ordered result list or the effective retrieval
+settings changed, it returns `stale` with no rows and `next_action:
+restart`. The `output` text no longer repeats the query.
+
+Engine-path rows no longer carry `snippet`, `metadata`, `chunk_bbox` or a
+top-level `file_hash`. This is a breaking change for MCP clients: read
+`preview` and `revision.file_hash` instead.
+
 ### Organization Invites
 
 Organization invites allow admins to invite users via a token-based flow with expiry and revocation.

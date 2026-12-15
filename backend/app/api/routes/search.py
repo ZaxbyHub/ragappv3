@@ -9,6 +9,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -289,6 +290,91 @@ async def search(
         raise HTTPException(status_code=500, detail="Internal error during search")
 
 
+@dataclass(frozen=True)
+class ReadableChunk:
+    """A chunk the caller may read, resolved by :func:`resolve_readable_chunk`."""
+
+    chunk: Any
+    metadata: Dict[str, Any]
+    file_id: str
+    filename: str
+    vault_id: int
+
+
+async def resolve_readable_chunk(
+    chunk_id: str,
+    *,
+    user: dict,
+    db: Any,
+    vector_store: Any,
+    evaluate: Callable,
+) -> Optional[ReadableChunk]:
+    """Look up one chunk by id and enforce vault read (GET .../context logic).
+
+    Shared by GET /search/chunks/{chunk_id}/context and the MCP retrieval
+    ``open`` argument (issue #1348). Returns None for every not-readable
+    outcome — unknown id, no ``files`` row, no vault, or a vault-read denial —
+    so callers can answer missing and denied identically. A vector-store
+    failure propagates as :class:`VectorStoreError` (unavailability, not
+    absence).
+    """
+    # Exact-match lookup first (preserves precedence for current ids).
+    chunks = await vector_store.get_chunks_by_uid([chunk_id])
+    if not chunks:
+        # PRR-010: a caller (e.g. a persisted chat source captured before
+        # a reprocess) may hold an id whose hash segment no longer
+        # matches the stored uid. Retry once with the reupload hash
+        # segment stripped so those legacy-format counterparts resolve
+        # instead of 404ing. Ids without a hash segment are unchanged by
+        # the strip, so the retry is skipped entirely for them.
+        normalized_id = _strip_reupload_hash(chunk_id)
+        if normalized_id != chunk_id:
+            chunks = await vector_store.get_chunks_by_uid([normalized_id])
+    if not chunks:
+        return None
+
+    chunk = chunks[0]
+    metadata = _parse_metadata(chunk)
+    file_id = str(_record_get(chunk, "file_id", metadata.get("file_id", "")) or "")
+    filename = (
+        metadata.get("source_file")
+        or metadata.get("filename")
+        or metadata.get("section_title")
+        or "Unknown document"
+    )
+
+    file_id_int = _coerce_int(file_id)
+    if file_id_int is None:
+        return None
+
+    cursor = await to_thread_on_connection(db,
+        db.execute,
+        "SELECT file_name, vault_id FROM files WHERE id = ?",
+        (file_id_int,),
+    )
+    row = await to_thread_on_connection(db, cursor.fetchone)
+    if not row:
+        return None
+
+    # PR #481 (PRR-001): prefer the DB file_name; if it's NULL/empty, fall back to
+    # the metadata-derived name but SANITIZE it so a stored server-absolute
+    # ``source_file`` never reaches the wire filename field.
+    filename = row["file_name"] or sanitize_wire_filename(filename)
+    vault_id = _coerce_int(row["vault_id"])
+    if vault_id is None:
+        return None
+
+    if not await evaluate(user, "vault", vault_id, "read"):
+        return None
+    return ReadableChunk(
+        chunk=chunk,
+        metadata=metadata,
+        file_id=file_id,
+        filename=str(filename),
+        vault_id=vault_id,
+    )
+
+
 @router.get("/search/chunks/{chunk_id}/context", response_model=ChunkContextResponse)
 async def get_chunk_context(
     chunk_id: str,
@@ -308,18 +394,9 @@ async def get_chunk_context(
     query performance characteristics.
     """
     try:
-        # Exact-match lookup first (preserves precedence for current ids).
-        chunks = await vector_store.get_chunks_by_uid([chunk_id])
-        if not chunks:
-            # PRR-010: a caller (e.g. a persisted chat source captured before
-            # a reprocess) may hold an id whose hash segment no longer
-            # matches the stored uid. Retry once with the reupload hash
-            # segment stripped so those legacy-format counterparts resolve
-            # instead of 404ing. Ids without a hash segment are unchanged by
-            # the strip, so the retry is skipped entirely for them.
-            normalized_id = _strip_reupload_hash(chunk_id)
-            if normalized_id != chunk_id:
-                chunks = await vector_store.get_chunks_by_uid([normalized_id])
+        resolved = await resolve_readable_chunk(
+            chunk_id, user=user, db=db, vector_store=vector_store, evaluate=evaluate
+        )
     except VectorStoreError:
         # Issue #718: a store failure is unavailability, not absence — 503
         # with a fixed generic detail (no exception text; the old branch was
@@ -328,44 +405,14 @@ async def get_chunk_context(
             "Chunk context lookup failed: vector store unavailable", exc_info=True
         )
         raise HTTPException(status_code=503, detail="vector store unavailable")
-
-    if not chunks:
+    if resolved is None:
         raise HTTPException(status_code=404, detail="Chunk not found")
-
-    chunk = chunks[0]
-    metadata = _parse_metadata(chunk)
-    file_id = str(_record_get(chunk, "file_id", metadata.get("file_id", "")) or "")
-    vault_id = _coerce_int(_record_get(chunk, "vault_id", metadata.get("vault_id")))
-    filename = (
-        metadata.get("source_file")
-        or metadata.get("filename")
-        or metadata.get("section_title")
-        or "Unknown document"
+    chunk, metadata, file_id, filename = (
+        resolved.chunk,
+        resolved.metadata,
+        resolved.file_id,
+        resolved.filename,
     )
-
-    file_id_int = _coerce_int(file_id)
-    if file_id_int is None:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-
-    cursor = await to_thread_on_connection(db,
-        db.execute,
-        "SELECT file_name, vault_id FROM files WHERE id = ?",
-        (file_id_int,),
-    )
-    row = await to_thread_on_connection(db, cursor.fetchone)
-    if not row:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-
-    # PR #481 (PRR-001): prefer the DB file_name; if it's NULL/empty, fall back to
-    # the metadata-derived name but SANITIZE it so a stored server-absolute
-    # ``source_file`` never reaches the wire filename field.
-    filename = row["file_name"] or sanitize_wire_filename(filename)
-    vault_id = _coerce_int(row["vault_id"])
-    if vault_id is None:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-
-    if not await evaluate(user, "vault", vault_id, "read"):
-        raise HTTPException(status_code=404, detail="Chunk not found")
 
     chunk_text = str(_record_get(chunk, "text", "") or "")
     parent_window_text = metadata.get("parent_window_text")

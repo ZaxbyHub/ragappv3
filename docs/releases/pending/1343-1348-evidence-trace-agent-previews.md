@@ -1,4 +1,4 @@
-# Evidence traces, supersession and pronoun clarification (#1343)
+# Evidence traces, supersession, pronoun clarification and agent previews (#1343, #1348)
 
 ## #1343 — Evidence trace, supersession and retrieval visibility
 
@@ -39,3 +39,38 @@
 
 - The MCP retrieval fallback used before the engine is initialized does not apply the visibility filter, because there is no engine to read file status from.
 - The clarification marker's hash is a consistency check, not a signature. A client that edits its own history can at most change its own retrieval query.
+
+## #1348 — Bounded evidence previews and continuation guidance for agents
+
+### What changed
+
+- **MCP `retrieval` arguments.** `retrieval` still requires `query` and `vault_id`. It now also accepts `max_bytes`, `cursor` and `open`, all optional. Any other key is a `400`, as before; `top_k` is still rejected. This relaxes the exact-key-set rule from #805 to required ⊆ given ⊆ allowed, and `GET /api/mcp/tools` advertises the new properties.
+- **Byte budget.** `max_bytes` caps the rendered response body, measured on the bytes actually sent. The default and ceiling is a code constant of 16384 bytes, not a setting. The minimum is the envelope floor: the larger of a worst-case page with one result and an empty preview, and every fixed envelope (stale, not found, over budget, unavailable). It is computed in code and published as the schema `minimum`. A value below the floor or above the ceiling is a `400`. Rows that do not fit move to the next page. Previews, and the bounded fields `filename` and `section`, are clipped by bytes on character boundaries, so a multi-byte character is never split.
+- **Breaking change for MCP clients: result rows.** Engine-path rows now use the same bounded shape as the pre-engine fallback (maintainer decision: accept and document). Each row has `source_label`, `id`, `file_id`, `vault_id`, `filename`, `section`, `page_number`, `score`, `score_type`, `revision` (`file_hash`, `chunk_hash8`), `preview` and `preview_clipped`. The earlier `snippet`, `metadata`, `chunk_bbox` and top-level `file_hash` fields are **removed** from MCP rows. Clients should read `preview` instead of `snippet` and `revision.file_hash` instead of `file_hash`; `metadata` and `chunk_bbox` have no MCP replacement (use the document routes). The answer-time `file_hash` is stamped the same way as for the agentic retrieval tool. `output` no longer repeats the query.
+- **Accounting and guidance.** The result payload gains an additive `metadata` object, which is empty for `wiki_read`. It reports:
+  - `status`: `complete`, `empty`, `incomplete` (a swallowed search error, a failed lexical arm or a dropped query variant, named in `degraded`), `clipped` or `stale`.
+  - `considered`, the rows the search surfaced, and `unique_documents`, the distinct files among them.
+  - `eligible`, `offset`, `returned` and `remaining`.
+  - `omitted`, a count per reason: `rank_cap`, `token_pack`, `group_dedup`, `rerank_cut`, `threshold`, `visibility`, `supersession` or `budget`.
+  - `next_action`: `continue`, `open_match`, `narrow_query`, `restart` or `none`.
+  - `cursor` (the next page) and `page_cursor` (this page).
+
+  The counts on every result page (not the `stale` result, which carries no counts) satisfy `considered == offset + returned + remaining + sum(omitted)`.
+- **Continuation.** The cursor is unsigned and opaque, and holds no server state. It carries a hash of the query and vault, the offset, and a digest of the ordered eligible ids plus the effective parameters (result cap, distance threshold, rerank and hybrid status). Each continuation runs the search again. If the digest changed, the result is `stale` with no rows and `next_action: restart`. Source labels are positional over the snapshot, so page 2 continues the S numbering. A cursor issued for another query or vault, one that does not decode, or one whose offset points past the end of its unchanged snapshot (only a forged cursor can) is a `400`.
+- **Opening a match.** `open` takes a chunk id and returns its supporting span, bounded by the budget, with its source label and revision. These equal the values on the search page. The label comes back only when the page's `page_cursor` is passed. The lookup and vault check are shared with `GET /api/search/chunks/{chunk_id}/context`. A missing chunk, a chunk in another vault and a chunk the caller cannot read all return the same `success: false`, `error: "match not found"` result.
+- No new MCP tool. The allowlist is still exactly `retrieval` and `wiki_read`.
+
+### Tests
+
+- `backend/tests/meridian_audit/test_a8.py` (`test_a8_ac01`…`test_a8_ac03`) drives `POST /api/mcp/tools/call` on the real app, with a real LanceDB store and SQLite `files` rows. All fixtures are **synthetic**: an invented ledger corpus with multi-byte text and a token-hash embedder. The adverse controls cover:
+  - a budget that the result exceeds, the floor, and below-floor and above-ceiling `400`s;
+  - missing, other-vault and denied `open` calls giving byte-identical bodies;
+  - stale snapshots after a same-vault matching ingest and after a parameter change, and not stale after a same-vault non-matching ingest or another vault's ingest;
+  - `empty` against `incomplete` from an injected search failure;
+  - a full cursor walk that returns every eligible row exactly once.
+
+### Known caveats
+
+- Before the engine is initialized, the MCP fallback has no visibility, threshold or file-hash stage. Every row it finds is eligible, nothing is reported as omitted, `revision.file_hash` is `null`, and the result is never `incomplete`.
+- The envelope floor assumes chunk ids of at most 128 bytes (the app generates far shorter ones). A longer stored id is still held to the budget. On a page, a row that cannot fit even with an empty preview is skipped and counted under `omitted.budget`, and the cursor moves past it. An `open` of such a chunk that cannot fit even with an empty span returns a fixed `success: false`, `error: "match exceeds max_bytes"` result. Only a caller who can read the chunk gets this result, so it reveals nothing that the identical missing and denied results hide.
+- Each continuation and each labelled `open` runs the search again.
