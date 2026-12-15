@@ -68,10 +68,9 @@ backfill heals them (same outcome as a down embedding service before);
 no `query_embedding` now logs a WARNING naming the required helper.
 
 ## Known limitations
-- A provider that rejects the `reasoning_effort` field on the evaluator path
-  (enum-validating servers older than their `"none"` support) fails every
-  retrieval evaluation open; the outage is counted and alertable, and the
-  per-deployment remedy is to remove the override.
+- Providers rejecting the evaluator's `reasoning_effort` control receive one
+  bounded compatibility retry without the controls; see the #1397 release note
+  for the optimistic 400/422 repair boundary and residual limitations.
 - Memory FTS recall/precision changes are disclosed above; an operator who
   relied on bare OR/AND/NOT behaving as query operators must adapt.
 - A provider that ignores BOTH no-think controls keeps the evaluator verdict

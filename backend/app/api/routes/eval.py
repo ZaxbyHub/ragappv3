@@ -453,7 +453,14 @@ async def _calculate_answer_similarity(
     deprecated=True,
     description="Deprecated alias of /eval/heuristic (kept for API stability; see issue #343).",
 )
-@router.post("/eval/heuristic", response_model=HeuristicEvaluationResponse)
+@router.post(
+    "/eval/heuristic",
+    response_model=HeuristicEvaluationResponse,
+    description=(
+        "Lexical-overlap diagnostics and deterministic claim-level verification; "
+        "faithfulness is the claim-support ratio, not an independent judge."
+    ),
+)
 async def heuristic_evaluation(
     request: HeuristicEvaluationRequest,
     embedding_service: EmbeddingService = Depends(get_embedding_service),
@@ -461,16 +468,18 @@ async def heuristic_evaluation(
     _csrf_token: str = Depends(csrf_protect),
 ):
     """
-    Evaluate RAG pipeline output with lexical-overlap approximation metrics.
+    Evaluate RAG output with lexical-overlap metrics and claim-level checks.
 
     NOTE: these are **hand-rolled lexical heuristics**, NOT metrics computed
-    by any external evaluation library (none is a dependency). They are
-    intended for quick local sanity-checks, not rigorous evaluation. The
-    canonical route is ``/eval/heuristic``; ``/eval/ragas`` is a deprecated
+    by any external evaluation library (none is a dependency). Faithfulness is
+    the ratio of claims supported by deterministic lexical relation checks;
+    it is not an independent claim-level judge or entailment model. The
+    original overlap diagnostics remain labeled in ``details.lexical_overlap``.
+    The canonical route is ``/eval/heuristic``; ``/eval/ragas`` is a deprecated
     alias returning identical results.
 
     Calculates (all lexical-overlap approximations unless noted):
-    - Faithfulness: answer-sentence n-gram overlap with retrieved contexts
+    - Faithfulness: claim-support ratio against retrieved contexts
     - Answer Relevancy: keyword overlap between query and answer
     - Context Precision: query/contexts word-set overlap
     - Context Recall: ground-truth/contexts word-set overlap
@@ -506,8 +515,18 @@ async def heuristic_evaluation(
     start_time = time.time()
 
     try:
-        # Calculate all metrics
-        faithfulness = _calculate_faithfulness(request.answer, request.contexts)
+        # Preserve the historical overlap computation as an honest diagnostic
+        # and keep its exception path inside this route's sanitization boundary.
+        lexical_faithfulness = _calculate_faithfulness(request.answer, request.contexts)
+        from app.services.eval_support import score_support
+
+        claim_verdicts, claims_checked, support_state = score_support(
+            request.answer, request.contexts
+        )
+        supported_count = sum(
+            verdict.verdict == "supported" for verdict in claim_verdicts
+        )
+        faithfulness = supported_count / claims_checked if claims_checked else 0.0
         answer_relevancy = _calculate_answer_relevancy(request.query, request.answer)
         context_precision = _calculate_context_precision(
             request.contexts, request.query
@@ -538,6 +557,17 @@ async def heuristic_evaluation(
             "answer_length": len(request.answer),
             "context_count": len(request.contexts),
             "ground_truth_provided": request.ground_truth is not None,
+            "metric_kind": "lexical-overlap",
+            "lexical_overlap": {
+                "faithfulness": lexical_faithfulness,
+                "answer_relevancy": answer_relevancy,
+                "context_precision": context_precision,
+                "context_recall": context_recall,
+                "context_relevancy": context_relevancy,
+            },
+            "claim_verdicts": [verdict.as_dict() for verdict in claim_verdicts],
+            "claims_checked": claims_checked,
+            "support_state": support_state,
         }
 
         logger.info(

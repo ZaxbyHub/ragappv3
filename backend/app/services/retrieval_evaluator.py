@@ -4,8 +4,13 @@ import logging
 from html import escape as _xml_escape
 from typing import Any, Dict, List
 
+import httpx
+
+from app.services.circuit_breaker import is_outage_status
+
 from .llm_client import (
     LLMClient,
+    LLMError,
     auxiliary_chat_completion,
     auxiliary_deadline,
     select_no_think_chat_template_kwargs,
@@ -22,35 +27,50 @@ _EVALUATOR_MAX_TOKENS = 64
 _EVALUATOR_RETRY_MAX_TOKENS = 512
 
 
+def _control_rejected(exc: BaseException) -> bool:
+    """Detect bounded provider 400/422 control rejection through cause links."""
+    current: BaseException | None = exc
+    for _ in range(5):
+        if isinstance(current, httpx.HTTPStatusError):
+            status = current.response.status_code
+            return status in (400, 422) and not is_outage_status(status)
+        next_exc = current.__cause__
+        if next_exc is None and isinstance(current, LLMError):
+            next_exc = current.__context__
+        current = next_exc
+        if current is None:
+            break
+    return False
+
+
+class _NoTemplateControlClient:
+    """Apply explicit template-control stripping at the real client seam."""
+
+    def __init__(self, client: LLMClient) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    async def chat_completion(self, *args: Any, **kwargs: Any) -> str:
+        # The evaluator call omits the kwarg so recording clients see no key.
+        # A real client receives None, its documented strip sentinel.
+        kwargs["chat_template_kwargs"] = None
+        return await self._client.chat_completion(*args, **kwargs)
+
+
 class RetrievalEvaluator:
     """Evaluates retrieval quality using LLM-based self-assessment."""
-
-    # Counter incremented on every fail-open branch (evaluator exception /
-    # empty / unexpected response). Operators can read this to distinguish a
-    # sustained evaluator outage (which silently disables CRAG correction)
-    # from genuine CONFIDENT verdicts. See B4-4.
-    fail_open_count: int = 0
 
     def __init__(self, llm_client: LLMClient):
         self._llm_client = llm_client
 
     async def evaluate(self, query: str, chunks: List[Dict[str, Any]]) -> str:
-        """
-        Evaluate whether retrieved chunks are relevant to the query.
-
-        Args:
-            query: The original user query
-            chunks: List of retrieved chunks (dicts with 'text' key)
-
-        Returns:
-            One of: "CONFIDENT" | "AMBIGUOUS" | "NO_MATCH"
-            On any error, returns "CONFIDENT" (fail-open).
-        """
+        """Evaluate relevance; on provider failures return the safe CONFIDENT verdict."""
         try:
-            # Take top 3 chunks
             top_chunks = chunks[:3]
             if not top_chunks:
-                return "CONFIDENT"  # No chunks to evaluate
+                return "CONFIDENT"
 
             # Extract and truncate text from each chunk. Each chunk is
             # untrusted retrieved content — XML-escape it and wrap the block
@@ -70,7 +90,6 @@ class RetrievalEvaluator:
                 chunk_texts.append(f"{i}. {escaped}")
 
             chunks_str = "\n".join(chunk_texts)
-
             messages = [
                 {
                     "role": "system",
@@ -105,36 +124,56 @@ class RetrievalEvaluator:
             # reasoning_effort, because a deployment whose client sends no
             # reasoning_effort can still be served by a model that reasons —
             # that is precisely the starvation AC6 forbids. A provider that
-            # validates the enum and rejects "none" fails every evaluation
-            # open to a VISIBLE counter (fail_open_total{reason=exception}),
-            # never silently; that deployment risk is disclosed in the
-            # release fragment.
+            # validates the enum and rejects "none" is now REPAIRED by the
+            # compatibility retry below (#1397) instead of failing the whole
+            # evaluation open.
             deadline = auxiliary_deadline()
-            response = await auxiliary_chat_completion(
-                self._llm_client, "retrieval_evaluator", messages=messages,
-                deadline=deadline,
-                max_tokens=_EVALUATOR_MAX_TOKENS,
-                temperature=0.1,
-                reasoning_effort="none",
-            )
+            try:
+                response = await auxiliary_chat_completion(
+                    self._llm_client,
+                    "retrieval_evaluator",
+                    messages=messages,
+                    deadline=deadline,
+                    max_tokens=_EVALUATOR_MAX_TOKENS,
+                    temperature=0.1,
+                    reasoning_effort="none",
+                )
+            except Exception as exc:
+                if not _control_rejected(exc):
+                    raise
+                try:
+                    retry_client = (
+                        _NoTemplateControlClient(self._llm_client)
+                        if isinstance(self._llm_client, LLMClient)
+                        else self._llm_client
+                    )
+                    response = await auxiliary_chat_completion(
+                        retry_client,
+                        "retrieval_evaluator_no_think_retry",
+                        messages=messages,
+                        deadline=deadline,
+                        max_tokens=_EVALUATOR_MAX_TOKENS,
+                        temperature=0.1,
+                        reasoning_effort=None,
+                    )
+                except Exception as retry_exc:
+                    logger.warning(
+                        "Retrieval evaluator no-think retry failed: %s", retry_exc
+                    )
+                    get_telemetry().record_evaluator_fail_open(
+                        "no_think_retry_exception"
+                    )
+                    return "CONFIDENT"
+                if not response:
+                    get_telemetry().record_evaluator_fail_open("no_think_retry_empty")
+                    return "CONFIDENT"
+                return self._parse_response(response, retry=True)
+
             if not response:
-                # Bounded secondary arm (issue #712). The first control is
-                # ignored by some servers; the retry therefore (a) widens the
-                # budget so a server that reasons anyway can still finish its
-                # reasoning and emit the one-word verdict, and (b) adds the
-                # template-level no-think control ONLY for model families that
-                # document it — the same family gate the instant client uses
-                # (C12), so no deployment is handed a control it has no
-                # documented support for. The retry re-asserts
-                # reasoning_effort: omitting it would re-arm the client's
-                # configured default.
+                # Empty primary content is budget exhaustion, not control
+                # rejection. Preserve the historical widened-budget retry and
+                # its model-family-gated template no-think control.
                 retry_kwargs: dict = {}
-                # Prefer the control the client's factory resolved from the
-                # lane's reasoning-control setting (covers aliased model ids);
-                # fall back to the name-based family selection.
-                # A real LLMClient carries the factory-resolved control; None
-                # there is the operator's choice (e.g. control "none") and
-                # must not be overridden by the name heuristic.
                 template_control = getattr(
                     self._llm_client, "no_think_template_kwargs", _UNSET
                 )
@@ -147,7 +186,9 @@ class RetrievalEvaluator:
                 if template_control:
                     retry_kwargs["chat_template_kwargs"] = template_control
                 response = await auxiliary_chat_completion(
-                    self._llm_client, "retrieval_evaluator_retry", messages=messages,
+                    self._llm_client,
+                    "retrieval_evaluator_retry",
+                    messages=messages,
                     deadline=deadline,
                     max_tokens=_EVALUATOR_RETRY_MAX_TOKENS,
                     temperature=0.1,
@@ -155,37 +196,34 @@ class RetrievalEvaluator:
                     **retry_kwargs,
                 )
             if not response:
-                RetrievalEvaluator.fail_open_count += 1
                 get_telemetry().record_evaluator_fail_open("empty_response")
                 return "CONFIDENT"
+            return self._parse_response(response)
 
-            # Parse response - look for one of the three keywords
-            response_clean = response.strip().upper()
-
-            if "NO_MATCH" in response_clean or "NO MATCH" in response_clean:
-                return "NO_MATCH"
-            elif "AMBIGUOUS" in response_clean:
-                return "AMBIGUOUS"
-            elif "CONFIDENT" in response_clean:
-                return "CONFIDENT"
-            else:
-                # Unexpected response, log and default to CONFIDENT
-                logger.warning(
-                    "Retrieval evaluator returned an unexpected response, defaulting to CONFIDENT",
-                )
-                RetrievalEvaluator.fail_open_count += 1
-                get_telemetry().record_evaluator_fail_open("unexpected_response")
-                return "CONFIDENT"
-
-        except Exception as e:
-            # Fail-open to CONFIDENT, matching the documented contract and every
-            # other fallback in this method (empty chunks / empty / unexpected
-            # response). CONFIDENT is the no-op verdict: it injects no relevance
-            # hint into the prompt and does not trigger distillation synthesis, so
-            # an evaluator outage cannot silently degrade an otherwise-good answer.
+        except Exception as exc:
             logger.warning(
-                "Retrieval evaluation failed: %s, defaulting to CONFIDENT", e
+                "Retrieval evaluation failed: %s, defaulting to CONFIDENT", exc
             )
-            RetrievalEvaluator.fail_open_count += 1
             get_telemetry().record_evaluator_fail_open("exception")
             return "CONFIDENT"
+
+    @staticmethod
+    def _parse_response(response: str, *, retry: bool = False) -> str:
+        response_clean = response.strip().upper()
+        if "NO_MATCH" in response_clean or "NO MATCH" in response_clean:
+            return "NO_MATCH"
+        if "AMBIGUOUS" in response_clean:
+            return "AMBIGUOUS"
+        if "CONFIDENT" in response_clean:
+            return "CONFIDENT"
+        if retry:
+            logger.warning(
+                "Retrieval evaluator no-think retry returned an unexpected response"
+            )
+            get_telemetry().record_evaluator_fail_open("no_think_retry_unexpected")
+        else:
+            logger.warning(
+                "Retrieval evaluator returned an unexpected response, defaulting to CONFIDENT"
+            )
+            get_telemetry().record_evaluator_fail_open("unexpected_response")
+        return "CONFIDENT"

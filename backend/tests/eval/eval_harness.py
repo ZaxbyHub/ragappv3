@@ -46,8 +46,9 @@ import math
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, get_args
 
+from app.services.draft_prompts import ClaimStatus
 from tests.eval.report_contract import (
     MEAN_METRIC_KEYS,
     METRIC_DEFINITIONS,
@@ -70,6 +71,80 @@ class GoldenCase:
     expected_artifact_ids: List[str] = field(default_factory=list)
     expected_modalities: List[str] = field(default_factory=list)
     expected_vision_mode: str = "either"  # "used" | "degraded" | "either"
+    reviewer_judgments: List[Dict[str, str]] = field(default_factory=list)
+    adjudications: List[Dict[str, str]] = field(default_factory=list)
+    agreement_count: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        """Reject reviewer records that are not adjudicated gold-set material."""
+        statuses = set(get_args(ClaimStatus))
+        reviewers: Dict[str, Dict[str, str]] = {"reviewer_a": {}, "reviewer_b": {}}
+        for entry in self.reviewer_judgments:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"reviewer", "item_id", "judgment"}
+            ):
+                raise ValueError(
+                    "reviewer judgment must contain exactly reviewer, item_id, judgment"
+                )
+            reviewer = entry["reviewer"]
+            item_id = entry["item_id"]
+            judgment = entry["judgment"]
+            if reviewer not in reviewers:
+                raise ValueError(f"unknown reviewer {reviewer!r}")
+            if not isinstance(item_id, str) or not item_id:
+                raise ValueError("review item_id must be a non-empty string")
+            if not isinstance(judgment, str) or judgment not in statuses:
+                raise ValueError(f"invalid reviewer judgment {judgment!r}")
+            if item_id in reviewers[reviewer]:
+                raise ValueError(f"duplicate judgment by {reviewer} for {item_id!r}")
+            reviewers[reviewer][item_id] = judgment
+
+        shared_items = reviewers["reviewer_a"].keys() & reviewers["reviewer_b"].keys()
+        disagreements = {
+            item_id
+            for item_id in shared_items
+            if reviewers["reviewer_a"][item_id] != reviewers["reviewer_b"][item_id]
+        }
+        adjudicated: set[str] = set()
+        for entry in self.adjudications:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"item_id", "disagreement", "adjudication"}
+            ):
+                raise ValueError(
+                    "adjudication must contain exactly item_id, disagreement, adjudication"
+                )
+            item_id = entry["item_id"]
+            if item_id not in disagreements:
+                raise ValueError(f"adjudication for non-disagreement {item_id!r}")
+            if item_id in adjudicated:
+                raise ValueError(f"duplicate adjudication for {item_id!r}")
+            if (
+                not isinstance(entry["adjudication"], str)
+                or entry["adjudication"] not in statuses
+            ):
+                raise ValueError(f"invalid adjudicated value {entry['adjudication']!r}")
+            adjudicated.add(item_id)
+        missing = disagreements - adjudicated
+        if missing:
+            raise ValueError(
+                f"reviewer disagreement requires adjudication: {sorted(missing)}"
+            )
+
+        computed_agreements = sum(
+            reviewers["reviewer_a"][item_id] == reviewers["reviewer_b"][item_id]
+            for item_id in shared_items
+        )
+        if self.agreement_count is not None and (
+            isinstance(self.agreement_count, bool)
+            or not isinstance(self.agreement_count, int)
+            or self.agreement_count != computed_agreements
+        ):
+            raise ValueError(
+                f"agreement_count {self.agreement_count!r} does not match computed "
+                f"count {computed_agreements}"
+            )
 
 
 @dataclass
@@ -166,6 +241,9 @@ def _case_from_dict(obj: Dict[str, Any]) -> GoldenCase:
         expected_artifact_ids=list(obj.get("expected_artifact_ids") or []),
         expected_modalities=list(obj.get("expected_modalities") or []),
         expected_vision_mode=str(obj.get("expected_vision_mode", "either")),
+        reviewer_judgments=list(obj.get("reviewer_judgments") or []),
+        adjudications=list(obj.get("adjudications") or []),
+        agreement_count=obj.get("agreement_count"),
     )
 
 

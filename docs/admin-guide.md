@@ -654,7 +654,7 @@ ab -n 100 -c 10 http://localhost:9090/health
 
 ### Heuristic Answer Evaluation
 
-The `/api/eval/heuristic` endpoint computes lexical-overlap approximation metrics (faithfulness, answer relevancy, context precision/recall/relevancy, and an embedding-cosine `answer_similarity` on `[-1, 1]` — negative means anti-correlated) over a supplied query/answer/contexts triple. These are hand-rolled sanity-check heuristics, not library-computed reference metrics.
+The `/api/eval/heuristic` endpoint reports faithfulness as the claim-support ratio (supported claims / resolvable claims checked). The former faithfulness overlap diagnostic and the answer-relevancy, context precision/recall/relevancy diagnostics are retained under `details.lexical_overlap`; `answer_similarity` is an embedding cosine on `[-1, 1]` (negative means anti-correlated). These are deterministic sanity-check heuristics, not library-computed reference metrics or an independent judge.
 
 **Access:** Admin-only (`require_admin_role`), CSRF-protected: send the `X-CSRF-Token` header together with the CSRF cookie from `GET /api/csrf-token` (double-submit; a bearer token alone gets 403). See the reindex curl example in `README.md`.
 **Feature flag:** Requires `EVAL_ENABLED=true` in `.env` (defaults to `false`).
