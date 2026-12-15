@@ -91,7 +91,9 @@ _SECTION_MAX_BYTES = 160
 _ID_FLOOR_BYTES = 128
 _FILE_ID_FLOOR_BYTES = 32
 _FILE_HASH_MAX_LENGTH = 64
-_SCORE_TYPES = frozenset({"distance", "rerank", "fts"})
+# ``positional``: a window-expanded neighbour, included by position; its
+# score is a 1.0 placeholder, not a distance (document_retrieval.expand_window).
+_SCORE_TYPES = frozenset({"distance", "rerank", "fts", "positional"})
 _CURSOR_MAX_LENGTH = 512
 _OPEN_MAX_LENGTH = 256
 
@@ -188,7 +190,8 @@ _TOOL_DESCRIPTIONS = {
         "(complete|empty|incomplete|clipped|stale), considered, "
         "unique_documents, omitted per reason, remaining, next_action "
         "(continue|open_match|narrow_query|restart|none) and cursor. "
-        "Read-only."
+        "A success=false result names its error and may carry no metadata; "
+        "check success first. Read-only."
     ),
     "wiki_read": (
         "Read one wiki page by id. Arguments: page_id (int, required). "
@@ -610,8 +613,10 @@ async def _collect_evidence(
                     vault_id=vault_id,
                 )
             )
+        # A search-phase gate (``search_error``) discards every searched row,
+        # so nothing counts as considered, as for gates that fire before search.
         considered, unique_documents, omitted = evidence_accounting(
-            ledger.stages,
+            {} if ledger.gate else ledger.stages,
             [(row["id"], row["file_id"]) for row in rows],
             ledger.first_omission,
         )
@@ -883,7 +888,7 @@ async def _run_retrieval(
 
 
 def _not_found_result() -> ToolResult:
-    """The one envelope for a missing, other-vault or denied ``open``."""
+    """The one envelope for a missing, other-vault, denied or hidden ``open``."""
     return ToolResult(output="", sources=[], success=False, error=_NOT_FOUND)
 
 
@@ -911,8 +916,9 @@ async def _open_match(
 
     Reuses the GET /search/chunks/{chunk_id}/context lookup and vault-read
     check (:func:`app.api.routes.search.resolve_readable_chunk`); a chunk
-    outside the requested vault is treated exactly like a missing or denied
-    one. The source label is recovered from a page cursor: the retrieval is
+    outside the requested vault, and (engine path) a chunk of a file the search
+    page hides (not indexed, or superseded), are treated exactly like a
+    missing or denied one. The source label is recovered from a page cursor: the retrieval is
     re-run, a changed snapshot answers ``stale``, and the label is the
     match's position in the snapshot ranking (None without a cursor or when
     the chunk is not a match of that page's query). The revision is the
@@ -931,8 +937,27 @@ async def _open_match(
     except VectorStoreError:
         logger.warning("[mcp_server] open failed: vector store unavailable", exc_info=True)
         return ToolResult(output="", sources=[], success=False, error=_UNAVAILABLE)
+    except Exception:  # noqa: BLE001
+        # A vault-policy evaluator fault is not a denial we can prove: fail
+        # closed through the unavailable envelope, as the adapter gate does.
+        logger.warning("[mcp_server] open failed: chunk lookup or policy check", exc_info=True)
+        return ToolResult(output="", sources=[], success=False, error=_UNAVAILABLE)
     if resolved is None or resolved.vault_id != args.vault_id:
         return _not_found_result()
+    engine = getattr(request.app.state, "rag_engine", None)
+    if engine is not None:
+        # The search page's visibility (indexed files only, superseded files
+        # hidden; fail-open per half): a hidden file's chunk answers exactly
+        # like a missing one. The no-engine fallback page has no visibility
+        # stage, so neither does its open.
+        indexed_file_ids, superseded_ids = await load_retrieval_visibility(
+            engine, args.vault_id
+        )
+        file_id = str(resolved.file_id)
+        if (indexed_file_ids is not None and file_id not in indexed_file_ids) or not (
+            exclude_superseded([{"file_id": file_id}], superseded_ids)
+        ):
+            return _not_found_result()
 
     chunk_id = str(
         resolved.chunk.get("id") if isinstance(resolved.chunk, dict) else args.open
@@ -1039,7 +1064,7 @@ def _envelope_floor_bytes() -> int:
         "section": "x" * _SECTION_MAX_BYTES,
         "page_number": -_MAX_SQLITE_INT,  # longest admissible (sign + 19 digits)
         "score": -2.2250738585072014e-308,  # longest float repr
-        "score_type": "distance",
+        "score_type": max(_SCORE_TYPES, key=len),
         "revision": {"file_hash": "x" * _FILE_HASH_MAX_LENGTH, "chunk_hash8": "x" * 8},
         "preview": "",
         "preview_clipped": True,

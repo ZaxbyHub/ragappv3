@@ -594,6 +594,10 @@ async def _case_a8_ac03(env, monkeypatch):
     assert failed["success"] and failed["sources"] == []
     assert failed["metadata"]["status"] == "incomplete"
     assert failed["metadata"]["degraded"] == ["search_error"]
+    # The gate discarded every searched row, so none counts as considered and
+    # the accounting invariant holds on this page too.
+    assert failed["metadata"]["considered"] == 0 and failed["metadata"]["unique_documents"] == 0
+    assert_accounting(failed["metadata"])
     # Incomplete with rows: the lexical arm failed, rows still come back.
     monkeypatch.setattr(env.store, "get_fts_exceptions", lambda: 1)
     # Degraded AND clipped by the budget: incomplete outranks clipped, and
@@ -682,6 +686,124 @@ async def _case_a8_ac03(env, monkeypatch):
         assert_accounting(page["metadata"])
 
 
+# ---------------------------------------------------------------------------
+# PR #1444 review: open applies the search page's visibility; an evaluator
+# fault on open is the unavailable envelope; positional neighbours keep their
+# score kind; the no-engine fallback walk keeps the accounting invariant.
+# ---------------------------------------------------------------------------
+async def _case_open_visibility(env, monkeypatch):
+    missing = await env.call({"query": QUERY, "vault_id": VAULT, "open": "31_deadbeef_default_99"})
+    pending = await env.call({"query": QUERY, "vault_id": VAULT, "open": chunk_id(34)})
+    superseded = await env.call({"query": QUERY, "vault_id": VAULT, "open": chunk_id(35)})
+    # Hidden files answer exactly like a missing chunk (byte-identical).
+    assert pending.content == superseded.content == missing.content
+    assert result(pending)["error"] == "match not found"
+    assert chunk_text(34) not in pending.text and chunk_text(35) not in superseded.text
+    # The same chunks are hidden from the search page.
+    page = result(await env.call({"query": QUERY, "vault_id": VAULT}))
+    assert chunk_id(34) not in {s["id"] for s in page["sources"]}
+    assert chunk_id(35) not in {s["id"] for s in page["sources"]}
+    # A visible chunk still opens.
+    visible = result(await env.call({"query": QUERY, "vault_id": VAULT, "open": chunk_id(31)}))
+    assert visible["success"] and visible["sources"][0]["span"] == chunk_text(31)
+
+    # Fail-open like the search page: when both visibility lookups fail,
+    # nothing is hidden.
+    def broken(_vault_id):
+        raise RuntimeError("files table unavailable")
+
+    monkeypatch.setattr(env.engine, "_get_indexed_file_ids", broken)
+    monkeypatch.setattr(env.engine, "_get_superseded_file_ids", broken)
+    for file_id in (34, 35):
+        opened = result(await env.call({"query": QUERY, "vault_id": VAULT, "open": chunk_id(file_id)}))
+        assert opened["success"] and opened["sources"][0]["span"] == chunk_text(file_id)
+
+
+async def _case_open_evaluator_fault(env, monkeypatch):
+    from app.api.deps import get_evaluate_policy
+    from app.main import app
+
+    unavailable = {"output": "", "sources": [], "success": False,
+                   "error": "retrieval unavailable", "metadata": {}}
+    calls: List[tuple] = []
+
+    async def faulting(principal, resource_type, resource_id, action):
+        calls.append((resource_type, resource_id, action))
+        # The adapter gate (first call) passes; the chunk's vault check faults.
+        if len(calls) > 1:
+            raise RuntimeError("policy backend down")
+        return True
+
+    monkeypatch.setitem(app.dependency_overrides, get_evaluate_policy, lambda: faulting)
+    # Other-vault chunk and a same-vault chunk (a transient second fault).
+    for target in (chunk_id(41), chunk_id(31)):
+        calls.clear()
+        response = await env.call({"query": QUERY, "vault_id": VAULT, "open": target})
+        assert result(response) == unavailable
+        assert len(calls) == 2, "the chunk's vault check ran and faulted"
+
+
+async def _case_positional_score_type(env, monkeypatch):
+    query = "zircon spectrometer calibration"
+    file_hash = "9abc9abc" + "0" * 56
+    conn = sqlite3.connect(str(settings.sqlite_path))
+    conn.execute(
+        "INSERT INTO files (id, vault_id, file_name, file_path, file_hash, status, chunk_count, file_size, parsed_text) "
+        "VALUES (43, ?, 'zircon.md', '/data/1/zircon.md', ?, 'indexed', 2, 100, 'x')",
+        (VAULT, file_hash),
+    )
+    conn.commit()
+    conn.close()
+    records = [
+        _record(43, VAULT, "zircon.md", 0, "Zircon spectrometer calibration steps. " * 6),
+        _record(43, VAULT, "zircon.md", 1, _unrelated("lab")),
+    ]
+    for index, record in enumerate(records):
+        record["id"] = f"43_{file_hash[:8]}_default_{index}"  # current id format
+    await env.store.add_chunks(records)
+    monkeypatch.setattr(env.engine, "retrieval_window", 1)
+    # The fixture swaps the engine's store after construction; production
+    # wires one store into both, which the neighbour fetch reads.
+    monkeypatch.setattr(env.engine.document_retrieval, "vector_store", env.store)
+    page = result(await env.call({"query": query, "vault_id": VAULT}))
+    kinds = {s["id"]: (s["score_type"], s["score"]) for s in page["sources"]}
+    # The matching passage keeps its distance; its window neighbour (included
+    # by position, score a 1.0 placeholder) reports the positional kind.
+    assert kinds["43_9abc9abc_default_0"][0] == "distance"
+    assert kinds["43_9abc9abc_default_1"] == ("positional", 1.0), kinds
+
+
+async def _case_fallback_walk(env, monkeypatch):
+    from app.main import app
+
+    # Not monkeypatch: it records Starlette State attributes as unset, so its
+    # undo would delete the attribute twice. The env fixture removes it.
+    app.state.rag_engine = None
+    try:
+        await _fallback_walk(env, monkeypatch)
+    finally:
+        app.state.rag_engine = env.engine
+
+
+async def _fallback_walk(env, monkeypatch):
+    monkeypatch.setattr(settings, "retrieval_top_k", 20)
+    full = result(await env.call({"query": QUERY, "vault_id": VAULT}))
+    assert full["success"] and full["metadata"]["status"] == "complete"
+    # No visibility or threshold stage on the fallback: every vault-1 row.
+    total = sum(len(chunks) for vault, *_rest, chunks in CORPUS.values() if vault == VAULT)
+    assert full["metadata"]["considered"] == full["metadata"]["eligible"] == total
+    pages = await walk(env, 2600)
+    assert len(pages) >= 2
+    walked = [s["id"] for page in pages for s in page["sources"]]
+    assert walked == [s["id"] for s in full["sources"]] and len(set(walked)) == total
+    labels = [s["source_label"] for page in pages for s in page["sources"]]
+    assert labels == [f"S{i}" for i in range(1, total + 1)]
+    for page in pages:
+        assert page["metadata"]["omitted"] == {}
+        assert_accounting(page["metadata"])
+    assert pages[-1]["metadata"]["cursor"] is None and pages[-1]["metadata"]["remaining"] == 0
+
+
 async def test_a8_ac01(env, monkeypatch):
     await _case_a8_ac01(env, monkeypatch)
 
@@ -692,3 +814,19 @@ async def test_a8_ac02(env):
 
 async def test_a8_ac03(env, monkeypatch):
     await _case_a8_ac03(env, monkeypatch)
+
+
+async def test_a8_open_applies_visibility(env, monkeypatch):
+    await _case_open_visibility(env, monkeypatch)
+
+
+async def test_a8_open_evaluator_fault(env, monkeypatch):
+    await _case_open_evaluator_fault(env, monkeypatch)
+
+
+async def test_a8_positional_score_type(env, monkeypatch):
+    await _case_positional_score_type(env, monkeypatch)
+
+
+async def test_a8_fallback_walk(env, monkeypatch):
+    await _case_fallback_walk(env, monkeypatch)

@@ -1267,16 +1267,33 @@ returns other users' chat-session rows to an SA key.
   preview is skipped and counted under `omitted.budget`.
 - `cursor` continues from a previous page (`result.metadata.cursor`). A
   cursor for another query or vault, or with an offset past the end of its
-  result set, is a `400`.
+  result set, is a `400`. Argument validation, including the cursor's
+  decoding and its query and vault binding, runs before the vault-read
+  check, so a malformed or foreign cursor is a `400` even without read
+  access. Only the `stale` and offset checks run after authorization.
 - `open` takes a result's chunk id and returns that passage as a span
   bounded by the budget, with its source label and revision. Pass the page's
   `result.metadata.page_cursor` to get the label back. A missing chunk, a
   chunk in another vault and a chunk the caller cannot read all return the
-  same `success: false` result. A readable match that cannot fit the budget
-  even with an empty span returns `error: "match exceeds max_bytes"`.
+  same `success: false`, `error: "match not found"` result. `open` applies
+  the search page's visibility: a chunk of a document that is not `indexed`,
+  or that is superseded, returns that same result. When the visibility
+  lookup fails, nothing is hidden, as on the search page. The no-engine
+  fallback, which has no visibility stage, applies none to `open` either.
+  `GET /api/search/chunks/{chunk_id}/context` does not apply this filter. A
+  fault in the vault-policy check during `open` returns `success: false`,
+  `error: "retrieval unavailable"`. A readable match that cannot fit the
+  budget even with an empty span returns `error: "match exceeds max_bytes"`.
 
 Each result row has a byte-clipped `preview` and a `revision` (`file_hash`,
-`chunk_hash8`). `result.metadata` reports:
+`chunk_hash8`). `score_type` is `distance`, `rerank`, `fts`, `positional`
+(a neighbouring passage added by the retrieval window, whose `score` is a
+1.0 placeholder rather than a distance) or `null`.
+
+A `success: false` result names its `error` (`match not found`, `retrieval
+unavailable` or `match exceeds max_bytes`) and may carry an empty
+`metadata`. Check `success` first. For a successful result,
+`result.metadata` reports:
 
 - `status`: `complete`, `empty`, `incomplete` (retrieval degraded; `degraded`
   names why), `clipped` (the budget withheld rows or shortened a preview) or
@@ -1288,6 +1305,11 @@ Each result row has a byte-clipped `preview` and a `revision` (`file_hash`,
 - `next_action`: `continue`, `open_match`, `narrow_query`, `restart` or
   `none`.
 
+On every page except `stale`, `considered == offset + returned + remaining +
+sum(omitted)`. When the search itself failed (`degraded` includes
+`search_error`), the searched rows are discarded and `considered` and
+`unique_documents` are `0`.
+
 Cursors are unsigned and hold no server state. A continuation runs the
 search again, and if the ordered result list or the effective retrieval
 settings changed, it returns `stale` with no rows and `next_action:
@@ -1295,7 +1317,9 @@ restart`. The `output` text no longer repeats the query.
 
 Engine-path rows no longer carry `snippet`, `metadata`, `chunk_bbox` or a
 top-level `file_hash`. This is a breaking change for MCP clients: read
-`preview` and `revision.file_hash` instead.
+`preview` and `revision.file_hash` instead. Rows from the no-engine fallback
+changed too: they gain `preview`, `preview_clipped` and `revision`, report
+`vault_id` as the requested integer and `file_id` as a string.
 
 ### Organization Invites
 
