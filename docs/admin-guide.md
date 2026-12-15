@@ -1181,7 +1181,7 @@ Admins do not see another user's personal memories in chat sessions, nor the ans
 
 **Token Revocation:**
 - Access tokens are **short-lived (15 minutes)** and can be **denylisted before expiry** (e.g., on logout)
-- All active sessions for a user can be revoked at once via `POST /api/auth/revoke-all`
+- A signed-in user can revoke their other sessions via `DELETE /api/auth/refresh/sessions` and keep the current session.
 - **Password-change token invalidation (FR-007):** Changing a user's password via `change_password` or `admin_reset_password` updates the `password_changed_at` epoch. Any access token issued before that epoch is rejected — users must re-authenticate after a password change. This is by design and ensures compromised credentials cannot be used with old tokens.
 - **Deactivation revokes sessions:** deactivating a user (`PATCH /api/users/{id}/active` with `is_active: false`) deletes their `user_sessions` rows in the same transaction as the flag flip, so a refresh cookie issued before deactivation can never mint access tokens again — including after reactivation. A password reset revokes sessions the same way.
 
@@ -1224,7 +1224,7 @@ Indexes exist on `event_type`, `actor_user_id`, `target_user_id`, and `created_a
 | `auth.refresh_reuse_detected` | `POST /api/auth/refresh` | A previously-rotated refresh token was replayed — the entire session family is revoked. `metadata.reason` is `stale_token_fetchone` (session already rotated) or `integrity_error` (duplicate-session collision on rotation) |
 | `auth.password_changed` | `POST /api/auth/change-password` | User changed their own password (invalidates prior access tokens via `password_changed_at`) |
 | `auth.session_revoked` | `DELETE /api/auth/sessions/{session_id}` | One session was revoked |
-| `auth.sessions_revoked` | `DELETE /api/auth/sessions` | All sessions for a user were revoked |
+| `auth.sessions_revoked` | `DELETE /api/auth/refresh/sessions` (legacy: `DELETE /api/auth/sessions`) | Other sessions for a user were revoked; the current device remains signed in |
 | `user.register` | `POST /api/auth/register` | A new user self-registered |
 | `user.created` | `POST /users` | An admin created a user |
 | `user.updated` | `PATCH /users/{id}` | An admin updated a user's profile |

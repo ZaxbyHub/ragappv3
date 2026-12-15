@@ -147,6 +147,44 @@ class TestAuthRoutes(unittest.TestCase):
         except Exception:
             pass
 
+    def test_browser_can_revoke_other_sessions_and_keep_current(self):
+        credentials = {"username": "sessionmember", "password": "Password123"}
+        registered = self.client.post("/api/auth/register", json=credentials)
+        self.assertEqual(registered.status_code, 200, registered.text)
+        other_browser = TestClient(self.app)
+        self.addCleanup(other_browser.close)
+        other_login = other_browser.post("/api/auth/login", json=credentials)
+        self.assertEqual(other_login.status_code, 200, other_login.text)
+
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        legacy_bulk = self.client.delete("/api/auth/sessions", headers=headers)
+        self.assertEqual(legacy_bulk.status_code, 401, legacy_bulk.text)
+        self.assertEqual(legacy_bulk.json()["detail"], "Refresh token missing")
+        path = "/api/auth/refresh/sessions"
+        listed = self.client.get(path, headers=headers)
+        self.assertEqual(listed.status_code, 200, listed.text)
+        sessions = listed.json()["sessions"]
+        self.assertEqual(len(sessions), 2)
+        current, = [session for session in sessions if session["is_current"]]
+
+        revoked = self.client.delete(path, headers=headers)
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        headers = {"Authorization": f"Bearer {revoked.json()['access_token']}"}
+        remaining = self.client.get(path, headers=headers)
+        self.assertEqual(remaining.status_code, 200, remaining.text)
+        kept, = remaining.json()["sessions"]
+        self.assertEqual(kept["id"], current["id"])
+        self.assertTrue(kept["is_current"])
+        self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/refresh").status_code, 200)
+        self.assertEqual(other_browser.post("/api/auth/refresh").status_code, 401)
+
+        schema = self.app.openapi()
+        for route in ("/api/auth/sessions", "/api/auth/refresh/sessions"):
+            documented = schema["paths"][route]["delete"]["responses"]
+            self.assertIn("401", documented)
+            self.assertIn("403", documented)
+
     def test_register_first_user_is_superadmin(self):
         """Register first user and verify role is superadmin."""
         response = self.client.post(
