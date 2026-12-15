@@ -95,6 +95,7 @@ BLOCKED_AUTH_ROUTES: dict[str, str] = {
     "/auth/logout": "logout is reachable via change-password flow; kept blocked",
     "/auth/setup-status": "read-only setup probe; not a recovery surface",
     "/auth/sessions": "session enumeration is not a recovery surface",
+    "/auth/refresh/sessions": "session enumeration and revocation are not recovery surfaces",
     "/auth/sessions/{session_id}": "session mutation is not a recovery surface",
     # PATCH /auth/me (and its POST alias, which the frontend sends because
     # the portal blocks PATCH) mutates profile/password and must stay blocked

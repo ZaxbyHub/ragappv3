@@ -1134,7 +1134,7 @@ Indexes exist on `event_type`, `actor_user_id`, `target_user_id`, and `created_a
 | `auth.refresh_reuse_detected` | `POST /api/auth/refresh` | A previously-rotated refresh token was replayed — the entire session family is revoked. `metadata.reason` is `stale_token_fetchone` (session already rotated) or `integrity_error` (duplicate-session collision on rotation) |
 | `auth.password_changed` | `POST /api/auth/change-password` | User changed their own password (invalidates prior access tokens via `password_changed_at`) |
 | `auth.session_revoked` | `DELETE /api/auth/sessions/{session_id}` | One session was revoked |
-| `auth.sessions_revoked` | `DELETE /api/auth/sessions` | All sessions for a user were revoked |
+| `auth.sessions_revoked` | `DELETE /api/auth/refresh/sessions` (legacy: `DELETE /api/auth/sessions`) | Other sessions for a user were revoked; the current device remains signed in |
 | `user.register` | `POST /api/auth/register` | A new user self-registered |
 | `user.created` | `POST /users` | An admin created a user |
 | `user.updated` | `PATCH /users/{id}` | An admin updated a user's profile |
