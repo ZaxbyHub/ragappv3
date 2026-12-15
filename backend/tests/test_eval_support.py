@@ -1,4 +1,4 @@
-"""Focused guardrails for deterministic claim-level support verdicts."""
+﻿"""Focused guardrails for deterministic claim-level support verdicts."""
 
 from app.services.eval_support import score_support, verdict_for_claim
 
@@ -66,3 +66,26 @@ def test_unscored_and_refused_are_distinct():
     )
     assert (checked, unscored) == (0, "unscored")
     assert (refused_checked, refused) == (0, "refused")
+
+def test_distinct_assignment_subjects_do_not_cross_certify():
+    # PRR-1: two entities sharing a generic word and a value must not
+    # certify each other; identity tokens (even stopwords like "a"/"b")
+    # are preserved in assignment subjects.
+    assert verdict_for_claim("Invoice A is USD 310.", ["Invoice B is USD 310."]).verdict == "unsupported"
+    assert verdict_for_claim("Invoice 2024 is USD 310.", ["Invoice 2025 is USD 310."]).verdict == "unsupported"
+
+
+def test_percent_and_currency_amounts_do_not_collapse():
+    # PRR-2: a percentage is materially different from a currency amount.
+    assert verdict_for_claim("The amount is 640.", ["The amount is 640%."]).verdict == "unsupported"
+
+
+def test_refusal_substring_in_factual_sentence_does_not_suppress_claim():
+    # PRR-3: a factual sentence that contains a refusal-list substring stays
+    # checkable and is scored against evidence.
+    verdicts, checked, state = score_support(
+        "The retrieved documents say the fee is USD 310.", ["The fee is USD 640."]
+    )
+    assert checked == 1
+    assert state == "unsupported"
+    assert verdicts[0].verdict == "unsupported"

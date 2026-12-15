@@ -1,4 +1,4 @@
-"""Conservative lexical claim-support verdicts for heuristic evaluation.
+﻿"""Conservative lexical claim-support verdicts for heuristic evaluation.
 
 Token recall is never evidence of affirmative support. A claim is supported
 only by literal containment or a matching extracted assignment relation in one
@@ -83,18 +83,30 @@ def _content_tokens(text: str) -> set[str]:
     return {token for token in _tokens(text) if token not in _STOPWORDS and not token.isdigit()}
 
 
+def _subject_tokens(text: str) -> set[str]:
+    """Identity anchors for an assignment subject: every non-digit token is
+    preserved (stopwords included), so distinct entities that share a generic
+    word ("Invoice A" vs "Invoice B") do not collapse into one subject."""
+    return {token for token in _tokens(text) if not token.isdigit()}
+
+
 def _normalized_literal(text: str) -> str:
     text = _CITATION_RE.sub("", text).casefold().replace("$", "")
     text = re.sub(r"\busd\s+(?=\d)", "", text)
 
-    def normalize_number(match: re.Match[str]) -> str:
-        raw = match.group(0).replace(",", "")
+    def _normalize_number_str(raw: str) -> str:
+        raw = raw.replace(",", "")
         try:
             number = float(raw)
         except ValueError:
             return raw
         return str(int(number)) if number.is_integer() else format(number, "g")
 
+    def normalize_number(match: re.Match[str]) -> str:
+        return _normalize_number_str(match.group(0))
+
+    text = re.sub(r"(\d[\d,]*(?:\.\d+)?)\s*%",
+                  lambda pct_match: _normalize_number_str(pct_match.group(1)) + " pct", text)
     text = re.sub(r"\d[\d,]*(?:\.\d+)?", normalize_number, text)
     return " ".join(_tokens(text)).casefold()
 
@@ -109,7 +121,10 @@ def _numbers(text: str) -> set[str]:
             number = float(raw)
         except ValueError:
             continue
-        values.add(str(int(number)) if number.is_integer() else format(number, "g"))
+        label = str(int(number)) if number.is_integer() else format(number, "g")
+        if match.group(0).strip().endswith("%"):
+            label += "%"
+        values.add(label)
     return values
 
 
@@ -139,7 +154,7 @@ def _bounded_content_span(text: str, *, take_last: bool) -> str:
 
 
 def _relation_value_tokens(text: str) -> set[str]:
-    return _content_tokens(text) | _numbers(text) | _codes(text)
+    return _subject_tokens(text) | _numbers(text) | _codes(text)
 
 
 def _assignments(text: str) -> list[tuple[set[str], set[str]]]:
@@ -147,7 +162,7 @@ def _assignments(text: str) -> list[tuple[set[str], set[str]]]:
     for match in _ASSIGNMENT_RE.finditer(text):
         subject = _bounded_content_span(text[:match.start()], take_last=True)
         value = _bounded_content_span(text[match.end():], take_last=False)
-        subject_tokens = _content_tokens(subject)
+        subject_tokens = _subject_tokens(subject)
         value_tokens = _relation_value_tokens(value)
         if subject_tokens and value_tokens:
             found.append((subject_tokens, value_tokens))
@@ -162,7 +177,7 @@ def _claim_assignment(claim: str) -> tuple[set[str], set[str]] | None:
     nominal = re.search(r"\b([A-Za-z0-9_-]+)\s+as\s+(.+?)(?:[.!?]|$)", clean, re.IGNORECASE)
     if nominal:
         return (
-            _content_tokens(nominal.group(2)),
+            _subject_tokens(nominal.group(2)),
             _relation_value_tokens(nominal.group(1)),
         )
     return None
@@ -175,12 +190,14 @@ def _assignment_matches(
     claim_subject, claim_value = claim_pair
     evidence_subject, evidence_value = evidence_pair
     direct = (
-        bool(claim_subject & evidence_subject)
+        claim_subject
+        and claim_subject <= evidence_subject
         and claim_value <= evidence_value
         and bool(claim_value & evidence_value)
     )
     inverted = (
-        bool(claim_subject & evidence_value)
+        claim_subject
+        and claim_subject <= evidence_value
         and claim_value <= evidence_subject
         and bool(claim_value & evidence_subject)
     )
@@ -265,24 +282,31 @@ def _segments(sentence_units: Sequence[str]) -> list[str]:
     ]
 
 
+def _sentence_is_refusal_like(sentence: str) -> bool:
+    lowered = sentence.casefold()
+    if _CITATION_RE.search(sentence) or _numbers(sentence):
+        # A sentence carrying a citation label or a number is checkable
+        # evidence material, not refusal language (refusal substrings such as
+        # "the retrieved documents" also occur in factual sentences).
+        return False
+    return lowered == PROMPT_REFUSAL_SENTENCE.casefold() or any(
+        phrase in lowered for phrase in REFUSAL_PHRASES
+    )
+
+
 def is_refusal(answer: str) -> bool:
     """Return whether an answer consists solely of a recognized refusal."""
     nonempty = _split_sentences(answer)
     if not nonempty:
         return False
-    refusal_lower = PROMPT_REFUSAL_SENTENCE.casefold()
-    return all(
-        sentence.casefold() == refusal_lower
-        or any(phrase in sentence.casefold() for phrase in REFUSAL_PHRASES)
-        for sentence in nonempty
-    )
+    return all(_sentence_is_refusal_like(sentence) for sentence in nonempty)
 
 
 def extract_claims(answer: str) -> list[str]:
     """Extract checkable sentences, excluding pure refusal sentences."""
     claims = []
     for sentence in _split_sentences(answer):
-        if any(phrase in sentence.casefold() for phrase in REFUSAL_PHRASES):
+        if _sentence_is_refusal_like(sentence):
             continue
         if _CITATION_RE.search(sentence) or _numbers(sentence):
             claims.append(sentence)
@@ -343,6 +367,8 @@ __all__ = [
     "score_support",
     "verdict_for_claim",
 ]
+
+
 
 
 
