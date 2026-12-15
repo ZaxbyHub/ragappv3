@@ -29,8 +29,11 @@ jobs:
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
         run: |
-          $env:DOCKER_BUILDKIT = '1'
-          docker build --isolation process --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile .
+          $ctx = Join-Path $env:RUNNER_TEMP 'rag-ci-context'
+          if (Test-Path $ctx) { Remove-Item -Recurse -Force $ctx }
+          robocopy . $ctx /E /XD .git node_modules .vite dist __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          docker build --isolation process --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile $ctx
       - name: Run documented backend suite and watchdog
         shell: pwsh
         run: |
@@ -71,8 +74,11 @@ jobs:
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:SERVERCORE_IMAGE
       - shell: pwsh
         run: |
-          $env:DOCKER_BUILDKIT = '1'
-          docker build --isolation process --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile .
+          $ctx = Join-Path $env:RUNNER_TEMP 'rag-ci-context-ragapp-frontend-windows'
+          if (Test-Path $ctx) { Remove-Item -Recurse -Force $ctx }
+          robocopy . $ctx /E /XD .git node_modules .vite dist __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          docker build --isolation process --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile $ctx
       - name: Lint frontend
         shell: pwsh
         run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run lint
@@ -110,8 +116,11 @@ jobs:
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
         run: |
-          $env:DOCKER_BUILDKIT = '1'
-          docker build --isolation process --no-cache --pull --tag ragapp-quality-windows --file scripts/ci/windows-container/backend.Dockerfile .
+          $ctx = Join-Path $env:RUNNER_TEMP 'rag-ci-context-ragapp-quality-windows'
+          if (Test-Path $ctx) { Remove-Item -Recurse -Force $ctx }
+          robocopy . $ctx /E /XD .git node_modules .vite dist __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          docker build --isolation process --no-cache --pull --tag ragapp-quality-windows --file scripts/ci/windows-container/backend.Dockerfile $ctx
       - name: Run recorded quality-contract inventory
         shell: pwsh
         run: |
