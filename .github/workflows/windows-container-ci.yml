@@ -124,7 +124,7 @@ jobs:
       - name: Run recorded quality-contract inventory
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-quality ragapp-quality-windows python scripts/ci/windows-container/run_quality.py
+          docker run --isolation process --name ragapp-quality -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src ragapp-quality-windows python scripts/ci/windows-container/run_quality.py
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-quality:C:\src\quality-receipt.json quality-receipt.json
           docker rm ragapp-quality | Out-Null
