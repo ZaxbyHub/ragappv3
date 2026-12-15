@@ -201,3 +201,44 @@ def test_superseded_set_hides_only_behind_an_indexed_same_vault_successor(client
         conn.rollback()
     finally:
         pool.release_connection(conn)
+
+
+def test_oversized_target_id_is_a_validation_error(client):
+    """Bounded to SQLite's INTEGER range: 2**63 is a 422, not a 500."""
+    c, pool = client
+    for target in (2**63, 0, -1):
+        resp = _put(c, 2, target)
+        assert resp.status_code == 422, (target, resp.text)
+    assert _put(c, 2, 2**63 - 1).status_code == 404
+    assert _stored(pool, 2) is None
+
+
+def test_enrichment_toggle_response_keeps_supersedes_file_id(client):
+    c, _pool = client
+    assert _put(c, 2, 1).status_code == 200
+    resp = c.put("/api/documents/2/enrichment-toggle", json={"enabled": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["supersedes_file_id"] == 1
+
+
+async def test_concurrent_opposite_links_cannot_form_a_cycle(client):
+    """PUT 2->3 and PUT 3->2 at once: the cycle check and the write share
+    one write transaction, so exactly one wins and the other is a 400."""
+    import asyncio
+
+    import httpx
+
+    _c, pool = client
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+        for trial in range(10):
+            results = await asyncio.gather(
+                ac.put("/api/documents/2/supersedes", json={"supersedes_file_id": 3}),
+                ac.put("/api/documents/3/supersedes", json={"supersedes_file_id": 2}),
+            )
+            codes = sorted(r.status_code for r in results)
+            assert codes == [200, 400], (trial, [r.text for r in results])
+            links = {fid: _stored(pool, fid) for fid in (2, 3)}
+            assert None in links.values(), (trial, links)
+            for fid in (2, 3):
+                assert _put(_c, fid, None).status_code == 200

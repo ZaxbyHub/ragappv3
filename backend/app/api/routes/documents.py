@@ -709,7 +709,8 @@ class SupersedesRequest(BaseModel):
     replaces, or null to clear the link.
     """
 
-    supersedes_file_id: Optional[int]
+    # Bounded to SQLite's INTEGER range: a larger id is a 422, not a 500.
+    supersedes_file_id: Optional[int] = Field(..., ge=1, le=2**63 - 1)
 
 
 class FileEnrichmentToggleRequest(BaseModel):
@@ -2546,7 +2547,7 @@ async def toggle_file_enrichment(
                created_at, processed_at, error_message, phase, phase_message,
                progress_percent, processed_units, total_units, unit_label,
                phase_started_at, processing_started_at, enrichment_status,
-               enrichment_error, enrichment_enabled
+               enrichment_error, enrichment_enabled, supersedes_file_id
         FROM files WHERE id = ?
         """,
         (file_id,),
@@ -2581,6 +2582,32 @@ def _supersession_cycle(conn: sqlite3.Connection, file_id: int, target_id: int) 
         (target_id, file_id),
     ).fetchone()
     return row is not None
+
+
+def _write_supersedes_link(
+    conn: sqlite3.Connection, file_id: int, target_id: Optional[int]
+) -> bool:
+    """Check for a cycle and write the link in ONE write transaction.
+
+    Under ``BEGIN IMMEDIATE`` two concurrent PUTs (2->3 and 3->2) serialize,
+    so the second sees the first's link and is refused. Returns False (and
+    writes nothing) when the link would create a cycle.
+    """
+    if conn.in_transaction:
+        conn.rollback()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if target_id is not None and _supersession_cycle(conn, file_id, target_id):
+            conn.rollback()
+            return False
+        conn.execute(
+            "UPDATE files SET supersedes_file_id = ? WHERE id = ?", (target_id, file_id)
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 @router.put("/{file_id}/supersedes", response_model=DocumentResponse)
@@ -2624,17 +2651,13 @@ async def set_document_supersedes(
             # One 404 for every target outside this vault: never confirm that
             # a file in another vault exists.
             raise HTTPException(status_code=404, detail="Superseded document not found")
-        if await to_thread_on_connection(conn, _supersession_cycle, conn, file_id, target_id):
-            raise HTTPException(
-                status_code=400, detail="This link would create a supersession cycle"
-            )
 
-    await to_thread_on_connection(conn,
-        conn.execute,
-        "UPDATE files SET supersedes_file_id = ? WHERE id = ?",
-        (target_id, file_id),
-    )
-    await to_thread_on_connection(conn, conn.commit)
+    if not await to_thread_on_connection(
+        conn, _write_supersedes_link, conn, file_id, target_id
+    ):
+        raise HTTPException(
+            status_code=400, detail="This link would create a supersession cycle"
+        )
     await _safe_record_action(
         file_id,
         "supersedes_set" if target_id is not None else "supersedes_clear",

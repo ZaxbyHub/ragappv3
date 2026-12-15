@@ -38,11 +38,7 @@ from app.config import settings
 from app.models.chat_mode import ChatMode
 from app.models.database import init_db, run_migrations
 from app.services import rag_engine as rag_engine_module
-from app.services.evidence_trace import (
-    EvidenceLedger,
-    bind_ledger,
-    first_divergence,
-)
+from app.services.evidence_trace import EvidenceLedger
 
 EMBED_DIM = 256
 VAULT, OTHER_VAULT = 1, 2
@@ -278,7 +274,8 @@ async def ask(engine, question, *, history=None, stream=False, vault_id=VAULT, *
 
 
 def post_search(
-    env, monkeypatch, query: str, *, limit: int, vault_id: int = VAULT, unified: bool = False
+    env, monkeypatch, query: str, *, limit: int, vault_id: int = VAULT, unified: bool = False,
+    role: str = "superadmin",
 ) -> dict:
     """POST /api/search (or GET /api/search/unified, documents only) through
     the real route on the fixture's store and DB."""
@@ -305,7 +302,7 @@ def post_search(
 
     overrides = {
         get_db: test_db,
-        get_current_user_or_service_account: lambda: {"id": 1, "role": "superadmin"},
+        get_current_user_or_service_account: lambda: {"id": 1, "role": role},
         get_evaluate_policy: lambda: allow,
         get_embedding_service: lambda: env.embedder,
         get_vector_store: lambda: env.store,
@@ -330,16 +327,41 @@ def post_search(
     return response.json()
 
 
-def arm_report(ledger: EvidenceLedger, trace: dict, target: str) -> dict:
-    """What AC1 asks the trace to report for one target passage."""
-    first = next(iter(ledger.stages), None)
+def omission(
+    evidence: dict, *, chunk_id: Optional[str] = None, file_id: Optional[str] = None
+) -> Optional[str]:
+    """Where a target went, read from a serialized ``trace.evidence`` alone
+    (the reading rule documented in app/services/evidence_trace.py)."""
+    file_id = file_id or chunk_id.split("_", 1)[0]
+    scope = evidence["scope_file_ids"]
+    if scope is not None and file_id not in scope:
+        return "scope"
+    if evidence["gate"]:
+        return evidence["gate"]
+    if chunk_id is not None and chunk_id in evidence["omissions"]:
+        return evidence["omissions"][chunk_id]
+    return "search_cutoff" if file_id in (evidence["indexed_file_ids"] or []) else "absent"
+
+
+def first_stage(evidence: dict) -> List[dict]:
+    return next(iter(evidence["stages"].values()), [])
+
+
+def arm_report(trace: dict, target: str) -> dict:
+    """What AC1 asks the system to report for one target passage, read from
+    the serialized trace the engine emits (``trace.evidence``)."""
+    evidence = trace["evidence"]
+    first = first_stage(evidence)
+    files = list(dict.fromkeys(row["file_id"] for row in first))
     file_id = target.split("_", 1)[0]
-    cited = ledger._contains("cited", target, None) if "cited" in ledger.stages else False
+    cited = [row["chunk_id"] for row in evidence["stages"].get("cited", [])]
     return {
-        "file_rank": ledger.rank(first, file_id=file_id) if first else None,
-        "passage_rank": ledger.rank(first, chunk_id=target) if first else None,
-        "omission": ledger.first_omission(chunk_id=target),
-        "cited_revision": ledger.revisions.get(target) if cited else None,
+        "file_rank": files.index(file_id) + 1 if file_id in files else None,
+        "passage_rank": next(
+            (row["rank"] for row in first if row["chunk_id"] == target), None
+        ),
+        "omission": omission(evidence, chunk_id=target),
+        "cited_revision": evidence["revisions"].get(target) if target in cited else None,
         "answer_supported": trace["answer_supported"],
     }
 
@@ -347,113 +369,147 @@ def arm_report(ledger: EvidenceLedger, trace: dict, target: str) -> dict:
 # ---------------------------------------------------------------------------
 # AC1: ten frozen questions, ordinary and selected-file arms.
 # ---------------------------------------------------------------------------
-async def _case_a3_ac01(env, ledgers, monkeypatch):
+async def _case_a3_ac01(env, monkeypatch):
+    """Every arm is read from the system's own output: the serialized
+    ``trace.evidence`` and ``answer_supported`` on the engine's done event."""
     engine = env.engine
 
     async def run(question, document_ids=None):
         result = await ask(engine, question, document_ids=document_ids)
-        return ledgers[-1], result
+        return result, arm_report(result.trace, TARGET)
 
     def knobs(**values):
         for name, value in values.items():
             setattr(engine, name, value)
 
-    reports: Dict[str, Dict[str, dict]] = {}
-
+    TARGET = chunk_id(11)
     # Q1 limit: cited in the ordinary arm, outside a delegation-only selection.
-    ledger, result = await run(LIMIT_Q)
-    q1 = arm_report(ledger, result.trace, chunk_id(11))
-    assert q1["omission"] is None and q1["passage_rank"] == 1 and q1["file_rank"] == 1
-    assert q1["cited_revision"] == {"hash8": CORPUS[11][2][:8], "file_hash": CORPUS[11][2]}
-    assert q1["answer_supported"] is True and "USD 640" in result.content
-    ledger, result = await run(LIMIT_Q, document_ids=[12])
-    q1_sel = arm_report(ledger, result.trace, chunk_id(11))
+    result, q1 = await run(LIMIT_Q)
+    assert q1 == {"file_rank": 1, "passage_rank": 1, "omission": None,
+                  "cited_revision": {"hash8": CORPUS[11][2][:8], "file_hash": CORPUS[11][2]},
+                  "answer_supported": True}
+    assert "USD 640" in result.content
+    # The delegation notice still answers (Rowan) and is supported.
+    result, q1_sel = await run(LIMIT_Q, document_ids=[12])
     assert q1_sel == {"file_rank": None, "passage_rank": None, "omission": "scope",
-                      "cited_revision": None, "answer_supported": q1_sel["answer_supported"]}
-    reports["Q1"] = {"ordinary": q1, "selected": q1_sel}
+                      "cited_revision": None, "answer_supported": True}
+    assert "USD 640" not in result.content
 
     # Q2 delegate: cited ordinary; a policy-only selection scopes it out.
     q2_text = "Who is the approval delegate while Avery Chen is on leave?"
-    ledger, result = await run(q2_text)
-    q2 = arm_report(ledger, result.trace, chunk_id(12))
-    assert q2["omission"] is None and q2["passage_rank"] == 1
+    TARGET = chunk_id(12)
+    result, q2 = await run(q2_text)
+    assert q2["omission"] is None and q2["passage_rank"] == 1 and q2["file_rank"] == 1
     assert q2["cited_revision"]["hash8"] == CORPUS[12][2][:8] and "Rowan" in result.content
-    ledger, result = await run(q2_text, document_ids=[11])
-    assert arm_report(ledger, result.trace, chunk_id(12))["omission"] == "scope"
-    reports["Q2"] = {"ordinary": q2}
+    assert q2["answer_supported"] is True
+    result, q2_sel = await run(q2_text, document_ids=[11])
+    assert q2_sel == {"file_rank": None, "passage_rank": None, "omission": "scope",
+                      "cited_revision": None, "answer_supported": True}
+    assert "Rowan" not in result.content
 
-    # Q3 invoice: no invoice exists anywhere -> absent (not a discarded passage).
+    # Q3 invoice: no invoice exists anywhere -> absent (not a discarded
+    # passage); nothing is cited and the answer is a justified refusal.
     q3_text = "Is there an invoice for the catering order?"
-    ledger, result = await run(q3_text)
-    assert ledger.first_omission(file_id="99") == "absent"
-    assert not ledger.stages.get("cited")
+    result, _ = await run(q3_text)
+    evidence = result.trace["evidence"]
+    assert omission(evidence, file_id="99") == "absent"
+    assert not evidence["stages"].get("cited") and result.trace["answer_supported"] is False
     assert "do not contain" in result.content
-    ledger, _ = await run(q3_text, document_ids=[15])
-    assert ledger.first_omission(file_id="99") == "scope"
+    result, _ = await run(q3_text, document_ids=[15])
+    evidence = result.trace["evidence"]
+    assert omission(evidence, file_id="99") == "scope"
+    assert not evidence["stages"].get("cited") and result.trace["answer_supported"] is False
 
-    # Q4 search cutoff: an indexed passage the search never surfaced.
+    # Q4 search cutoff: an indexed passage the search never surfaced; the
+    # selected arm surfaces it and the relevance threshold drops it. With no
+    # passage left the refusal cites nothing it had, so the (empty) answer
+    # counts as supported.
+    TARGET = chunk_id(14)
     knobs(retrieval_top_k=2, initial_retrieval_top_k=2)
-    ledger, result = await run(LIMIT_Q)
-    q4 = arm_report(ledger, result.trace, chunk_id(14))
-    assert q4["omission"] == "search_cutoff" and q4["passage_rank"] is None
-    ledger, result = await run(LIMIT_Q, document_ids=[14])
-    q4_sel = arm_report(ledger, result.trace, chunk_id(14))
-    assert q4_sel["file_rank"] == 1 and q4_sel["passage_rank"] is not None
-    assert q4_sel["omission"] == "threshold"
+    result, q4 = await run(LIMIT_Q)
+    assert q4 == {"file_rank": None, "passage_rank": None, "omission": "search_cutoff",
+                  "cited_revision": None, "answer_supported": True}
+    result, q4_sel = await run(LIMIT_Q, document_ids=[14])
+    assert q4_sel == {"file_rank": 1, "passage_rank": 2, "omission": "threshold",
+                      "cited_revision": None, "answer_supported": True}
+    assert "do not contain" in result.content
     knobs(retrieval_top_k=20, initial_retrieval_top_k=20)
 
-    # Q5 threshold: surfaced by search, discarded by the relevance threshold.
-    ledger, result = await run(LIMIT_Q)
-    q5 = arm_report(ledger, result.trace, chunk_id(14))
-    assert q5["passage_rank"] is not None and q5["omission"] == "threshold"
+    # Q5 threshold: surfaced by search (deep in the ranking), discarded by the
+    # relevance threshold, in both arms.
+    result, q5 = await run(LIMIT_Q)
+    assert q5 == {"file_rank": 6, "passage_rank": 9, "omission": "threshold",
+                  "cited_revision": None, "answer_supported": True}
+    result, q5_sel = await run(LIMIT_Q, document_ids=[14])
+    assert q5_sel == {"file_rank": 1, "passage_rank": 2, "omission": "threshold",
+                      "cited_revision": None, "answer_supported": True}
 
     # Q6 top-k cap and Q7 rerank cut (deterministic order-preserving reranker).
+    # Selected arms: the FAQ only, where the same cap / cut drops its second
+    # passage.
     knobs(reranking_enabled=True, reranking_service=OrderReranker(),
           initial_retrieval_top_k=6, reranker_top_n=6, retrieval_top_k=1)
-    ledger, result = await run(LIMIT_Q)
-    second = ledger.stages["rerank"][1][0]
-    assert ledger.first_omission(chunk_id=second) == "top_k_cap"
+    for document_ids, file_rank, supported in ((None, 2, True), ([16], 1, False)):
+        result, _ = await run(LIMIT_Q, document_ids=document_ids)
+        second = result.trace["evidence"]["stages"]["rerank"][1]["chunk_id"]
+        assert arm_report(result.trace, second) == {
+            "file_rank": file_rank, "passage_rank": 2, "omission": "top_k_cap",
+            "cited_revision": None, "answer_supported": supported}, document_ids
     knobs(reranker_top_n=1, retrieval_top_k=5)
-    ledger, result = await run(LIMIT_Q)
-    second = ledger.stages["search"][1][0]
-    assert ledger.first_omission(chunk_id=second) == "rerank"
+    for document_ids, file_rank, supported in ((None, 2, True), ([16], 1, False)):
+        result, _ = await run(LIMIT_Q, document_ids=document_ids)
+        second = result.trace["evidence"]["stages"]["search"][1]["chunk_id"]
+        assert arm_report(result.trace, second) == {
+            "file_rank": file_rank, "passage_rank": 2, "omission": "rerank",
+            "cited_revision": None, "answer_supported": supported}, document_ids
     knobs(reranking_enabled=False, reranking_service=None, retrieval_top_k=6,
           initial_retrieval_top_k=6, reranker_top_n=5)
 
-    # Q8 token pack: the fourth passage overflows a tiny context budget.
+    # Q8 token pack: the fourth passage overflows a tiny context budget, in
+    # the ordinary arm and in a selection of the policy, notice and FAQ.
     monkeypatch.setattr(settings, "context_max_tokens", 30)
-    ledger, result = await run(LIMIT_Q)
-    fourth = ledger.stages["search"][3][0]
-    assert ledger.first_omission(chunk_id=fourth) == "token_pack"
+    for document_ids in (None, [11, 13, 16]):
+        result, _ = await run(LIMIT_Q, document_ids=document_ids)
+        fourth = result.trace["evidence"]["stages"]["search"][3]["chunk_id"]
+        q8 = arm_report(result.trace, fourth)
+        assert q8["passage_rank"] == 4 and q8["omission"] == "token_pack", document_ids
+        assert q8["file_rank"] is not None and q8["cited_revision"] is None, document_ids
+        assert q8["answer_supported"] is True and "USD 640" in result.content, document_ids
     monkeypatch.setattr(settings, "context_max_tokens", 6000)
 
-    # Q9 group dedup: a second passage from the same file is capped away.
+    # Q9 group dedup: a second passage from the same file is capped away, in
+    # the ordinary arm and in the FAQ-only selected arm alike.
     monkeypatch.setattr(settings, "new_dedup_policy", True)
     monkeypatch.setattr(settings, "per_doc_chunk_cap", 1)
-    ledger, result = await run("What does the approval FAQ say about manager sign-off and the purchase register?")
-    faq = [cid for cid, fid in ledger.stages["threshold"] if fid == "16"]
-    assert len(faq) >= 2 and ledger.first_omission(chunk_id=faq[1]) == "group_dedup"
+    q9_text = "What does the approval FAQ say about manager sign-off and the purchase register?"
+    for document_ids in (None, [16]):
+        result, _ = await run(q9_text, document_ids=document_ids)
+        stages = result.trace["evidence"]["stages"]
+        faq = [row["chunk_id"] for row in stages["threshold"] if row["file_id"] == "16"]
+        assert len(faq) >= 2, document_ids
+        q9 = arm_report(result.trace, faq[1])
+        assert q9["file_rank"] is not None and q9["passage_rank"] is not None, document_ids
+        assert q9["omission"] == "group_dedup" and q9["cited_revision"] is None, document_ids
+        assert q9["answer_supported"] is False, document_ids
     monkeypatch.setattr(settings, "new_dedup_policy", False)
 
     # Q10 retired notice: superseded in the ordinary arm, retrievable when
     # explicitly selected (Rev2 "Indexed only + retarget").
-    q10_text = RETIRED_Q
-    ledger, result = await run(q10_text)
-    q10 = arm_report(ledger, result.trace, chunk_id(13))
-    assert q10["passage_rank"] is not None and q10["omission"] == "supersession"
+    TARGET = chunk_id(13)
+    result, q10 = await run(RETIRED_Q)
+    assert q10 == {"file_rank": 1, "passage_rank": 1, "omission": "supersession",
+                   "cited_revision": None, "answer_supported": True}
     assert "USD 500" not in result.content
     # The hidden file is not used, so no currency warning is due.
     assert not result.done.get("currency_warnings")
-    ledger, result = await run(q10_text, document_ids=[13])
-    q10_sel = arm_report(ledger, result.trace, chunk_id(13))
-    assert q10_sel["omission"] is None and q10_sel["cited_revision"]["hash8"] == CORPUS[13][2][:8]
+    result, q10_sel = await run(RETIRED_Q, document_ids=[13])
+    assert q10_sel == {"file_rank": 1, "passage_rank": 1, "omission": None,
+                       "cited_revision": {"hash8": CORPUS[13][2][:8], "file_hash": CORPUS[13][2]},
+                       "answer_supported": True}
     assert "USD 500" in result.content
     # Explicitly selected and used: the retargeted currency warning remains.
     assert len(result.done["currency_warnings"]) == 1
     assert "superseded" in result.done["currency_warnings"][0]
-    reports["Q10"] = {"ordinary": q10, "selected": q10_sel}
-
-    # The serialized trace carries the same ledger (ids only).
     evidence = result.trace["evidence"]
     assert evidence["labels"]["S1"] == chunk_id(13)
     assert evidence["stages"]["cited"][0]["chunk_id"] == chunk_id(13)
@@ -472,7 +528,11 @@ async def _case_a3_ac02(env, ledgers, monkeypatch):
         chat_routes.get_telemetry(), "record_first_useful_content",
         lambda turn_id, seconds: route_first_useful.append(seconds),
     )
-    response = chat_routes.stream_chat_response(LIMIT_Q, [], env.engine, vault_id=VAULT)
+    # The evidence ledger on the done trace is admin-only (maintainer
+    # decision); an admin caller receives it.
+    response = chat_routes.stream_chat_response(
+        LIMIT_Q, [], env.engine, vault_id=VAULT, is_admin=True
+    )
     frames = []
     async for frame in response.body_iterator:
         text = frame if isinstance(frame, str) else frame.decode()
@@ -500,62 +560,80 @@ async def _case_a3_ac02(env, ledgers, monkeypatch):
 # ---------------------------------------------------------------------------
 # AC3: one frozen question across search, agent, chat, selected, streaming.
 # ---------------------------------------------------------------------------
-async def _case_a3_ac03(env, ledgers, monkeypatch, caplog):
-    from app.services.agentic_tools import RetrievalTool
+class OneCallPlanner:
+    """Agentic planner double: one RetrievalTool call with a per-call top_k
+    (the real tool, engine and ledger binding), no synthesis."""
 
+    top_k: Optional[int] = None
+
+    def __init__(self, registry, llm_client=None):
+        self._registry = registry
+
+    async def plan_and_execute(self, query, vault_id=None):
+        result = await self._registry.get("retrieval").execute(
+            query=query, vault_id=vault_id, top_k=self.top_k
+        )
+        return SimpleNamespace(output=result.output, all_sources=result.sources)
+
+
+async def _case_a3_ac03(env, monkeypatch, caplog):
+    """Each path's own serialized evidence (chat trace, agentic trace,
+    POST /search trace) attributes the target; the stage where a path loses
+    a passage the reference path kept is where they first diverge."""
     engine = env.engine
     target = chunk_id(16, 1)  # a supporting FAQ passage kept below the policy
     caplog.set_level(logging.INFO)
 
     ordinary = await ask(engine, LIMIT_Q)
-    reference = ledgers[-1]
-    assert reference.first_omission(chunk_id=chunk_id(11)) is None
+    reference = ordinary.trace["evidence"]
+    assert omission(reference, chunk_id=chunk_id(11)) is None
+    # It reached the prompt on the chat path and simply was not cited.
+    assert omission(reference, chunk_id=target) == "cited"
 
     selected = await ask(engine, LIMIT_Q, document_ids=[12])
-    assert first_divergence(reference, ledgers[-1], chunk_id=chunk_id(11)) == "scope"
+    assert omission(selected.trace["evidence"], chunk_id=chunk_id(11)) == "scope"
 
     streamed = await ask(engine, LIMIT_Q, stream=True)
-    assert first_divergence(reference, ledgers[-1], chunk_id=chunk_id(11)) is None
-    assert streamed.trace["evidence"]["stages"] == ordinary.trace["evidence"]["stages"]
+    assert omission(streamed.trace["evidence"], chunk_id=chunk_id(11)) is None
+    assert streamed.trace["evidence"]["stages"] == reference["stages"]
 
-    # Agent retrieval: the tool's top_k=1 is a per-call cap, recorded on its
-    # own ledger; the shared engine setting is untouched.
+    # Agent retrieval (the agentic chat path): the tool's top_k=1 is a
+    # per-call cap; the shared engine setting is untouched. With reranking
+    # off the per-call top_k is also the fetch size, so the agent's search
+    # never surfaces the passage the chat path kept.
     before = engine.retrieval_top_k
-    agent = EvidenceLedger()
-    with bind_ledger(agent):
-        tool_result = await RetrievalTool(engine=engine).execute(LIMIT_Q, vault_id=VAULT, top_k=1)
-    assert engine.retrieval_top_k == before and tool_result.success
-    # With reranking off the per-call top_k is also the fetch size, so the
-    # supporting passage the chat path kept is missing from the tool's search.
-    # (it reached the prompt on the chat path and simply was not cited)
-    assert reference.first_omission(chunk_id=target) == "cited"
-    assert [s["id"] for s in tool_result.sources] == [chunk_id(11)]
-    assert first_divergence(reference, agent, chunk_id=target) == "search"
+    monkeypatch.setattr(rag_engine_module, "AgenticPlanner", OneCallPlanner)
+    monkeypatch.setattr(OneCallPlanner, "top_k", 1)
+    monkeypatch.setattr(settings, "agentic_rag_enabled", True)
+    agent = await ask(engine, LIMIT_Q)
+    monkeypatch.setattr(settings, "agentic_rag_enabled", False)
+    assert engine.retrieval_top_k == before
+    agent_evidence = agent.trace["evidence"]
+    assert [s["id"] for s in agent.done["sources"]] == [chunk_id(11)]
+    assert set(agent_evidence["children"]) == {"round_0"}
+    # Kept by the agent's retrieval; the double's answer cites nothing.
+    assert omission(agent_evidence, chunk_id=chunk_id(11)) == "cited"
+    assert omission(agent_evidence, chunk_id=target) == "search_cutoff"
 
-    # POST /search: passage ranks from the route; limit=1 loses rank 2 at search.
+    # POST /search: its own trace (admin + rag_trace_in_response); limit=1
+    # loses rank 2 at search.
     body = post_search(env, monkeypatch, LIMIT_Q, limit=1)
-    search = EvidenceLedger()
-    search.record("search", [{"id": r["id"], "file_id": r["file_id"]} for r in body["results"]])
-    assert search.rank("search", chunk_id=chunk_id(11)) == 1
-    assert first_divergence(reference, search, chunk_id=target) == "search"
+    search = body["trace"]["evidence"]
+    assert first_stage(search)[0] == {"chunk_id": chunk_id(11), "file_id": "11", "rank": 1}
+    assert omission(search, chunk_id=chunk_id(11)) is None
+    assert omission(search, chunk_id=target) == "search_cutoff"
 
-    # GET /search/unified (documents): SQLite FTS over whole files, so only a
-    # file rank exists; a passage rank is not applicable. FTS5 needs every
-    # term, so the natural-language question matches no file and each source
-    # is attributed to the file-level search stage.
-    def unified_ledger(query):
+    # GET /search/unified (documents) emits no ledger: it is SQLite FTS over
+    # whole files, so only a file rank exists and a passage rank is not
+    # applicable. FTS5 needs every term, so the natural-language question
+    # matches no file and each source is lost at that file-level search.
+    def unified_files(query):
         body = post_search(env, monkeypatch, query, limit=10, unified=True)
-        ledger = EvidenceLedger()
-        ledger.record("search", [("", str(r["id"])) for r in body["results"] if r["type"] == "document"])
-        return ledger
+        return [str(r["id"]) for r in body["results"] if r["type"] == "document"]
 
-    unified = unified_ledger(LIMIT_Q)
-    assert unified.stages["search"] == []
-    assert unified.rank("search", chunk_id=target) is None
-    for file_id in ("11", "16"):
-        assert first_divergence(reference, unified, file_id=file_id) == "search"
+    assert unified_files(LIMIT_Q) == []
     # Control: the same leg reports file ranks when the terms match.
-    assert unified_ledger("Approval FAQ").rank("search", file_id="16") == 1
+    assert unified_files("Approval FAQ")[:1] == ["16"]
 
     # Multi-sub-query leg: a drop inside one sub-query is attributed to the
     # child stage, not to the fusion step.
@@ -563,13 +641,11 @@ async def _case_a3_ac03(env, ledgers, monkeypatch, caplog):
     engine.reranking_enabled, engine.reranking_service = True, OrderReranker()
     engine.initial_retrieval_top_k, engine.reranker_top_n = 6, 6
     engine.retrieval_top_k = 1
-    await ask(engine, LIMIT_Q)
-    multi = ledgers[-1]
-    assert multi.children and "subquery_fuse" in multi.stages
-    child = multi.children["subquery_0"]
-    dropped = child.stages["search"][1][0]
-    assert multi.first_omission(chunk_id=dropped) == "top_k_cap"
-    assert "consolidated_rerank" in multi.stages
+    multi = (await ask(engine, LIMIT_Q)).trace["evidence"]
+    assert multi["children"] and "subquery_fuse" in multi["stages"]
+    dropped = multi["children"]["subquery_0"]["stages"]["search"][1]["chunk_id"]
+    assert omission(multi, chunk_id=dropped) == "top_k_cap"
+    assert "consolidated_rerank" in multi["stages"]
     env.planner._plan = []
     engine.reranking_enabled, engine.reranking_service = False, None
     engine.retrieval_top_k = before
@@ -1204,16 +1280,16 @@ async def _case_a3_ac05(env, ledgers, monkeypatch):
     assert "USD 500" not in limit.content
 
 
-async def test_a3_ac01(env, ledgers, monkeypatch):
-    await _case_a3_ac01(env, ledgers, monkeypatch)
+async def test_a3_ac01(env, monkeypatch):
+    await _case_a3_ac01(env, monkeypatch)
 
 
 async def test_a3_ac02(env, ledgers, monkeypatch):
     await _case_a3_ac02(env, ledgers, monkeypatch)
 
 
-async def test_a3_ac03(env, ledgers, monkeypatch, caplog):
-    await _case_a3_ac03(env, ledgers, monkeypatch, caplog)
+async def test_a3_ac03(env, monkeypatch, caplog):
+    await _case_a3_ac03(env, monkeypatch, caplog)
 
 
 async def test_a3_ac04(env, ledgers):

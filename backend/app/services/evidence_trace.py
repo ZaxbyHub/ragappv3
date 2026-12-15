@@ -17,6 +17,17 @@ record through :func:`record_stage` without any signature change.
 and not indexed in the vault), ``search_cutoff`` (indexed but never surfaced
 by the search), the first stage after which it is gone, or ``None`` when it
 survived every recorded stage.
+
+:meth:`EvidenceLedger.to_dict` is the serialized form (``trace.evidence``).
+Its ``omissions`` map names the first omission of every passage the first
+stage surfaced (``null`` = it survived), and ``indexed_file_ids`` is the
+indexed-file snapshot of the vault the request was authorized for, so the
+omission of ANY target can be read from the payload alone: a set ``gate``;
+else ``scope`` for a file outside ``scope_file_ids``; else the
+``omissions`` entry; else ``search_cutoff`` when the file is in
+``indexed_file_ids``, otherwise ``absent``. Comparing that per-target answer
+across the payloads of two paths (chat, selected chat, agent, POST /search)
+gives the stage where they first diverge for that target.
 """
 
 from __future__ import annotations
@@ -37,6 +48,7 @@ CANONICAL_STAGES: Tuple[str, ...] = GATE_STAGES + (
     "token_pack",
     "top_k_cap",
     "subquery_fuse",
+    "agent_rounds",
     "identity_dedup",
     "initial_cap",
     "consolidated_rerank",
@@ -51,6 +63,11 @@ CANONICAL_STAGES: Tuple[str, ...] = GATE_STAGES + (
     "prompt_shed",
     "cited",
 )
+
+# Stages that merge per-child results; a target lost there is attributed to
+# the latest stage that dropped it inside the children (sub-queries, or the
+# agentic RetrievalTool rounds).
+_MERGE_STAGES = frozenset({"subquery_fuse", "agent_rounds"})
 
 _ACTIVE_LEDGER: ContextVar[Optional["EvidenceLedger"]] = ContextVar(
     "evidence_ledger", default=None
@@ -87,6 +104,10 @@ class EvidenceLedger:
 
     def __init__(self) -> None:
         self.stages: Dict[str, List[Tuple[str, str]]] = {}
+        # Per-stage id sets (kept in step with ``stages`` by record/reset) so
+        # membership checks are O(1) instead of a scan per lookup.
+        self._chunk_ids: Dict[str, Set[str]] = {}
+        self._file_ids: Dict[str, Set[str]] = {}
         self.gate: Optional[str] = None
         self.scope_file_ids: Optional[Set[str]] = None
         # Snapshot of the vault's indexed files (not serialized); separates
@@ -99,13 +120,23 @@ class EvidenceLedger:
     def record(self, stage: str, rows: Iterable[Any]) -> None:
         """Append the rows that survived ``stage`` (first occurrence wins)."""
         entries = self.stages.setdefault(stage, [])
-        seen = {chunk_id for chunk_id, _ in entries if chunk_id}
+        seen = self._chunk_ids.setdefault(stage, set())
+        files = self._file_ids.setdefault(stage, set())
         for row in rows:
             chunk_id, file_id = row_identity(row)
             if chunk_id and chunk_id in seen:
                 continue
             seen.add(chunk_id)
+            files.add(file_id)
             entries.append((chunk_id, file_id))
+
+    def reset(self) -> None:
+        """Start over (a fallback retrieval begins a fresh ledger)."""
+        self.stages.clear()
+        self._chunk_ids.clear()
+        self._file_ids.clear()
+        self.children.clear()
+        self.gate = None
 
     def child(self, key: str) -> "EvidenceLedger":
         ledger = EvidenceLedger()
@@ -113,10 +144,11 @@ class EvidenceLedger:
         return ledger
 
     def _contains(self, stage: str, chunk_id: Optional[str], file_id: Optional[str]) -> bool:
-        entries = self.stages.get(stage, [])
+        if stage not in self.stages:
+            return False
         if chunk_id:
-            return any(cid == chunk_id for cid, _ in entries)
-        return any(fid == file_id for _, fid in entries)
+            return chunk_id in self._chunk_ids.get(stage, ())
+        return file_id in self._file_ids.get(stage, ())
 
     def rank(
         self, stage: str, *, chunk_id: Optional[str] = None, file_id: Optional[str] = None
@@ -155,7 +187,7 @@ class EvidenceLedger:
                 indexed = self.indexed_file_ids
                 return "search_cutoff" if indexed and file_id in indexed else "absent"
             if previous and not present:
-                if stage == "subquery_fuse":
+                if stage in _MERGE_STAGES:
                     return self._child_omission(chunk_id, file_id) or stage
                 return stage
             previous = present
@@ -184,12 +216,15 @@ class EvidenceLedger:
                 ]
                 for stage, entries in self.stages.items()
             },
+            "indexed_file_ids": (
+                sorted(self.indexed_file_ids) if self.indexed_file_ids is not None else None
+            ),
             "labels": dict(self.labels),
             "revisions": {key: dict(value) for key, value in self.revisions.items()},
             "omissions": {
-                chunk_id: stage
+                chunk_id: self.first_omission(chunk_id=chunk_id)
                 for chunk_id, _ in first
-                if chunk_id and (stage := self.first_omission(chunk_id=chunk_id)) is not None
+                if chunk_id
             },
             "children": {key: child.to_dict() for key, child in self.children.items()},
         }
@@ -197,31 +232,6 @@ class EvidenceLedger:
 
 def _file_id_from_chunk(chunk_id: Optional[str]) -> Optional[str]:
     return chunk_id.split("_", 1)[0] if chunk_id and "_" in chunk_id else None
-
-
-def first_divergence(
-    reference: EvidenceLedger,
-    other: EvidenceLedger,
-    *,
-    chunk_id: Optional[str] = None,
-    file_id: Optional[str] = None,
-) -> Optional[str]:
-    """First canonical stage where the target's presence differs between two paths.
-
-    Gates compare first; afterwards only stages recorded on BOTH paths are
-    compared (a stage one path never runs is not applicable there).
-    """
-    file_id = file_id or _file_id_from_chunk(chunk_id)
-    for gate in GATE_STAGES:
-        if reference._gate_blocks(gate, file_id) != other._gate_blocks(gate, file_id):
-            return gate
-    for stage in CANONICAL_STAGES[len(GATE_STAGES):]:
-        if stage in reference.stages and stage in other.stages:
-            if reference._contains(stage, chunk_id, file_id) != other._contains(
-                stage, chunk_id, file_id
-            ):
-                return stage
-    return None
 
 
 def active_ledger() -> Optional[EvidenceLedger]:
@@ -252,7 +262,6 @@ __all__ = [
     "active_ledger",
     "bind_ledger",
     "chunk_hash8",
-    "first_divergence",
     "record_stage",
     "row_identity",
 ]

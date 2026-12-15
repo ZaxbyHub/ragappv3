@@ -1462,9 +1462,7 @@ class RAGEngine:
                     exc,
                 )
                 # Fall through to standard pipeline with a fresh ledger.
-                ledger.stages.clear()
-                ledger.children.clear()
-                ledger.gate = None
+                ledger.reset()
 
         # Per-mode retrieval budget (mode resolved above, before the agentic
         # branch, so both paths honor the selected mode).
@@ -2253,9 +2251,7 @@ class RAGEngine:
                     )
                     _skip_standard_retrieval = False
                     # The fallback retrieval starts a fresh evidence ledger.
-                    ledger.stages.clear()
-                    ledger.children.clear()
-                    ledger.gate = None
+                    ledger.reset()
 
             if _skip_standard_retrieval and _multi_sub_query_results is not None:
                 # Use multi-sub-query results; skip standard retrieval.
@@ -4941,7 +4937,7 @@ class RAGEngine:
                     # currency warning surfaces it exactly like an indexed
                     # successor. Indexed-only was pre-#693 drift, not design.
                     sql = (
-                        f"SELECT file_name FROM files "
+                        f"SELECT id FROM files "
                         f"WHERE supersedes_file_id IN ({placeholders}) "
                         f"AND status IN ('indexed', 'partial')"
                     )
@@ -4950,11 +4946,14 @@ class RAGEngine:
 
             rows = await asyncio.to_thread(_query)
             if rows:
-                newer_names = [r[0] for r in rows]
+                # Ids and counts only: file names are user content and stay
+                # out of the default logs (issue #1343 M3-04).
                 logger.warning(
-                    "Supersession warning: retrieved file_ids %s have been superseded by %s",
-                    file_ids,
-                    newer_names,
+                    "Supersession warning: %d retrieved file(s) %s superseded by %d newer file(s) %s",
+                    len(file_ids),
+                    sorted(file_ids),
+                    len(rows),
+                    sorted(str(r[0]) for r in rows),
                 )
                 return (
                     "\u26a0\ufe0f Note: One or more retrieved documents may have been superseded by a "

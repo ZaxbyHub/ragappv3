@@ -1736,6 +1736,20 @@ def _redact_llm_metrics(
     return redacted
 
 
+def _trace_for_caller(
+    trace: Dict[str, Any], *, is_admin: bool
+) -> Dict[str, Any]:
+    """The opted-in trace as this caller may see it (issue #1343).
+
+    ``evidence`` (the per-stage ledger: chunk and file ids of every row the
+    search surfaced, including rows later hidden by visibility or
+    supersession) is admin-only. Other callers keep the count-only trace.
+    """
+    if is_admin or "evidence" not in trace:
+        return trace
+    return {key: value for key, value in trace.items() if key != "evidence"}
+
+
 def _canonical_done_content(
     full_content: str, repaired_content: Optional[str]
 ) -> Tuple[str, bool]:
@@ -2189,8 +2203,9 @@ def stream_chat_response(
         # rag_trace_in_response is on, and the constraint is that `trace`
         # stays absent unless the flag is (even for an engine that always
         # attaches one).
+        # Issue #1343: the evidence ledger is admin-only.
         if settings.rag_trace_in_response and trace_payload is not None:
-            done_payload["trace"] = trace_payload
+            done_payload["trace"] = _trace_for_caller(trace_payload, is_admin=is_admin)
         yield f"data: {json.dumps(done_payload)}\n\n"
 
         # Enqueue post-answer wiki compile job (non-blocking).

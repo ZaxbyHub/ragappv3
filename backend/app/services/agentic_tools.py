@@ -393,11 +393,40 @@ class RetrievalTool(AgenticTool):
         Returns:
             ToolResult with sources list on success; success=False with error
             string on failure.
+
+        Issue #1343: when an evidence ledger is bound (the agentic chat
+        path), each call records on its own child ledger (``round_<n>``), so
+        a later round never rewrites what an earlier round kept. The parent
+        gets the union of the rounds' ``search`` rows and of their results
+        (``agent_rounds``); a target lost in every round is attributed to
+        the stage that dropped it inside a round.
         """
+        from app.services.evidence_trace import active_ledger, bind_ledger
+
+        parent = active_ledger()
+        if parent is None:
+            return await self._retrieve(query, vault_id, top_k)
+        round_ledger = parent.child(f"round_{len(parent.children)}")
+        round_ledger.scope_file_ids = parent.scope_file_ids
+        with bind_ledger(round_ledger):
+            result = await self._retrieve(query, vault_id, top_k)
+        parent.record("search", round_ledger.stages.get("search", []))
+        parent.record("agent_rounds", result.sources)
+        if round_ledger.indexed_file_ids is not None:
+            parent.indexed_file_ids = (
+                parent.indexed_file_ids or set()
+            ) | round_ledger.indexed_file_ids
+        return result
+
+    async def _retrieve(
+        self, query: str, vault_id: Optional[int], top_k: Optional[int]
+    ) -> ToolResult:
+        """One retrieval call (records on whichever ledger is bound)."""
         effective_top_k = top_k if top_k is not None else self._retrieval_top_k
 
         # Deferred import to avoid circular dependency with rag_engine.py
         from app.services.document_retrieval import exclude_superseded
+        from app.services.evidence_trace import active_ledger
         from app.services.rag_engine import RAGEngine, load_retrieval_visibility
 
         try:
@@ -443,10 +472,33 @@ class RetrievalTool(AgenticTool):
             )
 
             # Issue #1343: the same visibility as query() — indexed files only
-            # and superseded files hidden (shared helper, fail-open).
+            # (plus explicitly selected partial files) and superseded files
+            # hidden, unless explicitly selected (shared helper, fail-open).
             indexed_file_ids, superseded_ids = await load_retrieval_visibility(
                 engine, vault_id
             )
+            if self._selected_file_ids and indexed_file_ids is not None:
+                # Mirror query(): a partially indexed file the request
+                # explicitly selected stays retrievable. On failure the
+                # indexed-only filter is kept (never widened).
+                try:
+                    scoped_partial = await asyncio.to_thread(
+                        engine._get_scoped_partial_file_ids,
+                        [int(file_id) for file_id in self._selected_file_ids],
+                        vault_id,
+                    )
+                    indexed_file_ids = set(indexed_file_ids) | set(scoped_partial)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[RetrievalTool] partial scoped-file lookup failed "
+                        "(filter unchanged): %s",
+                        type(exc).__name__,
+                    )
+            ledger = active_ledger()
+            if ledger is not None:
+                ledger.indexed_file_ids = (
+                    set(indexed_file_ids) if indexed_file_ids is not None else None
+                )
             vector_results = exclude_superseded(
                 vector_results, superseded_ids, keep_file_ids=self._selected_file_ids
             )

@@ -5,7 +5,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within, fireEvent } from "@testing-library/react";
 import "@testing-library/jest-dom";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useNavigate } from "react-router-dom";
 
 const apiMock = vi.hoisted(() => ({
   getDocument: vi.fn(),
@@ -77,6 +77,15 @@ function renderDetail() {
         <Route path="/documents/:documentId" element={<DocumentDetailPage />} />
       </Routes>
     </MemoryRouter>
+  );
+}
+
+function GoToDocumentTwo() {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate("/documents/2")}>
+      Go to document 2
+    </button>
   );
 }
 
@@ -191,6 +200,48 @@ describe("DocumentDetailPage supersedes control (issue #1343)", () => {
     );
     // The editor stays open so the admin can pick another document.
     expect(screen.getByLabelText("Document this one supersedes")).toBeInTheDocument();
+  });
+
+  it("drops a save that resolves after navigating to another document", async () => {
+    const DOC2 = { ...DOC, id: "2", filename: "other.docx", supersedes_file_id: 7 };
+    apiMock.getDocument.mockImplementation((id: string) =>
+      Promise.resolve(String(id) === "2" ? DOC2 : DOC)
+    );
+    let resolveSave: (value: unknown) => void = () => {};
+    apiMock.setDocumentSupersedes.mockReturnValue(
+      new Promise((resolve) => {
+        resolveSave = resolve;
+      })
+    );
+    render(
+      <MemoryRouter initialEntries={["/documents/1"]}>
+        <GoToDocumentTwo />
+        <Routes>
+          <Route path="/documents/:documentId" element={<DocumentDetailPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    const select = await openEditor();
+    fireEvent.change(select, { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save supersession" }));
+    expect(apiMock.setDocumentSupersedes).toHaveBeenCalledWith("1", 5);
+
+    // Navigate mid-save; document 2 loads with its own link.
+    fireEvent.click(screen.getByRole("button", { name: "Go to document 2" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("supersedes-state")).toHaveTextContent(
+        "This document supersedes Document #7."
+      );
+    });
+
+    // The save for document 1 resolves late: document 2 is unchanged.
+    resolveSave({ ...DOC, supersedes_file_id: 5 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByTestId("supersedes-state")).toHaveTextContent(
+      "This document supersedes Document #7."
+    );
+    expect(screen.getByRole("heading", { name: /other\.docx/ })).toBeInTheDocument();
   });
 
   it("surfaces a failed candidate load", async () => {

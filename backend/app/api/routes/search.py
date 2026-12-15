@@ -50,6 +50,7 @@ from app.services.document_retrieval import (
     whitelist_metadata_for_wire,
 )
 from app.services.embeddings import EmbeddingError, EmbeddingService
+from app.services.evidence_trace import EvidenceLedger, bind_ledger
 from app.services.kms_store import KMSStore
 from app.services.vector_store import (
     SearchSemaphoreTimeoutError,
@@ -93,6 +94,10 @@ class SearchResponse(BaseModel):
 
     results: List[SearchResult]
     search_type: str = "diagnostic"
+    # Issue #1343: ``{"evidence": <ledger>}`` (the same serialized ledger as
+    # the chat trace), present only when ``rag_trace_in_response`` is on AND
+    # the caller is an admin; null otherwise.
+    trace: Optional[Dict[str, Any]] = None
 
 
 class ChunkContextResponse(BaseModel):
@@ -145,7 +150,10 @@ def _coerce_int(value: Any) -> int | None:
 
 
 async def _apply_retrieval_visibility(
-    db: Any, rows: List[Any], vault_id: Optional[int]
+    db: Any,
+    rows: List[Any],
+    vault_id: Optional[int],
+    ledger: Optional[EvidenceLedger] = None,
 ) -> List[Any]:
     """Chat's retrieval visibility on POST /search results (issue #1343).
 
@@ -153,6 +161,11 @@ async def _apply_retrieval_visibility(
     with leftover vectors) and of files superseded by a fully indexed
     successor are dropped, through the same helpers query() uses. Fail-open:
     when the lookup fails the rows are returned unfiltered, as chat does.
+    Both lookups share one try, so a failure of either disables both
+    filters (all-or-nothing).
+
+    ``ledger`` (issue #1343) records the ``supersession`` and ``visibility``
+    stages and the vault's indexed-file snapshot.
     """
     dict_rows = [row for row in rows if isinstance(row, dict)]
     if not dict_rows:
@@ -165,11 +178,16 @@ async def _apply_retrieval_visibility(
     except Exception as exc:  # noqa: BLE001 — fail-open like the chat path
         logger.warning("Search visibility lookup failed (filter disabled): %s", exc)
         return rows
-    visible = exclude_superseded(dict_rows, superseded)
-    return [
+    with bind_ledger(ledger):
+        visible = exclude_superseded(dict_rows, superseded)
+    visible = [
         row for row in visible
         if not row.get("file_id") or str(row.get("file_id")) in indexed
     ]
+    if ledger is not None:
+        ledger.indexed_file_ids = set(indexed)
+        ledger.record("visibility", visible)
+    return visible
 
 
 @router.post("/search", response_model=SearchResponse)
@@ -242,7 +260,15 @@ async def search(
         raw_results = await vector_store.search(
             embedding=query_embedding, limit=body.limit, vault_id=vault_id_str
         )
-        raw_results = await _apply_retrieval_visibility(db, raw_results, body.vault_id)
+        # Issue #1343: the evidence ledger is emitted only to admins, and
+        # only with rag_trace_in_response on (the chat trace's rule).
+        ledger: Optional[EvidenceLedger] = None
+        if settings.rag_trace_in_response and user.get("role") in ("superadmin", "admin"):
+            ledger = EvidenceLedger()
+            ledger.record("search", [r for r in raw_results if isinstance(r, dict)])
+        raw_results = await _apply_retrieval_visibility(
+            db, raw_results, body.vault_id, ledger
+        )
 
         # Transform results to response model
         results = []
@@ -286,7 +312,9 @@ async def search(
                 )
             )
 
-        return SearchResponse(results=results)
+        if ledger is None:
+            return SearchResponse(results=results)
+        return SearchResponse(results=results, trace={"evidence": ledger.to_dict()})
 
     except (SearchSemaphoreTimeoutError, AdmissionRejected):
         raise HTTPException(status_code=503, detail="Search temporarily unavailable")

@@ -713,6 +713,14 @@ def test_last_line_without_punctuation_is_prose():
     assert result is None
 
 
+# Wall-clock bound for the linear-time checks below. The linear code takes
+# well under a second on these inputs (about 2 s at worst under CI's coverage
+# tracer); the quadratic versions recorded in query_transformer.py took tens
+# of seconds or more (~25 s, ~160 s). A generous bound still catches that
+# regression without flaking on shared runners (review L5-04).
+LINEAR_BOUND_S = 10.0
+
+
 def test_topic_change_check_is_linear_on_repeated_entities():
     # The latest user turn repeats every earlier entity, so the membership
     # check never short-circuits; a list scan made this quadratic.
@@ -726,7 +734,7 @@ def test_topic_change_check_is_linear_on_repeated_entities():
     started = time.perf_counter()
     analyze_pronoun_reference("What is her limit?", [A(answer), U(" ".join(reversed(words)))])
     duration = time.perf_counter() - started
-    assert duration < 1.0, f"topic-change check took {duration:.2f}s on {2 * len(answer)} chars"
+    assert duration < LINEAR_BOUND_S, f"topic-change check took {duration:.2f}s on {2 * len(answer)} chars"
 
 
 @pytest.mark.parametrize(
@@ -745,7 +753,7 @@ def test_normalisation_is_linear_on_adversarial_markdown(shape):
     started = time.perf_counter()
     analyze_pronoun_reference("What is her limit?", [U("Who?"), A(shape)])
     duration = time.perf_counter() - started
-    assert duration < 1.0, f"normalisation took {duration:.2f}s on {len(shape)} chars"
+    assert duration < LINEAR_BOUND_S, f"normalisation took {duration:.2f}s on {len(shape)} chars"
 
 
 @pytest.mark.parametrize(
@@ -804,7 +812,7 @@ def test_sentence_start_scan_is_linear(shape):
     started = time.perf_counter()
     analyze_pronoun_reference("What is her limit?", [U("Who?"), A(shape)])
     duration = time.perf_counter() - started
-    assert duration < 1.0, f"sentence-start scan took {duration:.2f}s on {len(shape)} chars"
+    assert duration < LINEAR_BOUND_S, f"sentence-start scan took {duration:.2f}s on {len(shape)} chars"
 
 
 # ---------------------------------------------------------------------------
