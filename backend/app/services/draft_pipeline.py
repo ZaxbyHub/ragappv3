@@ -498,6 +498,11 @@ async def _default_complete(
         # getaddrinfo): construct off the event loop (issue #1251). The
         # constructor binds no loop state; start() captures the owner loop.
         client = await asyncio.to_thread(factory)
+        # The factory binds its own endpoint. Authorize that destination
+        # before the client can send any draft content.
+        await asyncio.to_thread(
+            assert_provider_allowed, client.base_url, sensitive=sensitive
+        )
         await client.start()
         _assert_redirects_disabled(client)
         # SPEC §9.2: record provider kind/model, never keys or endpoints.
