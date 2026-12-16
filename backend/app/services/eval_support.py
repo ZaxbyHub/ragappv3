@@ -1,4 +1,4 @@
-"""Conservative lexical claim-support verdicts for heuristic evaluation.
+﻿"""Conservative lexical claim-support verdicts for heuristic evaluation.
 
 Token recall is never evidence of affirmative support. A claim is supported
 only by literal containment or a matching extracted assignment relation in one
@@ -98,7 +98,10 @@ def _normalized_literal(text: str) -> str:
         raw = raw.replace(",", "")
         try:
             number = float(raw)
-        except ValueError:
+        except (ValueError, OverflowError):
+            return raw
+        import math
+        if not math.isfinite(number):
             return raw
         return str(int(number)) if number.is_integer() else format(number, "g")
 
@@ -367,6 +370,7 @@ __all__ = [
     "score_support",
     "verdict_for_claim",
 ]
+
 
 
 
