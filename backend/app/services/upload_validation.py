@@ -255,8 +255,11 @@ def secure_filename(filename: str) -> str:
     - Replaces spaces with underscores
     - Allows only alphanumeric, dots, hyphens, and underscores
     """
-    # Strip paths
-    filename = os.path.basename(filename)
+    # Strip paths. A client-supplied name is hostile on EVERY platform: a
+    # Windows host would honour backslash separators that POSIX basename
+    # leaves as inert characters, so the sanitized result differed by host
+    # OS. Normalize separators first; the result is identical everywhere.
+    filename = os.path.basename(filename.replace("\\", "/"))
 
     # Replace spaces with underscores
     filename = filename.replace(" ", "_")
