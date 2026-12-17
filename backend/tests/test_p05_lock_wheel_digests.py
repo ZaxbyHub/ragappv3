@@ -409,7 +409,9 @@ def test_missing_or_malformed_inputs_fail_without_traceback(tmp_path, args, expe
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert proc.stderr == ""
     [line] = proc.stdout.splitlines()
-    assert line.startswith(expected.format(**fmt)), line
+    # The gate prints OS-native paths (Windows renders backslashes); compare
+    # after normalizing separators so the assertion is host-independent.
+    assert line.replace("\\", "/").startswith(expected.format(**fmt).replace("\\", "/")), line
 
 
 def test_incomplete_read_is_retried_then_reported_unreachable(monkeypatch, capsys):
