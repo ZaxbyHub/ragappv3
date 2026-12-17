@@ -316,8 +316,8 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
         bash = next(
             (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
                          r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
-            r"C:\Program Files\Git\bin\bash.exe",
-        )
+            None,
+        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
     out_file = tmp_path / "github_output"
     env = {
         "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
@@ -537,8 +537,8 @@ def _run_apply_block(tmp_path: Path, *, gate_ran: str, mode: str):
         bash = next(
             (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
                          r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
-            r"C:\Program Files\Git\bin\bash.exe",
-        )
+            None,
+        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
     env = {
         "PATH": os.environ.get("PATH", ""),
         "EVAL_RC": "1",

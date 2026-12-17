@@ -273,7 +273,7 @@ def test_attached_and_equals_requirement_forms_are_followed(tmp_path, spelling):
 def test_no_pip_install_is_reported_as_drift(tmp_path):
     proc = _run(_one_step(tmp_path, "echo nothing to install"))
     assert proc.returncode == 1
-    assert proc.stdout == "FAIL: no pip install found in .github/workflows/ci.yml — parser or workflow drift\n"
+    assert proc.stdout == "FAIL: no pip install found in .github/workflows/ci.yml - parser or workflow drift\n"
 
 
 @pytest.mark.parametrize(
