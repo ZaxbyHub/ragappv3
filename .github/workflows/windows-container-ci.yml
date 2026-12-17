@@ -49,6 +49,11 @@ jobs:
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
           Write-Host "backend_pytest_total=$tot floor=1000"
           if ($tot -lt 1000) { throw "backend test count floor violated: $tot < 1000 (tighten from first green run)" }
+      - if: always()
+        name: Probe the Windows-only engine failures with debug logging
+        shell: pwsh
+        run: |
+          docker run --rm --isolation process -w C:\\src\\backend ragapp-backend-windows python -m pytest tests/test_rag_engine.py -q -k "vault_isolation or reranker_exception or retrieval_window" --log-level=DEBUG --tb=long 2>&1 | Select-Object -Last 300
       - name: Lint backend
         shell: pwsh
         run: docker run --rm --isolation process -w C:\src\backend ragapp-backend-windows ruff check .
