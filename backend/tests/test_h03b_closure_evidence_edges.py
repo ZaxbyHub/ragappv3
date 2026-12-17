@@ -311,7 +311,13 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
 
     bash = shutil.which("bash")
     if bash is None or "system32" in bash.replace("\\", "/").lower():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
+        # Don't hardcode one Git install layout: the CI image ships MinGit
+        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
+        bash = next(
+            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
+            r"C:\Program Files\Git\bin\bash.exe",
+        )
     out_file = tmp_path / "github_output"
     env = {
         "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
@@ -526,7 +532,13 @@ def _run_apply_block(tmp_path: Path, *, gate_ran: str, mode: str):
     apply_block = _extract_run_blocks()[2]
     bash = shutil.which("bash")
     if bash is None or "system32" in bash.replace("\\", "/").lower():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
+        # Don't hardcode one Git install layout: the CI image ships MinGit
+        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
+        bash = next(
+            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
+            r"C:\Program Files\Git\bin\bash.exe",
+        )
     env = {
         "PATH": os.environ.get("PATH", ""),
         "EVAL_RC": "1",
