@@ -284,6 +284,12 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     else:
         gh_body = "#!/usr/bin/env bash\necho 'gh: api down' >&2\nexit 3\n"
     (shim / "gh").write_text(gh_body, encoding="utf-8")
+    # Windows CreateProcess cannot exec an extensionless shebang script; a
+    # .cmd twin on the same PATH dir lets the bare name resolve via PATHEXT.
+    if os.name == "nt":
+        (shim / "gh.cmd").write_text(
+            "@echo off\r\n" + bash + ' "%~dp0gh" %*\r\n', encoding="utf-8"
+        )
     git_fail = "" if git_succeeds else "echo 'git: failed' >&2\nexit 128\n"
     (shim / "git").write_text(
         "#!/usr/bin/env bash\n"
@@ -306,6 +312,10 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
         "exit 0\n",
         encoding="utf-8",
     )
+    if os.name == "nt":
+        (shim / "git.cmd").write_text(
+            "@echo off\r\n" + bash + ' "%~dp0git" %*\r\n', encoding="utf-8"
+        )
     for name in ("gh", "git", "python"):
         os.chmod(shim / name, (shim / name).stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 

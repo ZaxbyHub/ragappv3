@@ -2972,7 +2972,11 @@ class WikiStore:
     def list_activity(self, vault_id: int, limit: int = 50) -> list[WikiActivityEntry]:
         """List recent activity for a vault."""
         rows = self._db.execute(
-            "SELECT * FROM wiki_activity_log WHERE vault_id = ? ORDER BY created_at DESC LIMIT ?",
+            # id DESC tiebreaks equal timestamps: created_at has microsecond
+            # resolution only, so same-instant rows otherwise come back in
+            # arbitrary (insertion) order instead of newest-first.
+            "SELECT * FROM wiki_activity_log WHERE vault_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
             (vault_id, limit),
         ).fetchall()
         return [_to_activity_entry(r) for r in rows]
