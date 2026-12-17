@@ -5,3 +5,8 @@
 # rule is asserted — deliberately no global `* text=auto` (mass renormalization
 # is out of scope).
 *.sh text eol=lf
+
+# Byte-pinned test fixtures (gold corpus, receipts, digests) are hashed as-is.
+# A Windows checkout with core.autocrlf=true smudges them to CRLF and breaks
+# the pinned sha256 assertions, so keep the working tree LF everywhere.
+* text=auto eol=lf
