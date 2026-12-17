@@ -414,7 +414,10 @@ def test_missing_or_malformed_inputs_fail_without_traceback(tmp_path, args, expe
     # stripping both so the assertion is host-independent.
     import re as _re
     def _norm(s: str) -> str:
-        return _re.sub(r"^[A-Za-z]:", "", s.replace("\\", "/"))
+        # Strip a drive prefix wherever a path starts (also mid-message,
+        # after "FAIL: lock " etc.), so a POSIX literal like /nonexistent
+        # compares equal to its C:\nonexistent rendering.
+        return _re.sub(r"(^|[\s(])[A-Za-z]:", r"\1", s.replace("\\", "/"))
     assert _norm(line).startswith(_norm(expected.format(**fmt))), line
 
 
