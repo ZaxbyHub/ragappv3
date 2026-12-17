@@ -14,7 +14,8 @@ frontend/.vite
 data/
 *.db
 *.db-journal
-.git
+# .git is NOT excluded: several backend suites shell out to real git
+# (check-ignore, ls-files --eol, release id). Read-only use in CI.
 .gitignore
 .vscode
 .idea
