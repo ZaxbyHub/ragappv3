@@ -31,7 +31,7 @@ jobs:
         run: |
           $ctx = Join-Path $env:RUNNER_TEMP 'rag-ci-context'
           if (Test-Path $ctx) { Remove-Item -Recurse -Force $ctx }
-          robocopy . $ctx /E /XD .git node_modules .vite dist __pycache__ /XF *.pyc .dockerignore /NFL /NDL /NJH /NJS /NP
+          robocopy . $ctx /E /XD node_modules .vite dist __pycache__ /XF *.pyc .dockerignore /NFL /NDL /NJH /NJS /NP
           if ($LASTEXITCODE -ge 8) { exit 1 }
           docker build --isolation process --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile $ctx
       - name: Run documented backend suite and watchdog
@@ -77,7 +77,7 @@ jobs:
         run: |
           $ctx = Join-Path $env:RUNNER_TEMP 'rag-ci-context-ragapp-frontend-windows'
           if (Test-Path $ctx) { Remove-Item -Recurse -Force $ctx }
-          robocopy . $ctx /E /XD .git node_modules .vite dist __pycache__ /XF *.pyc .dockerignore /NFL /NDL /NJH /NJS /NP
+          robocopy . $ctx /E /XD node_modules .vite dist __pycache__ /XF *.pyc .dockerignore /NFL /NDL /NJH /NJS /NP
           if ($LASTEXITCODE -ge 8) { exit 1 }
           docker build --isolation process --no-cache --pull --tag ragapp-frontend-windows --file scripts/ci/windows-container/frontend.Dockerfile $ctx
       - name: Lint frontend
