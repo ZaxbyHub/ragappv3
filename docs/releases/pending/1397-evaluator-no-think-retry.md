@@ -1,0 +1,13 @@
+# fix(evaluator): retry rejected no-think controls
+
+## What changed
+The retrieval evaluator now retries a provider's HTTP 400 or 422 response to its no-think control once without either reasoning control. The retry shares the original deadline and uses a distinct auxiliary-call label with the widened evaluation budget (#712): a reasoning server needs the same headroom to emit its one-word verdict as the empty-response retry arm, so the repair does not run on the 64-token primary budget (an empty retry response still fails open and is counted). Failures of this compatibility retry have dedicated telemetry reasons. Evaluator fail-open accounting now uses the telemetry counter family only.
+
+## Why
+Some compatible providers reject `reasoning_effort="none"` as an unsupported enum value. Previously that validation response failed retrieval evaluation open, even though the provider could still return a classification without the optional control.
+
+## Migration
+No configuration or API migration is required. The `/metrics` evaluator fail-open reason vocabulary now includes `no_think_retry_exception`, `no_think_retry_empty`, and `no_think_retry_unexpected`. The legacy write-only `RetrievalEvaluator.fail_open_count` attribute is removed; operators should use the telemetry metric. During a rollback or a mixed-version deployment, an older build that reads a telemetry shard containing the new `no_think_retry_*` reason keys rejects the whole shard (its reason allowlist does not know them) and skips that shard's evaluator fail-open counts; this pre-existing shard-validation behavior is unchanged.
+
+## Known limitations
+A 400/422 response for a reason unrelated to enum validation is optimistically treated as a rejected control and receives one control-free retry. Separately, the rejection check follows an `LLMError`'s implicit `__context__` when no explicit cause exists, so an unrelated exception raised while an unrelated failure was being handled can also be mistaken for a rejected control and trigger the same single retry. Providers rejecting both forms still fail open, with the retry-specific cause counted. Budget exhaustion (an empty primary response) keeps the historical widened-budget retry and never engages the control-free arm; an HTTP 4xx on that widened arm still fail-opens under the generic `exception` reason (the compatibility arm repairs only the primary call's rejected control). The lexical verdict layer associated with issue #1341 is conservative: heavy relation paraphrases whose subject/value spans share no content token remain unsupported rather than being inferred as supported.

@@ -47,8 +47,9 @@ python -m tests.eval.run_eval \
 The report states actual sample counts, per-metric denominators
 (`metric_n`, `metric_skipped`), deterministic uncertainty intervals
 (`uncertainty`, method `normal_approx_95_clamped`) and metric definitions.
-Lexical-overlap numbers from `/api/eval/heuristic` are sanity checks, not
-calibrated truth — never report them as reference-based metrics.
+The `/api/eval/heuristic` faithfulness value is a claim-support ratio; its
+separate `details.lexical_overlap` values remain lexical-overlap diagnostics.
+Both are deterministic sanity checks, not calibrated or reference-based truth.
 
 ## 3a. The deterministic retrieval gold corpus (issue #658)
 

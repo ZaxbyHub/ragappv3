@@ -430,3 +430,174 @@ class TestTildeFenceMasking(unittest.TestCase):
         )
         self.assertIn("[S5]", result.repaired_content)
 
+
+
+# --------------------------------------------------------------------------- #
+# _merge_list_markers: linear pending-run accumulation must be byte-identical to
+# the original quadratic string implementation (critic ruling FB-048). The
+# reference below is a VERBATIM copy of the pre-change function from the base
+# revision; only its name and the two module regexes it reads are renamed.
+# --------------------------------------------------------------------------- #
+import random
+from typing import List
+
+from app.services import citation_validator as _citation_validator
+from app.services.citation_validator import _merge_list_markers
+
+
+def _reference_merge_list_markers(fragments: List[str]) -> List[str]:
+    """Fold sentence-splitter list-marker artifacts into their list sentences.
+
+    ``_SENTENCE_RE`` splits after ``.``+whitespace, so an ordered list item
+    ("1. Zebras migrate.") yields a standalone ``"1."`` fragment, and a
+    lead-in line ending in ":\n1." keeps the marker dangling on the header
+    fragment. Both are artifacts of splitting, not claims: a standalone
+    marker is prepended to the following fragment, and a dangling marker
+    tail is detached from its header and likewise prepended. Sentence text
+    itself is never dropped or reordered (issue #1153 AC2).
+    """
+    out: List[str] = []
+    pending_prefix = ""
+    for fragment in fragments:
+        piece = fragment
+        # Detach a marker tail dangling on the current fragment first — the
+        # detached marker belongs to the NEXT fragment, not this one.
+        tail_match = _citation_validator._TRAILING_MARKER_RE.search(piece)
+        if tail_match:
+            header = piece[: tail_match.start()].rstrip()
+            trailing = tail_match.group(1)
+            if header:
+                # Attach any markers already pending to THIS header sentence
+                # (preserving document order), then carry the dangling
+                # trailing marker to the next fragment. This keeps a leading
+                # "1." with its "Intro:" header instead of moving it past the
+                # header text (review r2: "1. Intro:" not "Intro:", "1. 2. …").
+                out.append(
+                    (pending_prefix + " " + header) if pending_prefix else header
+                )
+                pending_prefix = trailing
+            else:
+                # No header text: the dangling marker continues the pending
+                # run, keeping any earlier pending markers in order.
+                pending_prefix = (pending_prefix + " " + trailing).strip()
+            continue
+        if _citation_validator._LIST_MARKER_RE.match(piece):
+            # Standalone marker: append to the pending run (preserving order)
+            # so consecutive markers fold as "1. 2. 3." rather than reversed.
+            pending_prefix = (pending_prefix + " " + piece).strip()
+            continue
+        if pending_prefix:
+            out.append(pending_prefix + " " + piece)
+            pending_prefix = ""
+        else:
+            out.append(piece)
+    if pending_prefix and out:
+        # A trailing marker with nothing after it: keep it attached to the
+        # last sentence rather than dropping content.
+        out[-1] = (out[-1] + " " + pending_prefix).strip()
+    elif pending_prefix:
+        out.append(pending_prefix)
+    return out
+
+
+class TestMergeListMarkersEquivalence(unittest.TestCase):
+    def _assert_same(self, fragments):
+        self.assertEqual(
+            _merge_list_markers(list(fragments)),
+            _reference_merge_list_markers(list(fragments)),
+            msg=repr(fragments),
+        )
+
+    def test_long_marker_runs_match_reference(self):
+        self._assert_same(["1."] * 200 + ["Zebras migrate."])
+        self._assert_same(["1.", "2)", "a.", "iv)"] * 50 + ["Tail sentence."])
+        self._assert_same(["1."] * 120)  # trailing marker run with no sentence
+
+    def test_whitespace_variants_match_reference(self):
+        self._assert_same(["1.\n", "2.\n", "  Padded sentence.  "])
+        self._assert_same(["  lead", "1.", "  ", "x"])
+        self._assert_same(["1.", "", "   ", "\t", "Body."])
+        self._assert_same(["Body.", "1.\n"])  # end-of-text marker tail
+        self._assert_same(["1.\n", "1.\n"])  # only markers
+
+    def test_dangling_and_header_attached_markers_match_reference(self):
+        self._assert_same(["Intro:\n1.", "First item.", "Next:\n2.", "Second."])
+        self._assert_same(["1.", "2.", "Lead in:\n3.", "Third.", "4."])
+        self._assert_same(["\n1.", "Body."])  # empty header, dangling marker only
+        self._assert_same(["\n1.", "\n2.", "\n3.", "Body."])
+        self._assert_same(["Head:\n1.", "\n2.", "Body."])
+
+    def test_seeded_fuzz_matches_reference(self):
+        rng = random.Random(1153)
+        atoms = [
+            "1.", "2)", "a.", "iv)", "12.", "1.\n", "x)\n", "",
+            " ", "\t", "  ", "word", "Zebras migrate.", "  padded  ",
+            "Lead:\n1.", "Lead:\n2)", "Lead  \n3.", "\n4.", "tail\n5.  ",
+        ]
+        for _ in range(800):
+            fragments = [rng.choice(atoms) for _ in range(rng.randint(0, 14))]
+            self._assert_same(fragments)
+
+    def test_marker_run_is_accumulated_linearly_not_by_string_growth(self):
+        # Structural tripwire (the differential tests above prove output
+        # equivalence, not the work bound). The two branches that accumulate a
+        # pending marker run - the standalone-marker branch and the
+        # no-header dangling-marker branch - must only append to the list: a
+        # join, a string concatenation or a re-assignment built from the
+        # growing run inside them would re-copy the whole run per marker, which
+        # is the original quadratic behavior (a rename of the variable would
+        # not change that).
+        import ast
+        import inspect
+        import textwrap
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(_merge_list_markers)))
+
+        def only_appends_to_the_run(nodes):
+            # In an accumulating branch the run may be touched ONLY through
+            # `pending_parts.append(<expr not mentioning the run>)`. Any other
+            # use of the name (a join/strip over it, a slice or whole-list
+            # re-assignment, passing it to another call) rebuilds or rescans the
+            # whole run per marker, which is the original quadratic behavior.
+            mentions = 0
+            appends = 0
+            for stmt in nodes:
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Name) and node.id == "pending_parts":
+                        mentions += 1
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "append"
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "pending_parts"
+                    ):
+                        appends += 1
+                        if any(
+                            isinstance(sub, ast.Name) and sub.id == "pending_parts"
+                            for arg in node.args
+                            for sub in ast.walk(arg)
+                        ):
+                            return False
+            return appends >= 1 and mentions == appends
+
+        marker_branches = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and "_LIST_MARKER_RE.match" in ast.unparse(node.test)
+        ]
+        header_branches = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "header"
+        ]
+        self.assertEqual(len(marker_branches), 1)
+        self.assertEqual(len(header_branches), 1)
+        self.assertTrue(only_appends_to_the_run(marker_branches[0].body))
+        self.assertTrue(only_appends_to_the_run(header_branches[0].orelse))
+        # a long marker run still folds into the single following sentence
+        self.assertEqual(
+            _merge_list_markers(["1."] * 5000 + ["Zebras migrate."]),
+            [" ".join(["1."] * 5000) + " Zebras migrate."],
+        )
