@@ -4006,7 +4006,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "314             placeholders = \",\".join(\"?\" * len(ids))\n315             sql = f\"SELECT COUNT(*) FROM kms_entries WHERE id IN ({placeholders}) AND vault_id = ?\"\n316             params = [*ids, vault_id]\n",
+      "code": "315             placeholders = \",\".join(\"?\" * len(ids))\n316             sql = f\"SELECT COUNT(*) FROM kms_entries WHERE id IN ({placeholders}) AND vault_id = ?\"\n317             params = [*ids, vault_id]\n",
       "col_offset": 18,
       "end_col_offset": 99,
       "filename": "backend/app/services/kms_store.py",
@@ -4017,16 +4017,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 315,
+      "line_number": 316,
       "line_range": [
-        315
+        316
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "349         cur = self._db.execute(\n350             f\"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n351         )\n",
+      "code": "351         cur = self._db.execute(\n352             f\"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n353         )\n",
       "col_offset": 12,
       "end_col_offset": 80,
       "filename": "backend/app/services/kms_store.py",
@@ -4037,9 +4037,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 350,
+      "line_number": 352,
       "line_range": [
-        350
+        352
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -4629,7 +4629,7 @@
       "test_name": "hashlib"
     },
     {
-      "code": "613             rows = conn.execute(\n614                 f\"SELECT claim_id, source_kind FROM wiki_claim_sources \"\n615                 f\"WHERE claim_id IN ({placeholders})\",\n616                 tuple(claim_ids),\n",
+      "code": "614             rows = conn.execute(\n615                 f\"SELECT claim_id, source_kind FROM wiki_claim_sources \"\n616                 f\"WHERE claim_id IN ({placeholders})\",\n617                 tuple(claim_ids),\n",
       "col_offset": 16,
       "end_col_offset": 53,
       "filename": "backend/app/services/wiki_retrieval.py",
@@ -4640,10 +4640,10 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 614,
+      "line_number": 615,
       "line_range": [
-        614,
-        615
+        615,
+        616
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

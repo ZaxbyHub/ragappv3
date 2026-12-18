@@ -291,8 +291,9 @@ class KMSStore:
             sql += " AND status = ?"
             params.append(status)
         if tag:
+            # A persisted cell may hold malformed JSON; CASE yields NULL, so it matches no tag instead of aborting; stored text stays untouched (#1416).
             # Membership test via json_each avoids LIKE false-positives.
-            sql += " AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)"
+            sql += " AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags_json) THEN tags_json END) WHERE value = ?)"
             params.append(tag)
         sql += " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
         params += [per_page, offset]
@@ -321,7 +322,8 @@ class KMSStore:
             sql += " AND status = ?"
             params.append(status)
         if tag:
-            sql += " AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)"
+            # A persisted cell may hold malformed JSON; CASE yields NULL, so it matches no tag instead of aborting; stored text stays untouched (#1416).
+            sql += " AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags_json) THEN tags_json END) WHERE value = ?)"
             params.append(tag)
         return int(self._db.execute(sql, params).fetchone()[0])
 
