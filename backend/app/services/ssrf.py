@@ -64,10 +64,22 @@ def _is_blocked_address(ip: str) -> bool:
     except ValueError:
         # Unresolvable bytes — treat as blocked rather than fail-open.
         return True
-    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) inherits its IPv4
-    # classification from ipaddress's is_* flags, so the shared-space check
-    # follows the mapped form too.
+    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) is classified as the IPv4
+    # address it wraps. The is_* flags of the IPv6 wrapper depend on the
+    # Python version's tables (is_reserved flipped for ::ffff:100.128.0.0
+    # between 3.12 on Linux and the pinned Windows interpreter), so the
+    # mapped form is classified on the IPv4 object itself for determinism.
     v4 = addr if addr.version == 4 else addr.ipv4_mapped
+    if v4 is not None:
+        return (
+            v4.is_private
+            or v4.is_loopback
+            or v4.is_link_local
+            or v4.is_multicast
+            or v4.is_reserved
+            or v4.is_unspecified
+            or v4 in _SHARED_ADDRESS_SPACE
+        )
     return (
         addr.is_private
         or addr.is_loopback
@@ -75,7 +87,6 @@ def _is_blocked_address(ip: str) -> bool:
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
-        or (v4 is not None and v4 in _SHARED_ADDRESS_SPACE)
     )
 
 

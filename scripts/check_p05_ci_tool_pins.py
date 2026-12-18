@@ -480,7 +480,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {WORKFLOW} is unreadable by this gate ({exc})")
         return 1
     if installs == 0:
-        print(f"FAIL: no pip install found in {WORKFLOW} — parser or workflow drift")
+        # Plain ASCII: a non-UTF-8 console (Windows cp1252/cp437) raises
+        # UnicodeEncodeError on the em dash and the FAIL line is lost.
+        print(f"FAIL: no pip install found in {WORKFLOW} - parser or workflow drift")
         return 1
     if failures:
         for line in failures:

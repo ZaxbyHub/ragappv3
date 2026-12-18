@@ -284,6 +284,12 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     else:
         gh_body = "#!/usr/bin/env bash\necho 'gh: api down' >&2\nexit 3\n"
     (shim / "gh").write_text(gh_body, encoding="utf-8")
+    # Windows CreateProcess cannot exec an extensionless shebang script; a
+    # .cmd twin on the same PATH dir lets the bare name resolve via PATHEXT.
+    if os.name == "nt":
+        (shim / "gh.cmd").write_text(
+            "@echo off\r\n" + bash + ' "%~dp0gh" %*\r\n', encoding="utf-8"
+        )
     git_fail = "" if git_succeeds else "echo 'git: failed' >&2\nexit 128\n"
     (shim / "git").write_text(
         "#!/usr/bin/env bash\n"
@@ -306,12 +312,22 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
         "exit 0\n",
         encoding="utf-8",
     )
+    if os.name == "nt":
+        (shim / "git.cmd").write_text(
+            "@echo off\r\n" + bash + ' "%~dp0git" %*\r\n', encoding="utf-8"
+        )
     for name in ("gh", "git", "python"):
         os.chmod(shim / name, (shim / name).stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     bash = shutil.which("bash")
     if bash is None or "system32" in bash.replace("\\", "/").lower():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
+        # Don't hardcode one Git install layout: the CI image ships MinGit
+        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
+        bash = next(
+            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
+            None,
+        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
     out_file = tmp_path / "github_output"
     env = {
         "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
@@ -526,7 +542,13 @@ def _run_apply_block(tmp_path: Path, *, gate_ran: str, mode: str):
     apply_block = _extract_run_blocks()[2]
     bash = shutil.which("bash")
     if bash is None or "system32" in bash.replace("\\", "/").lower():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
+        # Don't hardcode one Git install layout: the CI image ships MinGit
+        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
+        bash = next(
+            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
+            None,
+        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
     env = {
         "PATH": os.environ.get("PATH", ""),
         "EVAL_RC": "1",
