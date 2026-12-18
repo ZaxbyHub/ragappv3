@@ -44,7 +44,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, get_args
 
@@ -100,6 +100,25 @@ class GoldenCase:
                 raise ValueError(f"duplicate judgment by {reviewer} for {item_id!r}")
             reviewers[reviewer][item_id] = judgment
 
+        if self.reviewer_judgments:
+            # N-08: the agreement gate below compares only items BOTH
+            # reviewers judged, so one-sided or disjoint judging would pass
+            # vacuously (shared_items empty → no disagreements → promotable).
+            # A record that carries any judgments must be a matched pair over
+            # the same non-empty item set.
+            for reviewer, judged in reviewers.items():
+                if not judged:
+                    raise ValueError(
+                        f"blinded gold-set records require both reviewers; "
+                        f"{reviewer} judged no items"
+                    )
+            if set(reviewers["reviewer_a"]) != set(reviewers["reviewer_b"]):
+                raise ValueError(
+                    "blinded gold-set records require both reviewers to judge "
+                    "the same item set (one-sided or disjoint judging is not "
+                    "adjudicated gold material)"
+                )
+
         shared_items = reviewers["reviewer_a"].keys() & reviewers["reviewer_b"].keys()
         disagreements = {
             item_id
@@ -136,6 +155,12 @@ class GoldenCase:
             reviewers["reviewer_a"][item_id] == reviewers["reviewer_b"][item_id]
             for item_id in shared_items
         )
+        if self.reviewer_judgments and self.agreement_count is None:
+            # N-08: an absent agreement_count skips the cross-check entirely,
+            # so a stale or fabricated count could reach the gold set.
+            raise ValueError(
+                "blinded gold-set records must carry agreement_count"
+            )
         if self.agreement_count is not None and (
             isinstance(self.agreement_count, bool)
             or not isinstance(self.agreement_count, int)
@@ -227,7 +252,39 @@ def load_jsonl(path: str | Path) -> List[GoldenCase]:
     return cases
 
 
+_GOLDEN_CASE_KEYS = frozenset(f.name for f in fields(GoldenCase))
+
+#: The versioned serializer (golden_schema.write_cases/dump_cases) stamps
+#: schema_version on every record line, and run_eval.py loads golden files
+#: through this loader — so the version key is loader protocol, not an
+#: unknown field (review R7). A supplied version must be one the versioned
+#: schema accepts (review R10): an unknown or future version fails closed
+#: exactly like parse_cases instead of being read as the current shape.
+#: Everything else outside the GoldenCase field set (a misspelled
+#: "reviewer_judgement") still fails loudly.
+_LOADER_PROTOCOL_KEYS = frozenset({"schema_version"})
+_LOADER_ACCEPTED_VERSIONS = frozenset({"1", "2"})
+
+
 def _case_from_dict(obj: Dict[str, Any]) -> GoldenCase:
+    unknown = set(obj) - _GOLDEN_CASE_KEYS - _LOADER_PROTOCOL_KEYS
+    if unknown:
+        # N-08: a misspelled key ("reviewer_judgement") must fail loudly at
+        # load time exactly like parse_cases does, instead of silently
+        # dropping the reviewer record and passing the gate with no
+        # judgments at all.
+        raise ValueError(
+            f"unknown golden case field(s): {sorted(unknown)} "
+            f"(allowed: {sorted(_GOLDEN_CASE_KEYS)})"
+        )
+    if "schema_version" in obj and obj["schema_version"] not in _LOADER_ACCEPTED_VERSIONS:
+        # Parity with parse_cases: the version value is compared AS-IS (a
+        # JSON number 1 is not the string "1" and fails closed here exactly
+        # like the versioned parser; review R10).
+        raise ValueError(
+            f"unsupported schema_version {obj['schema_version']!r} "
+            f"(expected one of {sorted(_LOADER_ACCEPTED_VERSIONS)!r})"
+        )
     return GoldenCase(
         id=str(obj["id"]),
         query=str(obj["query"]),

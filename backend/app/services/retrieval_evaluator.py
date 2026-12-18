@@ -152,7 +152,12 @@ class RetrievalEvaluator:
                         "retrieval_evaluator_no_think_retry",
                         messages=messages,
                         deadline=deadline,
-                        max_tokens=_EVALUATOR_MAX_TOKENS,
+                        # N-07: this arm repairs enum-rejecting providers, and
+                        # the same reasoning-starvation mechanism #712 fixed
+                        # applies here — a reasoning server burns a 64-token
+                        # budget on reasoning tokens and returns empty content,
+                        # so the repair must carry the widened budget too.
+                        max_tokens=_EVALUATOR_RETRY_MAX_TOKENS,
                         temperature=0.1,
                         reasoning_effort=None,
                     )

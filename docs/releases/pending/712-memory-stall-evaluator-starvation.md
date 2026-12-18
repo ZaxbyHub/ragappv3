@@ -43,8 +43,10 @@
   client's own `reasoning_effort`, because a deployment whose client sends
   none can still be served by a model that reasons, which is the starvation
   this change removes. A provider that validates the enum and rejects
-  `"none"` (e.g. vLLM before it gained `"none"` support) therefore fails
-  every evaluation open to a VISIBLE counter, never silently. An empty
+  `"none"` (e.g. vLLM before it gained `"none"` support) is repaired by the
+  #1397 compatibility retry, which re-issues the call once without either
+  control; only when that repair also fails does the evaluation fail open to
+  a VISIBLE counter, never silently. An empty
   response retries once with a widened budget plus, only for model families
   that document it, the family-gated template control from
   `select_no_think_chat_template_kwargs`.

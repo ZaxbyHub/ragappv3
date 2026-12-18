@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 from unittest.mock import patch
 
@@ -10,7 +11,11 @@ import httpx
 import pytest
 
 from app.services.llm_client import LLMClient, LLMError, _summarize_provider_body
-from app.services.retrieval_evaluator import RetrievalEvaluator
+from app.services.retrieval_evaluator import (
+    _EVALUATOR_MAX_TOKENS,
+    _EVALUATOR_RETRY_MAX_TOKENS,
+    RetrievalEvaluator,
+)
 from app.services.telemetry import Telemetry
 
 
@@ -148,3 +153,89 @@ async def test_real_payload_omits_both_controls_on_compat_retry(tmp_path, monkey
         assert "chat_template_kwargs" not in payloads[1]
     finally:
         await client.close()
+
+
+async def test_compat_retry_uses_the_widened_budget(tmp_path):
+    # N-07: the control-free compatibility arm must carry the #712 widened
+    # budget, not the 64-token primary budget — a reasoning provider burns
+    # the primary budget on reasoning tokens, so a 64-token repair arm would
+    # return empty content and fail open without producing a verdict.
+    telemetry = _telemetry(tmp_path)
+    client = _ScriptedClient([_Rejected(), "NO_MATCH"])
+    with patch("app.services.telemetry._singleton", telemetry):
+        result = await RetrievalEvaluator(client).evaluate("q", [{"text": "x"}])
+    assert result == "NO_MATCH"
+    assert len(client.calls) == 2
+    assert client.calls[0]["max_tokens"] == _EVALUATOR_MAX_TOKENS
+    assert client.calls[1]["max_tokens"] == _EVALUATOR_RETRY_MAX_TOKENS, (
+        f"compat retry budget must be the widened budget "
+        f"({client.calls[1]['max_tokens']!r} != {_EVALUATOR_RETRY_MAX_TOKENS!r})"
+    )
+
+
+def test_no_think_retry_reasons_are_accepted_by_the_allowlist(tmp_path):
+    # EXPL-09: the three compatibility-retry telemetry reasons must be
+    # accepted by the recorder allowlist and render on /metrics — not only
+    # exercised incidentally through the failure-path matrix above.
+    telemetry = _telemetry(tmp_path)
+    reasons = (
+        "no_think_retry_exception",
+        "no_think_retry_empty",
+        "no_think_retry_unexpected",
+    )
+    for reason in reasons:
+        telemetry.record_evaluator_fail_open(reason)
+    assert telemetry._evaluator_fail_opens == {reason: 1 for reason in reasons}
+    samples = set(telemetry.metrics_text().splitlines())
+    for reason in reasons:
+        assert (
+            f'ragapp_retrieval_evaluator_fail_open_total{{reason="{reason}"}} 1'
+            in samples
+        ), reason
+
+
+def test_original_fail_open_reasons_render_exact_metric_samples(tmp_path):
+    # FB-014: require complete sample-line equality so counts such as 10 do not
+    # satisfy a substring check for the expected count of 1.
+    telemetry = _telemetry(tmp_path)
+    reasons = ("exception", "empty_response", "unexpected_response")
+    for reason in reasons:
+        telemetry.record_evaluator_fail_open(reason)
+
+    samples = telemetry.metrics_text().splitlines()
+    for reason in reasons:
+        expected = (
+            f'ragapp_retrieval_evaluator_fail_open_total{{reason="{reason}"}} 1'
+        )
+        assert samples.count(expected) == 1, reason
+
+
+async def test_evaluator_path_unexpected_response_fail_open_metric(tmp_path):
+    telemetry = _telemetry(tmp_path)
+    client = _ScriptedClient(["I have no idea"])
+
+    with patch("app.services.telemetry._singleton", telemetry):
+        result = await RetrievalEvaluator(client).evaluate("q", [{"text": "x"}])
+
+    assert result == "CONFIDENT"
+    assert len(client.calls) == 1
+    assert telemetry._evaluator_fail_opens == {"unexpected_response": 1}
+    expected = (
+        'ragapp_retrieval_evaluator_fail_open_total'
+        '{reason="unexpected_response"} 1'
+    )
+    assert re.search(rf"^{re.escape(expected)}$", telemetry.metrics_text(), re.MULTILINE)
+
+
+async def test_empty_response_retry_uses_the_exact_widened_budget(tmp_path):
+    # Closeout finding: the frozen C07 check only asserts the empty-response
+    # retry budget is GREATER than the primary budget, so a retry cut to 65
+    # tokens would still pass it. Pin the exact widened budget on this arm too.
+    telemetry = _telemetry(tmp_path)
+    client = _ScriptedClient(["", "NO_MATCH"])
+    with patch("app.services.telemetry._singleton", telemetry):
+        result = await RetrievalEvaluator(client).evaluate("q", [{"text": "x"}])
+    assert result == "NO_MATCH"
+    assert len(client.calls) == 2
+    assert client.calls[0]["max_tokens"] == _EVALUATOR_MAX_TOKENS
+    assert client.calls[1]["max_tokens"] == _EVALUATOR_RETRY_MAX_TOKENS

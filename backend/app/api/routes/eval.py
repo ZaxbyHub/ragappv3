@@ -1,10 +1,13 @@
 """
 Evaluation API routes for RAG pipeline metrics.
 
-NOTE: the heuristic evaluation route computes **lexical-overlap
-approximation** metrics (bigram/trigram overlap, keyword overlap,
-query/ground-truth word-set overlap, optional embedding cosine), NOT metrics
-from any external library. The canonical route is ``POST /eval/heuristic``
+NOTE: the heuristic evaluation route computes deterministic heuristic metrics,
+NOT metrics from any external library: ``faithfulness`` is a claim-level
+support ratio (see ``eval_support``), the diagnostics under
+``details.lexical_overlap`` are **lexical-overlap approximations** (bigram/
+trigram overlap, keyword overlap, query/ground-truth word-set overlap), and
+``answer_similarity`` is an optional embedding cosine. The canonical route is
+``POST /eval/heuristic``
 (issue #343 recorded this rename); ``POST /eval/ragas`` remains as a
 deprecated alias for API stability. ``answer_similarity`` is a raw cosine on
 ``[-1, 1]`` — anti-correlated embeddings are valid and score negative. The
@@ -14,10 +17,10 @@ from all requirements files); the endpoints are gated solely on
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.api.deps import get_embedding_service, get_rag_engine, require_admin_role
 from app.config import settings
@@ -37,37 +40,70 @@ logger = logging.getLogger(__name__)
 
 
 class HeuristicEvaluationRequest(BaseModel):
-    """Request model for the lexical-overlap evaluation endpoint.
+    """Request model for the heuristic evaluation endpoint.
 
-    The metrics computed here are lexical-overlap approximations, not values
-    from any external evaluation library.
+    The metrics computed here are deterministic heuristics, not values from any
+    external evaluation library: ``faithfulness`` is a claim-level support
+    ratio, ``answer_similarity`` is an embedding cosine, and the remaining
+    metrics are lexical-overlap approximations.
     """
 
-    query: str = Field(..., min_length=1, description="User query to evaluate")
-    answer: str = Field(..., description="Generated answer to evaluate")
-    contexts: List[str] = Field(
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=4000,
+        description="User query to evaluate",
+    )
+    answer: str = Field(
+        ...,
+        max_length=20000,
+        description="Generated answer to evaluate",
+    )
+    contexts: List[Annotated[str, StringConstraints(max_length=20000)]] = Field(
         ...,
         min_length=1,
         max_length=50,
         description="Retrieved context chunks (issue #718: bounded per request)",
     )
     ground_truth: Optional[str] = Field(
-        None, description="Ground truth answer for comparison"
+        None,
+        max_length=20000,
+        description="Ground truth answer for comparison",
     )
 
 
 class HeuristicMetrics(BaseModel):
-    """Lexical-overlap approximation metrics.
+    """Deterministic heuristic metrics (not library-computed).
 
-    Each field below is a hand-rolled heuristic (n-gram/keyword/word-set
-    overlap, or embedding cosine for ``answer_similarity``). ``answer_similarity``
-    is a raw embedding cosine on [-1, 1]: 1.0 = identical direction,
-    0.0 = orthogonal or zero-norm vector, -1.0 = anti-correlated — a negative
-    value is a valid measurement of semantic disagreement, not an error.
+    ``faithfulness`` is NOT an overlap score: it is the ratio of answer claims
+    affirmatively supported by the deterministic claim-level verdict layer
+    (see ``details.claim_verdicts`` / ``details.support_state``), and it reads
+    0.0 for an unscored answer the same as for a fully unsupported one. Its
+    denominator is ``details.claims_checked`` plus
+    ``details.claims_unevaluated`` for the request work budget. Skipped sentences
+    and claims with unresolvable citation labels are excluded, so faithfulness
+    can be 1.0 while ``details.support_state`` is ``partial``.
+    Consult the state and verdicts for the answer-level assessment. The
+    ``answer_relevancy`` and ``context_*`` fields are lexical-overlap
+    approximations (keyword/word-set overlap).
+    ``answer_similarity`` is a raw embedding cosine on [-1, 1]: 1.0 = identical
+    direction, 0.0 = orthogonal or zero-norm vector, -1.0 = anti-correlated — a
+    negative value is a valid measurement of semantic disagreement, not an
+    error.
     """
 
     faithfulness: float = Field(
-        0.0, ge=0.0, le=1.0, description="Answer grounded in context"
+        0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Supported / (details.claims_checked + details.claims_unevaluated); "
+            "excludes skipped sentences and unresolvable citations. "
+            "See details.support_state for the answer-level assessment. "
+            "This is a deterministic lexical heuristic, not an entailment judge, "
+            "and it can overstate support (for example for range endpoints or "
+            "plan qualifiers)."
+        ),
     )
     answer_relevancy: float = Field(
         0.0, ge=0.0, le=1.0, description="Answer relevant to query"
@@ -88,10 +124,12 @@ class HeuristicMetrics(BaseModel):
 
 
 class HeuristicEvaluationResponse(BaseModel):
-    """Response model for the lexical-overlap evaluation endpoint.
+    """Response model for the heuristic evaluation endpoint.
 
-    Note: ``metrics`` are lexical-overlap approximations, not library-computed
-    reference metrics.
+    Note: ``metrics`` are deterministic heuristics, not library-computed
+    reference metrics. ``faithfulness`` is a claim-level support ratio,
+    ``answer_similarity`` is an embedding cosine, and the other metrics are
+    lexical-overlap approximations.
     """
 
     metrics: HeuristicMetrics
@@ -470,16 +508,22 @@ async def heuristic_evaluation(
     """
     Evaluate RAG output with lexical-overlap metrics and claim-level checks.
 
-    NOTE: these are **hand-rolled lexical heuristics**, NOT metrics computed
-    by any external evaluation library (none is a dependency). Faithfulness is
-    the ratio of claims supported by deterministic lexical relation checks;
-    it is not an independent claim-level judge or entailment model. The
-    original overlap diagnostics remain labeled in ``details.lexical_overlap``.
+    NOTE: these are **hand-rolled deterministic heuristics** (lexical-overlap
+    diagnostics, a claim-level support ratio and an optional embedding
+    cosine), NOT metrics computed by any external evaluation library (none is
+    a dependency). Faithfulness is the ratio of claims supported by
+    deterministic lexical relation checks; it is not an independent
+    claim-level judge or entailment model. The original overlap diagnostics
+    remain labeled in ``details.lexical_overlap``.
     The canonical route is ``/eval/heuristic``; ``/eval/ragas`` is a deprecated
     alias returning identical results.
 
-    Calculates (all lexical-overlap approximations unless noted):
-    - Faithfulness: claim-support ratio against retrieved contexts
+    Calculates (lexical-overlap approximations, except faithfulness and
+    answer similarity, which are noted below):
+    - Faithfulness (a claim-level support ratio, NOT an overlap score):
+      supported / (claims checked + claims left unevaluated by the
+      work budget); skipped sentences and unresolvable citations are excluded
+      (see support_state)
     - Answer Relevancy: keyword overlap between query and answer
     - Context Precision: query/contexts word-set overlap
     - Context Recall: ground-truth/contexts word-set overlap
@@ -507,7 +551,8 @@ async def heuristic_evaluation(
     # NOTE: no external evaluation library is imported here. The route
     # previously gated on an ``import ragas`` install-presence check, but the
     # library was never called and is absent from all requirements files.
-    # The metrics above are lexical-overlap heuristics; the gate is solely
+    # The metrics here are deterministic heuristics (a claim-support ratio,
+    # lexical-overlap diagnostics, an embedding cosine); the gate is solely
     # ``eval_enabled`` (see module docstring).
 
     import time
@@ -518,15 +563,29 @@ async def heuristic_evaluation(
         # Preserve the historical overlap computation as an honest diagnostic
         # and keep its exception path inside this route's sanitization boundary.
         lexical_faithfulness = _calculate_faithfulness(request.answer, request.contexts)
-        from app.services.eval_support import score_support
+        from app.services.eval_support import score_support_with_budget
 
-        claim_verdicts, claims_checked, support_state = score_support(
-            request.answer, request.contexts
-        )
+        (
+            claim_verdicts,
+            claims_checked,
+            support_state,
+            skipped_sentences,
+            _work_budget_exhausted,
+        ) = score_support_with_budget(request.answer, request.contexts)
         supported_count = sum(
             verdict.verdict == "supported" for verdict in claim_verdicts
         )
-        faithfulness = supported_count / claims_checked if claims_checked else 0.0
+        claims_unevaluated = sum(
+            verdict.verdict == "unevaluated" for verdict in claim_verdicts
+        )
+        faithfulness_denominator = claims_checked + claims_unevaluated
+        faithfulness = (
+            supported_count / faithfulness_denominator
+            if faithfulness_denominator
+            else 0.0
+        )
+        if claims_checked == 0 and claims_unevaluated:
+            support_state = "partial"
         answer_relevancy = _calculate_answer_relevancy(request.query, request.answer)
         context_precision = _calculate_context_precision(
             request.contexts, request.query
@@ -557,6 +616,10 @@ async def heuristic_evaluation(
             "answer_length": len(request.answer),
             "context_count": len(request.contexts),
             "ground_truth_provided": request.ground_truth is not None,
+            # Labels the ``lexical_overlap`` diagnostics below (and the
+            # relevancy/context_* metrics), NOT the whole response:
+            # ``metrics.faithfulness`` is a claim-level support ratio and
+            # ``answer_similarity`` is an embedding cosine.
             "metric_kind": "lexical-overlap",
             "lexical_overlap": {
                 "faithfulness": lexical_faithfulness,
@@ -567,7 +630,15 @@ async def heuristic_evaluation(
             },
             "claim_verdicts": [verdict.as_dict() for verdict in claim_verdicts],
             "claims_checked": claims_checked,
+            "claims_unevaluated": claims_unevaluated,
             "support_state": support_state,
+            # N-02: non-refusal sentences below the checkability threshold are
+            # reported instead of silently leaving the denominator; a non-empty
+            # list is why support_state reads "partial" with all verdicts
+            # "supported".
+            "skipped_sentences": skipped_sentences,
+            "skipped_count": len(skipped_sentences),
+            "work_budget_exhausted": claims_unevaluated > 0,
         }
 
         logger.info(
