@@ -3,6 +3,7 @@ Dual-provider embedding client service supporting Ollama and OpenAI-compatible A
 """
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import logging
@@ -179,6 +180,11 @@ class _EmbeddingRequestConfig:
     model: str
     doc_prefix: str
     query_prefix: str
+
+
+_pinned_request_config: contextvars.ContextVar[
+    Optional[_EmbeddingRequestConfig]
+] = contextvars.ContextVar("embedding_pinned_request_config", default=None)
 
 
 # Qwen3 auto-prefixes applied when the model includes "qwen" and the user
@@ -519,6 +525,16 @@ class EmbeddingService:
         the CURRENT endpoint) are deliberately unpinned (issue #696).
         """
         self._serving_identity_provider = provider
+
+    async def capture_request_config(self) -> Optional[_EmbeddingRequestConfig]:
+        """Capture the request configuration embed_single would use now."""
+        try:
+            identity = await self._serving_identity_or_none()
+            if identity is not None:
+                return self._request_config_for_identity(identity)
+            return self._request_config()
+        except EmbeddingError:
+            return None
 
     async def _serving_identity_or_none(self) -> Optional[EmbeddingIdentity]:
         """Current serving identity, or None — never raises.
@@ -984,6 +1000,15 @@ class EmbeddingService:
         Raises:
             EmbeddingError: If the API request fails or returns non-200 status.
         """
+        pinned = _pinned_request_config.get()
+        if pinned is not None:
+            from app.services.egress_guard import authorize_request_url
+
+            await authorize_request_url(pinned.url)
+            return await self._embed_with_prefix(
+                text, pinned.query_prefix, config=pinned
+            )
+
         identity = await self._serving_identity_or_none()
         if identity is not None:
             # Serving the previous generation while a staged rebuild builds
@@ -1018,6 +1043,15 @@ class EmbeddingService:
         Raises:
             EmbeddingError: If the API request fails or returns non-200 status.
         """
+        pinned = _pinned_request_config.get()
+        if pinned is not None:
+            from app.services.egress_guard import authorize_request_url
+
+            await authorize_request_url(pinned.url)
+            return await self._embed_with_prefix(
+                text, pinned.doc_prefix, config=pinned
+            )
+
         # Delegate to the labelled variant so the funnel logic lives in ONE
         # place (embed_passage_with_label); the label is discarded here.
         return (await self.embed_passage_with_label(text))[0]

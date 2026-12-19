@@ -24,6 +24,8 @@ from app.services.circuit_breaker import (
     create_llm_circuit_breaker,
     is_outage_status,
 )
+from app.services.egress_guard import authorize_request_url
+from app.services.model_provider_policy import ProviderPolicyError
 from app.services.ssrf import URLBlocked, assert_url_safe
 from app.services.telemetry import (
     correlation_headers as _correlation_headers,
@@ -295,6 +297,8 @@ async def auxiliary_chat_completion(
         # The auxiliary SLA cancels the attempt without charging the shared
         # provider breaker. Provider-reported failures still use its policy.
         raise LLMError(f"Auxiliary model call {site} exceeded its time budget") from None
+    except ProviderPolicyError:
+        raise
     except Exception as exc:
         # Keep typed provider diagnostics without forwarding exception text,
         # which may carry URLs, response content, or other provider details.
@@ -1115,6 +1119,7 @@ class LLMClient:
         # Leased for the whole call; released in the finally (issue #1246).
         client = await self._acquire_client()
         try:
+            await authorize_request_url(url)
             # OPS-002 (issue #494): run the POST and the HTTP status check
             # as ONE breaker-wrapped operation so HTTPStatusError trips the
             # breaker (previously raise_for_status() ran outside the wrap,
@@ -1259,6 +1264,16 @@ class LLMClient:
                 metrics_sink.clear()
                 metrics_sink.update(metrics)
             return content
+        except ProviderPolicyError:
+            # Terminal metrics state for the denial, mirroring the sibling
+            # error handlers below, so a denial never leaves this client's
+            # last_metrics reporting an in-flight request (#1443).
+            self.last_metrics = {
+                "provider_url": self.base_url,
+                "model": self.model,
+                "status": "provider_policy_denied",
+            }
+            raise
         except CircuitBreakerError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "circuit_open"}
             raise LLMError(
