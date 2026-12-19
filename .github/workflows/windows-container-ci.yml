@@ -53,7 +53,8 @@ jobs:
         name: Probe the Windows-only engine failures with debug logging
         shell: pwsh
         run: |
-          docker run --rm --isolation process -w C:\\src\\backend ragapp-backend-windows python -m pytest tests/test_audit_redaction_wiring.py tests/test_b14_deadlines_supplemental.py tests/draft_room/test_draft_promote.py -q -k "wiring_helper_fail_soft or begin_failure_journals or nul_heavy or long_title" --log-level=DEBUG --tb=long 2>&1 | Select-Object -Last 320
+          docker run --rm --isolation process -w C:\\src\\backend ragapp-backend-windows python -c "from app.services.schema_parser import SchemaParser; data=b'C\x00R\x00E\x00A\x00T\x00E\x00 \x00T\x00A\x00B\x00L\x00E\x00 \x00t\x00 \x00(\x00i\x00 \x00I\x00N\x00T\x00)\x00;\x00\n'; t=SchemaParser._decode(data); print('DECODED', repr(t[:40]), 'nulcount', t.count(chr(0)), 'len', len(t))"
+          docker run --rm --isolation process -w C:\\src\\backend ragapp-backend-windows python -m pytest tests/test_audit_redaction_wiring.py tests/test_b14_deadlines_supplemental.py tests/draft_room/test_draft_promote.py tests/test_org_invites.py -q -k "wiring_helper_fail_soft or begin_failure_journals or nul_heavy or long_title or enumeration_no_token_leak" --log-level=DEBUG --tb=long 2>&1 | Select-Object -Last 320
       - name: Lint backend
         shell: pwsh
         run: docker run --rm --isolation process -w C:\src\backend ragapp-backend-windows ruff check .
