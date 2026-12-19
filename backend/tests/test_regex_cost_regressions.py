@@ -12,8 +12,14 @@ import time
 
 import pytest
 
-from app.services import content_classifiers, draft_prompts, draft_quality
-from app.services import email_service, query_transformer, wiki_curator_client
+from app.services import (
+    content_classifiers,
+    draft_prompts,
+    draft_quality,
+    email_service,
+    query_transformer,
+    wiki_curator_client,
+)
 
 _ALPHABET = [
     "[", "]", "{", "}", "`", "json", " ", "\n", "\t", ".", "…", "1", "2",
@@ -108,9 +114,9 @@ def _best_time(fn, arg, repeats=9):
     [
         (draft_prompts._neutralize_boundary_tags, lambda n: "<" + " " * n + "untrusted_data"),
         (lambda s: content_classifiers._TOC_LEADER_RE.search(s), lambda n: "a ." + " " * n + "x"),
-        (lambda s: content_classifiers._TOC_LEADER_RE.search(s), lambda n: "a" + "." * n + " x"),
+        (lambda s: content_classifiers._TOC_LEADER_RE.search(s), lambda n: "." * n + "!"),
         (email_service._first_bracketed, lambda n: "[" * n),
-        (wiki_curator_client._json_fence_body, lambda n: "```json " + "[ " * n),
+        (wiki_curator_client._json_fence_body, lambda n: "```[" * (n // 4)),
         (query_transformer._first_nested_array, lambda n: "[ " * n),
         (lambda s: list(draft_quality._MD_LINK_RE.finditer(s)), lambda n: "[" * n),
     ],
