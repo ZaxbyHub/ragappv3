@@ -12,6 +12,7 @@ import { FileIcon } from "@/lib/fileIcon";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { PageTitleHeader } from "@/components/layout/PageTitleHeader";
 import { ParseQualityPanel } from "@/components/documents/ParseQualityPanel";
+import { SupersedesCard } from "@/components/documents/SupersedesCard";
 import { documentField } from "@/components/documents/documentProgress";
 import { formatFileSize, formatDate } from "@/lib/formatters";
 import { useChatModeStore } from "@/stores/useChatModeStore";
@@ -51,6 +52,9 @@ export default function DocumentDetailPage() {
       ? (vaults.find((v) => v.id === doc.vault_id)?.current_user_permission ?? null)
       : null;
   const canWriteDocVault = docVaultPermission === "write" || docVaultPermission === "admin";
+  // Issue #1343: PUT /documents/{id}/supersedes requires vault ADMIN; same
+  // fail-closed rule as above (unresolved permission hides the control).
+  const canAdminDocVault = docVaultPermission === "admin";
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -385,6 +389,16 @@ export default function DocumentDetailPage() {
     }
   };
 
+  // Issue #1343: merge only the supersession field into the document still
+  // on screen (a late response for another document is dropped).
+  const handleSupersedesUpdated = (updated: Document) => {
+    const live = docRef.current;
+    if (live === null || String(live.id) !== String(updated.id)) return;
+    const next = { ...live, supersedes_file_id: updated.supersedes_file_id ?? null };
+    docRef.current = next;
+    setDoc(next);
+  };
+
   const handleDownload = async () => {
     if (!doc) return;
     try {
@@ -561,6 +575,13 @@ export default function DocumentDetailPage() {
 
         {/* Parse quality — extraction diagnostics (issue #514 / PRODUCT-ENH-06) */}
         <ParseQualityPanel doc={doc} />
+
+        <SupersedesCard
+          key={doc.id}
+          doc={doc}
+          canAdmin={canAdminDocVault}
+          onUpdated={handleSupersedesUpdated}
+        />
 
         {/* Tags */}
         <Card>

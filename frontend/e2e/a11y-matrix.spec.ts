@@ -55,7 +55,7 @@
 //     "handbook-a11y.pdf".
 //   - POST /_e2e/a11y-reset {} — restores the stub to its unseeded state.
 //   - GET /api/settings, GET /api/users/?skip=0&limit=20, GET /api/groups,
-//     GET /api/auth/sessions are STATIC fixtures the implementer adds
+//     GET /api/auth/refresh/sessions are STATIC fixtures the implementer adds
 //     (always served with the pinned rows; do not gate on the seed call).
 //     GET /api/organizations/ is always SERVED but returns [] until the a11y
 //     seed runs (first-run-baseline.m01.spec.ts reads this endpoint and its
@@ -72,7 +72,7 @@
 //     — it tolerates the endpoint being absent, not extra rows), then
 //     [ { id: 1, name: "e2e-org", description: "a11y fixture org",
 //     member_count: 1, vault_count: 1, created_at: <iso> } ];
-//     /api/auth/sessions -> { sessions: [ { id: "s1", user_id: 1,
+//     /api/auth/refresh/sessions -> { sessions: [ { id: "s1", user_id: 1,
 //     user_agent: "e2e", ip_address: "127.0.0.1", created_at: <iso>,
 //     expires_at: <iso>, is_current: true } ] }.
 //   - POST /_e2e/user-flags {"must_change_password":true|false} — flips

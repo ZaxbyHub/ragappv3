@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Literal, Sequence
 from pydantic import ValidationError
 
 from app.config import settings
+from app.services.draft_pipeline import CompileFailure
+from app.services.draft_provider_policy import ProviderPolicyError
 
 from .draft_prompts import (
     PROMPTS,
@@ -222,6 +224,8 @@ async def _retrieve_facet(
                 successful_kinds=frozenset(result.successful_kinds),
                 failed_kinds=frozenset(result.failed_kinds),
             )
+        except (CompileFailure, ProviderPolicyError):
+            raise
         except Exception:
             if attempt >= retry_limit:
                 return _exhausted_retrieval()

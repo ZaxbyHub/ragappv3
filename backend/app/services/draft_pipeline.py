@@ -498,6 +498,11 @@ async def _default_complete(
         # getaddrinfo): construct off the event loop (issue #1251). The
         # constructor binds no loop state; start() captures the owner loop.
         client = await asyncio.to_thread(factory)
+        # The factory binds its own endpoint. Authorize that destination
+        # before the client can send any draft content.
+        await asyncio.to_thread(
+            assert_provider_allowed, client.base_url, sensitive=sensitive
+        )
         await client.start()
         _assert_redirects_disabled(client)
         # SPEC §9.2: record provider kind/model, never keys or endpoints.
@@ -1381,6 +1386,99 @@ class _CompileRun:
         self._terminal_code: str = CODE_JOB_CANCELLED
         self._open_rows: dict[str, int] = {}
 
+    # -- retrieval egress policy -----------------------------------------
+
+    def _retrieval_egress_engine(self) -> Any:
+        """Return the bound retrieval engine, if the dependency is a method."""
+        return getattr(self._deps.retrieve_sources, "__self__", None)
+
+    async def _retrieval_egress_origins(
+        self, engine: Any
+    ) -> tuple[list[str], Any | None]:
+        """Resolve retrieval origins and capture the request's embed config."""
+        from app.services.llm_client import LLMError
+
+        origins: list[str] = []
+        pinned_config = None
+        try:
+            aux_url = engine.aux_llm_client.base_url
+        except LLMError:
+            # An unconfigured auxiliary lane means query rewrite cannot egress.
+            pass
+        else:
+            origins.append(aux_url)
+
+        embedding_service = engine.embedding_service
+        capture_config = getattr(embedding_service, "capture_request_config", None)
+        if capture_config is None:
+            # Fail closed: a service without the capture seam cannot prove the
+            # destination its embeds will target, so retrieval must never
+            # proceed unpinned (#1443).
+            raise CompileFailure(
+                CODE_RETRIEVAL_UNAVAILABLE,
+                retryable=False,
+                message="embedding service does not expose the capture seam",
+            )
+        try:
+            pinned_config = await capture_config()
+        except Exception:
+            # A capture-side failure is a fail-closed condition, never a
+            # license to delegate unpinned (the config could become
+            # resolvable — and unauthorized — before the embed).
+            pinned_config = None
+        if pinned_config is None:
+            raise CompileFailure(
+                CODE_RETRIEVAL_UNAVAILABLE,
+                retryable=False,
+                message="embedding destination could not be resolved for retrieval",
+            )
+        origins.append(pinned_config.url)
+
+        reranking_service = getattr(engine, "reranking_service", None)
+        if (
+            getattr(engine, "reranking_enabled", False)
+            and reranking_service
+            and getattr(reranking_service, "reranker_url", "")
+        ):
+            origins.append(reranking_service.reranker_url)
+
+        return list(dict.fromkeys(url for url in origins if url)), pinned_config
+
+    async def _assert_retrieval_egress_allowed(self, engine: Any) -> Any | None:
+        """Authorize retrieval destinations without blocking the event loop."""
+        origins, pinned_config = await self._retrieval_egress_origins(engine)
+        for url in origins:
+            await asyncio.to_thread(
+                assert_provider_allowed, url, sensitive=self._ctx.sensitive
+            )
+        return pinned_config
+
+    async def _retrieve_sources_gated(self, *args: Any, **kwargs: Any) -> Any:
+        """Gate engine-backed retrieval and preserve its result unchanged."""
+        engine = self._retrieval_egress_engine()
+        if engine is None:
+            return await self._deps.retrieve_sources(*args, **kwargs)
+        pinned_config = await self._assert_retrieval_egress_allowed(engine)
+        from app.services.egress_guard import (
+            reset_egress_authorizer,
+            set_egress_authorizer,
+        )
+        from app.services.embeddings import _pinned_request_config
+
+        async def authorize_request_url(url: str) -> None:
+            await asyncio.to_thread(
+                assert_provider_allowed, url, sensitive=self._ctx.sensitive
+            )
+
+        pin_token = _pinned_request_config.set(pinned_config) if pinned_config else None
+        authorizer_token = set_egress_authorizer(authorize_request_url)
+        try:
+            return await self._deps.retrieve_sources(*args, **kwargs)
+        finally:
+            reset_egress_authorizer(authorizer_token)
+            if pin_token is not None:
+                _pinned_request_config.reset(pin_token)
+
     # -- entry ------------------------------------------------------------
 
     async def execute(self) -> None:
@@ -2190,12 +2288,15 @@ class _CompileRun:
 
         await self._open_stage_row("research", input_sha)
         run_research = _load_research_runner()
+        engine = self._retrieval_egress_engine()
         try:
+            if engine is not None:
+                await self._assert_retrieval_egress_allowed(engine)
             outcome = await run_research(
                 brief=self._research_brief(),
                 inputs=self._research_inputs(),
                 vault_id=ctx.vault_id,
-                retrieve=self._deps.retrieve_sources,
+                retrieve=self._retrieve_sources_gated,
                 complete=self._research_complete,
                 limit=ctx.retrieval_limit,
                 retry_limit=ctx.transient_retry_limit,
@@ -3510,7 +3611,7 @@ class _CompileRun:
             # DRAFT-013: bound the retrieval await by the remaining wall-clock
             # budget, mirroring _complete_bounded for the model call.
             result = await asyncio.wait_for(
-                self._deps.retrieve_sources(
+                self._retrieve_sources_gated(
                     normalized, ctx.vault_id, limit=ctx.retrieval_limit
                 ),
                 timeout=self._remaining_wall_clock(),

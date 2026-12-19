@@ -17,6 +17,7 @@ function Harness() {
   const updateFormField = useSettingsStore((s) => s.updateFormField);
   return (
     <ModelsTab
+      isAdmin
       formData={formData}
       errors={errors}
       onChange={updateFormField}

@@ -21,7 +21,7 @@ pre-fix code:
 import os
 import sys
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -89,27 +89,28 @@ class TestRetrievalEvaluatorEscapingAndCounter(unittest.IsolatedAsyncioTestCase)
 
     async def test_fail_open_counter_increments_on_exception(self):
         from app.services.retrieval_evaluator import RetrievalEvaluator
+        from app.services.telemetry import Telemetry
 
-        # Reset class-level counter for a deterministic check.
-        RetrievalEvaluator.fail_open_count = 0
-        llm = MagicMock()
-        llm.chat_completion = AsyncMock(side_effect=RuntimeError("boom"))
-        ev = RetrievalEvaluator(llm)
-        result = await ev.evaluate("q", [{"text": "ctx"}])
+        tel = Telemetry(enabled=True, registry_dir=None)
+        with patch("app.services.telemetry._singleton", tel):
+            llm = MagicMock()
+            llm.chat_completion = AsyncMock(side_effect=RuntimeError("boom"))
+            ev = RetrievalEvaluator(llm)
+            result = await ev.evaluate("q", [{"text": "ctx"}])
         self.assertEqual(result, "CONFIDENT")  # fail-open
-        self.assertGreaterEqual(RetrievalEvaluator.fail_open_count, 1)
-        RetrievalEvaluator.fail_open_count = 0
+        self.assertEqual(tel._evaluator_fail_opens, {"exception": 1})
 
     async def test_fail_open_counter_increments_on_empty_response(self):
         from app.services.retrieval_evaluator import RetrievalEvaluator
+        from app.services.telemetry import Telemetry
 
-        RetrievalEvaluator.fail_open_count = 0
-        llm = MagicMock()
-        llm.chat_completion = AsyncMock(return_value="")
-        ev = RetrievalEvaluator(llm)
-        await ev.evaluate("q", [{"text": "ctx"}])
-        self.assertGreaterEqual(RetrievalEvaluator.fail_open_count, 1)
-        RetrievalEvaluator.fail_open_count = 0
+        tel = Telemetry(enabled=True, registry_dir=None)
+        with patch("app.services.telemetry._singleton", tel):
+            llm = MagicMock()
+            llm.chat_completion = AsyncMock(return_value="")
+            ev = RetrievalEvaluator(llm)
+            await ev.evaluate("q", [{"text": "ctx"}])
+        self.assertEqual(tel._evaluator_fail_opens, {"empty_response": 1})
 
     def test_system_prompt_has_security_boundary(self):
         from app.services.retrieval_evaluator import RetrievalEvaluator

@@ -35,8 +35,6 @@ vi.mock('@/lib/api', () => ({
     delete: vi.fn(),
     put: vi.fn(),
   },
-  withMethodOverride: () => ({ 'X-HTTP-Method-Override': 'PATCH' }),
-  METHOD_OVERRIDE_HEADER: 'X-HTTP-Method-Override',
   ERROR_CODE_HEADER: 'X-Meridian-Error-Code',
 }));
 

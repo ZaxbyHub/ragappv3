@@ -340,7 +340,7 @@ function addMessage(
 //
 // Two tiers, per the frozen a11y-matrix.spec.ts seeding contract:
 //   STATIC (always served, no seed call needed): /api/settings,
-//   /api/users/, /api/groups, /api/auth/sessions, /api/draft-room/
+//   /api/users/, /api/groups, /api/auth/refresh/sessions, /api/draft-room/
 //   capabilities. /api/canvas/capabilities is always SERVED but its VALUE
 //   is seed-gated (enabled flips false->true on a11y-seed; review PRR-003).
 //   GET /api/organizations/ is
@@ -1465,7 +1465,7 @@ const server = http.createServer(async (req, res) => {
     if (method === "GET" && path === "/api/groups") {
       return sendJson(req, res, 200, GROUPS_FIXTURE);
     }
-    if (method === "GET" && path === "/api/auth/sessions") {
+    if (method === "GET" && path === "/api/auth/refresh/sessions") {
       return sendJson(req, res, 200, AUTH_SESSIONS_FIXTURE);
     }
     if (method === "GET" && path === "/api/draft-room/capabilities") {

@@ -4,7 +4,7 @@
 #
 # Creates:
 #   tmp/ship/state.json  — workflow state (phases, feature, spec, capabilities)
-#   tmp/ship/loop.md     — loop control (activates stop hook for autonomous execution)
+#   tmp/ship/loop.md     — loop control (marks an active run; no hook in this repo reads it)
 #
 # Usage:
 #   ship-init-state.sh \

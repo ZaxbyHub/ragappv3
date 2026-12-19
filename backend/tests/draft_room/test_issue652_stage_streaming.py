@@ -122,6 +122,7 @@ def stub_server(monkeypatch):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.setattr(settings, "draft_allowed_model_origins", [base])
     saved = (
         settings.ollama_chat_url,
         settings.chat_model,
@@ -266,6 +267,7 @@ async def test_non_sse_provider_fallback_keeps_schema_contract(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _NonSSEHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.setattr(settings, "draft_allowed_model_origins", [base])
     saved = (settings.ollama_chat_url, settings.chat_model)
     settings.ollama_chat_url = base
     settings.chat_model = "stub-model"
@@ -296,6 +298,7 @@ async def test_non_sse_provider_fallback_without_response_format(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _NonSSEHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
+    monkeypatch.setattr(settings, "draft_allowed_model_origins", [base])
     saved = (settings.ollama_chat_url, settings.chat_model)
     settings.ollama_chat_url = base
     settings.chat_model = "stub-model"

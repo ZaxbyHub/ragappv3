@@ -17,13 +17,15 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
 import httpx
 
-from app.config import settings
+from app.config import settings, settings_publication_lock
 from app.services.circuit_breaker import (
     BreakerNeutralError,
     CircuitBreakerError,
     create_llm_circuit_breaker,
     is_outage_status,
 )
+from app.services.egress_guard import authorize_request_url
+from app.services.model_provider_policy import ProviderPolicyError
 from app.services.ssrf import URLBlocked, assert_url_safe
 from app.services.telemetry import (
     correlation_headers as _correlation_headers,
@@ -94,9 +96,13 @@ _MAX_THINKING_BUFFER = 1024 * 1024  # 1MB max thinking buffer
 # past the read timeout (review PRR-001 / F-1).
 _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 
-# Matches a complete <think> open tag case-insensitively, with optional attributes.
-# Examples: <think>, <THINK>, <think type="reasoning">, <Think foo="bar">
-_THINK_OPEN_RE = re.compile(r"<think(?:\s[^>]*)?>", re.IGNORECASE)
+# The head of a <think> open tag, case-insensitively (<think>, <THINK>,
+# <Think foo="bar">). The complete opener is located by ``_find_think_open``:
+# a regex for it would need an unbounded ``[^>]*`` tail, which costs a scan
+# of the rest of the buffer at every candidate head (issue #1305).
+_THINK_OPEN_HEAD_RE = re.compile(r"<think", re.IGNORECASE)
+# Whitespace as the regex engine defines it (the class the old opener used).
+_WHITESPACE_RE = re.compile(r"\s")
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 # Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
@@ -112,6 +118,23 @@ _THINKING_PROCESS_MARKER = "Thinking Process:"
 # open marker (leading whitespace, a partial ``<think`` attribute run). Bounds
 # the per-chunk rescan cost; a longer held prefix is released as answer text.
 _PREFIX_HOLD_LIMIT = 4096
+
+
+def _find_think_open(text: str) -> Optional[tuple[int, int]]:
+    """Bounds of the first complete ``<think ...>`` opener, as
+    ``<think(?:\\s[^>]*)?>`` matches it, in time linear in ``len(text)`` (issue #1305)."""
+    search_pos = 0
+    while (head := _THINK_OPEN_HEAD_RE.search(text, search_pos)) is not None:
+        start, end = head.start(), head.end()
+        if end < len(text):
+            if text[end] == ">":
+                return start, end + 1
+            if _WHITESPACE_RE.match(text, end):
+                tag_end = text.find(">", end + 1)
+                # no '>' after this head: no later head can have one either
+                return None if tag_end < 0 else (start, tag_end + 1)
+        search_pos = start + 1
+    return None
 
 
 class _ThinkStreamFilter:
@@ -173,7 +196,7 @@ class _ThinkStreamFilter:
             elif self._mode == "prefix":
                 stripped = self.buffer.lstrip()
                 ws = len(self.buffer) - len(stripped)
-                open_match = _THINK_OPEN_RE.match(stripped)
+                open_match = _find_think_open(stripped)
                 if stripped.startswith("_lhs"):
                     logger.debug(
                         "Filtering thinking content from model response (_lhs/_rhs pattern)"
@@ -186,12 +209,12 @@ class _ThinkStreamFilter:
                     )
                     out.append(self.buffer[:ws])
                     self._open("process", ws + len(_THINKING_PROCESS_MARKER))
-                elif open_match:
+                elif open_match is not None and open_match[0] == 0:
                     logger.debug(
                         "Filtering thinking content from model response (<think> pattern)"
                     )
                     out.append(self.buffer[:ws])
-                    self._open("think", ws + open_match.end())
+                    self._open("think", ws + open_match[1])
                 elif (
                     "<think".startswith(stripped.lower())
                     or _THINKING_PROCESS_MARKER.startswith(stripped)
@@ -204,7 +227,7 @@ class _ThinkStreamFilter:
                 else:
                     self._mode = "content"
             else:
-                open_match = _THINK_OPEN_RE.search(self.buffer)
+                open_match = _find_think_open(self.buffer)
                 if open_match is None:
                     out.append(self.buffer)
                     self.buffer = ""
@@ -212,8 +235,8 @@ class _ThinkStreamFilter:
                 logger.debug(
                     "Filtering thinking content from model response (<think> pattern)"
                 )
-                out.append(self.buffer[: open_match.start()])
-                self._open("think", open_match.end())
+                out.append(self.buffer[: open_match[0]])
+                self._open("think", open_match[1])
         result = "".join(out)
         if result.strip():
             self._shown = True
@@ -274,6 +297,8 @@ async def auxiliary_chat_completion(
         # The auxiliary SLA cancels the attempt without charging the shared
         # provider breaker. Provider-reported failures still use its policy.
         raise LLMError(f"Auxiliary model call {site} exceeded its time budget") from None
+    except ProviderPolicyError:
+        raise
     except Exception as exc:
         # Keep typed provider diagnostics without forwarding exception text,
         # which may carry URLs, response content, or other provider details.
@@ -1094,6 +1119,7 @@ class LLMClient:
         # Leased for the whole call; released in the finally (issue #1246).
         client = await self._acquire_client()
         try:
+            await authorize_request_url(url)
             # OPS-002 (issue #494): run the POST and the HTTP status check
             # as ONE breaker-wrapped operation so HTTPStatusError trips the
             # breaker (previously raise_for_status() ran outside the wrap,
@@ -1238,6 +1264,16 @@ class LLMClient:
                 metrics_sink.clear()
                 metrics_sink.update(metrics)
             return content
+        except ProviderPolicyError:
+            # Terminal metrics state for the denial, mirroring the sibling
+            # error handlers below, so a denial never leaves this client's
+            # last_metrics reporting an in-flight request (#1443).
+            self.last_metrics = {
+                "provider_url": self.base_url,
+                "model": self.model,
+                "status": "provider_policy_denied",
+            }
+            raise
         except CircuitBreakerError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "circuit_open"}
             raise LLMError(
@@ -2181,8 +2217,16 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
     ``editorial_enable_thinking=True`` opts out (provider default governs),
     mirroring the instant lane.
     """
-    base_url = settings.editorial_chat_url or settings.ollama_chat_url
-    model = settings.editorial_chat_model or settings.chat_model
+    with settings_publication_lock:
+        editorial_url = settings.editorial_chat_url
+        base_url = editorial_url or settings.ollama_chat_url
+        model = settings.editorial_chat_model or settings.chat_model
+        api_key = settings.editorial_api_key if editorial_url else settings.chat_api_key
+        no_think = editorial_no_think_template_kwargs()
+        enable_thinking = settings.editorial_enable_thinking
+        default_timeout = settings.editorial_request_timeout_seconds
+        keep_alive = settings.ollama_keep_alive
+        num_ctx = settings.ollama_num_ctx
     if not base_url or not model:
         raise ModelNotConfiguredError(
             "Editorial chat model is not configured. Set "
@@ -2190,23 +2234,16 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
             "(OLLAMA_CHAT_URL + CHAT_MODEL) it falls back to, or configure "
             "them in Settings -> Models."
         )
-    no_think = editorial_no_think_template_kwargs()
     return LLMClient(
-        timeout=(
-            timeout
-            if timeout is not None
-            else settings.editorial_request_timeout_seconds
-        ),
+        timeout=timeout if timeout is not None else default_timeout,
         base_url=base_url,
         model=model,
         cb_name="llm_editorial",
-        chat_template_kwargs=(
-            None if settings.editorial_enable_thinking is True else no_think
-        ),
+        chat_template_kwargs=None if enable_thinking is True else no_think,
         no_think_template_kwargs=no_think,
-        keep_alive=settings.ollama_keep_alive,
-        num_ctx=settings.ollama_num_ctx,
-        api_key=settings.chat_api_key or None,
+        keep_alive=keep_alive,
+        num_ctx=num_ctx,
+        api_key=api_key or None,
     )
 
 

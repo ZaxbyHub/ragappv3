@@ -18,6 +18,14 @@ roles, not capacity claims.
   concurrently, but writes rely on SQLite's single-writer serialization and
   on each replica's own in-process queues; scale-out write topology is NOT
   enabled by default.
+- When upgrading replicas that share app.db to durable Wiki memory promotion,
+  stop the old writers before upgraded replicas accept promotion writes. Older
+  binaries can bypass the durable association even though SQLite serializes
+  their writes. Reload open browser tabs after deployment to pick up the updated
+  duplicate-promotion handling. Authorized Wiki status requests can repair a
+  unique legacy promotion link. A repair waits for the SQLite writer on a
+  connection worker. If the lock wait expires, the status request returns
+  HTTP 503 with a retry hint.
 - Redis (already deployed for the slowapi rate limiter and the embedding L2
   cache) is the cross-process coordination point. Set
   `ADMISSION_STORE_URL=redis://...` to share inference admission budgets
@@ -132,14 +140,14 @@ roles, not capacity claims.
   fail before content emit an SSE error event and a terminal done whose
   `llm_metrics` identifies the failing attempt (request-local metrics,
   OBS-002) — per-response diagnostics never report the previous query.
-- Embedding/reranker outage: reranking degrades to distance scores and the
-  embedding path surfaces `EMBEDDING_ERROR`; admission rejection of these
-  stages degrades the same way (skip, log, distance scores). Two
-  #713 additions to that contract: an embedding-admission rejection on the
-  retrieval-only surfaces reports `status: "unavailable"` (eval endpoints)
-  or records the document kind as failed (retrieve_sources), and a
-  non-stream completion that is blank on every configured client fails with
-  HTTP 503 instead of returning an empty answer.
+- Embedding/reranker outage: reranking can fall back to distance scores and
+  provider errors can surface as `EMBEDDING_ERROR`. Embedding admission
+  rejection depends on the caller. Direct document search returns HTTP 503
+  with "Search temporarily unavailable", and MCP retrieval returns
+  `success: false` with "retrieval unavailable". Eval endpoints report
+  `status: "unavailable"`, and `retrieve_sources` records the document kind
+  as failed. A non-stream completion that is blank on every configured
+  client fails with HTTP 503.
 - Redis outage: rate limiting and the embedding L2 cache degrade as before
   (E1/E2 behavior); admission fails open with `.degraded` set.
 - Telemetry outage: telemetry is best-effort and never on the request

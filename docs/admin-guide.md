@@ -654,9 +654,9 @@ ab -n 100 -c 10 http://localhost:9090/health
 
 ### Heuristic Answer Evaluation
 
-The `/api/eval/heuristic` endpoint computes lexical-overlap approximation metrics (faithfulness, answer relevancy, context precision/recall/relevancy, and an embedding-cosine `answer_similarity` on `[-1, 1]` — negative means anti-correlated) over a supplied query/answer/contexts triple. These are hand-rolled sanity-check heuristics, not library-computed reference metrics.
+The `/api/eval/heuristic` endpoint reports faithfulness as the claim-support ratio (supported claims / (claims checked + claims left unevaluated by the work budget)). Skipped sentences and claims with unresolvable citations are excluded from that denominator. Skips appear in `details.skipped_sentences`. When every checked claim is supported and sentences were skipped, `details.support_state` is `partial` even though faithfulness is 1.0 (provided no claim was left unevaluated by the work budget; unevaluated claims are counted in the denominator and lower faithfulness); an answer whose sentences are all skipped (and that is not a recognized refusal, which is reported as `refused`) is `unscored`, and an answer whose checked claims are all unsupported stays `unsupported`. A deterministic per-request work budget covers claim/evidence comparisons and preprocessing of answer/context text; the provisional ceiling is 4,096 comparisons and 1,020,000 input characters (the existing maximum answer plus context payload). If exhausted, the endpoint remains HTTP 200, sets `details.work_budget_exhausted` to `true`, and records every unevaluated resolvable claim with verdict `unevaluated` and reason `request work budget exhausted`; these claims remain in `details.claim_verdicts` and are counted in `details.claims_unevaluated`. `details.claims_checked` counts only claims actually evaluated. Faithfulness divides supported claims by checked plus unevaluated claims; if no claims are evaluated but some are unevaluated, `details.support_state` is `partial`. This ceiling is conservative and provisional, not a measured optimum. The former faithfulness overlap diagnostic and the answer-relevancy, context precision/recall/relevancy diagnostics are retained under `details.lexical_overlap`; `answer_similarity` is an embedding cosine on `[-1, 1]` (negative means anti-correlated). These are deterministic sanity-check heuristics, not library-computed reference metrics or an independent judge.
 
-**Access:** Admin-only (`require_admin_role`).
+**Access:** Admin-only (`require_admin_role`), CSRF-protected: send the `X-CSRF-Token` header together with the CSRF cookie from `GET /api/csrf-token` (double-submit; a bearer token alone gets 403). See the reindex curl example in `README.md`.
 **Feature flag:** Requires `EVAL_ENABLED=true` in `.env` (defaults to `false`).
 
 The legacy `/api/eval/ragas` path remains as a **deprecated alias** of `/api/eval/heuristic` (identical responses; marked deprecated in OpenAPI).
@@ -675,7 +675,7 @@ See `docs/eval-operator-workflow.md` for the full labeling workflow, the tuning/
 
 The `/api/eval/live` endpoint runs a retrieval-quality benchmark against the **live** RAG pipeline, computing MRR, nDCG@k, and recall@k from ground-truth query results. This bridges the offline eval harness with production retrieval quality measurement.
 
-**Access:** Admin-only (`require_admin_role`).
+**Access:** Admin-only (`require_admin_role`), CSRF-protected: send the `X-CSRF-Token` header together with the CSRF cookie from `GET /api/csrf-token` (double-submit; a bearer token alone gets 403). See the reindex curl example in `README.md`.
 **Feature flag:** Requires `EVAL_ENABLED=true` in `.env` (defaults to `false`).
 
 When disabled, the endpoint returns HTTP 501:
@@ -684,6 +684,8 @@ Set EVAL_ENABLED=true to enable.
 ```
 
 **Run records** (timestamp, release ID, per-query and aggregate metrics) are persisted twice under `data/eval-runs/`: the append-only audit log `runs.jsonl`, and a per-run report `runs-<run_id>.json` — load the per-run reports with `load_run_report` when comparing runs across releases (`compare_runs` consumes the loaded `RunReport` objects).
+
+**Regression attribution.** Each per-query record also carries `retrieved_ids` (the file ids retrieved within `top_k`) and `evidence`, the query's evidence ledger in the same shape as the chat trace's `evidence` (see Evidence traces), with stages from `search` through `supersession`, `visibility` and `threshold`; a retrieval outage sets the `search_error` gate. Pass `baseline_run_id` (the `run_id` of an earlier run) to compare against a stored run: for each benchmark item in both runs, every `relevant_ids` entry the baseline retrieved and this run did not is listed in that item's `divergence` as `{"file_id", "stage"}`, where `stage` is the first ledger stage at which the two runs differ for that file (`null` if the ledgers agree, for example when the file was lost to the final `top_k` cut). `divergence` is `[]` when nothing regressed, and `null` for an item missing from the baseline or recorded before ledgers existed. A `baseline_run_id` that is not 8 lowercase hex characters is a `400`; an unknown one is a `404`; a baseline run recorded with a different `vault_id` (an unscoped run counts as its own scope) is a `400`. All three are checked before any query runs. The run record now also stores `vault_id`. The ledger names chunk and file ids only, never query or passage text; `indexed_file_ids` lists the indexed files of the run's `vault_id`, or of every vault when the run is unscoped.
 
 **Metrics computed:**
 
@@ -740,6 +742,54 @@ AGENTIC_RAG_ENABLED=true
 ```
 
 Restart the container after changing the flag. When disabled (default), the standard single-step retrieval pipeline is used.
+
+### Supersession, retrieval visibility and evidence traces (issue #1343)
+
+**Marking a newer revision.** A vault admin can record that a document replaces an older one, either from the document detail page or through the API:
+
+```http
+PUT /api/documents/{file_id}/supersedes
+Content-Type: application/json
+X-CSRF-Token: <token>
+
+{"supersedes_file_id": 42}
+```
+
+Send `{"supersedes_file_id": null}` to clear the link. The call requires admin permission on the document's vault and returns the updated document. `GET /api/documents` and `GET /api/documents/{file_id}` report the link as `supersedes_file_id`. The request is refused with:
+
+- `404` when the document does not exist. A target that does not exist or is in another vault returns the same `404`, whether or not you can read that vault.
+- `400` when the target is the document itself or would create a cycle. The cycle check and the write run in one write transaction, so two concurrent opposite links (A supersedes B, B supersedes A) cannot both succeed.
+- `403` without vault admin permission.
+- `422` when `supersedes_file_id` is not a positive SQLite integer (at most 2^63 - 1).
+
+Each change writes a `supersedes_set` or `supersedes_clear` row to the document action audit log.
+
+**What retrieval does with it.** Once the newer document is fully `indexed`, the older document is hidden from retrieval. While the newer document is still processing or only `partial`, the older one stays retrievable and answers keep showing the currency warning. A request that explicitly selects the older document (`document_ids`) still retrieves it, on the standard and the agentic path. An explicitly selected `partial` document is retrievable on both paths too.
+
+The same rules apply on every retrieval path: chat (both routes), the agentic retrieval tool, MCP retrieval, `POST /api/search`, and the retrieval evaluation helpers. Results from documents that are not `indexed` are dropped on all of these paths too. That includes pending or processing uploads, and deleted documents whose vectors were not purged. As a result, `POST /api/search` can return fewer results than `limit`. When the visibility lookup fails, results are returned unfiltered (fail-open), as chat already did. On `POST /api/search` the indexed and superseded lookups fail together: if either fails, neither filter applies. Chat, the agentic tool and MCP retrieval fail open per lookup.
+
+**Agentic `top_k`.** The agentic retrieval tool's `top_k` now applies to that one call only. Before, it changed the shared engine's `retrieval_top_k`, which could leak into concurrent chat requests.
+
+**Evidence traces.** With `RAG_TRACE_IN_RESPONSE=true`, the trace in the streaming chat `done` payload (standard and agentic) gains three fields. The non-stream `POST /api/chat` response carries no trace.
+
+- `evidence`, a per-stage ledger of which passages survived. **It is returned only to admins** (`admin` or `superadmin`); other users get the trace without `evidence`. The stages are `search`, `fuse`, `rerank`, `token_pack`, `top_k_cap`, `supersession`, `visibility`, `threshold`, `group_dedup`, `window_expand`, `feedback_rerank`, `distill`, `parent_expand`, `prompt_shed` and `cited`, plus the multi-query stages (`subquery_fuse` with one child ledger per sub-query) and, on the agentic path, `agent_rounds` with one child ledger per retrieval round (`round_0`, `round_1`, ...).
+- `timings`, with `first_progress_ms`, `first_text_ms`, `first_supported_text_ms` and `completion_ms` on the standard path. The agentic path reports only `first_text_ms` and `completion_ms`: it emits no progress stage and does not mark supported text.
+- `reference`, which records how a pronoun in the question was classified.
+
+The same `evidence` object is returned by `POST /api/search` as `trace.evidence` (stages `search`, `supersession` and `visibility`), again only to admins and only with `RAG_TRACE_IN_RESPONSE=true`; otherwise `trace` is `null`. The agentic retrieval tool's ledger is the agentic chat trace's per-round children.
+
+To find where one passage went, read `evidence` alone:
+
+1. `scope` if `scope_file_ids` is set and the passage's file is not in it;
+2. otherwise the `gate` (`wiki_gate`, `maintenance`, `search_error`) if one is set;
+3. otherwise `omissions[chunk_id]` if the search surfaced the passage: the first stage that dropped it, or `null` when it survived every stage;
+4. otherwise `search_cutoff` if its file is in `indexed_file_ids` (indexed but never surfaced), else `absent`.
+
+`indexed_file_ids` is the snapshot of indexed files in the vault the request was authorized for, so it names only files the caller can read. A file id is the part of a chunk id before the first `_`. Comparing this answer for the same passage across two payloads (for example ordinary chat, selected chat, the agentic trace and `POST /api/search`) shows the stage where the paths first diverge.
+
+Default logs carry only stage counts (`<redacted stage_counts=...>`) and a reference summary. No question text or passage text is logged. The supersession warning log names file ids and counts, not file names.
+
+**Pronoun clarification.** The assistant never guesses who he, she, him, her, his or hers means: the question is searched as asked unless the user picked a name. When the conversation changed topic and two or more people named earlier could be meant, it does not search and asks instead (*Your question uses "her", which could refer to Avery Chen or Rowan. Which person do you mean?*). The `done` payload carries a `clarification` marker (`candidates`, `pending_question` and `pending_question_hash`), stored on the assistant message. If the very next message is exactly one of the offered names, that name is put into the original question, which is then searched and answered; any other reply is a new question, as is a name whose rendered question would exceed 2000 characters or `CHAT_MESSAGE_MAX_CHARS`. `pending_question_hash` is an HMAC-SHA256 over the asking user, the pending question and the candidates, keyed from the deployment secret (`JWT_SECRET_KEY` when changed from its default, otherwise `ADMIN_SECRET_TOKEN`; the same key source as the audit-HMAC fallback). A client cannot forge a marker, and a marker resumes only for the user it was issued to: the same user's reload or fork resumes it, while another user who forks a shared session gets the reply handled as a new question. Changing that secret ends pending clarifications the same way. Only the last 20 history entries (the turns the prompt includes) are read for names, and the client echoes only the last history item's marker. Nothing is asked when a word such as "the", "a", "my" or "every" plus a noun, or "someone", "anyone" or "whoever", precedes the pronoun (a plural noun right before it, as in "the employees she manages", does not count), when the question says "he or she" or "his/her", or for a "remember ..." instruction. Short follow-ups with these pronouns ("What about her limit?") skip the follow-up rewrite. The trace's `reference` records `unambiguous` (with the one person found), `needs_clarification` or `clarification_resolved`, and the earlier entities. Names are recognised by capitalisation, so one can be missed or another term taken for a name; this changes only whether a clarification is offered and the trace label. The startup migrations add the `chat_messages.clarification` column (older rows read `null`).
 
 ### Image Ingestion (issue #460)
 
@@ -946,6 +996,41 @@ curl http://localhost:9090/api/prompts/v1 \
 
 All prompt endpoints require `admin:config` scope.
 
+**Prompt contract warnings.** Create (`POST /api/prompts`) and activate
+(`POST /api/prompts/{version}/activate`) responses carry an optional
+`warning` string (`null` when the content is complete). It is advisory —
+the version is still stored and activated — and names only what is missing:
+
+- the required citation-label families `[S#]` (documents) and `[M#]`
+  (memories); `[W#]` (wiki) and `[K#]` (KMS) labels are optional and never
+  reported, and Draft Room `[D#]` labels are not checked. A family counts
+  when one numbered label (such as `[S1]`) appears anywhere in the content,
+  including inside a code fence or in prose; placeholder-only labels such
+  as `[S#]` or `[S]` do not count;
+- an affirmative `SECURITY BOUNDARY:` clause: a line that starts with
+  `SECURITY BOUNDARY:` (optionally as a `-`/`*`/`+` list item or in bold)
+  whose paragraph, from the clause on (up to the next empty line; a line
+  holding only spaces does not end it), contains the word `untrusted`. A
+  mention mid-line, inside quotes, in a `>` blockquote or after a negation
+  on the same line (`There is no SECURITY BOUNDARY: …`) does not count.
+  This is a textual heuristic, not a parser:
+  - only the `SECURITY BOUNDARY:` literal is case-sensitive; the word
+    `untrusted` matches in any case (`UNTRUSTED` qualifies);
+  - the body is a keyword check, so a clause that negates or disclaims
+    the marking (`SECURITY BOUNDARY: content is NOT untrusted`) is not
+    detected and does not warn;
+  - code fences are not recognised, and a negation on a preceding line is
+    ignored;
+  - only `\n` and `\r\n` end a line: lone-`\r` (CR-only) line endings
+    are not recognised as line or paragraph breaks, so in such content a
+    clause after the first line is not found and the content gets a
+    missing-boundary warning;
+  - any one qualifying clause satisfies it.
+
+The warning does not check wrapper-tag declarations (which tags the clause
+names); those are reported by the separate `prompt-declaration-audit` log
+described above. The warning never echoes the prompt content.
+
 ### Per-Org Prompt Overrides (FR-007 pt2)
 
 Organizations can override the global active prompt version with their own version. The override applies to all queries from users belonging to that organization.
@@ -979,6 +1064,11 @@ curl http://localhost:9090/api/organizations/1/prompt-override \
 ```
 
 Response includes `is_override: true` if the org has an active override, or `is_override: false` if using the global active version.
+
+PUT and GET responses also carry `warning`: the same prompt contract warning
+as `POST /api/prompts` (see above), computed from the org's override content.
+It is `null` when the override is complete, when the org has no override
+(the global active version is reported), and always on DELETE.
 
 Requires org admin or owner for PUT/DELETE; any org member can read the effective version.
 
@@ -1091,7 +1181,7 @@ Admins do not see another user's personal memories in chat sessions, nor the ans
 
 **Token Revocation:**
 - Access tokens are **short-lived (15 minutes)** and can be **denylisted before expiry** (e.g., on logout)
-- All active sessions for a user can be revoked at once via `POST /api/auth/revoke-all`
+- A signed-in user can revoke their other sessions via `DELETE /api/auth/refresh/sessions` and keep the current session.
 - **Password-change token invalidation (FR-007):** Changing a user's password via `change_password` or `admin_reset_password` updates the `password_changed_at` epoch. Any access token issued before that epoch is rejected — users must re-authenticate after a password change. This is by design and ensures compromised credentials cannot be used with old tokens.
 - **Deactivation revokes sessions:** deactivating a user (`PATCH /api/users/{id}/active` with `is_active: false`) deletes their `user_sessions` rows in the same transaction as the flag flip, so a refresh cookie issued before deactivation can never mint access tokens again — including after reactivation. A password reset revokes sessions the same way.
 
@@ -1134,7 +1224,7 @@ Indexes exist on `event_type`, `actor_user_id`, `target_user_id`, and `created_a
 | `auth.refresh_reuse_detected` | `POST /api/auth/refresh` | A previously-rotated refresh token was replayed — the entire session family is revoked. `metadata.reason` is `stale_token_fetchone` (session already rotated) or `integrity_error` (duplicate-session collision on rotation) |
 | `auth.password_changed` | `POST /api/auth/change-password` | User changed their own password (invalidates prior access tokens via `password_changed_at`) |
 | `auth.session_revoked` | `DELETE /api/auth/sessions/{session_id}` | One session was revoked |
-| `auth.sessions_revoked` | `DELETE /api/auth/sessions` | All sessions for a user were revoked |
+| `auth.sessions_revoked` | `DELETE /api/auth/refresh/sessions` (legacy: `DELETE /api/auth/sessions`) | Other sessions for a user were revoked; the current device remains signed in |
 | `user.register` | `POST /api/auth/register` | A new user self-registered |
 | `user.created` | `POST /users` | An admin created a user |
 | `user.updated` | `PATCH /users/{id}` | An admin updated a user's profile |
@@ -1148,6 +1238,9 @@ Indexes exist on `event_type`, `actor_user_id`, `target_user_id`, and `created_a
 | `vault.org_id_updated` | `PUT /api/vaults/{id}` (org_id field) | An org-less vault was adopted into an organization (NULL->org only; metadata carries `vault_id`, `old_org_id`, `new_org_id`, `old_visibility`, `new_visibility`; recorded after the adoption commit — for a public org-less vault this NARROWS reads to the org's members) |
 | `vault.deleted` | `DELETE /api/vaults/{id}` | A vault admin deleted the vault (recorded after the durable delete) |
 | `vault.group_access_replaced` | `PUT /api/vaults/{id}/groups` | A vault's group-access list was replaced or cleared (metadata carries the resulting deduplicated group ids; an empty list is a full revoke). A clear that would leave the vault with zero effective admins is refused (409) and no event is recorded. |
+
+The `PATCH` routes listed here are also served as `POST` on the same path and
+emit the same event. The "Emitted by" column names the PATCH form.
 
 **Deactivation revokes sessions:** disabling a user (`PATCH /api/users/{id}/active`
 with `is_active: false`) deletes all of that user's refresh sessions in the same
@@ -1214,6 +1307,73 @@ routes already had. Per-vault service-account entitlement is not
 implemented (the `service_accounts` table carries scopes, not vault
 bindings); the unified-search chat arm is the one exception and never
 returns other users' chat-session rows to an SA key.
+
+**MCP `retrieval` pages (#1348).** `retrieval` requires `query` and
+`vault_id` and accepts three optional arguments; any other key, including
+`top_k`, is a `400`.
+
+- `max_bytes` caps the whole response body. The default and ceiling is 16384
+  bytes. The minimum is the envelope floor, which `GET /api/mcp/tools`
+  publishes as the schema `minimum`. Values outside that range are a `400`.
+  The floor is the smallest budget that fits every fixed error result and
+  one result whose chunk id is at most 128 bytes (the app generates far
+  shorter ids). A stored row whose id is too long to fit even with an empty
+  preview is skipped and counted under `omitted.budget`.
+- `cursor` continues from a previous page (`result.metadata.cursor`). A
+  cursor for another query or vault, or with an offset past the end of its
+  result set, is a `400`. Argument validation, including the cursor's
+  decoding and its query and vault binding, runs before the vault-read
+  check, so a malformed or foreign cursor is a `400` even without read
+  access. Only the `stale` and offset checks run after authorization.
+- `open` takes a result's chunk id and returns that passage as a span
+  bounded by the budget, with its source label and revision. Pass the page's
+  `result.metadata.page_cursor` to get the label back. A missing chunk, a
+  chunk in another vault and a chunk the caller cannot read all return the
+  same `success: false`, `error: "match not found"` result. `open` applies
+  the search page's visibility: a chunk of a document that is not `indexed`,
+  or that is superseded, returns that same result. When the visibility
+  lookup fails, nothing is hidden, as on the search page. The no-engine
+  fallback, which has no visibility stage, applies none to `open` either.
+  `GET /api/search/chunks/{chunk_id}/context` does not apply this filter. A
+  fault in the vault-policy check during `open` returns `success: false`,
+  `error: "retrieval unavailable"`. A readable match that cannot fit the
+  budget even with an empty span returns `error: "match exceeds max_bytes"`.
+
+Each result row has a byte-clipped `preview` and a `revision` (`file_hash`,
+`chunk_hash8`). `score_type` is `distance`, `rerank`, `fts`, `positional`
+(a neighbouring passage added by the retrieval window, whose `score` is a
+1.0 placeholder rather than a distance) or `null`.
+
+A `success: false` result names its `error` (`match not found`, `retrieval
+unavailable` or `match exceeds max_bytes`) and may carry an empty
+`metadata`. Check `success` first. For a successful result,
+`result.metadata` reports:
+
+- `status`: `complete`, `empty`, `incomplete` (retrieval degraded; `degraded`
+  names why), `clipped` (the budget withheld rows or shortened a preview) or
+  `stale`.
+- `considered`, `unique_documents`, `eligible`, `offset`, `returned` and
+  `remaining`, and `omitted`, a count per reason: `rank_cap`, `token_pack`,
+  `group_dedup`, `rerank_cut`, `threshold`, `visibility`, `supersession` or
+  `budget`.
+- `next_action`: `continue`, `open_match`, `narrow_query`, `restart` or
+  `none`.
+
+On every page except `stale`, `considered == offset + returned + remaining +
+sum(omitted)`. When the search itself failed (`degraded` includes
+`search_error`), the searched rows are discarded and `considered` and
+`unique_documents` are `0`.
+
+Cursors are unsigned and hold no server state. A continuation runs the
+search again, and if the ordered result list or the effective retrieval
+settings changed, it returns `stale` with no rows and `next_action:
+restart`. The `output` text no longer repeats the query.
+
+Engine-path rows no longer carry `snippet`, `metadata`, `chunk_bbox` or a
+top-level `file_hash`. This is a breaking change for MCP clients: read
+`preview` and `revision.file_hash` instead. Rows from the no-engine fallback
+changed too: they gain `preview`, `preview_clipped` and `revision`, report
+`vault_id` as the requested integer and `file_id` as a string.
 
 ### Organization Invites
 
@@ -1418,6 +1578,13 @@ TRUST_PROXY_HEADERS=true
 - Optional additional authentication layer (e.g., Basic Auth for extranet access)
 - Request rate limiting
 - DDoS protection
+
+> **Proxies or portals that block PATCH:** every PATCH route (user, role, active, password, organization,
+> org member, vault member and group permission, profile, draft and
+> chat-feedback edits) also accepts a plain `POST` on the same path with the
+> same body, auth, CSRF, and rate limits. The web UI uses POST. API clients
+> behind a proxy that rejects PATCH or `X-HTTP-Method-Override` should POST
+> instead.
 
 ### File Upload Security
 

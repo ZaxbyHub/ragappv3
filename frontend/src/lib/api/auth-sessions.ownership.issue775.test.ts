@@ -18,6 +18,8 @@ import {
 } from "@/lib/api/auth-lifecycle";
 import {
   changePassword,
+  listSessions,
+  revokeAllSessions,
   revokeSession,
 } from "@/lib/api/auth-sessions";
 
@@ -101,6 +103,23 @@ it("returns the backend credential payload and preserves the exact password endp
     current_password: "old secret",
     new_password: "new secret",
   });
+});
+
+it("uses the refresh cookie path for device listing and bulk sign-out", async () => {
+  setJwtAccessToken("session-A-token");
+  const requests: InternalAxiosRequestConfig[] = [];
+  const credentials = { access_token: "rotated-token", token_type: "bearer", expires_in: 900 };
+  apiClient.defaults.adapter = async (config) => {
+    requests.push(config);
+    return ok(config, config.method === "get" ? { sessions: [] } : credentials);
+  };
+
+  await expect(listSessions()).resolves.toEqual({ sessions: [] });
+  await expect(revokeAllSessions()).resolves.toEqual(credentials);
+  expect(requests.map((request) => [request.method, request.url])).toEqual([
+    ["get", "/auth/refresh/sessions"],
+    ["delete", "/auth/refresh/sessions"],
+  ]);
 });
 
 it("keeps a stale queued revoke from dispatching, while a replacement owner waits for physical settlement", async () => {

@@ -50,7 +50,7 @@ export function changePassword(currentPassword: string, newPassword: string): Pr
 }
 
 export async function listSessions(): Promise<SessionListResponse> {
-  const response = await apiClient.get<SessionListResponse>("/auth/sessions");
+  const response = await apiClient.get<SessionListResponse>("/auth/refresh/sessions");
   return response.data;
 }
 
@@ -62,7 +62,7 @@ export function revokeSession(sessionId: number): Promise<void> {
 
 export function revokeAllSessions(): Promise<SessionCredentials> {
   return runSessionMutation(async (context) => {
-    const response = await apiClient.delete<SessionCredentials>("/auth/sessions", { signal: context.signal });
+    const response = await apiClient.delete<SessionCredentials>("/auth/refresh/sessions", { signal: context.signal });
     return response.data;
   });
 }

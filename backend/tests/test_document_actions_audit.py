@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.api.routes.documents import (
@@ -179,94 +181,57 @@ class TestRecordDocumentAction(unittest.TestCase):
         self.assertEqual(row["hmac_sha256"], expected_digest)
 
 
-class TestRetryDocumentAuditWiring(unittest.IsolatedAsyncioTestCase):
-    """Tests for user_id computation in retry_document call sites."""
-
-    async def test_retry_accepts_current_user_param(self):
-        """retry_document must accept current_user parameter."""
-        sig = inspect.signature(retry_document)
-        self.assertIn("current_user", sig.parameters)
-
-    async def test_user_id_from_jwt_when_available(self):
-        """When current_user has 'id', user_id should be str(current_user['id'])."""
-        # Read the source to verify the logic
-        source = inspect.getsource(retry_document)
-        # Verify the primary path uses current_user["id"]
-        self.assertIn('current_user["id"]', source)
-        self.assertIn("str(current_user", source)
-
-    async def test_user_id_fallback_to_auth(self):
-        """When current_user is None, falls back to user.get('id', 'unknown')."""
-        source = inspect.getsource(retry_document)
-        self.assertIn("user.get", source)
-        self.assertIn('"unknown"', source)
-
-    async def test_both_call_sites_compute_user_id(self):
-        """Both success and error paths must compute user_id before _record_document_action."""
-        source = inspect.getsource(retry_document)
-        # Count occurrences of user_id computation pattern
-        # There should be two: one in try block, one in except block
-        compute_pattern = 'str(current_user["id"])'
-        count = source.count(compute_pattern)
-        self.assertEqual(
-            count,
-            2,
-            f"Expected 2 user_id computations (success + error paths), found {count}",
-        )
-
-    async def test_retry_calls_record_action_with_user_id(self):
-        """Both _record_document_action calls must pass user_id as positional arg."""
-        source = inspect.getsource(retry_document)
-        # Split on _record_document_action to find all call sites
-        call_sites = source.split("_record_document_action")[1:]
-        self.assertGreaterEqual(
-            len(call_sites),
-            2,
-            "Expected at least 2 call sites for _record_document_action",
-        )
-        for site in call_sites:
-            # Each call site should reference user_id
-            self.assertIn("user_id", site.split(")")[0])
-
-
 class TestRetryDocumentSchedulingOutcome(unittest.IsolatedAsyncioTestCase):
-    """The admin retry route reports whether it actually queued work."""
+    """The admin retry route reports and audits the result for its requester."""
 
-    async def _call_route(self, enqueue_result: bool):
+    def _retry_call(self, enqueue: AsyncMock, current_user: dict | None = None):
         conn = MagicMock()
         conn.execute.return_value.fetchone.return_value = {
             "file_path": "document.pdf",
             "vault_id": 7,
         }
         processor = MagicMock(is_running=True)
-        processor.enqueue = AsyncMock(return_value=enqueue_result)
-        secret_manager = MagicMock()
+        processor.enqueue = enqueue
 
-        with patch("app.api.routes.documents._record_document_action") as record_action:
-            result = await inspect.unwrap(retry_document)(
-                file_id=42,
-                request=MagicMock(),
-                conn=conn,
-                user={"id": "admin"},
-                csrf_token="csrf",
-                secret_manager=secret_manager,
-                background_processor=processor,
-                current_user=None,
-            )
-
-        return result, record_action
+        return inspect.unwrap(retry_document)(
+            file_id=42,
+            request=MagicMock(),
+            conn=conn,
+            user={"id": "admin"},
+            csrf_token="csrf",
+            secret_manager=MagicMock(),
+            background_processor=processor,
+            current_user=current_user,
+        )
 
     async def test_records_scheduled_when_enqueue_adds_work(self):
-        result, record_action = await self._call_route(True)
+        enqueue = AsyncMock(return_value=True)
+        with patch("app.api.routes.documents._record_document_action") as record_action:
+            result = await self._retry_call(enqueue, current_user={"id": 4242})
 
         self.assertEqual(result, {"file_id": 42, "status": "scheduled"})
-        self.assertEqual(record_action.call_args.args[2], "scheduled")
+        record_action.assert_called_once()
+        self.assertEqual(record_action.call_args.args[:4], (42, "retry", "scheduled", "4242"))
+        self.assertEqual(enqueue.await_args.kwargs["attempt_metadata"]["actor_id"], "4242")
 
     async def test_records_already_in_progress_when_recovery_owns_work(self):
-        result, record_action = await self._call_route(False)
+        enqueue = AsyncMock(return_value=False)
+        with patch("app.api.routes.documents._record_document_action") as record_action:
+            result = await self._retry_call(enqueue, current_user={"role": "admin"})
 
         self.assertEqual(result, {"file_id": 42, "status": "already_in_progress"})
-        self.assertEqual(record_action.call_args.args[2], "already_in_progress")
+        record_action.assert_called_once()
+        self.assertEqual(record_action.call_args.args[:4], (42, "retry", "already_in_progress", "admin"))
+
+    async def test_records_requesting_user_when_enqueue_errors(self):
+        enqueue = AsyncMock(side_effect=OSError("queue unavailable"))
+        with patch("app.api.routes.documents._record_document_action") as record_action:
+            with self.assertRaises(HTTPException) as raised:
+                await self._retry_call(enqueue, current_user={"id": 4242})
+
+        self.assertEqual(raised.exception.status_code, 500)
+        record_action.assert_called_once()
+        self.assertEqual(record_action.call_args.args[:4], (42, "retry", "error", "4242"))
 
 
 class TestDocumentActionsSchema(unittest.TestCase):

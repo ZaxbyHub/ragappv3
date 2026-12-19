@@ -13,12 +13,16 @@ const { mockListWikiJobs } = vi.hoisted(() => ({
   mockListWikiJobs: vi.fn(),
 }));
 
-vi.mock("@/lib/api", () => ({
-  listWikiJobs: mockListWikiJobs,
-  recompileVaultWiki: vi.fn(),
-  runWikiLint: vi.fn(),
-  testConnections: vi.fn(),
-}));
+vi.mock("@/lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api")>();
+  return {
+    ...actual,
+    listWikiJobs: mockListWikiJobs,
+    recompileVaultWiki: vi.fn(),
+    runWikiLint: vi.fn(),
+    testConnections: vi.fn(),
+  };
+});
 
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },

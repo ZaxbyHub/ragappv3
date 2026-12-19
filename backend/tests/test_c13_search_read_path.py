@@ -132,6 +132,17 @@ class TestSearchReadPath(unittest.IsolatedAsyncioTestCase):
         """Yield a mock DB connection."""
         conn = MagicMock()
         conn.cursor.return_value = MagicMock()
+
+        # Issue #1343: POST /search applies chat's visibility filter; file 7
+        # is indexed and superseded by nothing.
+        def _execute(sql, *args):
+            cursor = MagicMock()
+            cursor.fetchall.return_value = (
+                [] if "supersedes_file_id" in sql else [(7,)]
+            )
+            return cursor
+
+        conn.execute.side_effect = _execute
         yield conn
 
     @staticmethod

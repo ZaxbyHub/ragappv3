@@ -1,5 +1,6 @@
-import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf, withMethodOverride } from "./core";
+import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf } from "./core";
 import { setChatHistory as storageSetChatHistory, getChatHistory as storageGetChatHistory } from "../storage";
+import { isChatClarification } from "../clarification";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner, subscribeAuthPrincipal } from "./auth-lifecycle";
 
 // ============================================================================
@@ -259,6 +260,9 @@ export async function parseSSEStream(
             if (Array.isArray(parsed.kms_used) && parsed.kms_used.length > 0) {
               callbacks.onKMS?.(parsed.kms_used as KMSReference[]);
             }
+            if (parsed.published_kms_in_context === true || parsed.published_kms_in_context === false) {
+              callbacks.onPublishedKmsInContext?.(parsed.published_kms_in_context);
+            }
             if (parsed.citation_validation && typeof parsed.citation_validation === "object") {
               callbacks.onCitationValidation?.(parsed.citation_validation as CitationValidationDebug);
             }
@@ -281,6 +285,10 @@ export async function parseSSEStream(
             }
             if (parsed.citation_enforcement && typeof parsed.citation_enforcement === "object") {
               callbacks.onCitationEnforcement?.(parsed.citation_enforcement as CitationEnforcement);
+            }
+            // Issue #1343: a pending clarification marker (null when none).
+            if (isChatClarification(parsed.clarification)) {
+              callbacks.onClarification?.(parsed.clarification);
             }
             if (eventType === "done") {
               // Issue #554: reasoning accounting rides the done event inside
@@ -390,18 +398,23 @@ export function chatStream(
   };
   const guardCallback = <Args extends unknown[]>(callback: ((...args: Args) => void) | undefined) =>
     (...args: Args): void => { if (isCurrent()) callback?.(...args); };
-  const ownedCallbacks: ChatStreamCallbacks = {
+  // Every callback except onRetired (called directly by retire) must be
+  // forwarded: Required<> makes a missing entry a compile error, so a new
+  // ChatStreamCallbacks member cannot be silently dropped here.
+  const ownedCallbacks: Required<Omit<ChatStreamCallbacks, "onRetired">> = {
     onMessage: guardCallback(callbacks.onMessage),
     onSources: guardCallback(callbacks.onSources),
     onMemories: guardCallback(callbacks.onMemories),
     onWiki: guardCallback(callbacks.onWiki),
     onKMS: guardCallback(callbacks.onKMS),
+    onPublishedKmsInContext: guardCallback(callbacks.onPublishedKmsInContext),
     onCitationValidation: guardCallback(callbacks.onCitationValidation),
     onFinalContent: guardCallback(callbacks.onFinalContent),
     onCitationConfidence: guardCallback(callbacks.onCitationConfidence),
     onUnverifiableClaims: guardCallback(callbacks.onUnverifiableClaims),
     onCurrencyWarnings: guardCallback(callbacks.onCurrencyWarnings),
     onCitationEnforcement: guardCallback(callbacks.onCitationEnforcement),
+    onClarification: guardCallback(callbacks.onClarification),
     onMode: guardCallback(callbacks.onMode),
     onStage: guardCallback(callbacks.onStage),
     onEvidenceCandidates: guardCallback(callbacks.onEvidenceCandidates),
@@ -816,13 +829,12 @@ export async function updateMessageFeedback(
   messageId: number,
   rating: "up" | "down" | null
 ): Promise<ChatSessionMessage> {
-  // POST + X-HTTP-Method-Override: the portal in front of this deployment
-  // rejects PATCH on the wire; the backend rewrites the method before
-  // routing (only for paths that have a PATCH handler).
+  // Plain POST: the portal in front of this deployment rejects native PATCH
+  // and method-override headers; the backend exposes a POST route
+  // on the same path as the PATCH handler.
   const response = await apiClient.post<ChatSessionMessage>(
     `/chat/sessions/${sessionId}/messages/${messageId}/feedback`,
-    { rating },
-    withMethodOverride()
+    { rating }
   );
   return response.data;
 }

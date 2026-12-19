@@ -3,7 +3,6 @@ import {
   API_BASE_URL,
   ERROR_CODE_HEADER,
   httpStatusOf,
-  withMethodOverride,
 } from "./core";
 
 // ============================================================================
@@ -809,8 +808,7 @@ export async function updateDraft(
 ): Promise<DraftSummary> {
   const response = await apiClient.post<DraftSummary>(
     `${DRAFT_ROOM_BASE}/drafts/${draftId}`,
-    data,
-    withMethodOverride()
+    data
   );
   return response.data;
 }
@@ -892,8 +890,7 @@ export async function updateDraftInput(
 ): Promise<DraftInput> {
   const response = await apiClient.post<DraftInput>(
     `${DRAFT_ROOM_BASE}/drafts/${draftId}/inputs/${inputId}`,
-    data,
-    withMethodOverride()
+    data
   );
   return response.data;
 }

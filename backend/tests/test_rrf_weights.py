@@ -124,7 +124,7 @@ class TestRRFWeights:
         assert len(result) == 2
 
     def test_rrf_fuse_weights_zero_weight(self):
-        """Zero weight effectively disables that list."""
+        """Zero-weight lists contribute neither scores nor candidates."""
         result_lists = [
             [{"id": "a", "text": "in first"}],
             [{"id": "b", "text": "in second"}],
@@ -133,12 +133,9 @@ class TestRRFWeights:
         result = rrf_fuse(result_lists, k=60, weights=[0.0, 1.0])
 
         ids = [r["id"] for r in result]
-        # Only 'b' contributes (weight 0 for 'a'), but deduplication keeps both
-        # 'a' gets score 0, 'b' gets 1/61
-        assert ids == ["b", "a"]
-        # 'a' has zero contribution
-        a_record = next(r for r in result if r["id"] == "a")
-        assert a_record["_rrf_score"] == 0.0
+        # Zero-weight lists cannot add excluded-only candidates.
+        assert ids == ["b"]
+        assert result[0]["_rrf_score"] == pytest.approx(1 / 61)
 
     def test_rrf_fuse_weights_with_recency_combined(self):
         """Weights work together with recency scores."""

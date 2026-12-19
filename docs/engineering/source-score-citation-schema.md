@@ -108,6 +108,24 @@ Retrieval relevance (`score`/`score_type`), textual support
 - Lexical overlap scores are support measurements, not probabilities of
   correctness.
 
+## Published article context (`published_kms_in_context`)
+
+The streaming `done` payload and non-stream chat response can report whether
+at least one published knowledge-base article reached the final model context
+after prompt trimming. This field describes context availability. Citation
+fields describe whether the answer cited that evidence.
+
+| Value | Meaning |
+| --- | --- |
+| `true` | At least one published article was present in the final context. |
+| `false` | Context capture succeeded and contained no published article. |
+| `null` or absent | Context capture was unavailable, or the response came from an older server. |
+
+Completed server-owned durable turns retain the signal in session history and
+forks. Older, interrupted, and client-saved messages without server-recorded
+context may have an unknown value. The client cannot set the flag through
+chat message writes.
+
 ## Citation enforcement (`citation_enforcement`)
 
 Present when the request's `citation_mode` is `"required"`:
@@ -123,6 +141,28 @@ found, or the answer cited labels that were never offered (phantom labels,
 named in `detail`). The response is flagged, never silently returned as an
 ordinary uncited answer. With zero citable evidence offered, the status is
 `satisfied` (there is nothing citations could be required against).
+
+## Pronoun clarification (`clarification`, issue #1343)
+
+Present on both the stream done payload and the non-stream `ChatResponse`;
+`null` on every turn that is not a clarification, the error `done` frames
+included. On a clarification turn (`answer_source_mode: "clarification"`
+in the trace) it is:
+
+```json
+{"candidates": ["Avery Chen", "Rowan"], "pending_question": "…", "pending_question_hash": "<64 hex>"}
+```
+
+- `candidates`: at most 5 names, each at most 100 characters;
+  `pending_question`: at most 2000 characters (the same bounds validate an
+  echoed marker).
+- `pending_question_hash` is the server's HMAC-SHA256 over the asking user,
+  the pending question and the candidates. A client cannot mint one, and a
+  marker issued to one user never resumes for another.
+- The marker is stored on the assistant message (`chat_messages.clarification`)
+  and returned by history reads and forks. A client echoes it on the last
+  history item only (`messages[].clarification` / `history[].clarification`);
+  it applies when the next user message is exactly one of the candidates.
 
 ## Request controls
 

@@ -49,12 +49,9 @@ class _ReasoningFakeClient:
 
 
 async def test_each_fail_open_reason_records_and_exposes_on_metrics(tmp_path):
+    # Superseded by #1397 AC3: the write-only class attribute moved to the telemetry counter family
     tel = Telemetry(enabled=True, registry_dir=tmp_path)
-    prior = RetrievalEvaluator.fail_open_count
-    try:
-        await _exercise_all_fail_open_reasons(tel)
-    finally:
-        RetrievalEvaluator.fail_open_count = prior
+    await _exercise_all_fail_open_reasons(tel)
 
 
 async def _exercise_all_fail_open_reasons(tel):
@@ -64,7 +61,7 @@ async def _exercise_all_fail_open_reasons(tel):
             async def chat_completion(self, *a, **k):
                 raise RuntimeError("llm down")
 
-        RetrievalEvaluator.fail_open_count = 0
+        tel.reset()
         verdict = await RetrievalEvaluator(_Boom()).evaluate(
             "q", [{"text": "chunk"}]
         )
@@ -81,7 +78,6 @@ async def _exercise_all_fail_open_reasons(tel):
             "q", [{"text": "chunk"}]
         )
         assert verdict == "CONFIDENT"
-    assert RetrievalEvaluator.fail_open_count == 3
     text = tel.metrics_text()
     assert 'ragapp_retrieval_evaluator_fail_open_total{reason="exception"} 1' in text
     assert 'ragapp_retrieval_evaluator_fail_open_total{reason="empty_response"} 1' in text
@@ -123,15 +119,17 @@ async def test_empty_response_retries_once_with_widened_budget_and_gated_control
 
 
 async def test_empty_response_fails_open_exactly_once():
+    # Superseded by #1397 AC3: the write-only class attribute moved to the telemetry counter family
     client = _ReasoningFakeClient(["", ""])
-    RetrievalEvaluator.fail_open_count = 0
-    verdict = await RetrievalEvaluator(client).evaluate(
-        "q", [{"text": "chunk"}]
-    )
+    tel = Telemetry(enabled=True, registry_dir=None)
+    with patch("app.services.telemetry._singleton", tel):
+        verdict = await RetrievalEvaluator(client).evaluate(
+            "q", [{"text": "chunk"}]
+        )
     assert verdict == "CONFIDENT"
-    assert RetrievalEvaluator.fail_open_count == 1
+    assert tel._evaluator_fail_opens == {"empty_response": 1}
+    assert 'ragapp_retrieval_evaluator_fail_open_total{reason="empty_response"} 1' in tel.metrics_text()
     assert len(client.calls) == 2, "one primary + one bounded retry"
-    RetrievalEvaluator.fail_open_count = 0
 
 
 def test_evaluator_recorders_reach_the_live_singleton():

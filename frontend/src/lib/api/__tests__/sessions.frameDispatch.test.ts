@@ -111,4 +111,27 @@ describe("parseSSEStream frame-atomic dispatch (issue #1254)", () => {
     expect(onError).toHaveBeenCalledTimes(1);
     expect(onError.mock.calls[0][0].name).toBe("ChatInterruptedError");
   });
+
+  it("dispatches the published KMS context flag from done frames", async () => {
+    for (const included of [true, false]) {
+      const onPublishedKmsInContext = vi.fn();
+      const callbacks = {
+        onMessage: vi.fn(),
+        onError: vi.fn(),
+        onComplete: vi.fn(),
+        onPublishedKmsInContext,
+      };
+      const reader = scriptedReader(
+        [
+          `data: ${JSON.stringify({ type: "done", published_kms_in_context: included })}\n\n`,
+        ],
+        "close",
+      );
+
+      await parseSSEStream(reader, callbacks, { lastEventId: null });
+
+      expect(onPublishedKmsInContext).toHaveBeenCalledOnce();
+      expect(onPublishedKmsInContext).toHaveBeenCalledWith(included);
+    }
+  });
 });

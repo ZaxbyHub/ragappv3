@@ -285,6 +285,19 @@ CREATE INDEX IF NOT EXISTS idx_jobs_claim
 ON jobs(queue, status, run_after, id)
 """
 
+# Activity polls by compile queue, file trigger and vault. Match the projection
+# in _ingest_compile_outcome and exclude malformed legacy payloads.
+_JOBS_COMPILE_ACTIVITY_INDEX_DDL = """
+CREATE INDEX IF NOT EXISTS idx_jobs_compile_activity
+ON jobs(
+    queue,
+    json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.trigger_id'),
+    json_extract(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.vault_id'),
+    id DESC
+)
+WHERE json_valid(payload_json)
+"""
+
 # Janitor path: expired running leases only (partial index keeps it tiny).
 _JOBS_HEARTBEAT_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_jobs_expired_lease
@@ -371,6 +384,7 @@ def ensure_jobs_schema(conn: sqlite3.Connection) -> None:
         _JOBS_TABLE_DDL,
         _JOBS_CLAIM_INDEX_DDL,
         _JOBS_HEARTBEAT_INDEX_DDL,
+        _JOBS_COMPILE_ACTIVITY_INDEX_DDL,
     )
     owned = not conn.in_transaction
     if owned:

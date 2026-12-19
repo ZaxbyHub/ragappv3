@@ -86,6 +86,21 @@ describe("ProfilePage supplemental ownership contracts (issue #775)", () => {
     controls.callbacks.clear();
   });
 
+  it("keeps the device list and reports a rejected bulk sign-out", async () => {
+    api.listSessions.mockResolvedValue({ sessions });
+    api.revokeAllSessions.mockRejectedValue(new Error("Unable to sign out other devices"));
+    render(<ProfilePage />);
+
+    expect(await screen.findByText("A browser")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sign Out Other Devices" }));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Unable to sign out other devices"));
+    expect(screen.getByText("A browser")).toBeInTheDocument();
+    expect(screen.getByText("B browser")).toBeInTheDocument();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(api.listSessions).toHaveBeenCalledTimes(1);
+  });
+
   it("distinguishes an organization failure from authoritative empty access and retries only that family", async () => {
     api.listOrganizations.mockRejectedValueOnce(new Error("organization down")).mockResolvedValueOnce([{ id: 2, name: "B org" }]);
     api.listAccessibleVaults.mockResolvedValueOnce({ vaults: [{ id: 22, name: "B vault" }] });
