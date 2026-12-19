@@ -376,10 +376,11 @@ class WikiRetrievalService(DualPoolMixin):
                 if entity not in matched:
                     matched.append(entity)
 
+            # A persisted cell may hold malformed JSON; CASE yields NULL, so it matches no alias instead of aborting; stored text stays untouched (#1416).
             # Alias match via json_each (not LIKE — prevents false substring matches)
             alias_rows = conn.execute(
                 """SELECT e.* FROM wiki_entities e,
-                   json_each(e.aliases_json) AS alias
+                   json_each(CASE WHEN json_valid(e.aliases_json) THEN e.aliases_json END) AS alias
                    WHERE e.vault_id = ?
                    AND lower(alias.value) = lower(?)""",
                 (vault_id, name),

@@ -8,7 +8,7 @@
 - **Client fingerprint binding** (FR-011): tokens bound to User-Agent hash; replay from a different client rejected (fail-closed).
 - **Service-account API keys** (FR-014): scoped, rotatable keys with sha256 hash storage; admin-gated issue/rotate/revoke endpoints.
 - **Organization invite flow** (FR-012): token-based invites (create/resend/revoke/list/accept); identity-match enforcement prevents token-theft acceptance.
-- **TEST_SCHEMA centralization**: 17 duplicated test schemas consolidated into one shared `schema_constants.py` module.
+- **TEST_SCHEMA centralization**: #250 consolidated 17 duplicated test schemas into one shared module. #1071 later retired that module in favor of the production-schema template.
 
 ### Retrieval Foundation (Phase 2)
 - **Sentence-level provenance** (FR-003): per-sentence source document + character span tracking in distilled context.

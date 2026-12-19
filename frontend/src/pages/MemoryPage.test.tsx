@@ -13,6 +13,7 @@ const mockUseMemoryCrud = vi.hoisted(() => vi.fn());
 const mockUpdateMemory = vi.hoisted(() => vi.fn());
 const mockPromoteMemoryToWiki = vi.hoisted(() => vi.fn());
 const mockGetMemoryWikiStatus = vi.hoisted(() => vi.fn());
+const mockBatchMemoryWikiStatus = vi.hoisted(() => vi.fn());
 
 // Mock useVaultStore
 vi.mock('@/stores/useVaultStore', () => ({
@@ -62,7 +63,7 @@ vi.mock('@/lib/api', () => ({
   updateMemory: mockUpdateMemory,
   promoteMemoryToWiki: mockPromoteMemoryToWiki,
   getMemoryWikiStatus: mockGetMemoryWikiStatus,
-  batchMemoryWikiStatus: vi.fn().mockResolvedValue({}),
+  batchMemoryWikiStatus: mockBatchMemoryWikiStatus,
 }));
 
 // Mock sonner toast
@@ -188,6 +189,8 @@ describe('MemoryPage', () => {
     mockUpdateMemory.mockReset();
     mockPromoteMemoryToWiki.mockReset();
     mockGetMemoryWikiStatus.mockReset();
+    mockBatchMemoryWikiStatus.mockReset();
+    mockBatchMemoryWikiStatus.mockResolvedValue({});
 
     // Default useMemorySearch return value
     mockUseMemorySearch.mockReturnValue({
@@ -216,6 +219,55 @@ describe('MemoryPage', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+
+  it("restores the linked wiki page from batch status after a fresh mount when the page has zero claims", async () => {
+    const { useVaultStore } = await import("@/stores/useVaultStore");
+    vi.mocked(useVaultStore).mockImplementation((selector: any) => {
+      const state = {
+        activeVaultId: 1,
+        vaults: [{ id: 1, name: "My Vault" }],
+        loading: false,
+        error: null,
+        fetchVaults: mockFetchVaults,
+        setActiveVault: mockSetActiveVault,
+        getActiveVault: () => state.vaults.find((vault) => vault.id === state.activeVaultId),
+      };
+      return typeof selector === "function" ? selector(state) : state;
+    });
+    mockUseMemorySearch.mockReturnValue({
+      memories: [{ id: "1", content: "Procedure memory", metadata: {} }],
+      searchQuery: "",
+      setSearchQuery: vi.fn(),
+      loading: false,
+      handleSearch: vi.fn(),
+    });
+    mockBatchMemoryWikiStatus.mockResolvedValue({
+      "1": {
+        memory_id: 1,
+        wiki_status: "promoted",
+        claims_count: 0,
+        active_claims: 0,
+        stale_claims: 0,
+        linked_pages: [{ id: 42, slug: "procedure-page", title: "Procedure page", page_type: "procedure", status: "active" }],
+        latest_job: null,
+        job_count: 0,
+      },
+    });
+
+    const renderPage = () => render(<MemoryRouter><MemoryPage /></MemoryRouter>);
+    const firstMount = renderPage();
+    const firstLink = await screen.findByRole("link", { name: "Procedure page" });
+    expect(firstLink).toHaveAttribute("href", "/wiki?page=42");
+    firstMount.unmount();
+
+    // A fresh page instance re-fetches batch status; the association survives reload.
+    const secondMount = renderPage();
+    const reloadedLink = await screen.findByRole("link", { name: "Procedure page" });
+    expect(reloadedLink).toHaveAttribute("href", "/wiki?page=42");
+    expect(mockBatchMemoryWikiStatus).toHaveBeenCalledWith([1], 1);
+    secondMount.unmount();
   });
 
   // Task 2.3: Verify EmptyState is rendered and NO API calls when activeVaultId is null

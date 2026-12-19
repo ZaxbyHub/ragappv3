@@ -439,6 +439,13 @@ def _supersession_pool():
     ``get_connection`` path serves the indexed-file-ids lookup
     (``_get_indexed_file_ids``) so the retrieved chunk (file_id "1") passes
     the atomic-visibility filter and reaches the supersession check.
+
+    Issue #1343 ("Indexed only + retarget"): a fully indexed successor now
+    hides the older file from retrieval, so the warning is only meaningful
+    while the older file is still used — here the successor is PARTIAL: the
+    superseded-set lookup (``_get_superseded_file_ids``, indexed successors
+    only) finds nothing, file "1" is retrieved, and the currency check
+    (indexed OR partial successors) still warns.
     """
     mock_pool = MagicMock()
     mock_conn = MagicMock()
@@ -447,10 +454,17 @@ def _supersession_pool():
 
     # _get_indexed_file_ids: SELECT id FROM files WHERE status='indexed' —
     # must include the retrieved chunk's file_id ("1") as dict-like rows.
+    # _get_superseded_file_ids: no INDEXED successor (it is partial).
     indexed_conn = MagicMock()
-    indexed_cursor = MagicMock()
-    indexed_cursor.fetchall.return_value = [{"id": 1}]
-    indexed_conn.execute.return_value = indexed_cursor
+
+    def _execute(sql, *args):
+        cursor = MagicMock()
+        cursor.fetchall.return_value = (
+            [] if "supersedes_file_id" in sql else [{"id": 1}]
+        )
+        return cursor
+
+    indexed_conn.execute.side_effect = _execute
     mock_pool.get_connection.return_value = indexed_conn
 
     pragma_cursor = MagicMock()

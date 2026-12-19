@@ -44,6 +44,22 @@ def _make_dense_mock_builder(results):
     return mock_builder
 
 
+def _wire_search_builders(store, dense_results, fts_results, *, fts_error=None):
+    """Wire dense and FTS mock builders into a VectorStore test instance."""
+    dense_builder = _make_dense_mock_builder(dense_results)
+    fts_failure = AsyncMock(side_effect=fts_error) if fts_error is not None else None
+    fts_builder = _make_fts_mock_builder(fts_results, fts_failure)
+
+    async def search_side_effect(query, query_type=None, **kwargs):
+        if query_type == "vector":
+            return dense_builder
+        if query_type == "fts":
+            return fts_builder
+        raise AssertionError(f"unexpected query_type: {query_type}")
+
+    store.table.search = AsyncMock(side_effect=search_side_effect)
+
+
 class TestFTSStatusTrackingSearch(unittest.IsolatedAsyncioTestCase):
     """Test FTS status tracking in the top-level search() method (single-scale path)."""
 
@@ -230,6 +246,64 @@ class TestFTSStatusTrackingSearch(unittest.IsolatedAsyncioTestCase):
         # Empty results are NOT exceptions — counter must stay at 0
         self.assertEqual(self.store._fts_exceptions, 0)
 
+    @pytest.mark.asyncio
+    async def test_zero_fts_weight_with_empty_or_failed_fts_returns_no_dense_rows(self):
+        """An empty or failed enabled FTS arm cannot be filled by disabled dense."""
+        for outcome, fts_error in (
+            ("empty", None),
+            ("failed", RuntimeError("FTS index unavailable")),
+        ):
+            with self.subTest(fts_outcome=outcome):
+                self.store._fts_exceptions = 0
+                _wire_search_builders(
+                    self.store,
+                    self.dense_results,
+                    [],
+                    fts_error=fts_error,
+                )
+                with patch("app.services.vector_store.settings") as mock_settings:
+                    mock_settings.multi_scale_indexing_enabled = False
+                    mock_settings.rrf_legacy_mode = False
+                    mock_settings.hybrid_rrf_k = 60
+                    results = await self.store.search(
+                        embedding=[0.1] * 384,
+                        limit=5,
+                        query_text="test query",
+                        hybrid=True,
+                        hybrid_alpha=0.0,
+                    )
+
+                self.assertEqual(results, [])
+                self.assertEqual(
+                    self.store._fts_exceptions,
+                    1 if outcome == "failed" else 0,
+                )
+
+    @pytest.mark.asyncio
+    async def test_dense_only_weight_excludes_fts_only_rows(self):
+        """At alpha=1, only the dense result list can contribute candidates."""
+        _wire_search_builders(
+            self.store,
+            self.dense_results,
+            [{"id": "fts-only", "text": "keyword-only"}],
+        )
+        with patch("app.services.vector_store.settings") as mock_settings:
+            mock_settings.multi_scale_indexing_enabled = False
+            mock_settings.rrf_legacy_mode = False
+            mock_settings.hybrid_rrf_k = 60
+            results = await self.store.search(
+                embedding=[0.1] * 384,
+                limit=5,
+                query_text="test query",
+                hybrid=True,
+                hybrid_alpha=1.0,
+            )
+
+        self.assertEqual(
+            {row["id"] for row in results},
+            {row["id"] for row in self.dense_results},
+        )
+
 
 class TestFTSStatusTrackingSingleScale(unittest.IsolatedAsyncioTestCase):
     """Test FTS status tracking in _search_single_scale() (multi-scale path)."""
@@ -413,6 +487,64 @@ class TestFTSStatusTrackingSingleScale(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(self.store._fts_exceptions, 0)
+
+    @pytest.mark.asyncio
+    async def test_zero_fts_weight_with_empty_or_failed_fts_returns_no_dense_rows(self):
+        """An empty or failed enabled FTS arm cannot be filled by disabled dense."""
+        for outcome, fts_error in (
+            ("empty", None),
+            ("failed", RuntimeError("FTS index unavailable")),
+        ):
+            with self.subTest(fts_outcome=outcome):
+                self.store._fts_exceptions = 0
+                _wire_search_builders(
+                    self.store,
+                    self.dense_results,
+                    [],
+                    fts_error=fts_error,
+                )
+                with patch("app.services.vector_store.settings") as mock_settings:
+                    mock_settings.rrf_legacy_mode = False
+                    mock_settings.hybrid_rrf_k = 60
+                    results = await self.store._search_single_scale(
+                        embedding=[0.1] * 384,
+                        scale="default",
+                        fetch_k=10,
+                        query_text="test query",
+                        hybrid=True,
+                        hybrid_alpha=0.0,
+                    )
+
+                self.assertEqual(results, [])
+                self.assertEqual(
+                    self.store._fts_exceptions,
+                    1 if outcome == "failed" else 0,
+                )
+
+    @pytest.mark.asyncio
+    async def test_dense_only_weight_excludes_fts_only_rows(self):
+        """At alpha=1, only the dense result list can contribute candidates."""
+        _wire_search_builders(
+            self.store,
+            self.dense_results,
+            [{"id": "fts-only", "text": "keyword-only"}],
+        )
+        with patch("app.services.vector_store.settings") as mock_settings:
+            mock_settings.rrf_legacy_mode = False
+            mock_settings.hybrid_rrf_k = 60
+            results = await self.store._search_single_scale(
+                embedding=[0.1] * 384,
+                scale="default",
+                fetch_k=10,
+                query_text="test query",
+                hybrid=True,
+                hybrid_alpha=1.0,
+            )
+
+        self.assertEqual(
+            {row["id"] for row in results},
+            {row["id"] for row in self.dense_results},
+        )
 
 
 if __name__ == "__main__":

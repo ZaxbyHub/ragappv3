@@ -9,11 +9,34 @@ foundation only — it is wired into ``RAGEngine.query`` behind
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import bisect
+import hashlib
+import json
 import logging
 import xml.sax.saxutils
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
+
+from app.config import settings
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 
 if TYPE_CHECKING:
     from app.services.rag_engine import RAGEngine
@@ -47,6 +70,210 @@ class ToolResult:
     sources: List[Dict[str, Any]] = field(default_factory=list)
     success: bool = True
     error: Optional[str] = None
+    # Issue #1348: page accounting and continuation guidance (status,
+    # considered, omitted, next_action, cursor, ...). Empty for tools that
+    # report none; emitted additively by the MCP adapter.
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Bounded evidence pages (issue #1348)
+# ---------------------------------------------------------------------------
+
+# Ledger stage that dropped a considered row -> the omission reason reported
+# to the caller. ``budget`` is added by the page builder, never by a stage.
+# Built from pairs: a literal dict with a "token_*" key reads to bandit as a
+# hardcoded password (B105).
+_STAGE_OMISSION_REASON: Dict[str, str] = dict(
+    (
+        ("fuse", "rank_cap"),
+        ("rerank", "rerank_cut"),
+        ("token_pack", "token_pack"),
+        ("top_k_cap", "rank_cap"),
+        ("supersession", "supersession"),
+        ("visibility", "visibility"),
+        ("threshold", "threshold"),
+        ("group_dedup", "group_dedup"),
+        ("window_expand", "group_dedup"),
+    )
+)
+OMISSION_REASONS: Tuple[str, ...] = (
+    "rank_cap",
+    "token_pack",
+    "group_dedup",
+    "rerank_cut",
+    "threshold",
+    "visibility",
+    "supersession",
+    "budget",
+)
+
+_CURSOR_VERSION = 1
+_CURSOR_KEYS = frozenset({"v", "q", "o", "d"})
+_CURSOR_MAX_OFFSET = 10**6 - 1
+
+
+def rendered_size(text: str) -> int:
+    """Bytes ``text`` occupies inside a UTF-8 JSON string literal (no quotes).
+
+    Matches ``json.dumps(..., ensure_ascii=False)`` as Starlette's
+    ``JSONResponse`` renders it: control characters, quotes and backslashes
+    are escaped, everything else is raw UTF-8.
+    """
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
+
+
+# Two-byte JSON escapes; every other control character is \u00XX (6 bytes).
+_SHORT_ESCAPES = frozenset('"\\\b\f\n\r\t')
+
+
+def _char_rendered_size(char: str) -> int:
+    """``rendered_size(char)`` for one character, without calling json."""
+    code = ord(char)
+    if char in _SHORT_ESCAPES:
+        return 2
+    if code < 0x20:
+        return 6
+    if code < 0x80:
+        return 1
+    if code < 0x800:
+        return 2
+    if code < 0x10000:
+        return 3
+    return 4
+
+
+def rendered_prefix_sizes(text: str) -> List[int]:
+    """Cumulative rendered sizes: ``sizes[k] == rendered_size(text[:k])``.
+
+    One O(n) pass; :func:`clip_rendered` bisects it, so clipping a long
+    passage repeatedly (the ``open`` span fit) never re-renders per character.
+    """
+    sizes = [0]
+    total = 0
+    for char in text:
+        total += _char_rendered_size(char)
+        sizes.append(total)
+    return sizes
+
+
+def clip_rendered(
+    text: str, max_bytes: int, prefix_sizes: Optional[List[int]] = None
+) -> Tuple[str, bool]:
+    """Longest prefix of ``text`` whose rendered size is at most ``max_bytes``.
+
+    Clips whole characters only, so the result never ends mid-UTF-8 sequence
+    (or mid-escape). Returns ``(prefix, clipped)``. ``prefix_sizes`` (from
+    :func:`rendered_prefix_sizes`) may be passed when the same text is
+    clipped more than once.
+    """
+    if max_bytes <= 0:
+        return "", bool(text)
+    sizes = prefix_sizes if prefix_sizes is not None else rendered_prefix_sizes(text)
+    if sizes[-1] <= max_bytes:
+        return text, False
+    end = bisect.bisect_right(sizes, max_bytes) - 1
+    return text[:end], True
+
+
+def evidence_accounting(
+    stages: Dict[str, Sequence[Tuple[str, str]]],
+    eligible: Sequence[Tuple[str, str]],
+    first_omission,
+) -> Tuple[int, int, Dict[str, int]]:
+    """``(considered, unique_documents, omitted)`` for one retrieval run.
+
+    ``considered`` is every row the search surfaced (the ledger's first
+    stage) plus any eligible row it did not list; ``unique_documents`` counts
+    their distinct file ids. Every considered row that is not eligible is
+    attributed to the stage that dropped it (``first_omission``), so
+    ``considered == len(eligible) + sum(omitted.values())``.
+    """
+    first = next(iter(stages.values()), [])
+    considered: Dict[str, str] = {}
+    for chunk_id, file_id in list(first) + list(eligible):
+        if chunk_id and chunk_id not in considered:
+            considered[chunk_id] = file_id
+    eligible_ids = {chunk_id for chunk_id, _ in eligible}
+    omitted: Dict[str, int] = {}
+    for chunk_id in considered:
+        if chunk_id in eligible_ids:
+            continue
+        stage = first_omission(chunk_id=chunk_id) or "rank_cap"
+        reason = _STAGE_OMISSION_REASON.get(stage, stage)
+        omitted[reason] = omitted.get(reason, 0) + 1
+    unique_documents = len({file_id for file_id in considered.values() if file_id})
+    return len(considered), unique_documents, omitted
+
+
+def snapshot_digest(eligible_ids: Iterable[str], params: Dict[str, Any]) -> str:
+    """Digest of the ordered eligible ids plus the effective parameters."""
+    payload = json.dumps(
+        {"ids": list(eligible_ids), "params": params}, sort_keys=True, default=str
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def query_binding(query: str, vault_id: int) -> str:
+    """Hash binding a cursor to the query and vault it was issued for."""
+    return hashlib.sha256(f"{vault_id}\x00{query}".encode("utf-8")).hexdigest()[:16]
+
+
+def encode_cursor(binding: str, offset: int, digest: str) -> str:
+    """Opaque, unsigned continuation cursor (no server-side state).
+
+    Tampering can only change the offset into the caller's own snapshot (all
+    rows of which the caller may read) or the digest (which then reads as
+    stale), so no signature is needed.
+    """
+    raw = json.dumps(
+        {"v": _CURSOR_VERSION, "q": binding, "o": offset, "d": digest},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return base64.urlsafe_b64encode(raw.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str) -> Tuple[str, int, str]:
+    """Return ``(binding, offset, digest)``; ValueError when malformed."""
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except (ValueError, UnicodeError, binascii.Error) as exc:
+        raise ValueError("malformed cursor") from exc
+    if not isinstance(data, dict) or set(data) != _CURSOR_KEYS or data["v"] != _CURSOR_VERSION:
+        raise ValueError("malformed cursor")
+    binding, offset, digest = data["q"], data["o"], data["d"]
+    if (
+        not isinstance(binding, str)
+        or not isinstance(digest, str)
+        or isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or not 0 <= offset <= _CURSOR_MAX_OFFSET
+    ):
+        raise ValueError("malformed cursor")
+    return binding, offset, digest
+
+
+async def stamp_file_hashes(chunks: List[Any]) -> None:
+    """Stamp the answer-time ``files.file_hash`` onto ``chunks`` (issue #800 AC8).
+
+    Shared by RetrievalTool and MCP retrieval (issue #1348). Dispatched off
+    the event loop (review F-04): the pooled checkout + SELECT is sync.
+    Enrichment never breaks retrieval.
+    """
+    from app.services.document_retrieval import attach_file_hashes
+    from app.services.rag_engine import _get_pool
+
+    def _enrich() -> None:
+        try:
+            pool = _get_pool()
+            with pool.connection() as conn:
+                attach_file_hashes(chunks, conn)
+        except Exception as exc:  # noqa: BLE001 — enrichment must never break the turn
+            logger.debug("file-hash enrichment skipped: %s", exc)
+
+    await asyncio.to_thread(_enrich)
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +341,7 @@ class RetrievalTool(AgenticTool):
         engine: Optional["RAGEngine"] = None,
         retrieval_mode: Optional[str] = None,
         filter_expr: Optional[str] = None,
+        selected_file_ids: Optional[Set[str]] = None,
     ) -> None:
         self._retrieval_top_k = retrieval_top_k
         self._engine = engine
@@ -123,6 +351,9 @@ class RetrievalTool(AgenticTool):
         # singleton instance state raced across concurrent requests).
         self._retrieval_mode = retrieval_mode
         self._filter_expr = filter_expr
+        # Explicitly selected files (document_ids) stay retrievable even when
+        # superseded (issue #1343 AC5, "Indexed only + retarget").
+        self._selected_file_ids = selected_file_ids
         # Cumulative global source labeling (issue #510 CITE-002): one tool
         # instance spans one planner run, so each execute() labels its
         # sources from the running counter and advances it. Rounds therefore
@@ -162,19 +393,55 @@ class RetrievalTool(AgenticTool):
         Returns:
             ToolResult with sources list on success; success=False with error
             string on failure.
+
+        Issue #1343: when an evidence ledger is bound (the agentic chat
+        path), each call records on its own child ledger (``round_<n>``), so
+        a later round never rewrites what an earlier round kept. The parent
+        gets the union of the rounds' ``search`` rows and of their results
+        (``agent_rounds``); a target lost in every round is attributed to
+        the stage that dropped it inside a round.
         """
+        from app.services.evidence_trace import active_ledger, bind_ledger
+
+        parent = active_ledger()
+        if parent is None:
+            return await self._retrieve(query, vault_id, top_k)
+        round_ledger = parent.child(f"round_{len(parent.children)}")
+        round_ledger.scope_file_ids = parent.scope_file_ids
+        with bind_ledger(round_ledger):
+            result = await self._retrieve(query, vault_id, top_k)
+        parent.record("search", round_ledger.stages.get("search", []))
+        parent.record("agent_rounds", result.sources)
+        if round_ledger.indexed_file_ids is not None:
+            parent.indexed_file_ids = (
+                parent.indexed_file_ids or set()
+            ) | round_ledger.indexed_file_ids
+        return result
+
+    async def _retrieve(
+        self, query: str, vault_id: Optional[int], top_k: Optional[int]
+    ) -> ToolResult:
+        """One retrieval call (records on whichever ledger is bound)."""
         effective_top_k = top_k if top_k is not None else self._retrieval_top_k
 
         # Deferred import to avoid circular dependency with rag_engine.py
-        from app.services.rag_engine import RAGEngine
+        from app.services.document_retrieval import exclude_superseded
+        from app.services.evidence_trace import active_ledger
+        from app.services.rag_engine import RAGEngine, load_retrieval_visibility
 
         try:
             engine = self._engine if self._engine is not None else RAGEngine()
-            engine.retrieval_top_k = effective_top_k
 
             # Build query embedding (same path as RAGEngine.query)
             embedding_service = engine.embedding_service
-            embedding = await embedding_service.embed_single(query)
+            async with get_admission_controller().admit(
+                AdmissionClass.EMBEDDING,
+                deadline=bounded_embedding_deadline(
+                    settings.admission_deadline_seconds
+                ),
+            ) as lease:
+                with mark_embedding_admission(lease):
+                    embedding = await embedding_service.embed_single(query)
             query_embeddings: List[tuple[str, List[float]]] = [("original", embedding)]
 
             # Execute retrieval. rerank_success is the 4th element of the
@@ -199,6 +466,41 @@ class RetrievalTool(AgenticTool):
                 vault_id,
                 retrieval_mode=self._retrieval_mode,
                 filter_expr=self._filter_expr,
+                # Issue #1343: a per-call override — the shared engine's
+                # retrieval_top_k is never mutated.
+                override_top_k=effective_top_k,
+            )
+
+            # Issue #1343: the same visibility as query() — indexed files only
+            # (plus explicitly selected partial files) and superseded files
+            # hidden, unless explicitly selected (shared helper, fail-open).
+            indexed_file_ids, superseded_ids = await load_retrieval_visibility(
+                engine, vault_id
+            )
+            if self._selected_file_ids and indexed_file_ids is not None:
+                # Mirror query(): a partially indexed file the request
+                # explicitly selected stays retrievable. On failure the
+                # indexed-only filter is kept (never widened).
+                try:
+                    scoped_partial = await asyncio.to_thread(
+                        engine._get_scoped_partial_file_ids,
+                        [int(file_id) for file_id in self._selected_file_ids],
+                        vault_id,
+                    )
+                    indexed_file_ids = set(indexed_file_ids) | set(scoped_partial)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[RetrievalTool] partial scoped-file lookup failed "
+                        "(filter unchanged): %s",
+                        type(exc).__name__,
+                    )
+            ledger = active_ledger()
+            if ledger is not None:
+                ledger.indexed_file_ids = (
+                    set(indexed_file_ids) if indexed_file_ids is not None else None
+                )
+            vector_results = exclude_superseded(
+                vector_results, superseded_ids, keep_file_ids=self._selected_file_ids
             )
 
             # Filter to relevant chunks and convert to source metadata
@@ -206,30 +508,15 @@ class RetrievalTool(AgenticTool):
             relevant_chunks = await engine.document_retrieval.filter_relevant(
                 vector_results,
                 reranked=rerank_success if rerank_success is not None else False,
-                indexed_file_ids=None,
+                indexed_file_ids=indexed_file_ids,
             )
 
             # AC8 (issue #800): snapshot the answer-time files.file_hash onto
             # each source, same write-once enrichment the standard path runs in
             # rag_engine._serialize_source_candidates. The agentic path builds
             # sources here directly, so it must enrich them too — otherwise
-            # agentic report/case provenance carries no hash. Dispatched off the
-            # event loop (review F-04): the pooled checkout + SELECT is sync, so
-            # it must not run inline in this async method.
-            from app.services.document_retrieval import attach_file_hashes
-            from app.services.rag_engine import _get_pool
-
-            def _enrich() -> None:
-                try:
-                    pool = _get_pool()
-                    with pool.connection() as conn:
-                        attach_file_hashes(relevant_chunks, conn)
-                except Exception as exc:  # noqa: BLE001 — enrichment must never break the turn
-                    logging.getLogger(__name__).debug(
-                        "agentic file-hash enrichment skipped: %s", exc
-                    )
-
-            await asyncio.to_thread(_enrich)
+            # agentic report/case provenance carries no hash.
+            await stamp_file_hashes(relevant_chunks)
 
             sources = []
             for idx, chunk in enumerate(relevant_chunks):

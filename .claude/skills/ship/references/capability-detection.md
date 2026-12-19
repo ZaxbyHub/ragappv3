@@ -16,14 +16,12 @@ Detect what capabilities are available before starting work. For each capability
 
 | Capability | Probe | If unavailable |
 |---|---|---|
-| GitHub CLI | `gh auth status` | Skip PR creation (after Phase 3) and review (Phase 5) |
+| GitHub CLI | `gh auth status` | Skip draft PR creation (after Phase 2) and review (Phase 5) |
 | Quality gate commands | Read `package.json` `scripts` field; check for `pnpm`/`npm`/`yarn`; accept user `--test-cmd` / `--typecheck-cmd` / `--lint-cmd` overrides | Use discovered commands; halt if no typecheck AND no test command works |
-| Browser automation (`/browser`) | Check if `/browser` skill is loadable (Playwright-based headless automation) | Substitute Bash-based testing; pass `--no-browser` to `/implement` for criteria adaptation. When available, `/browser` provides console monitoring, network capture, a11y audits, screenshot helpers, dialog handling, overlay dismissal, page structure discovery, tracing, PDF generation, file download handling, and auth state persistence — used by `/qa`, `/review`, and `/screengrabs`. |
+| Browser automation | Check whether browser tools (e.g. Playwright via `frontend/e2e/`, or a browser MCP server) are available in this session | Substitute Bash-based testing; tell `/swarm-implement` that browser checks are unavailable so acceptance checks are adapted. When available, use it for UI acceptance checks and screenshots in Phase 3. |
 | macOS computer use | Check if `mcp__peekaboo__*` tools are available | Skip OS-level testing; document gap |
-| Claude CLI subprocess | Detected by `/implement` during Phase 2 execution | `/implement` handles degradation internally — if subprocess unavailable, it provides manual iteration instructions. Ship does not need to detect this. |
-| Docker execution (`--implement-docker`) | User passes `--implement-docker` (optionally with compose file path) | Host execution (default). When passed, forwarded to `/implement` as `--docker` in Phase 2. The skill auto-discovers the compose file if no path given. |
-| /spec skill | Check skill availability | Require SPEC.md as input (no interactive spec authoring) |
-| /explore skill | Check skill availability | Use direct codebase exploration (Glob, Grep, Read) |
+| Docker execution (`--implement-docker`) | User passes `--implement-docker` (optionally with compose file path) | Host execution (default). When passed, run Phase 2 quality gates inside that compose environment (using the compose file path if one was given). |
+| Explore subagent | Check whether subagent delegation is available | Use direct codebase exploration (Glob, Grep, Read) |
 
 ## Recording results
 
@@ -41,6 +39,4 @@ When ship is invoked with `--delegated` flag, or when operating in an isolated e
 
 - Capability detection runs identically — same probes, same results recording.
 - **Communication changes:** Results are recorded to `state.json` and flowed to child skills as explicit flags. Missing capabilities are documented but do NOT pause for user negotiation — degradation paths are pre-planned in each child skill.
-- **Flag propagation:** Pass `--delegated` to all child skills that support the autonomy convention (`/debug`, `/qa`). This signals that the child skill should operate at Delegated autonomy level — iterating freely within its approved action classes without per-action human approval.
-
-Child skills that don't recognize `--delegated` ignore it — the flag is forward-compatible.
+- **Delegated autonomy:** Tell child skills (`/swarm-implement`, `/running-tests`) that they are running delegated, so they iterate within their approved action classes without per-action human approval.

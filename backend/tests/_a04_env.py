@@ -1,104 +1,85 @@
-"""Shared route-test environment for the #686 a04 test files.
-
-Single definition of the per-test route environment (temp DB, pools, store,
-TestClients, dependency overrides, vault seed) so new tests stop copying the
-~80-line `_RouteEnv` block — the drift risk the PR #825 review flagged
-(PRR-001). The pre-existing a04 files keep their embedded copies because
-they are hash-pinned by the issue-tracer checkpoint; new files import from
-here.
-"""
+"""Shared route-test environment for the A04 memory acceptance tests."""
 
 import os
 import shutil
 import sys
 import tempfile
 import types
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-# Add parent directory to path for imports
+import pytest
+from _db_pool import SimpleConnectionPool
+from fastapi.testclient import TestClient
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 CSRF_TEST_POLICY = "naive"
 
 
-def stub_optional_modules() -> None:
-    """Stub missing optional heavy deps so importing app.main is cheap."""
-    for name in ("lancedb", "pyarrow"):
-        if name in sys.modules:
-            continue
+@contextmanager
+def stub_optional_modules():
+    """Temporarily supply missing optional dependencies for application imports."""
+    with pytest.MonkeyPatch.context() as stubs:
+        for name in ("lancedb", "pyarrow"):
+            if name not in sys.modules:
+                try:
+                    __import__(name)
+                except ImportError:
+                    stubs.setitem(sys.modules, name, types.ModuleType(name))
+
         try:
-            __import__(name)
-        except ImportError:
-            sys.modules[name] = types.ModuleType(name)
-    try:
-        from unstructured.partition.auto import partition  # noqa: F401
+            from unstructured.partition.auto import partition  # noqa: F401
+        except Exception:
+            unstructured = types.ModuleType("unstructured")
+            unstructured.__path__ = []
+            unstructured.partition = types.ModuleType("unstructured.partition")
+            unstructured.partition.__path__ = []
+            unstructured.partition.auto = types.ModuleType("unstructured.partition.auto")
+            unstructured.partition.auto.partition = lambda *args, **kwargs: []
+            unstructured.chunking = types.ModuleType("unstructured.chunking")
+            unstructured.chunking.__path__ = []
+            unstructured.chunking.title = types.ModuleType("unstructured.chunking.title")
+            unstructured.chunking.title.chunk_by_title = lambda *args, **kwargs: []
+            unstructured.documents = types.ModuleType("unstructured.documents")
+            unstructured.documents.__path__ = []
+            unstructured.documents.elements = types.ModuleType("unstructured.documents.elements")
+            unstructured.documents.elements.Element = type("Element", (), {})
+            for module in (
+                unstructured,
+                unstructured.partition,
+                unstructured.partition.auto,
+                unstructured.chunking,
+                unstructured.chunking.title,
+                unstructured.documents,
+                unstructured.documents.elements,
+            ):
+                stubs.setitem(sys.modules, module.__name__, module)
 
-        return
-    except Exception:
-        pass
-    unstructured = types.ModuleType("unstructured")
-    unstructured.__path__ = []
-    partition_pkg = types.ModuleType("unstructured.partition")
-    partition_pkg.__path__ = []
-    auto = types.ModuleType("unstructured.partition.auto")
-    auto.partition = lambda *args, **kwargs: []
-    chunking = types.ModuleType("unstructured.chunking")
-    chunking.__path__ = []
-    title = types.ModuleType("unstructured.chunking.title")
-    title.chunk_by_title = lambda *args, **kwargs: []
-    documents = types.ModuleType("unstructured.documents")
-    documents.__path__ = []
-    elements = types.ModuleType("unstructured.documents.elements")
-    elements.Element = type("Element", (), {})
-    unstructured.partition = partition_pkg
-    partition_pkg.auto = auto
-    chunking.title = title
-    documents.elements = elements
-    for name, mod in [
-        ("unstructured", unstructured),
-        ("unstructured.partition", partition_pkg),
-        ("unstructured.partition.auto", auto),
-        ("unstructured.chunking", chunking),
-        ("unstructured.chunking.title", title),
-        ("unstructured.documents", documents),
-        ("unstructured.documents.elements", elements),
-    ]:
-        sys.modules[name] = mod
+        yield
 
 
-stub_optional_modules()
-
-from _db_pool import SimpleConnectionPool  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
-
-from app.main import app  # noqa: E402
-from app.models.database import (  # noqa: E402
-    SQLiteConnectionPool,
-    init_db,
-    run_migrations,
-)
-from app.services.memory_store import MemoryStore  # noqa: E402
+with stub_optional_modules():
+    from app.main import app
+    from app.models.database import SQLiteConnectionPool, init_db, run_migrations
+    from app.services.memory_store import MemoryStore
 
 
 class RouteEnv:
-    """Per-test route environment: temp DB, pools, store, overrides.
-
-    Mirrors the `_RouteEnv` shape embedded in the earlier a04 test files
-    (which mirror test_issue515_memories._MemoryRouteBase).
-    """
+    """Per-test temporary database, clients, and route dependency overrides."""
 
     def __init__(self):
-        self.temp_dir = tempfile.mkdtemp()
-        self.db_path = str(Path(self.temp_dir) / "test.db")
-        init_db(self.db_path)
-        run_migrations(self.db_path)
+        self._cleanup = ExitStack()
+        try:
+            self._initialize()
+        except BaseException as setup_error:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                setup_error.add_note(f"RouteEnv cleanup also failed: {cleanup_error!r}")
+            raise
 
-        self.store_pool = SQLiteConnectionPool(self.db_path, max_size=2)
-        self.store = MemoryStore(pool=self.store_pool)
-        self.pool = SimpleConnectionPool(self.db_path)
-        self.client = TestClient(app)
-        self.quiet_client = TestClient(app, raise_server_exceptions=False)
-
+    def _initialize(self):
         from app.api.deps import (
             get_current_active_user,
             get_db,
@@ -107,13 +88,21 @@ class RouteEnv:
         )
         from app.security import csrf_protect
 
-        self._deps = (
-            get_db,
-            get_memory_store,
-            get_current_active_user,
-            get_evaluate_policy,
-            csrf_protect,
-        )
+        self.temp_dir = tempfile.mkdtemp()
+        self._cleanup.callback(shutil.rmtree, self.temp_dir)
+        self.db_path = str(Path(self.temp_dir) / "test.db")
+        init_db(self.db_path)
+        run_migrations(self.db_path)
+
+        self.store_pool = SQLiteConnectionPool(self.db_path, max_size=2)
+        self._cleanup.callback(self.store_pool.close_all)
+        self.store = MemoryStore(pool=self.store_pool)
+        self.pool = SimpleConnectionPool(self.db_path)
+        self._cleanup.callback(self.pool.close_all)
+        self.client = TestClient(app)
+        self._cleanup.callback(self.client.close)
+        self.quiet_client = TestClient(app, raise_server_exceptions=False)
+        self._cleanup.callback(self.quiet_client.close)
 
         def override_get_db():
             conn = self.pool.get_connection()
@@ -125,23 +114,24 @@ class RouteEnv:
         async def allow_policy(user, resource_type, resource_id, action):
             return True
 
-        app.dependency_overrides[get_db] = override_get_db
-        app.dependency_overrides[get_memory_store] = lambda: self.store
-        app.dependency_overrides[get_current_active_user] = lambda: {
-            "id": 0, "username": "admin", "role": "superadmin",
-            "is_active": 1, "must_change_password": 0,
+        overrides = {
+            get_db: override_get_db,
+            get_memory_store: lambda: self.store,
+            get_current_active_user: lambda: {
+                "id": 0,
+                "username": "admin",
+                "role": "superadmin",
+                "is_active": 1,
+                "must_change_password": 0,
+            },
+            get_evaluate_policy: lambda: allow_policy,
+            csrf_protect: lambda: "test-csrf-token",
         }
-        app.dependency_overrides[get_evaluate_policy] = lambda: allow_policy
-        app.dependency_overrides[csrf_protect] = lambda: "test-csrf-token"
+        scoped = self._cleanup.enter_context(pytest.MonkeyPatch.context())
+        for dependency, override in overrides.items():
+            scoped.setitem(app.dependency_overrides, dependency, override)
 
-        conn = self.pool.get_connection()
-        try:
-            conn.execute(
-                "INSERT OR IGNORE INTO vaults (id, name, description) VALUES (1, 'V1', '')"
-            )
-            conn.commit()
-        finally:
-            self.pool.release_connection(conn)
+        self.execute("INSERT OR IGNORE INTO vaults (id, name, description) VALUES (1, 'V1', '')")
 
     def execute(self, sql, params=()):
         conn = self.pool.get_connection()
@@ -159,15 +149,11 @@ class RouteEnv:
             self.pool.release_connection(conn)
 
     def create_memory(self, content, **extra):
-        resp = self.client.post(
+        response = self.client.post(
             "/api/memories", json={"content": content, "vault_id": 1, **extra}
         )
-        assert resp.status_code == 200, resp.text
-        return int(resp.json()["id"])
+        assert response.status_code == 200, response.text
+        return int(response.json()["id"])
 
     def close(self):
-        for dep in self._deps:
-            app.dependency_overrides.pop(dep, None)
-        self.store_pool.close_all()
-        self.pool.close_all()
-        shutil.rmtree(self.temp_dir, ignore_errors=True)
+        self._cleanup.close()

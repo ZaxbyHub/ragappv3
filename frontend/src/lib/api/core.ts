@@ -1,5 +1,5 @@
 import { APP_BASENAME } from "@/lib/paths";
-import axios, { AxiosRequestConfig, AxiosRequestHeaders } from "axios";
+import axios, { AxiosRequestHeaders } from "axios";
 import { appPath } from "../paths";
 import { type AuthOwner, captureAuthPrincipalGeneration, captureAuthOwner, enqueueAuthTransport, getAuthTransportContext, getAuthTransportOwner, isCurrentAuthOwner, StaleAuthOwnerError } from "./auth-lifecycle";
 
@@ -523,20 +523,6 @@ apiClient.interceptors.request.use((config) => {
 // Attach CSRF protection for all mutating requests on apiClient
 attachCsrfInterceptor(apiClient);
 
-/**
- * Method override for PATCH behind a body-replacing portal.
- *
- * The portal in front of this deployment rejects PATCH requests outright,
- * so every PATCH call is expressed as POST + `X-HTTP-Method-Override: PATCH`.
- * The backend rewrites the method before routing — but only for paths that
- * already have a PATCH handler — so CSRF, auth, and the route contract are
- * identical to a native PATCH. Use this instead of `apiClient.patch` for
- * every PATCH call site (see the PATCH inventory in the portal-resilience
- * notes); the request interceptor still attaches the CSRF token because
- * the wire method is POST.
- */
-export const METHOD_OVERRIDE_HEADER = "X-HTTP-Method-Override";
-
 const MUTATING_METHODS = new Set(["post", "put", "patch", "delete"]);
 
 /** * whether a failed request should refresh the CSRF token and retry once.
@@ -608,29 +594,6 @@ function readErrorCodeHeader(headers: unknown): string | null {
   if (typeof raw === "string" && raw) return raw;
   if (Array.isArray(raw) && typeof raw[0] === "string" && raw[0]) return raw[0];
   return null;
-}
-
-/** * config that expresses a PATCH as POST + `X-HTTP-Method-Override: PATCH`.
- *
- * The portal in front of this deployment rejects PATCH requests outright,
- * so every PATCH call site sends POST plus this header; the backend rewrites
- * the method before routing (only for paths that have a PATCH handler), so
- * CSRF, auth, and the route contract are identical to a native PATCH.
- *
- * This is a config BUILDER rather than a request helper on purpose: call
- * sites keep issuing `apiClient.post(url, data, withMethodOverride())`, so
- * the module-level `apiClient` binding they resolve stays the seam tests
- * mock. A helper that closed over the real instance would bypass those
- * mocks and hit the network in unit tests.
- */
-export function withMethodOverride(config?: AxiosRequestConfig): AxiosRequestConfig {
-  return {
-    ...(config ?? {}),
-    headers: {
-      ...((config?.headers ?? {}) as Record<string, string>),
-      [METHOD_OVERRIDE_HEADER]: "PATCH",
-    },
-  };
 }
 
 // Parse JWT token to extract expiry timestamp (exp claim)
@@ -768,7 +731,22 @@ apiClient.interceptors.response.use(
           .join("; ");
         message = formatted || data?.message || data?.error || error.response.statusText || message;
       } else {
-        message = detail || data?.message || data?.error || error.response.statusText || message;
+        // Structured details can include a permission-safe message and opaque ids.
+        // Surface only the message field instead of coercing the object.
+        const detailMessage =
+          typeof detail === "string"
+            ? detail
+            : detail !== null && typeof detail === "object" &&
+                typeof (detail as { message?: unknown }).message === "string"
+              ? (detail as { message: string }).message
+              : undefined;
+        const envelopeMessage =
+          typeof data?.message === "string"
+            ? data.message
+            : typeof data?.error === "string"
+              ? data.error
+              : undefined;
+        message = detailMessage || envelopeMessage || error.response.statusText || message;
       }
       // T3b: a body-replacing proxy serves its own HTML error page, so the
       // JSON contract (detail/message/error) is gone. Recover the recorded
@@ -873,6 +851,8 @@ export interface Document {
   vault_name?: string | null;
   /** Detail route only (issue #1166 X3): who uploaded it; null when not recorded. */
   uploaded_by?: { username: string; full_name: string } | null;
+  /** Id of the same-vault document this one supersedes (issue #1343); null when none. */
+  supersedes_file_id?: number | null;
 }
 
 export interface Folder {
@@ -988,9 +968,23 @@ export interface ScanDocumentsResponse {
   errors: string[];
 }
 
+/**
+ * Pending clarification marker (issue #1343): the assistant asked which of
+ * several people the question meant instead of answering. Stored with the
+ * assistant turn and echoed back on that history item with the next request
+ * so the server can render the user's selected name into the pending question.
+ */
+export interface ChatClarification {
+  candidates: string[];
+  pending_question: string;
+  pending_question_hash: string;
+}
+
 export interface ChatMessage {
   role: "user" | "assistant" | "system";
   content: string;
+  /** Echo of the stored assistant turn's clarification marker (issue #1343). */
+  clarification?: ChatClarification;
 }
 
 export interface Source {
@@ -1161,6 +1155,7 @@ export interface ChatStreamCallbacks {
   onMemories?: (memories: UsedMemory[]) => void;
   onWiki?: (wikiRefs: WikiReference[]) => void;
   onKMS?: (kmsRefs: KMSReference[]) => void;
+  onPublishedKmsInContext?: (included: boolean) => void;
   onCitationValidation?: (validation: CitationValidationDebug) => void;
   /**
    * Canonical, citation-repaired content sent on the `done` event when the
@@ -1176,6 +1171,8 @@ export interface ChatStreamCallbacks {
   onCurrencyWarnings?: (warnings: string[]) => void;
   /** Citation-mode enforcement outcome from the done event (issue #510 UI-004). */
   onCitationEnforcement?: (enforcement: CitationEnforcement) => void;
+  /** Pending clarification marker from the done event (issue #1343). */
+  onClarification?: (clarification: ChatClarification) => void;
   /** Resolved chat mode reported by the backend at the start of the stream. */
   onMode?: (mode: "instant" | "thinking") => void;
   /** Pipeline stage event (Searching / Reading / Drafting) before content streams. */
@@ -1241,6 +1238,8 @@ export interface ChatSessionMessage {
   wiki_refs?: WikiReference[] | null;
   /** KMS evidence cited as [K#] in this assistant message. Null on legacy rows. */
   kms_refs?: KMSReference[] | null;
+  /** Server-recorded presence of published KMS evidence in the answer context. */
+  published_kms_in_context?: boolean | null;
   created_at: string;
   feedback?: "up" | "down" | null;
   /** Chat mode used to generate this assistant message. Null on user rows / legacy data. */
@@ -1261,6 +1260,8 @@ export interface ChatSessionMessage {
   currency_warnings?: string[] | null;
   /** Required-citations enforcement status persisted with the answer (issue #510). */
   citation_enforcement?: CitationEnforcement | null;
+  /** Pending clarification marker persisted with the answer (issue #1343). */
+  clarification?: ChatClarification | null;
 }
 
 export interface ChatSessionDetail extends ChatSession {
@@ -1292,6 +1293,8 @@ export interface AddMessageRequest {
   currency_warnings?: string[];
   /** Required-citations enforcement status persisted with the answer (issue #510). */
   citation_enforcement?: CitationEnforcement;
+  /** Pending clarification marker persisted with the answer (issue #1343). */
+  clarification?: ChatClarification;
 }
 
 export async function listDocuments(options: ListDocumentsOptions = {}): Promise<ListDocumentsResponse> {
@@ -1361,10 +1364,12 @@ export async function triggerDocumentReindex(): Promise<ReindexTriggerResponse> 
 export async function uploadDocument(
   file: File,
   onProgress?: (progress: number) => void,
-  vaultId?: number
+  vaultId?: number,
+  batchId?: string
 ): Promise<UploadDocumentResponse> {
   const formData = new FormData();
   formData.append("file", file);
+  if (batchId) formData.append("batch_id", batchId);
 
   const response = await apiClient.post<UploadDocumentResponse>(
     "/documents",
@@ -1492,6 +1497,20 @@ export async function getArtifactRawBlob(
       signal,
     }
   );
+  return response.data;
+}
+
+/**
+ * Record which same-vault document this one supersedes, or clear it with
+ * null (issue #1343). Vault admin only; returns the updated document.
+ */
+export async function setDocumentSupersedes(
+  fileId: string | number,
+  supersedesFileId: number | null
+): Promise<Document> {
+  const response = await apiClient.put<Document>(`/documents/${fileId}/supersedes`, {
+    supersedes_file_id: supersedesFileId,
+  });
   return response.data;
 }
 

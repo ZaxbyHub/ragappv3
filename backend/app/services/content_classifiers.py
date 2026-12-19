@@ -29,6 +29,7 @@ __all__ = [
     "classify_blocks",
     "content_text",
     "entry_summary",
+    "is_toc_only_text",
     "is_toc_text",
     "extract_procedures",
     "document_has_qualifying_items",
@@ -164,6 +165,20 @@ def is_toc_text(block_text: str) -> bool:
     if not lines:
         return False
     return _classify_block(lines) == "toc"
+
+
+def is_toc_only_text(block_text: str) -> bool:
+    """Recognize a TOC with no substantive lines, allowing one opening heading."""
+    lines = [line for line in block_text.splitlines() if line.strip()]
+    if not lines or _FENCE_OPEN_RE.match(lines[0]):
+        return False
+    if _CONTENTS_HEADING_RE.match(lines[0]) and len(lines) == 1:
+        return True
+    if _CONTENTS_HEADING_RE.match(lines[0]) or _HEADING_RE.match(lines[0]):
+        lines = lines[1:]
+    return len(lines) >= _TOC_MIN_ENTRIES and all(
+        _TOC_LEADER_RE.search(line) for line in lines
+    )
 
 
 def entry_summary(body: str, limit: int = ENTRY_SUMMARY_CHARS) -> str:

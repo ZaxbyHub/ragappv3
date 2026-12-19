@@ -30,6 +30,9 @@ from app.api.deps import (
 from app.config import settings
 from app.limiter import limiter
 from app.models.database import transaction_context
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.authz_policy import (
     direct_vault_admin_ids,
@@ -315,7 +318,7 @@ async def _fetch_vault_with_counts(
     conn: sqlite3.Connection, vault_id: int, user: Optional[dict] = None
 ) -> Optional[VaultResponse]:
     """Fetch a single vault with file/memory/session counts."""
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(conn,
         lambda: conn.execute(
             _VAULT_WITH_COUNTS_SQL + " WHERE v.id = ? GROUP BY v.id",
             (vault_id,),
@@ -334,7 +337,7 @@ async def _fetch_vault_with_counts(
 async def _count_all_vaults(conn: sqlite3.Connection) -> int:
     """Exact vault count for the admin list endpoint's truncation signal."""
     row = (
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             lambda: conn.execute("SELECT COUNT(*) FROM vaults").fetchone()
         )
     )
@@ -345,7 +348,7 @@ async def _fetch_all_vaults(
     conn: sqlite3.Connection, user: Optional[dict] = None
 ) -> List[VaultResponse]:
     """Fetch vaults with counts, ordered by creation date (capped at 1000 rows)."""
-    rows = await asyncio.to_thread(
+    rows = await to_thread_on_connection(conn,
         lambda: conn.execute(
             _VAULT_WITH_COUNTS_SQL + " GROUP BY v.id ORDER BY v.created_at ASC LIMIT 1000"
         ).fetchall()
@@ -429,7 +432,7 @@ async def _accessible_vaults_with_total(
         )
     """
 
-    rows = await asyncio.to_thread(
+    rows = await to_thread_on_connection(conn,
         lambda: conn.execute(union_query, (user_id, user_id, user_id, user_id, user_id)).fetchall()
     )
 
@@ -456,7 +459,7 @@ async def _accessible_vaults_with_total(
         LIMIT 1000
     """
 
-    full_rows = await asyncio.to_thread(
+    full_rows = await to_thread_on_connection(conn,
         lambda: conn.execute(full_query, tuple(authorized_ids)).fetchall()
     )
 
@@ -551,12 +554,12 @@ async def create_vault(
     target_org_id = body.org_id
     if target_org_id is None:
         # Try to infer from caller's org memberships
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT org_id FROM org_members WHERE user_id = ? ORDER BY org_id LIMIT 2",
             (user["id"],),
         )
-        rows = await asyncio.to_thread(cursor.fetchall)
+        rows = await to_thread_on_connection(conn, cursor.fetchall)
         if len(rows) == 1:
             target_org_id = rows[0][0]
         elif len(rows) > 1:
@@ -568,24 +571,24 @@ async def create_vault(
 
     # If org_id provided or inferred, validate it exists and caller is a member
     if target_org_id is not None:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id FROM organizations WHERE id = ?",
             (target_org_id,),
         )
-        if not await asyncio.to_thread(cursor.fetchone):
+        if not await to_thread_on_connection(conn, cursor.fetchone):
             raise HTTPException(
                 status_code=400,
                 detail=f"Organization {target_org_id} not found",
             )
         # Non-superadmins may only create vaults in organizations they belong to
         if user.get("role") != "superadmin":
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
                 (target_org_id, user["id"]),
             )
-            if not await asyncio.to_thread(cursor.fetchone):
+            if not await to_thread_on_connection(conn, cursor.fetchone):
                 raise HTTPException(
                     status_code=403,
                     detail="You are not a member of that organization",
@@ -611,8 +614,8 @@ async def create_vault(
 
     # Begin explicit transaction for atomic vault + membership creation
     try:
-        await asyncio.to_thread(conn.execute, "BEGIN")
-        cursor = await asyncio.to_thread(
+        await to_thread_on_connection(conn, conn.execute, "BEGIN")
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "INSERT INTO vaults (name, description, org_id, visibility, owner_id) VALUES (?, ?, ?, ?, ?)",
             (body.name, body.description, target_org_id, body.visibility, user["id"]),
@@ -620,7 +623,7 @@ async def create_vault(
         vault_id = cursor.lastrowid
     except sqlite3.IntegrityError:
         try:
-            await asyncio.to_thread(conn.rollback)
+            await to_thread_on_connection(conn, conn.rollback)
         except Exception:
             pass
         raise HTTPException(
@@ -628,7 +631,7 @@ async def create_vault(
         )
     except Exception:
         try:
-            await asyncio.to_thread(conn.rollback)
+            await to_thread_on_connection(conn, conn.rollback)
         except Exception:
             pass
         # Server-side cause must survive: attach it at ERROR before the fixed
@@ -639,7 +642,7 @@ async def create_vault(
 
     if vault_id is None or vault_id <= 0:
         try:
-            await asyncio.to_thread(conn.rollback)
+            await to_thread_on_connection(conn, conn.rollback)
         except Exception:
             pass
         raise HTTPException(status_code=500, detail="Failed to create vault")
@@ -651,7 +654,7 @@ async def create_vault(
     # superadmin role, not from a membership row.
     if user.get("id") != 0:
         try:
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 conn.execute,
                 # granted_by records the creating caller, identical to the
                 # grant route in vault_members.py — the vault-creation writer is
@@ -661,7 +664,7 @@ async def create_vault(
             )
         except Exception as e:
             try:
-                await asyncio.to_thread(conn.rollback)
+                await to_thread_on_connection(conn, conn.rollback)
             except Exception:
                 pass
             logger.error(
@@ -674,11 +677,11 @@ async def create_vault(
     # skipping this commit would leave the vault invisible to other
     # connections).
     try:
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except Exception:
         logger.exception("Failed to commit vault creation")
         try:
-            await asyncio.to_thread(conn.rollback)
+            await to_thread_on_connection(conn, conn.rollback)
         except Exception as rollback_error:
             # Logged, never swallowed silently (a bare except-pass here would
             # add a new B110 to the SAST baseline — review finding, 4.5 R1).
@@ -721,7 +724,7 @@ async def update_vault(
     # Check if vault exists. Row order: id, name, visibility, org_id — org_id
     # is appended last so the name/visibility indices the guards below use
     # are unchanged.
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(conn,
         lambda: conn.execute(
             "SELECT id, name, visibility, org_id FROM vaults WHERE id = ?", (vault_id,)
         ).fetchone()
@@ -922,7 +925,7 @@ async def update_vault(
     # verbatim INSIDE the unit.
     async def _unit() -> None:
         try:
-            await asyncio.to_thread(_apply_vault_update)
+            await to_thread_on_connection(conn, _apply_vault_update)
         except sqlite3.IntegrityError:
             raise HTTPException(
                 status_code=409, detail=f"Vault with name '{request.name}' already exists"
@@ -1042,7 +1045,7 @@ async def _drained_vault_recovery(
       ``CancelledError`` — a delivered cancellation never vanishes.
     """
     async def _unit() -> None:
-        await asyncio.to_thread(lambda: conn.rollback())
+        await to_thread_on_connection(conn, lambda: conn.rollback())
         if draft_purge_plan is not None:
             try:
                 await asyncio.to_thread(restore, draft_purge_plan)
@@ -1099,7 +1102,7 @@ async def delete_vault(
     Returns 404 if not found.
     """
     # Check if vault exists
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(conn,
         lambda: conn.execute("SELECT id, name FROM vaults WHERE id = ?", (vault_id,)).fetchone()
     )
 
@@ -1140,7 +1143,7 @@ async def delete_vault(
     draft_purge_plan = None
     try:
         draft_store = DraftStore(conn)
-        draft_purge_plan = await asyncio.to_thread(
+        draft_purge_plan = await to_thread_on_connection(conn,
             draft_deletion.prepare_purge_for_vault, draft_store, vault_id
         )
         logger.info(
@@ -1180,12 +1183,12 @@ async def delete_vault(
         # Start transaction. BEGIN IMMEDIATE acquires the write lock up front
         # so a concurrent deletion/mutation of the same vault cannot interleave
         # between our reads and writes (avoids SQLITE_BUSY mid-cascade).
-        await asyncio.to_thread(conn.execute, "BEGIN IMMEDIATE")
+        await to_thread_on_connection(conn, conn.execute, "BEGIN IMMEDIATE")
 
         # Collect the vault's file ids and stored paths BEFORE deleting their
         # rows: they are needed for the post-commit vector reconciliation and
         # disk GC below, and after `DELETE FROM files` they are unrecoverable.
-        file_id_rows = await asyncio.to_thread(
+        file_id_rows = await to_thread_on_connection(conn,
             lambda: conn.execute(
                 "SELECT id, file_path FROM files WHERE vault_id = ?", (vault_id,)
             ).fetchall()
@@ -1202,7 +1205,7 @@ async def delete_vault(
         # transaction fails, and are removed again once delete_by_vault
         # succeeds below.
         if vault_file_ids:
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 lambda: conn.executemany(
                     "INSERT INTO vector_delete_pending (file_id, vault_id) "
                     "VALUES (?, ?)",
@@ -1225,12 +1228,12 @@ async def delete_vault(
         # as every other cleanup, so a rollback restores both sets. FTS rows
         # follow through the memories_fts triggers; the vault's wiki claims
         # (the only memory-sourced derived rows) are deleted below.
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "DELETE FROM memories WHERE vault_id = ? AND scope IS NOT 'personal'",
             (vault_id,),
         )
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE memories SET vault_id = NULL "
             "WHERE vault_id = ? AND scope = 'personal'",
@@ -1238,7 +1241,7 @@ async def delete_vault(
         )
 
         # Delete chat_sessions (chat_messages will cascade)
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute, "DELETE FROM chat_sessions WHERE vault_id = ?", (vault_id,)
         )
 
@@ -1249,7 +1252,7 @@ async def delete_vault(
         # (issue #460, final-critic finding 1).
         from app.services import artifact_store as _artifact_store
 
-        vault_assets = await asyncio.to_thread(
+        vault_assets = await to_thread_on_connection(conn,
             _artifact_store.devault_asset_rel_paths, conn, vault_id
         )
         if vault_assets:
@@ -1264,7 +1267,7 @@ async def delete_vault(
         # Advisory near-duplicate groupings are vault-scoped; clear them with
         # the files rows so a reused files.id rowid cannot inherit a stale
         # group from a deleted file.
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "DELETE FROM document_near_dups WHERE vault_id = ?",
             (vault_id,),
@@ -1276,7 +1279,7 @@ async def delete_vault(
         # them carry (e.g. global reindex jobs) are never matched by this
         # predicate and survive by design.
         for cleanup_sql in _VAULT_SCOPED_CLEANUP_SQL.values():
-            await asyncio.to_thread(conn.execute, cleanup_sql, (vault_id,))
+            await to_thread_on_connection(conn, conn.execute, cleanup_sql, (vault_id,))
 
         # Issue #723 (T1-21-S-07): cancel the vault's pending/running jobs on
         # the shared unified lease table. The legacy job tables were fully
@@ -1286,13 +1289,13 @@ async def delete_vault(
         # KmsStore lease cancel uses. A fenced worker write on a cancelled
         # row then fails on status by design (issue #559). Skipped when the
         # lease table was never created (lease mode never used).
-        has_jobs_table = await asyncio.to_thread(
+        has_jobs_table = await to_thread_on_connection(conn,
             lambda: conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'jobs'"
             ).fetchone()
         )
         if has_jobs_table:
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 conn.execute,
                 """
                 UPDATE jobs SET status = 'cancelled', completed_at = ?
@@ -1306,7 +1309,7 @@ async def delete_vault(
             )
 
         # Delete files
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute, "DELETE FROM files WHERE vault_id = ?", (vault_id,)
         )
 
@@ -1318,7 +1321,7 @@ async def delete_vault(
         from app.services.draft_evidence_freshness import on_document_changed
 
         for purged_file_id in vault_file_ids:
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 on_document_changed,
                 conn,
                 file_id=purged_file_id,
@@ -1337,7 +1340,7 @@ async def delete_vault(
                 "DELETE FROM vaults WHERE id = ?", (vault_id,)
             ).rowcount
 
-        deleted_vault_rows = await asyncio.to_thread(_delete_vault_row)
+        deleted_vault_rows = await to_thread_on_connection(conn, _delete_vault_row)
 
         # Commit transaction (durable deletion intent). Issue #1043 residual
         # 3: the bare commit await was an un-drained boundary — a
@@ -1451,7 +1454,7 @@ async def delete_vault(
                 conn.commit()
 
             try:
-                await asyncio.to_thread(_clear_vector_delete_tombstones)
+                await to_thread_on_connection(conn, _clear_vector_delete_tombstones)
             except sqlite3.Error as clear_exc:
                 # Issue #723 review: a failed intent-cleanup is a different
                 # event from a failed chunk delete — the chunks are already
@@ -1540,7 +1543,7 @@ async def toggle_vault_enrichment(
     Returns the updated vault with effective_enrichment_enabled computed.
     """
     # Check vault exists
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(conn,
         lambda: conn.execute(
             "SELECT id FROM vaults WHERE id = ?", (vault_id,)
         ).fetchone()
@@ -1556,12 +1559,12 @@ async def toggle_vault_enrichment(
     else:
         new_value = 1 if request.enabled else 0
 
-    await asyncio.to_thread(
+    await to_thread_on_connection(conn,
         conn.execute,
         "UPDATE vaults SET enrichment_enabled = ? WHERE id = ?",
         (new_value, vault_id),
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
 
     # Return updated vault
     vault = await _fetch_vault_with_counts(conn, vault_id, user)
@@ -1592,7 +1595,7 @@ async def toggle_vault_multimodal_provider(
 
     Returns the updated vault with effective_multimodal_enabled computed.
     """
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(conn,
         lambda: conn.execute(
             "SELECT id FROM vaults WHERE id = ?", (vault_id,)
         ).fetchone()
@@ -1607,12 +1610,12 @@ async def toggle_vault_multimodal_provider(
     else:
         new_value = 1 if request.enabled else 0
 
-    await asyncio.to_thread(
+    await to_thread_on_connection(conn,
         conn.execute,
         "UPDATE vaults SET multimodal_provider_enabled = ? WHERE id = ?",
         (new_value, vault_id),
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
 
     vault = await _fetch_vault_with_counts(conn, vault_id, user)
     if vault is None:
@@ -1692,7 +1695,7 @@ async def get_vault_groups(
     Returns 404 if vault doesn't exist.
     """
     # Check if vault exists
-    row = await asyncio.to_thread(
+    row = await to_thread_on_connection(conn,
         lambda: conn.execute("SELECT id FROM vaults WHERE id = ?", (vault_id,)).fetchone()
     )
     if row is None:
@@ -1705,7 +1708,7 @@ async def get_vault_groups(
         raise HTTPException(status_code=403, detail="No admin access to this vault")
 
     # Fetch groups with access to this vault
-    rows = await asyncio.to_thread(
+    rows = await to_thread_on_connection(conn,
         lambda: conn.execute(
             """
             SELECT g.id, g.name, g.description
@@ -1754,7 +1757,7 @@ async def update_vault_groups(
     """
     # Check if vault exists (existence only — the org is re-read inside the
     # transaction below so the same-org validation cannot race an adoption).
-    vault_row = await asyncio.to_thread(
+    vault_row = await to_thread_on_connection(conn,
         lambda: conn.execute("SELECT id FROM vaults WHERE id = ?", (vault_id,)).fetchone()
     )
     if vault_row is None:
@@ -1901,7 +1904,7 @@ async def update_vault_groups(
     # work completed) is absorbed until the audit row is written, then
     # re-raised.
     async def _unit() -> None:
-        await asyncio.to_thread(_replace_access)
+        await to_thread_on_connection(conn, _replace_access)
 
         # Security-relevant event on every replace path, recorded after the commit
         # (issue #722 AC1) — clearing all group access is the most
@@ -1927,7 +1930,7 @@ async def update_vault_groups(
         return VaultGroupsListResponse(groups=[])
 
     # Fetch and return updated groups
-    rows = await asyncio.to_thread(
+    rows = await to_thread_on_connection(conn,
         lambda: conn.execute(
             """
             SELECT g.id, g.name, g.description

@@ -88,6 +88,8 @@ _LOG_SAFE_FIELDS: frozenset = frozenset(
         "vision_latency_ms",
         "vision_payload_bytes",
         "finish_reason",
+        # Issue #1343: stage latencies in ms (numbers only).
+        "timings",
     }
 )
 
@@ -106,6 +108,11 @@ _REDACTED_FIELDS: frozenset = frozenset(
         "followup_rewrite",
         "query_plan",
         "unverifiable_claims",
+        # Issue #1343: the evidence ledger (chunk/file ids per stage) and the
+        # pronoun-reference analysis (entity names from the conversation).
+        # The log form keeps per-stage counts / status only.
+        "evidence",
+        "reference",
     }
 )
 
@@ -184,6 +191,12 @@ class RAGTrace:
     # from the active LLM client's last_metrics after generation. Additive
     # field: None when the provider did not report one.
     finish_reason: Optional[str] = None
+    # Issue #1343: request-scoped evidence ledger (EvidenceLedger.to_dict()),
+    # stage latencies measured from query() entry, and the pronoun-reference
+    # analysis (status, candidates, resolved entity) for the question.
+    evidence: Dict[str, Any] = field(default_factory=dict)
+    timings: Dict[str, float] = field(default_factory=dict)
+    reference: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -241,6 +254,9 @@ class RAGTrace:
             "vision_latency_ms": self.vision_latency_ms,
             "vision_payload_bytes": self.vision_payload_bytes,
             "finish_reason": self.finish_reason,
+            "evidence": dict(self.evidence),
+            "timings": dict(self.timings),
+            "reference": dict(self.reference) if self.reference is not None else None,
         }
 
     @staticmethod
@@ -288,6 +304,17 @@ class RAGTrace:
                 loggable[attr] = f"<redacted len={len(value)} hash={self._text_hash(value)}>"
             else:
                 loggable[attr] = value
+        # Evidence ledger -> per-stage counts; reference -> status + count.
+        stages = self.evidence.get("stages") or {}
+        counts = ",".join(f"{name}:{len(rows)}" for name, rows in stages.items())
+        loggable["evidence"] = f"<redacted stage_counts={counts}>"
+        if self.reference is None:
+            loggable["reference"] = None
+        else:
+            loggable["reference"] = (
+                f"<redacted status={self.reference.get('status')} "
+                f"candidates={len(self.reference.get('candidates') or [])}>"
+            )
         return loggable
 
     def log(self) -> None:

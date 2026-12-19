@@ -16,11 +16,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.config import settings
 from app.models.database import init_db, run_migrations
+from app.services.fts_query import FTS_CANDIDATE_CAP
 from app.services.kms_retrieval import (
     KMSEvidence,
     KMSRetrievalService,
     build_kms_fts_query,
 )
+from app.services.kms_store import KMSStore
 
 
 class _Pool:
@@ -120,6 +122,78 @@ class TestKMSRetrieval(unittest.TestCase):
     def test_empty_query_returns_empty(self):
         self.assertEqual(self.service.retrieve("!!! ???", vault_id=100), [])
 
+    def test_store_search_candidate_cap_is_vault_scoped(self):
+        conn = sqlite3.connect(self._db)
+        try:
+            conn.execute(
+                "INSERT INTO vaults (id, name) VALUES (300, ?)", ("Crowded Vault",)
+            )
+            conn.executemany(
+                "INSERT INTO kms_entries "
+                "(vault_id, slug, title, body, summary, tags_json, source_type, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        300,
+                        "crowded-" + str(i),
+                        "Crowded " + str(i),
+                        "vaultstarve " * 12,
+                        "",
+                        "[]",
+                        "manual",
+                        "published",
+                    )
+                    for i in range(FTS_CANDIDATE_CAP + 1)
+                ],
+            )
+            conn.commit()
+            store = KMSStore(conn)
+            target = store.create_entry(
+                vault_id=100,
+                title="Vault-local target",
+                body="vaultstarve",
+                status="published",
+            )
+            results = store.list_entries(100, search="vaultstarve")
+            self.assertEqual([entry.id for entry in results], [target.id])
+            self.assertEqual(store.count_entries(100, search="vaultstarve"), 1)
+        finally:
+            conn.close()
+
+    def test_quorum_uses_shorter_prefix_with_an_independent_term(self):
+        conn = sqlite3.connect(self._db)
+        try:
+            self._insert(conn, 100, "Auth guide", "Service token setup.", "published")
+            conn.commit()
+        finally:
+            conn.close()
+        results = self.service.retrieve("auth authentication token", vault_id=100)
+        self.assertEqual([result.title for result in results], ["Auth guide"])
+
+    def test_quorum_rejects_equivalent_prefixes_and_one_term(self):
+        conn = sqlite3.connect(self._db)
+        try:
+            self._insert(conn, 100, "Care guide", "General advice.", "published")
+            self._insert(conn, 100, "Cafe guide", "General advice.", "published")
+            conn.commit()
+        finally:
+            conn.close()
+        for query in ("car care engine", "cafe café unicorn"):
+            self.assertEqual(self.service.retrieve(query, vault_id=100), [])
+
+    def test_embedded_acronym_remains_a_store_constraint(self):
+        conn = sqlite3.connect(self._db)
+        try:
+            self._insert(conn, 100, "IT security", "Network details.", "published")
+            self._insert(conn, 100, "Physical security", "Door details.", "published")
+            conn.commit()
+            rows = KMSStore(conn).list_entries(100, search="IT security")
+            self.assertEqual([row.title for row in rows], ["IT security"])
+        finally:
+            conn.close()
+        results = self.service.retrieve("IT security", vault_id=100)
+        self.assertEqual([result.title for result in results], ["IT security"])
+
     def test_to_dict_shape(self):
         results = self.service.retrieve("zlorptanium", vault_id=100)
         d = results[0].to_dict()
@@ -145,19 +219,19 @@ class TestBuildKmsFtsQuery(unittest.TestCase):
     def test_fts5_boolean_and_neutralized(self):
         self.assertEqual(
             build_kms_fts_query("python AND java"),
-            "python* and* java*",
+            "python* java*",
         )
 
     def test_fts5_boolean_or_neutralized(self):
         self.assertEqual(
             build_kms_fts_query("python OR java"),
-            "python* or* java*",
+            "python* java*",
         )
 
     def test_fts5_boolean_not_neutralized(self):
         self.assertEqual(
             build_kms_fts_query("python NOT java"),
-            "python* not* java*",
+            "python* java*",
         )
 
     def test_fts5_near_neutralized(self):
@@ -165,6 +239,23 @@ class TestBuildKmsFtsQuery(unittest.TestCase):
             build_kms_fts_query("python NEAR java"),
             "python* near* java*",
         )
+
+    def test_kms_stopwords_are_removed_before_token_cap(self):
+        self.assertEqual(
+            build_kms_fts_query(
+                "what is the and of to in about a an Meridian TLS certificate rotation interval procedure"
+            ),
+            "meridian* tls* certificate* rotation* interval* procedure*",
+        )
+
+    def test_kms_acronyms_and_single_letter_content_remain_searchable(self):
+        self.assertEqual(build_kms_fts_query("AT&T"), "at* t*")
+        self.assertEqual(build_kms_fts_query("IT"), "it*")
+        self.assertEqual(build_kms_fts_query("US"), "us*")
+        self.assertEqual(build_kms_fts_query("x"), "x*")
+        self.assertEqual(build_kms_fts_query("AND OR NOT"), "")
+        self.assertEqual(build_kms_fts_query("WHO IS IT?"), "")
+        self.assertEqual(build_kms_fts_query("THE"), "")
 
     def test_column_qualifier_stripped(self):
         self.assertEqual(
@@ -181,7 +272,7 @@ class TestBuildKmsFtsQuery(unittest.TestCase):
     def test_parentheses_stripped(self):
         self.assertEqual(
             build_kms_fts_query("(python OR java)"),
-            "python* or* java*",
+            "python* java*",
         )
 
     def test_wildcard_abuse_stripped(self):

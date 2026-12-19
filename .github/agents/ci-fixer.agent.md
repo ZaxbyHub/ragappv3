@@ -205,14 +205,19 @@ Before you commit, push, update a PR body, mark a PR ready, or claim CI/merge
 readiness, you MUST load and follow the repository's single publication protocol,
 in order:
 
-1. `.claude/skills/commit-pr/SKILL.md` — the single source of truth
-2. `.agents/skills/commit-pr/SKILL.md` — execution adapter (routes to #1)
+1. `.agents/skills/commit-pr/SKILL.md` — the single source of truth (canonical)
+2. `.claude/skills/commit-pr/SKILL.md` — Claude Code pointer adapter (routes to #1)
 3. `.github/skills/commit-pr/SKILL.md` — Copilot discovery shim (routes to #1)
 
 `commit-pr` is authoritative for commit/PR titles, PR body sections
-(`## Summary`, `## Test plan`, `## Review follow-up`), validation evidence,
+(`## Summary`, `## Test plan`, `## Review follow-up`, and `## Closure evidence`
+when the PR closes an issue), validation evidence,
 issue comment, draft/ready state, and CI closeout. The `pr-publication-gate`
-hook enforces this contract; do not work around it.
+hook is a best-effort guardrail for the required PR body sections that runs
+only for Copilot CLI / cloud agent. No CI job checks `## Summary` or
+`## Test plan`, and the CI `Closure evidence` workflow runs in warn mode by
+default, so satisfy the commit-pr checklist yourself. Do not work around the
+hook or the CI checks.
 
 1. Write a commit message following the project convention:
    `fix(ci): <short description of what was wrong and what was fixed>`

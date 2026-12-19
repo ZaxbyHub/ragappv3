@@ -9,8 +9,9 @@ against the DB built by ``init_db`` + ``run_migrations``, two mutation kills
 against the suites that must consume the rebuilt fixtures, and four
 structural checks over the fixture sources.
 
-These checks are RED at base and turn GREEN after the fixture-fidelity fix
-lands. No network access; all writes stay inside ``tmp_path``. This module
+The original H07 checks cover the historical fixture-fidelity fixes. The
+#1071 FK checks preserve an already-correct production-backed fixture.
+No network access; database and mutation writes stay inside ``tmp_path``. This module
 is self-contained (it deliberately duplicates the small mutation harness
 also found in test_h06_mutation_kills.py so each file is independently
 copyable).
@@ -90,7 +91,15 @@ def _mutate(copy_root: Path, relpath: str, anchor: str, mutated: str) -> int:
     return occurrences
 
 
-def _run_suite(copy_root: Path, suite: list, tmp_path: Path, check_name: str) -> int:
+def _run_suite(
+    copy_root: Path,
+    suite: list,
+    tmp_path: Path,
+    check_name: str,
+    *,
+    timeout: int = _SUBPROCESS_TIMEOUT_S,
+    expected_failure: str | None = None,
+) -> int:
     """Run pytest on ``suite`` inside <copy>/backend and assert >=1 failure."""
     argv = [
         sys.executable,
@@ -112,7 +121,7 @@ def _run_suite(copy_root: Path, suite: list, tmp_path: Path, check_name: str) ->
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=_SUBPROCESS_TIMEOUT_S,
+        timeout=timeout,
     )
     if proc.returncode not in (0, 1):
         # PRR-006: pytest exit 2 = collection/interrupt error, 4 = usage
@@ -137,6 +146,10 @@ def _run_suite(copy_root: Path, suite: list, tmp_path: Path, check_name: str) ->
         f"pytest exit code: {proc.returncode}\n"
         f"--- suite output tail ---\n{tail}"
     )
+    if expected_failure is not None:
+        assert expected_failure in proc.stdout, (
+            f"{check_name}: the nested test failed for an unexpected reason.\n{tail}"
+        )
     return n_failed
 
 
@@ -233,7 +246,7 @@ def test_route_test_db_has_audit_and_session_tables(tmp_path):
     """#744 AC1: setup_test_db must create the audit and session tables.
 
     The user/vault route suites run against the schema built by
-    setup_test_db (TEST_SCHEMA); when it lacks security_audit_log and
+    setup_test_db; when it lacks security_audit_log and
     user_sessions, every users.py audit emission silently no-ops because
     safe_record_security_event swallows the missing-table error.
     """
@@ -251,7 +264,7 @@ def test_route_test_db_has_audit_and_session_tables(tmp_path):
 def test_route_test_db_vaults_fks_match_production(tmp_path):
     """#744 AC2: the test vaults table must declare no FKs production lacks.
 
-    TEST_SCHEMA declares FOREIGN KEY (owner_id) REFERENCES users(id) and
+    The retired TEST_SCHEMA declared FOREIGN KEY (owner_id) REFERENCES users(id) and
     FOREIGN KEY (org_id) REFERENCES organizations(id) on vaults; the
     production DDL has neither, so vault-create error behavior differs
     between tests and production.
@@ -262,6 +275,78 @@ def test_route_test_db_vaults_fks_match_production(tmp_path):
         f"setup_test_db vaults table declares test-only foreign keys "
         f"{sorted(extras)} that the production vaults table does not have; "
         f"vault-create error behavior differs between tests and production"
+    )
+
+
+def test_route_test_db_files_foreign_key_rejects_unknown_vault(tmp_path):
+    """#1071: the production-schema test DB preserves files.vault_id FK.
+
+    TEST_SCHEMA omitted this production constraint. Assert the expected
+    relationship directly and prove that the fixture connection enforces it,
+    so a matching pair of incomplete snapshots cannot satisfy this check.
+    """
+    env_updates = {
+        "USERS_ENABLED": "false",
+        "ADMIN_SECRET_TOKEN": "x" * 48,
+        "JWT_SECRET_KEY": "y" * 48,
+        "REDIS_URL": "",
+        "ALLOW_LOCAL_SERVICES": "1",
+    }
+    saved = {key: os.environ.get(key) for key in env_updates}
+    os.environ.update(env_updates)
+    try:
+        _ensure_import_paths()
+        from backend.tests.user_route_helpers import setup_test_db
+
+        conn = setup_test_db(str(tmp_path / "production-fixture.db"))
+        try:
+            foreign_keys = {
+                (row[2], row[3], row[4])
+                for row in conn.execute("PRAGMA foreign_key_list(files)").fetchall()
+            }
+            assert ("vaults", "vault_id", "id") in foreign_keys, (
+                "setup_test_db files.vault_id no longer references production "
+                "vaults(id)"
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO files (vault_id, file_path, file_name, file_size) "
+                    "VALUES (?, ?, ?, ?)",
+                    (987654321, "missing-vault.txt", "missing-vault.txt", 0),
+                )
+        finally:
+            conn.close()
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+
+def test_production_files_foreign_key_mutant_is_killed(tmp_path):
+    """A copied production schema without the files FK fails the focused guard."""
+    copy_root = _prepare_copy(tmp_path)
+    source_path = copy_root / "backend" / "app" / "models" / "database.py"
+    source = _read_source(source_path)
+    table_start = "CREATE TABLE IF NOT EXISTS files ("
+    before, table_header, remainder = source.partition(table_start)
+    ddl, table_end, after = remainder.partition("\n);")
+    anchor = "    FOREIGN KEY (vault_id) REFERENCES vaults(id)"
+    assert source.count(table_start) == 1 and table_end and ddl.count(anchor) == 1
+    mutated = ddl.replace(anchor, "    CHECK (1)", 1)
+    _write_source(source_path, before + table_header + mutated + table_end + after)
+    _run_suite(
+        copy_root,
+        [
+            "tests/test_h07_fixture_fidelity.py::"
+            "test_route_test_db_files_foreign_key_rejects_unknown_vault"
+        ],
+        tmp_path,
+        "files.vault_id foreign-key removal mutant (issue #1071)",
+        # The focused nested run must time out before the CI test budget.
+        timeout=120,
+        expected_failure="AssertionError: setup_test_db files.vault_id no longer references production",
     )
 
 

@@ -79,7 +79,7 @@ grep -rn "decode_access_token" backend/app/ --include="*.py"
 
 - The `password_changed_at` column is added to the `users` table via
   a migration.
-  tracked_by: backend/tests/schema_constants.py
+  tracked_by: backend/tests/user_route_helpers.py
 - The migration is idempotent (uses `PRAGMA table_info`).
   tracked_by: backend/tests/test_password_epoch_invalidates_tokens.py
 - After password change, outstanding access tokens issued before

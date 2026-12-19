@@ -492,6 +492,72 @@ def test_completion_persists_complete_assistant_row(env):
     assert assistant_rows[0][4] == "The plan begins with retrieval."
 
 
+@pytest.mark.parametrize("published_in_context", [True, False, None])
+def test_published_context_survives_stream_reload_and_fork(env, published_in_context):
+    async def query(*args, **kwargs):
+        yield {"type": "content", "content": "An answer."}
+        yield {
+            "type": "done",
+            "sources": [],
+            "memories_used": [],
+            "kms_used": [],
+            "published_kms_in_context": published_in_context,
+        }
+
+    env.engine.query = query
+    turn_id = "published-context-turn"
+    with env.client().stream(
+        "POST", "/api/chat/stream", json=env.payload(turn_id)
+    ) as response:
+        assert response.status_code == 200
+        events = [
+            json.loads(line[len("data: "):])
+            for line in response.iter_lines()
+            if _is_done_event(line)
+        ]
+    assert events[-1]["published_kms_in_context"] is published_in_context
+    assert _wait_for(lambda: any(row[0] == "assistant" for row in env.rows()))
+
+    history = env.client().get(f"/api/chat/sessions/{env.session_id}")
+    assert history.status_code == 200
+    assistant = next(m for m in history.json()["messages"] if m["role"] == "assistant")
+    assert assistant["published_kms_in_context"] is published_in_context
+
+    fork = env.client().post(
+        f"/api/chat/sessions/{env.session_id}/fork",
+        json={"through_seq": assistant["seq"]},
+    )
+    assert fork.status_code == 200, fork.text
+    copied = next(m for m in fork.json()["messages"] if m["role"] == "assistant")
+    assert copied["published_kms_in_context"] is published_in_context
+
+
+def test_client_cannot_set_published_context_in_saved_messages(env):
+    client = env.client()
+    message = {
+        "role": "assistant",
+        "content": "Client-supplied message.",
+        "published_kms_in_context": True,
+    }
+    single = client.post(
+        f"/api/chat/sessions/{env.session_id}/messages", json=message
+    )
+    assert single.status_code == 200, single.text
+    message["content"] = "Another client-supplied message."
+    batch = client.post(
+        f"/api/chat/sessions/{env.session_id}/messages/batch",
+        json={"messages": [message]},
+    )
+    assert batch.status_code == 200, batch.text
+    values = env.conn.execute(
+        "SELECT published_kms_in_context FROM chat_messages "
+        "WHERE session_id = ? AND role = 'assistant'",
+        (env.session_id,),
+    ).fetchall()
+    assert len(values) == 2
+    assert all(value[0] != 1 for value in values)
+
+
 def test_request_without_durable_fields_writes_nothing(env):
     """AC12: the pre-#553 request shape (no session_id/turn_id keys) streams
     normally and writes zero rows — durability is opt-in."""

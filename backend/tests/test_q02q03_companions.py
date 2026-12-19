@@ -18,6 +18,7 @@ import tempfile
 import threading
 import types
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -79,12 +80,8 @@ from app.api.deps import (  # noqa: E402
 )
 from app.config import settings  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models.database import (  # noqa: E402
-    _pool_cache,
-    _pool_cache_lock,
-    init_db,
-    run_migrations,
-)
+from app.models import database as _database  # noqa: E402
+from app.models.database import init_db, run_migrations  # noqa: E402
 from app.services.citation_validator import (  # noqa: E402
     parse_citations,
     parse_wiki_citations,
@@ -221,29 +218,90 @@ class TestCompanions(unittest.TestCase):
     """Supplemental legs for the Workstream E tail adapter."""
 
     def setUp(self):
-        self._original_jwt_env = os.environ.get("JWT_SECRET_KEY")
+        # Install cleanup before acquiring or mutating any shared state. TestCase
+        # runs cleanups even when this method raises partway through setup.
+        self._cleanup_stack = ExitStack()
+        self.addCleanup(self._cleanup_stack.close)
+
+        overrides = app.dependency_overrides
+        self._cleanup_stack.enter_context(patch.dict(overrides))
+        state = app.state
+        missing_engine = object()
+        prior_engine = getattr(state, "rag_engine", missing_engine)
+
+        def restore_engine():
+            if prior_engine is missing_engine:
+                if hasattr(state, "rag_engine"):
+                    delattr(state, "rag_engine")
+            else:
+                state.rag_engine = prior_engine
+
+        self._cleanup_stack.callback(restore_engine)
+        if prior_engine is not missing_engine:
+            delattr(state, "rag_engine")
+
+        prior_jwt = os.environ.get("JWT_SECRET_KEY")
+
+        def restore_jwt_env():
+            if prior_jwt is not None:
+                os.environ["JWT_SECRET_KEY"] = prior_jwt
+            else:
+                os.environ.pop("JWT_SECRET_KEY", None)
+
+        self._cleanup_stack.callback(restore_jwt_env)
         os.environ["JWT_SECRET_KEY"] = "test-companions-key-32chars-min!!"
+
         self._temp_dir = tempfile.mkdtemp()
+        self._cleanup_stack.callback(shutil.rmtree, self._temp_dir)
         self._db_path = str(Path(self._temp_dir) / "app.db")
 
-        self._orig = {
-            "jwt": settings.jwt_secret_key,
-            "users": settings.users_enabled,
-            "data_dir": settings.data_dir,
-            "agentic": settings.agentic_rag_enabled,
+        prior_settings = {
+            name: getattr(settings, name)
+            for name in (
+                "jwt_secret_key",
+                "users_enabled",
+                "data_dir",
+                "agentic_rag_enabled",
+                "retrieval_top_k",
+            )
         }
+
+        def restore_settings():
+            for name, value in prior_settings.items():
+                setattr(settings, name, value)
+
+        self._cleanup_stack.callback(restore_settings)
         settings.users_enabled = True
         settings.data_dir = Path(self._temp_dir)
         settings.jwt_secret_key = os.environ["JWT_SECRET_KEY"]
+        settings.retrieval_top_k = 10
 
-        with _pool_cache_lock:
-            for _p in list(_pool_cache.values()):
-                _p.close_all()
-            _pool_cache.clear()
+        # get_pool resolves this module global. A private cache map prevents
+        # this fixture from clearing or closing a neighboring fixture's pools.
+        self._own_pool_cache = {}
+        self._cleanup_stack.enter_context(
+            patch.object(_database, "_pool_cache", self._own_pool_cache)
+        )
+
+        def close_cached_pools():
+            with _database._pool_cache_lock:
+                pools = list(self._own_pool_cache.values())
+                self._own_pool_cache.clear()
+            errors = []
+            for pool in pools:
+                try:
+                    pool.close_all()
+                except Exception as exc:
+                    errors.append(exc)
+            if errors:
+                raise ExceptionGroup("failed to close companion SQLite cache pools", errors)
+
+        self._cleanup_stack.callback(close_cached_pools)
 
         init_db(self._db_path)
         run_migrations(self._db_path)
         self._pool = SimpleConnectionPool(self._db_path)
+        self._cleanup_stack.callback(self._pool.close_all)
 
         def override_get_db():
             conn = self._pool.get_connection()
@@ -272,7 +330,6 @@ class TestCompanions(unittest.TestCase):
         app.dependency_overrides[get_db] = override_get_db
         app.dependency_overrides[get_vector_store] = lambda: self._vstore
         app.dependency_overrides[get_embedding_service] = lambda: self._embed
-        self._overridden = [get_db, get_vector_store, get_embedding_service]
 
         self._sa_read_key = "sak_companion_read_key_0000000000001"
         now = datetime.now(timezone.utc).isoformat()
@@ -299,31 +356,9 @@ class TestCompanions(unittest.TestCase):
             self._pool.release_connection(conn)
 
         self.client = TestClient(app, raise_server_exceptions=False)
+        self._cleanup_stack.callback(self.client.close)
         self.client.headers["user-agent"] = ""
         self._auth = {"Authorization": f"Bearer {self._sa_read_key}"}
-
-    def tearDown(self):
-        for dep in self._overridden:
-            app.dependency_overrides.pop(dep, None)
-        app.dependency_overrides.pop(get_evaluate_policy, None)
-        app.dependency_overrides.pop(get_current_active_user, None)
-        if hasattr(app.state, "rag_engine"):
-            delattr(app.state, "rag_engine")
-        with _pool_cache_lock:
-            for _p in list(_pool_cache.values()):
-                _p.close_all()
-            _pool_cache.clear()
-        settings.jwt_secret_key = self._orig["jwt"]
-        settings.users_enabled = self._orig["users"]
-        settings.data_dir = self._orig["data_dir"]
-        settings.agentic_rag_enabled = self._orig["agentic"]
-        self.client.close()
-        self._pool.close_all()
-        shutil.rmtree(self._temp_dir, ignore_errors=True)
-        if self._original_jwt_env is not None:
-            os.environ["JWT_SECRET_KEY"] = self._original_jwt_env
-        else:
-            os.environ.pop("JWT_SECRET_KEY", None)
 
     def _spy_policy(self):
         calls = []
@@ -633,15 +668,23 @@ class TestCompanions(unittest.TestCase):
             async def embed_single(self, query):
                 raise RuntimeError(f"internal failure detail {_SECRET}")
 
+        missing_override = object()
+        prior_embedding_override = app.dependency_overrides.get(
+            get_embedding_service, missing_override,
+        )
         app.dependency_overrides[get_embedding_service] = lambda: _ExplodingEmbedding()
         try:
             self._spy_policy()
-            r = self._call("retrieval", {"query": "probe", "vault_id": 1})
+            # Exercise the isolated no-engine path with this leg's embedder.
+            r = self._call("retrieval", {"query": "leg11-sanitization-probe", "vault_id": 1})
             self.assertNotIn(_SECRET, r.text)
             self.assertFalse(r.json()["result"]["success"])
             self.assertEqual(r.json()["result"]["error"], "retrieval unavailable")
         finally:
-            app.dependency_overrides[get_embedding_service] = lambda: self._embed
+            if prior_embedding_override is missing_override:
+                app.dependency_overrides.pop(get_embedding_service, None)
+            else:
+                app.dependency_overrides[get_embedding_service] = prior_embedding_override
 
     # Leg 12: missing-vs-denied envelope identity -----------------------------
 

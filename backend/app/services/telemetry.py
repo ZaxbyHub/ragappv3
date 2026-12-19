@@ -389,7 +389,14 @@ def _valid_shard(obj) -> "tuple[bool, str]":
     return True, ""
 
 # Valid reasons for record_evaluator_fail_open (issue #712, AC7 wiring).
-EVALUATOR_FAIL_OPEN_REASONS = ("exception", "empty_response", "unexpected_response")
+EVALUATOR_FAIL_OPEN_REASONS = (
+    "exception",
+    "empty_response",
+    "unexpected_response",
+    "no_think_retry_exception",
+    "no_think_retry_empty",
+    "no_think_retry_unexpected",
+)
 
 _turn_var: ContextVar[Optional[str]] = ContextVar("ragapp_turn_id", default=None)
 
@@ -567,10 +574,10 @@ class Telemetry:
 
         The counter is exposed at ``GET /metrics`` as
         ``ragapp_retrieval_evaluator_fail_open_total{reason=...}`` — the
-        production read site for the evaluator-outage signal the class
-        attribute ``RetrievalEvaluator.fail_open_count`` documents but
-        nothing used to read (audit TQ-instruction-batch-5-02). Write-through
-        like every counter so cross-process scrapers see it immediately.
+        production read site for the evaluator-outage signal. This telemetry
+        family is the sole production counter for that signal (issue #1397).
+        Write-through like every counter so cross-process scrapers see it
+        immediately.
         """
         if not self.enabled:
             return

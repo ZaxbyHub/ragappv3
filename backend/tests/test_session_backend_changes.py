@@ -42,7 +42,7 @@ os.environ["ADMIN_SECRET_TOKEN"] = "test-admin-key"
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 
 # ============================================================================
 # Tests for _is_secure_request helper (auth.py)
@@ -351,10 +351,7 @@ class TestCreateUserEndpoint(unittest.TestCase):
         self.db_path = os.path.join(self.temp_dir, "test.db")
 
         # Initialize database with schema
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.executescript(TEST_SCHEMA)
+        conn = setup_test_db(self.db_path)
         conn.commit()
         conn.close()
 

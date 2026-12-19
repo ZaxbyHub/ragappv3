@@ -100,3 +100,18 @@ describe("KMSCard — KMS entry deep link basename", () => {
     expect(openSpy).toHaveBeenCalledWith("/kms/3", "_blank", "noopener,noreferrer");
   });
 });
+
+it("shows draft citations under unreviewed entries, outside the knowledge-base group", () => {
+  const { rerender } = render(
+    <KMSCards kmsRefs={[makeKms(), makeKms({ kms_label: "K2", title: "Draft notes", status: "draft" })]} />,
+  );
+  const published = screen.getByRole("group", { name: "Knowledge base:" });
+  const unreviewed = screen.getByRole("group", { name: "Unreviewed entries" });
+  expect(published).toHaveTextContent("Onboarding Guide");
+  expect(published).not.toHaveTextContent("Draft notes");
+  expect(unreviewed).toHaveTextContent("Draft notes");
+  expect(screen.getByText("Unreviewed", { exact: true })).toBeInTheDocument();
+
+  rerender(<KMSCards kmsRefs={[makeKms({ status: "draft" })]} />);
+  expect(screen.queryByText("Knowledge base:")).not.toBeInTheDocument();
+});

@@ -44,6 +44,7 @@ except ImportError:
     sys.modules.setdefault("unstructured", types.ModuleType("unstructured"))
 
 from app.models.database import SQLiteConnectionPool, init_db, run_migrations
+from app.services import memory_store as memory_store_module
 from app.services import rag_engine as rag_engine_module
 from app.services.memory_store import MemoryStore
 
@@ -114,6 +115,10 @@ async def _drive_query(engine, **kwargs):
     chunks = []
     with patch.object(
         rag_engine_module, "get_admission_controller", lambda: _PermissiveAdmission()
+    ), patch.object(
+        memory_store_module,
+        "get_admission_controller",
+        lambda: _PermissiveAdmission(),
     ):
         async for chunk in engine.query(
             "quarterly roadmap status",

@@ -4,6 +4,7 @@ Application configuration using Pydantic Settings.
 
 import logging
 import math
+import threading
 import warnings
 from pathlib import Path
 from typing import Annotated, Literal, Mapping, Optional, Union
@@ -15,6 +16,8 @@ from app.services.document_artifacts import RASTER_IMAGE_EXTENSIONS
 from app.utils.paths import normalize_root_path
 
 logger = logging.getLogger(__name__)
+
+settings_publication_lock = threading.Lock()
 
 # Chat-model topology and reasoning-control vocabularies (shared with the
 # settings API validators and the LLM client factories).
@@ -196,6 +199,7 @@ class Settings(BaseSettings):
     # echoed by GET /settings, redacted below admin, never logged.
     chat_api_key: str = ""
     instant_api_key: str = ""
+    editorial_api_key: str = Field(default="", repr=False)
     default_chat_mode: str = "thinking"  # "instant" | "thinking"
 
     # Per-mode retrieval overrides (Instant uses smaller budget)

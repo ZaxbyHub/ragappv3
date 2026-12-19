@@ -224,6 +224,26 @@ class TestCSRFProtection(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertIn("CSRF", response.json()["detail"])
 
+    def test_delete_other_sessions_requires_csrf(self):
+        _, csrf_token = self._get_csrf_cookie_and_header()
+        registration = self.client.post(
+            "/api/auth/register",
+            json={"username": "sessiontest", "password": "Password123"},
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(registration.status_code, 200, registration.text)
+        headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+        path = "/api/auth/refresh/sessions"
+
+        rejected = self.client.delete(path, headers=headers)
+        self.assertEqual(rejected.status_code, 403, rejected.text)
+        self.assertIn("CSRF", rejected.json()["detail"])
+
+        _, csrf_token = self._get_csrf_cookie_and_header()
+        accepted = self.client.delete(path, headers={**headers, "X-CSRF-Token": csrf_token})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertIn("access_token", accepted.json())
+
     def test_post_logout_without_csrf_returns_403(self):
         """POST /auth/logout without CSRF token should return 403."""
         # First register and login to get refresh cookie

@@ -411,7 +411,16 @@ def _merge_list_markers(fragments: List[str]) -> List[str]:
     itself is never dropped or reordered (issue #1153 AC2).
     """
     out: List[str] = []
-    pending_prefix = ""
+    # The pending marker run is kept as a list and joined only when consumed.
+    # The previous string form re-concatenated and re-stripped the whole run on
+    # every marker (quadratic on "1. 2. 3. ..." runs). Every part appended is a
+    # marker: ``trailing`` is a regex capture without whitespace, and a
+    # standalone ``piece`` matched ``_LIST_MARKER_RE`` so it starts with a
+    # non-space and can only carry trailing whitespace ("1.\n", since ``$``
+    # allows a final newline). For such a part, ``(s + " " + p).strip()`` equals
+    # ``s + " " + p.rstrip()`` (and ``p.rstrip()`` when ``s`` is empty), so
+    # joining ``rstrip()``-ped parts with one space is byte-identical.
+    pending_parts: List[str] = []
     for fragment in fragments:
         piece = fragment
         # Detach a marker tail dangling on the current fragment first — the
@@ -427,30 +436,32 @@ def _merge_list_markers(fragments: List[str]) -> List[str]:
                 # "1." with its "Intro:" header instead of moving it past the
                 # header text (review r2: "1. Intro:" not "Intro:", "1. 2. …").
                 out.append(
-                    (pending_prefix + " " + header) if pending_prefix else header
+                    (" ".join(pending_parts) + " " + header)
+                    if pending_parts
+                    else header
                 )
-                pending_prefix = trailing
+                pending_parts = [trailing]
             else:
                 # No header text: the dangling marker continues the pending
                 # run, keeping any earlier pending markers in order.
-                pending_prefix = (pending_prefix + " " + trailing).strip()
+                pending_parts.append(trailing)
             continue
         if _LIST_MARKER_RE.match(piece):
             # Standalone marker: append to the pending run (preserving order)
             # so consecutive markers fold as "1. 2. 3." rather than reversed.
-            pending_prefix = (pending_prefix + " " + piece).strip()
+            pending_parts.append(piece.rstrip())
             continue
-        if pending_prefix:
-            out.append(pending_prefix + " " + piece)
-            pending_prefix = ""
+        if pending_parts:
+            out.append(" ".join(pending_parts) + " " + piece)
+            pending_parts = []
         else:
             out.append(piece)
-    if pending_prefix and out:
+    if pending_parts and out:
         # A trailing marker with nothing after it: keep it attached to the
         # last sentence rather than dropping content.
-        out[-1] = (out[-1] + " " + pending_prefix).strip()
-    elif pending_prefix:
-        out.append(pending_prefix)
+        out[-1] = (out[-1] + " " + " ".join(pending_parts)).strip()
+    elif pending_parts:
+        out.append(" ".join(pending_parts))
     return out
 
 

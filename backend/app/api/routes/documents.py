@@ -16,13 +16,14 @@ import sqlite3
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Annotated, Callable, List, Mapping, Optional, Sequence
 
 import aiofiles
 from fastapi import (
     APIRouter,
     Body,
     Depends,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -54,6 +55,9 @@ from app.api.deps import (
 from app.config import Settings, settings
 from app.limiter import limiter
 from app.models.database import SQLiteConnectionPool
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.artifact_store import (
     RASTER_MIME_ALLOWLIST,
@@ -153,7 +157,7 @@ async def _safe_record_action(
     if secret_manager is None:
         return
     try:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
             action,
@@ -162,7 +166,7 @@ async def _safe_record_action(
             secret_manager,
             conn,
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except Exception as exc:  # noqa: BLE001 — audit failures must not propagate
         logger.warning(
             "Audit logging failed (%s/%s) for file_id=%s: %s",
@@ -203,7 +207,7 @@ async def _record_upload_audit(
             raise
 
     try:
-        await asyncio.to_thread(_write)
+        await to_thread_on_connection(conn, _write)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Upload audit logging failed for file_id=%s: %s", file_id, exc)
 
@@ -243,13 +247,15 @@ async def retry_document(
     current_user: dict | None = Depends(_optional_current_user),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
 ) -> dict:
+    principal = current_user if current_user and current_user.get("id") else user
+    user_id = _user_id_str(principal)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT file_path, vault_id FROM files WHERE id = ?",
             (file_id,),
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(conn, cursor.fetchone)
         if not row:
             raise HTTPException(status_code=404, detail="Document not found")
         # Ensure processor is running
@@ -264,14 +270,15 @@ async def retry_document(
             vault_id=row["vault_id"],
             file_id=file_id,
             _dedupe_existing_job=True,
+            attempt_metadata={
+                "actor_id": user_id,
+                "batch_id": None,
+                "original_filename": row["file_path"].replace("\\", "/").rsplit("/", 1)[-1],
+                "origin": "retry",
+            } if user_id != "unknown" else None,
         )
         retry_status = "scheduled" if enqueued else "already_in_progress"
-        user_id = (
-            str(current_user["id"])
-            if current_user and current_user.get("id")
-            else user.get("id", "unknown")
-        )
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
             "retry",
@@ -280,18 +287,13 @@ async def retry_document(
             secret_manager,
             conn,
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
         return {"file_id": file_id, "status": retry_status}
     except HTTPException:
         raise
     except (sqlite3.Error, OSError, RuntimeError):
         logger.exception("Error reprocessing document %d", file_id)
-        user_id = (
-            str(current_user["id"])
-            if current_user and current_user.get("id")
-            else user.get("id", "unknown")
-        )
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
             "retry",
@@ -300,7 +302,7 @@ async def retry_document(
             secret_manager,
             conn,
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
         raise HTTPException(status_code=500, detail="Retry failed")
 
 
@@ -333,12 +335,12 @@ async def cancel_document_ingest(
         clear_progress,
     )
 
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT status, vault_id FROM files WHERE id = ?",
         (file_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     if row is None:
         raise HTTPException(
             status_code=404, detail=f"Document with id {file_id} not found"
@@ -371,7 +373,7 @@ async def cancel_document_ingest(
             getattr(request.app.state, "secret_manager", None),
             conn,
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
         return {"file_id": file_id, "status": "cancelled"}
 
     # pending / processing: registry + queued-item cancellation first
@@ -381,7 +383,7 @@ async def cancel_document_ingest(
     landed = False
     reread_status = None
     try:
-        update_cursor = await asyncio.to_thread(
+        update_cursor = await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE files SET status = 'cancelled', processed_at = CURRENT_TIMESTAMP "
             "WHERE id = ? AND status IN ('pending', 'processing')",
@@ -391,10 +393,10 @@ async def cancel_document_ingest(
         if not landed:
             # Raced: the worker settled between the read and the flip. Decide
             # idempotently from the row's actual terminal state.
-            recheck = await asyncio.to_thread(
+            recheck = await to_thread_on_connection(conn,
                 conn.execute, "SELECT status FROM files WHERE id = ?", (file_id,)
             )
-            reread_row = await asyncio.to_thread(recheck.fetchone)
+            reread_row = await to_thread_on_connection(conn, recheck.fetchone)
             reread_status = None if reread_row is None else reread_row["status"]
     except sqlite3.Error:
         # The registry/queued-item mutation already happened; a refused or
@@ -420,7 +422,7 @@ async def cancel_document_ingest(
             status_code=409,
             detail="Ingest already finished; nothing to cancel",
         )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
     # Land the truthful terminal phase with the counters cleared in the same
     # style as the worker unwind — a queued cancel never reaches the worker,
     # so the route owns this row's phase (issue #783 review PRR-005).
@@ -438,7 +440,7 @@ async def cancel_document_ingest(
         getattr(request.app.state, "secret_manager", None),
         conn,
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
     return {"file_id": file_id, "status": "cancelled"}
 
 
@@ -468,12 +470,12 @@ async def retry_failed_chunks(
     # admin authz check. require_admin_role is only a coarse pre-filter
     # ("admin of any vault") — a scoped vault admin must still be admin of the
     # vault that owns this file, matching toggle_file_enrichment / delete_document.
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT status, vault_id FROM files WHERE id = ?",
         (file_id,),
     )
-    file_row = await asyncio.to_thread(cursor.fetchone)
+    file_row = await to_thread_on_connection(conn, cursor.fetchone)
     if file_row is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -497,7 +499,7 @@ async def retry_failed_chunks(
         result = await processor.retry_failed_chunks(file_id)
     except ValueError as exc:
         # Not retryable (status != 'indexed' or file missing) → 409.
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
             "retry-chunks",
@@ -506,11 +508,11 @@ async def retry_failed_chunks(
             secret_manager,
             conn,
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
         raise HTTPException(status_code=409, detail=str(exc))
     except Exception:
         logger.exception("Error retrying failed chunks for document %d", file_id)
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _record_document_action,
             file_id,
             "retry-chunks",
@@ -519,10 +521,10 @@ async def retry_failed_chunks(
             secret_manager,
             conn,
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
         raise HTTPException(status_code=500, detail="Retry-chunks failed")
 
-    await asyncio.to_thread(
+    await to_thread_on_connection(conn,
         _record_document_action,
         file_id,
         "retry-chunks",
@@ -531,7 +533,7 @@ async def retry_failed_chunks(
         secret_manager,
         conn,
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
     return {"file_id": file_id, **result}
 
 
@@ -583,6 +585,11 @@ class DocumentResponse(BaseModel):
     metadata: Optional[dict] = None  # Frontend expects metadata
     tags: List[dict] = Field(default_factory=list)  # Assigned organization tags
     folder_id: Optional[int] = None  # Folder the document is filed in (null = unfiled)
+    # Issue #1343 AC5: the older file this one supersedes (same vault). Once
+    # this file is fully indexed, the older file is hidden from retrieval
+    # unless explicitly selected. Populated by GET /documents, the
+    # single-document read and the supersedes PUT.
+    supersedes_file_id: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -693,6 +700,17 @@ class ReindexJobListResponse(BaseModel):
     """Recent reindex jobs for the Activity tray's reindex family (#784)."""
 
     jobs: List[ReindexJobStatusResponse]
+
+
+class SupersedesRequest(BaseModel):
+    """Body of PUT /documents/{file_id}/supersedes (issue #1343 AC5).
+
+    ``supersedes_file_id``: the older file in the same vault that this file
+    replaces, or null to clear the link.
+    """
+
+    # Bounded to SQLite's INTEGER range: a larger id is a 422, not a 500.
+    supersedes_file_id: Optional[int] = Field(..., ge=1, le=2**63 - 1)
 
 
 class FileEnrichmentToggleRequest(BaseModel):
@@ -1025,6 +1043,9 @@ def _row_to_document_response(
         partial_embeddings=partial_embeddings,
         extraction_diagnostics=extraction_diagnostics,
         folder_id=folder_id,
+        supersedes_file_id=(
+            row["supersedes_file_id"] if "supersedes_file_id" in keys else None
+        ),
         metadata={
             "status": status,
             "chunk_count": chunk_count,
@@ -1192,14 +1213,14 @@ async def list_documents(
         if not await evaluate(user, "vault", vault_id, "read"):
             raise HTTPException(status_code=403, detail="Access denied to vault")
         # Count total
-        count_cursor = await asyncio.to_thread(
+        count_cursor = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT COUNT(*) FROM files WHERE vault_id = ?{_extra_clause()}",
             (vault_id, *extra_params),
         )
-        total = (await asyncio.to_thread(count_cursor.fetchone))[0]
+        total = (await to_thread_on_connection(conn, count_cursor.fetchone))[0]
         # Query with specific vault_id + pagination
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             f"""
             SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,
@@ -1207,7 +1228,7 @@ async def list_documents(
                    progress_percent, processed_units, total_units, unit_label,
                    phase_started_at, processing_started_at, enrichment_status,
                    enrichment_error, enrichment_enabled, vault_id, folder_id,
-                   partial_embeddings, extraction_diagnostics,
+                   partial_embeddings, extraction_diagnostics, supersedes_file_id,
                    (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                    (SELECT COALESCE(json_group_array(chunk_index), '[]')
                     FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -1226,14 +1247,14 @@ async def list_documents(
                 return DocumentListResponse(documents=[], total=0)
             placeholders = ",".join("?" * len(accessible_vaults))
             # Count total
-            count_cursor = await asyncio.to_thread(
+            count_cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 f"SELECT COUNT(*) FROM files WHERE vault_id IN ({placeholders}){_extra_clause()}",
                 (*accessible_vaults, *extra_params),
             )
-            total = (await asyncio.to_thread(count_cursor.fetchone))[0]
+            total = (await to_thread_on_connection(conn, count_cursor.fetchone))[0]
             # Query with vault_id IN clause + pagination
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 f"""
                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,
@@ -1241,7 +1262,7 @@ async def list_documents(
                        progress_percent, processed_units, total_units, unit_label,
                        phase_started_at, processing_started_at, enrichment_status,
                        enrichment_error, enrichment_enabled, vault_id, folder_id,
-                   partial_embeddings, extraction_diagnostics,
+                   partial_embeddings, extraction_diagnostics, supersedes_file_id,
                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                        (SELECT COALESCE(json_group_array(chunk_index), '[]')
                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -1255,13 +1276,13 @@ async def list_documents(
         else:
             # Admins can see all documents
             base_where = _extra_clause("WHERE")
-            count_cursor = await asyncio.to_thread(
+            count_cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 f"SELECT COUNT(*) FROM files{base_where}",
                 extra_params,
             )
-            total = (await asyncio.to_thread(count_cursor.fetchone))[0]
-            cursor = await asyncio.to_thread(
+            total = (await to_thread_on_connection(conn, count_cursor.fetchone))[0]
+            cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 f"""
                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,
@@ -1269,7 +1290,7 @@ async def list_documents(
                        progress_percent, processed_units, total_units, unit_label,
                        phase_started_at, processing_started_at, enrichment_status,
                        enrichment_error, enrichment_enabled, vault_id, folder_id,
-                   partial_embeddings, extraction_diagnostics,
+                   partial_embeddings, extraction_diagnostics, supersedes_file_id,
                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                        (SELECT COALESCE(json_group_array(chunk_index), '[]')
                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -1279,12 +1300,12 @@ async def list_documents(
                 """,
                 (*extra_params, per_page, offset),
             )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(conn, cursor.fetchall)
 
     # Effective enrichment for the page in ONE off-loop query (issue #697) —
     # the builder consumes the map instead of doing a synchronous pooled
     # checkout per row on the event loop.
-    page_enrichment = await asyncio.to_thread(_resolve_page_enrichment, conn, rows)
+    page_enrichment = await to_thread_on_connection(conn, _resolve_page_enrichment, conn, rows)
     documents = [
         _row_to_document_response(row, enrichment_map=page_enrichment) for row in rows
     ]
@@ -1292,7 +1313,7 @@ async def list_documents(
     # Advisory near-duplicate groups for the page, in one batched query
     # (issue #513 W26 exposure — no per-row lookup).
     if documents:
-        near_dup_groups = await asyncio.to_thread(
+        near_dup_groups = await to_thread_on_connection(conn,
             _near_duplicate_groups_for, conn, [doc.id for doc in documents]
         )
         for doc in documents:
@@ -1303,7 +1324,7 @@ async def list_documents(
     if file_ids:
         from app.services.tag_store import TagStore
 
-        tags_by_file = await asyncio.to_thread(
+        tags_by_file = await to_thread_on_connection(conn,
             TagStore(conn).get_tags_for_documents, file_ids
         )
         for doc in documents:
@@ -1503,7 +1524,7 @@ async def get_documents_status_batched(
         raise HTTPException(status_code=403, detail="Access denied to vault")
 
     placeholders = ",".join("?" * len(deduped))
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         f"""
         SELECT id, file_name AS filename, vault_id, status, chunk_count, phase,
@@ -1513,7 +1534,7 @@ async def get_documents_status_batched(
         """,
         tuple(deduped),
     )
-    rows = {row["id"]: row for row in await asyncio.to_thread(cursor.fetchall)}
+    rows = {row["id"]: row for row in await to_thread_on_connection(conn, cursor.fetchall)}
 
     # Vault read checks, one evaluation per distinct vault of the found files
     # (same per-file route semantics, batched).
@@ -1521,10 +1542,10 @@ async def get_documents_status_batched(
     for vault in sorted({row["vault_id"] for row in rows.values()}):
         vault_read[vault] = await evaluate(user, "vault", vault, "read")
 
-    wiki_statuses = await asyncio.to_thread(
+    wiki_statuses = await to_thread_on_connection(conn,
         _latest_compile_job_statuses, conn, "wiki", deduped
     )
-    kms_statuses = await asyncio.to_thread(
+    kms_statuses = await to_thread_on_connection(conn,
         _latest_compile_job_statuses, conn, "kms", deduped
     )
 
@@ -1591,7 +1612,7 @@ async def get_document_status(
     poll progress. Returns 404 when the file doesn't exist and 403 when
     the user lacks read access to the file's vault.
     """
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         """
         SELECT id, vault_id, file_name, status, chunk_count, chunks_failed,
@@ -1604,7 +1625,7 @@ async def get_document_status(
         """,
         (file_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     if row is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -1619,7 +1640,7 @@ async def get_document_status(
     wiki_job_id: Optional[int] = None
     try:
         if bool(getattr(settings, "wiki_kms_job_lease_enabled", False)):
-            wiki_cursor = await asyncio.to_thread(
+            wiki_cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 """
                 SELECT id, status FROM jobs
@@ -1632,7 +1653,7 @@ async def get_document_status(
                 (f"file:{file_id}",),
             )
         else:
-            wiki_cursor = await asyncio.to_thread(
+            wiki_cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 """
                 SELECT id, status FROM wiki_compile_jobs
@@ -1642,7 +1663,7 @@ async def get_document_status(
                 """,
                 (f"file:{file_id}",),
             )
-        wiki_row = await asyncio.to_thread(wiki_cursor.fetchone)
+        wiki_row = await to_thread_on_connection(conn, wiki_cursor.fetchone)
         if wiki_row is not None:
             wiki_job_id = int(wiki_row["id"])
             wiki_status = wiki_row["status"]
@@ -1676,12 +1697,12 @@ async def get_document_status(
     # Failed-chunk accounting for chunk-scoped retry (Issue #396).
     failed_chunk_ids: List[int] = []
     try:
-        fc_cursor = await asyncio.to_thread(
+        fc_cursor = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT chunk_index FROM failed_chunks WHERE file_id = ? ORDER BY chunk_index",
             (file_id,),
         )
-        fc_rows = await asyncio.to_thread(fc_cursor.fetchall)
+        fc_rows = await to_thread_on_connection(conn, fc_cursor.fetchall)
         failed_chunk_ids = [int(r["chunk_index"]) for r in fc_rows]
     except sqlite3.Error:
         # failed_chunks table may not exist on very old test fixtures.
@@ -1728,7 +1749,7 @@ async def get_document_raw(
     settings_dep: Settings = Depends(get_settings),
 ):
     """Stream original document bytes for authenticated users with vault read access."""
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         """
         SELECT id, vault_id, file_name, file_path
@@ -1737,7 +1758,7 @@ async def get_document_raw(
         """,
         (file_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     if row is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -1814,7 +1835,7 @@ async def get_artifact_raw(
     unavailable assets return a nondisclosing 404. No path / base64 / data-URL is ever emitted.
     """
     # (1) Joined artifact -> file -> vault membership by opaque atom id.
-    atom = await asyncio.to_thread(
+    atom = await to_thread_on_connection(conn,
         conn.execute,
         """
         SELECT atom_id, file_id, asset_id, kind
@@ -1823,15 +1844,15 @@ async def get_artifact_raw(
         """,
         (artifact_id,),
     )
-    atom_row = await asyncio.to_thread(atom.fetchone)
+    atom_row = await to_thread_on_connection(conn, atom.fetchone)
     if atom_row is None or not atom_row["asset_id"]:
         raise HTTPException(status_code=404, detail="Artifact not found")
-    file_row = await asyncio.to_thread(
+    file_row = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id FROM files WHERE id = ?",
         (atom_row["file_id"],),
     )
-    f = await asyncio.to_thread(file_row.fetchone)
+    f = await to_thread_on_connection(conn, file_row.fetchone)
     if f is None:
         raise HTTPException(status_code=404, detail="Artifact not found")
     vault_id = int(f["vault_id"])
@@ -1841,7 +1862,7 @@ async def get_artifact_raw(
         raise HTTPException(status_code=403, detail="No read access to this vault")
 
     # (3) Asset record under the same parent file (scoped) for generation/path/hash.
-    asset = await asyncio.to_thread(
+    asset = await to_thread_on_connection(conn,
         conn.execute,
         """
         SELECT asset_id, generation_hash, rel_path, sha256, byte_size
@@ -1850,7 +1871,7 @@ async def get_artifact_raw(
         """,
         (atom_row["asset_id"], atom_row["file_id"]),
     )
-    asset_row = await asyncio.to_thread(asset.fetchone)
+    asset_row = await to_thread_on_connection(conn, asset.fetchone)
     if asset_row is None:
         raise HTTPException(status_code=404, detail="Artifact not found")
 
@@ -2206,12 +2227,12 @@ async def search_documents(
         *vault_params,
     ]
     base_params = [marker_start, marker_end, *count_params]
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         ranked_sql,
         [*base_params, limit, offset],
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(conn, cursor.fetchall)
 
     # total_count comes from the cross-joined full_count CTE; it is identical
     # on every row, so read it from the first row (or 0 when the page is empty
@@ -2236,10 +2257,10 @@ async def search_documents(
         )
         SELECT COUNT(*) FROM raw_matches
         """
-        count_cursor = await asyncio.to_thread(
+        count_cursor = await to_thread_on_connection(conn,
             conn.execute, count_only_sql, count_params
         )
-        total = int((await asyncio.to_thread(count_cursor.fetchone))[0])
+        total = int((await to_thread_on_connection(conn, count_cursor.fetchone))[0])
 
     results: List[DocumentSearchResult] = []
     for row in rows:
@@ -2318,42 +2339,42 @@ async def get_document_stats(
             vault_filter_params = tuple(accessible_vaults)
 
     # Get total files count
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         f"SELECT COUNT(*) as total_files FROM files {vault_filter_sql}".strip(),
         vault_filter_params,
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     total_files = row["total_files"]
 
     # Get total chunks count
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         f"SELECT COALESCE(SUM(chunk_count), 0) as total_chunks FROM files {vault_filter_sql}".strip(),
         vault_filter_params,
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     total_chunks = row["total_chunks"]
 
     # Get total size (sum of file_size if column exists, otherwise 0)
     try:
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT COALESCE(SUM(file_size), 0) as total_size FROM files {vault_filter_sql}".strip(),
             vault_filter_params,
         )
-        row = await asyncio.to_thread(cursor.fetchone)
+        row = await to_thread_on_connection(conn, cursor.fetchone)
         total_size_bytes = row["total_size"] or 0
     except sqlite3.OperationalError:
         total_size_bytes = 0
 
     # Get documents grouped by status
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         f"SELECT status, COUNT(*) as count FROM files {vault_filter_sql} GROUP BY status".strip(),
         vault_filter_params,
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(conn, cursor.fetchall)
     documents_by_status = {row["status"]: row["count"] for row in rows}
 
     return DocumentStatsResponse(
@@ -2392,7 +2413,7 @@ async def get_document(
     Registered after the static ``/stats`` route so the int path param does not
     shadow it.
     """
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         """
         SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size, vault_id,
@@ -2400,7 +2421,7 @@ async def get_document(
                progress_percent, processed_units, total_units, unit_label,
                phase_started_at, processing_started_at, enrichment_status,
                enrichment_error, enrichment_enabled, partial_embeddings,
-               extraction_diagnostics,
+               extraction_diagnostics, supersedes_file_id,
                (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                (SELECT COALESCE(json_group_array(chunk_index), '[]')
                 FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -2408,7 +2429,7 @@ async def get_document(
         """,
         (file_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     if row is None:
         raise HTTPException(
             status_code=404, detail=f"Document with id {file_id} not found"
@@ -2416,18 +2437,18 @@ async def get_document(
     if not await evaluate(user, "vault", row["vault_id"], "read"):
         raise HTTPException(status_code=403, detail="Access denied to vault")
 
-    row_enrichment = await asyncio.to_thread(_resolve_page_enrichment, conn, [row])
+    row_enrichment = await to_thread_on_connection(conn, _resolve_page_enrichment, conn, [row])
     document = _row_to_document_response(row, enrichment_map=row_enrichment)
     # Advisory near-duplicate group (issue #513 W26 exposure).
-    document.near_duplicate_group = await asyncio.to_thread(
+    document.near_duplicate_group = await to_thread_on_connection(conn,
         _near_duplicate_group_for, conn, file_id
     )
     from app.services.tag_store import TagStore
 
-    tags = await asyncio.to_thread(TagStore(conn).get_tags_for_document, file_id)
+    tags = await to_thread_on_connection(conn, TagStore(conn).get_tags_for_document, file_id)
     document.tags = [asdict(t) for t in tags]
     # Issue #1166 X3 — read only AFTER the vault read check above.
-    vault_name, uploaded_by = await asyncio.to_thread(
+    vault_name, uploaded_by = await to_thread_on_connection(conn,
         _vault_name_and_uploader, conn, file_id, row["vault_id"]
     )
     return DocumentDetailResponse(
@@ -2488,12 +2509,12 @@ async def toggle_file_enrichment(
     Returns the updated file with effective_enrichment_enabled computed.
     """
     # Check file exists and get vault_id for authz
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id FROM files WHERE id = ?",
         (file_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
     if row is None:
         raise HTTPException(
             status_code=404, detail=f"Document with id {file_id} not found"
@@ -2511,38 +2532,165 @@ async def toggle_file_enrichment(
     else:
         new_value = 1 if request.enabled else 0
 
-    await asyncio.to_thread(
+    await to_thread_on_connection(conn,
         conn.execute,
         "UPDATE files SET enrichment_enabled = ? WHERE id = ?",
         (new_value, file_id),
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
 
     # Fetch the updated file row with enrichment_enabled
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         """
         SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size, vault_id,
                created_at, processed_at, error_message, phase, phase_message,
                progress_percent, processed_units, total_units, unit_label,
                phase_started_at, processing_started_at, enrichment_status,
-               enrichment_error, enrichment_enabled
+               enrichment_error, enrichment_enabled, supersedes_file_id
         FROM files WHERE id = ?
         """,
         (file_id,),
     )
-    updated_row = await asyncio.to_thread(cursor.fetchone)
-    updated_enrichment = await asyncio.to_thread(
+    updated_row = await to_thread_on_connection(conn, cursor.fetchone)
+    updated_enrichment = await to_thread_on_connection(conn,
         _resolve_page_enrichment, conn, [updated_row]
     )
     document = _row_to_document_response(updated_row, enrichment_map=updated_enrichment)
-    document.near_duplicate_group = await asyncio.to_thread(
+    document.near_duplicate_group = await to_thread_on_connection(conn,
         _near_duplicate_group_for, conn, file_id
     )
 
     from app.services.tag_store import TagStore
 
-    tags = await asyncio.to_thread(TagStore(conn).get_tags_for_document, file_id)
+    tags = await to_thread_on_connection(conn, TagStore(conn).get_tags_for_document, file_id)
+    document.tags = [asdict(t) for t in tags]
+    return document
+
+
+def _supersession_cycle(conn: sqlite3.Connection, file_id: int, target_id: int) -> bool:
+    """True when ``target_id`` already (transitively) supersedes ``file_id``."""
+    row = conn.execute(
+        """
+        WITH RECURSIVE chain(id) AS (
+            SELECT supersedes_file_id FROM files WHERE id = ?
+            UNION
+            SELECT f.supersedes_file_id FROM files f JOIN chain c ON f.id = c.id
+        )
+        SELECT 1 FROM chain WHERE id = ? LIMIT 1
+        """,
+        (target_id, file_id),
+    ).fetchone()
+    return row is not None
+
+
+def _write_supersedes_link(
+    conn: sqlite3.Connection, file_id: int, target_id: Optional[int]
+) -> bool:
+    """Check for a cycle and write the link in ONE write transaction.
+
+    Under ``BEGIN IMMEDIATE`` two concurrent PUTs (2->3 and 3->2) serialize,
+    so the second sees the first's link and is refused. Returns False (and
+    writes nothing) when the link would create a cycle.
+    """
+    if conn.in_transaction:
+        conn.rollback()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if target_id is not None and _supersession_cycle(conn, file_id, target_id):
+            conn.rollback()
+            return False
+        conn.execute(
+            "UPDATE files SET supersedes_file_id = ? WHERE id = ?", (target_id, file_id)
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
+@router.put("/{file_id}/supersedes", response_model=DocumentResponse)
+async def set_document_supersedes(
+    file_id: int,
+    body: SupersedesRequest,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_active_user),
+    evaluate: Callable = Depends(get_evaluate_policy),
+    _csrf_token: str = Depends(csrf_protect),
+):
+    """Record (or clear) which older file this document supersedes (issue #1343).
+
+    Requires admin permission on the document's vault. The target must be a
+    different file in the same vault, and the link must not form a cycle.
+    A missing target and any target outside the document's vault (readable
+    or not) return the same 404; the document itself or a cycle return 400.
+    Once this document is fully indexed, retrieval hides the superseded file
+    (unless a request explicitly selects it).
+    """
+    cursor = await to_thread_on_connection(conn,
+        conn.execute, "SELECT id, vault_id FROM files WHERE id = ?", (file_id,),
+    )
+    row = await to_thread_on_connection(conn, cursor.fetchone)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Document with id {file_id} not found")
+    file_vault_id = row["vault_id"]
+    if not await evaluate(user, "vault", file_vault_id, "admin"):
+        raise HTTPException(status_code=403, detail="Insufficient vault permissions")
+
+    target_id = body.supersedes_file_id
+    if target_id is not None:
+        if target_id == file_id:
+            raise HTTPException(status_code=400, detail="A document cannot supersede itself")
+        target_cursor = await to_thread_on_connection(conn,
+            conn.execute, "SELECT id, vault_id FROM files WHERE id = ?", (target_id,),
+        )
+        target = await to_thread_on_connection(conn, target_cursor.fetchone)
+        if target is None or target["vault_id"] != file_vault_id:
+            # One 404 for every target outside this vault: never confirm that
+            # a file in another vault exists.
+            raise HTTPException(status_code=404, detail="Superseded document not found")
+
+    if not await to_thread_on_connection(
+        conn, _write_supersedes_link, conn, file_id, target_id
+    ):
+        raise HTTPException(
+            status_code=400, detail="This link would create a supersession cycle"
+        )
+    await _safe_record_action(
+        file_id,
+        "supersedes_set" if target_id is not None else "supersedes_clear",
+        "success",
+        user,
+        getattr(request.app.state, "secret_manager", None),
+        conn,
+    )
+
+    cursor = await to_thread_on_connection(conn,
+        conn.execute,
+        """
+        SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size, vault_id,
+               created_at, processed_at, error_message, phase, phase_message,
+               progress_percent, processed_units, total_units, unit_label,
+               phase_started_at, processing_started_at, enrichment_status,
+               enrichment_error, enrichment_enabled, partial_embeddings,
+               extraction_diagnostics, supersedes_file_id
+        FROM files WHERE id = ?
+        """,
+        (file_id,),
+    )
+    updated_row = await to_thread_on_connection(conn, cursor.fetchone)
+    updated_enrichment = await to_thread_on_connection(conn,
+        _resolve_page_enrichment, conn, [updated_row]
+    )
+    document = _row_to_document_response(updated_row, enrichment_map=updated_enrichment)
+    document.near_duplicate_group = await to_thread_on_connection(conn,
+        _near_duplicate_group_for, conn, file_id
+    )
+    from app.services.tag_store import TagStore
+
+    tags = await to_thread_on_connection(conn, TagStore(conn).get_tags_for_document, file_id)
     document.tags = [asdict(t) for t in tags]
     return document
 
@@ -2562,6 +2710,8 @@ async def upload_document_root(
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
     db: sqlite3.Connection = Depends(get_db),
+    *,
+    batch_id: Annotated[str | None, Form(max_length=36)] = None,
 ):
     """
     Upload endpoint at root /documents for frontend compatibility.
@@ -2583,6 +2733,7 @@ async def upload_document_root(
         vault_id,
         user,
         db=db,
+        batch_id=batch_id,
     )
     await _record_upload_audit(
         response.file_id,
@@ -2607,6 +2758,8 @@ async def upload_document(
     _csrf_token: str = Depends(csrf_protect),
     _ingest_gate: VectorStore = Depends(require_ingest_ready),
     db: sqlite3.Connection = Depends(get_db),
+    *,
+    batch_id: Annotated[str | None, Form(max_length=36)] = None,
 ):
     """
     Upload a file with strict security controls and queue it for indexing.
@@ -2628,6 +2781,7 @@ async def upload_document(
         vault_id,
         user,
         db=db,
+        batch_id=batch_id,
     )
     await _record_upload_audit(
         response.file_id,
@@ -2697,7 +2851,7 @@ async def _compensate_failed_registration(
                 raise
 
         try:
-            await asyncio.to_thread(_delete_row, conn)
+            await to_thread_on_connection(conn, _delete_row, conn)
         except sqlite3.Error as exc:
             # Row delete failed: keep the bytes so the pair stays coherent
             # (the recovery sweep will settle the pending row).
@@ -2802,6 +2956,7 @@ async def _do_upload(
     vault_id: int,
     user: dict | None = None,
     db: Optional[sqlite3.Connection] = None,
+    batch_id: str | None = None,
 ) -> UploadResponse:
     # ``db`` is the request-scoped ``Depends(get_db)`` connection the upload
     # handlers already hold through their auth chain (issue #1217): every
@@ -2811,6 +2966,14 @@ async def _do_upload(
     # pre-registration validation paths (400/413 rejections, which never touch
     # the DB) can be exercised without one; REGISTRATION REQUIRES IT and
     # raises RuntimeError when it is missing.
+    if batch_id is not None:
+        try:
+            canonical_batch = str(uuid.UUID(batch_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid upload batch ID") from exc
+        if batch_id != canonical_batch:
+            raise HTTPException(status_code=422, detail="Invalid upload batch ID")
+
     # Validate file is provided
     if file is None:
         _log_upload_rejection("No file provided", None, vault_id, user)
@@ -3123,6 +3286,12 @@ async def _do_upload(
                 file_id=file_id,
                 file_hash=file_hash,
                 conn=db,
+                attempt_metadata={
+                    "actor_id": _user_id_str(user),
+                    "batch_id": batch_id,
+                    "original_filename": file_name,
+                    "origin": "upload",
+                } if user and user.get("id") else None,
             )
 
             return UploadResponse(
@@ -3294,7 +3463,7 @@ async def reindex_documents(
         return cur.lastrowid
 
     try:
-        job_id = await asyncio.to_thread(_create_job)
+        job_id = await to_thread_on_connection(conn, _create_job)
     except sqlite3.Error:
         logger.exception("Failed to create reindex job for vault %s", vault_id)
         raise HTTPException(status_code=500, detail="Failed to create reindex job")
@@ -3397,7 +3566,7 @@ async def get_reindex_job_status(
         ).fetchone()
         return row
 
-    row = await asyncio.to_thread(_fetch_job)
+    row = await to_thread_on_connection(conn, _fetch_job)
     if row is None:
         raise HTTPException(status_code=404, detail="Reindex job not found")
 
@@ -3474,7 +3643,7 @@ async def list_reindex_jobs(
         ).fetchall()
         return [_mask_reindex_row(dict(row)) for row in rows]
 
-    jobs = await asyncio.to_thread(_fetch_jobs)
+    jobs = await to_thread_on_connection(conn, _fetch_jobs)
     return ReindexJobListResponse(
         jobs=[ReindexJobStatusResponse(**job) for job in jobs]
     )
@@ -3581,10 +3750,10 @@ async def _purge_file_derived_data(
     """
     stored_path: Optional[str] = None
     try:
-        path_cursor = await asyncio.to_thread(
+        path_cursor = await to_thread_on_connection(conn,
             conn.execute, "SELECT file_path FROM files WHERE id = ?", (file_id,)
         )
-        path_row = await asyncio.to_thread(path_cursor.fetchone)
+        path_row = await to_thread_on_connection(conn, path_cursor.fetchone)
         if path_row is not None:
             stored_path = path_row["file_path"]
     except sqlite3.Error:
@@ -3595,7 +3764,7 @@ async def _purge_file_derived_data(
     try:
         from app.services.wiki_store import WikiStore as _WikiStore
 
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             lambda: _WikiStore(conn).mark_claims_stale_by_file(file_id, vault_id)
         )
     except Exception as e:
@@ -3656,7 +3825,7 @@ async def _delete_file_record(
             conn.rollback()
             raise
 
-    delete_task = asyncio.create_task(asyncio.to_thread(_delete_with_cleanup_intent))
+    delete_task = asyncio.create_task(to_thread_on_connection(conn, _delete_with_cleanup_intent))
     cancelled, error = await drain_await(delete_task)
     if cancelled:
         raise asyncio.CancelledError
@@ -3682,7 +3851,7 @@ async def _delete_file_record(
                 exc_info=True,
             )
 
-    await drained_unit(asyncio.to_thread(_clear_completed_vector_delete))
+    await drained_unit(to_thread_on_connection(conn, _clear_completed_vector_delete))
 
 
 @router.delete("/{file_id}", response_model=DeleteResponse)
@@ -3702,12 +3871,12 @@ async def delete_document(
     chunks from the vector store. Returns 404 if the file is not found.
     """
     # Check if file exists and get vault_id for permission check
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, file_name, vault_id FROM files WHERE id = ?",
         (file_id,),
     )
-    row = await asyncio.to_thread(cursor.fetchone)
+    row = await to_thread_on_connection(conn, cursor.fetchone)
 
     if row is None:
         raise HTTPException(
@@ -3747,7 +3916,7 @@ async def delete_document(
     except HTTPException:
         raise
     except Exception:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         logger.exception("Error deleting document %d", file_id)
         raise HTTPException(status_code=500, detail="Delete failed")
 
@@ -3783,12 +3952,12 @@ async def batch_delete_documents(
                 continue
 
             # Check if file exists
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT id, file_name, vault_id FROM files WHERE id = ?",
                 (normalized_file_id,),
             )
-            row = await asyncio.to_thread(cursor.fetchone)
+            row = await to_thread_on_connection(conn, cursor.fetchone)
 
             if row is None:
                 failed_ids.append(file_id)
@@ -3844,10 +4013,10 @@ async def delete_all_vault_documents(
     chunks from the vector store for the specified vault.
     """
     # Get all file IDs in the vault
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute, "SELECT id, file_name FROM files WHERE vault_id = ?", (vault_id,)
     )
-    rows = await asyncio.to_thread(cursor.fetchall)
+    rows = await to_thread_on_connection(conn, cursor.fetchall)
     file_ids = [row["id"] for row in rows]
 
     if not file_ids:
@@ -3978,7 +4147,7 @@ async def delete_all_vault_documents(
             raise
 
     try:
-        deleted_count = await asyncio.to_thread(_atomic_delete)
+        deleted_count = await to_thread_on_connection(conn, _atomic_delete)
     except Exception:
         logger.exception("Atomic delete of vault %d documents failed", vault_id)
         raise HTTPException(status_code=500, detail="Delete failed")
@@ -4012,7 +4181,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     from fastapi.responses import JSONResponse
 
     error_dicts = []
-    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key"}
+    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key", "editorial_api_key"}
     for error in errors:
         entry = {
             "loc": error.get("loc"),

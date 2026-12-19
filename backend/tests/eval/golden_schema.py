@@ -18,7 +18,7 @@ from tests.eval.eval_harness import CaseResult, GoldenCase
 
 #: Version of the golden JSONL schema emitted and accepted here. Bump on any
 #: field-set change and keep ``parse_cases``/``parse_results`` per-version.
-GOLDEN_SCHEMA_VERSION = "1"
+GOLDEN_SCHEMA_VERSION = "2"
 
 _T = TypeVar("_T")
 
@@ -38,7 +38,9 @@ def _asdict(record: object) -> dict:
     return {f.name: getattr(record, f.name) for f in fields(record)}  # type: ignore[arg-type]
 
 
-def _parse_lines(text: str, expected_version: str, cls: Type[_T], what: str) -> List[_T]:
+def _parse_lines(
+    text: str, expected_versions: set[str], cls: Type[_T], what: str
+) -> List[_T]:
     out: List[_T] = []
     seen_ids: set = set()
     for line_no, raw in enumerate(text.splitlines(), start=1):
@@ -52,10 +54,10 @@ def _parse_lines(text: str, expected_version: str, cls: Type[_T], what: str) -> 
         if not isinstance(obj, dict):
             raise ValueError(f"{what} line {line_no}: expected a JSON object")
         version = obj.get("schema_version")
-        if version != expected_version:
+        if version not in expected_versions:
             raise ValueError(
                 f"{what} line {line_no}: unsupported schema_version {version!r} "
-                f"(expected {expected_version!r})"
+                f"(expected one of {sorted(expected_versions)!r})"
             )
         payload = {k: v for k, v in obj.items() if k != "schema_version"}
         record_id = str(payload.get("id"))
@@ -72,7 +74,14 @@ def _parse_lines(text: str, expected_version: str, cls: Type[_T], what: str) -> 
 
 
 def dump_cases(cases: Sequence[GoldenCase]) -> str:
-    """Serialize golden cases to versioned JSONL text."""
+    """Serialize golden cases to versioned JSONL text.
+
+    Re-runs the promotion gate on every record (issue-tracer IR-2): records
+    mutated after construction cannot reach the gold-set file without
+    passing the reviewer/adjudication validation again.
+    """
+    for case in cases:
+        case.__post_init__()
     return _dump_lines(GOLDEN_SCHEMA_VERSION, cases)
 
 
@@ -82,7 +91,7 @@ def parse_cases(text: str) -> List[GoldenCase]:
     Raises ``ValueError`` on an unknown ``schema_version``, malformed JSON,
     unknown fields, or duplicate ids.
     """
-    return _parse_lines(text, GOLDEN_SCHEMA_VERSION, GoldenCase, "golden cases")
+    return _parse_lines(text, {"1", "2"}, GoldenCase, "golden cases")
 
 
 def dump_results(results: Sequence[CaseResult]) -> str:
@@ -92,7 +101,7 @@ def dump_results(results: Sequence[CaseResult]) -> str:
 
 def parse_results(text: str) -> List[CaseResult]:
     """Parse versioned results JSONL text into ``CaseResult`` records."""
-    return _parse_lines(text, GOLDEN_SCHEMA_VERSION, CaseResult, "results")
+    return _parse_lines(text, {"1", "2"}, CaseResult, "results")
 
 
 def write_cases(path: str | Path, cases: Sequence[GoldenCase]) -> None:

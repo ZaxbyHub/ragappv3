@@ -35,6 +35,9 @@ from pydantic import BaseModel, Field
 from app.api.deps import get_current_active_user, get_db, get_evaluate_policy
 from app.config import settings
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.canvas_store import (
     CANVAS_VERSION_CONFLICT,
@@ -311,12 +314,12 @@ async def create_session_artifact(
     if len(source_refs_json) > 8192:
         raise HTTPException(status_code=422, detail="canvas_source_refs_too_large")
 
-    session_result = await asyncio.to_thread(
+    session_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id FROM chat_sessions WHERE id = ?",
         (session_id,),
     )
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
     if session_row is None:
         raise HTTPException(status_code=404, detail="canvas_session_not_found")
     vault_id = session_row[1]
@@ -332,19 +335,19 @@ async def create_session_artifact(
         # Ownership validation first (mirrors chat.py message-feedback shape):
         # the message must belong to THIS session, else 404 without leaking
         # that the message exists elsewhere.
-        check_result = await asyncio.to_thread(
+        check_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT 1 FROM chat_messages WHERE id = ? AND session_id = ?",
             (body.message_id, session_id),
         )
-        if await asyncio.to_thread(check_result.fetchone) is None:
+        if await to_thread_on_connection(conn, check_result.fetchone) is None:
             raise HTTPException(status_code=404, detail="canvas_message_not_found")
-        msg_result = await asyncio.to_thread(
+        msg_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT turn_id FROM chat_messages WHERE id = ?",
             (body.message_id,),
         )
-        msg_row = await asyncio.to_thread(msg_result.fetchone)
+        msg_row = await to_thread_on_connection(conn, msg_result.fetchone)
         turn_id = msg_row[0] if msg_row is not None else None
     else:
         turn_id = body.turn_id
@@ -394,12 +397,12 @@ async def list_session_artifacts(
     names are allowed — identity is the artifact_uid, not the name)."""
     _require_canvas_enabled()
 
-    session_result = await asyncio.to_thread(
+    session_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id FROM chat_sessions WHERE id = ?",
         (session_id,),
     )
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
     if session_row is None:
         raise HTTPException(status_code=404, detail="canvas_session_not_found")
 

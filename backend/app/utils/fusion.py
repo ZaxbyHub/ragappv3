@@ -174,6 +174,8 @@ def rrf_fuse(
                 f"weights list has {len(weights)} items but {len(result_lists)} result lists were provided"
             )
         weight = weights[i] if weights else 1.0
+        if weight == 0:
+            continue
         seen_ids: set[str] = set()
         for rank, record in enumerate(results):
             uid = record.get("id", f"list_{i}_rank_{rank}")

@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { mockSettings } from "@/fixtures/settings";
 import { useSettingsStore } from "@/stores/useSettingsStore";
 import type { SettingsResponse, UpdateSettingsRequest } from "@/lib/api";
@@ -91,13 +92,15 @@ vi.mock("@/components/ui/tabs", async () => {
 
 import SettingsPage from "./SettingsPage";
 
-function renderPage() {
+function renderPage(initialUrl?: string) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
     <QueryClientProvider client={queryClient}>
-      <SettingsPage />
+      {initialUrl ? (
+        <MemoryRouter initialEntries={[initialUrl]}><SettingsPage /></MemoryRouter>
+      ) : <SettingsPage />}
     </QueryClientProvider>,
   );
 }
@@ -145,6 +148,11 @@ async function saveWithField(field: "embedding_model" | "chunk_size_chars") {
 }
 
 describe("SettingsPage reindex banner stickiness (issue #736/#833)", () => {
+  it("opens Maintenance when a diagnostic settings link is loaded directly", async () => {
+    renderPage("/settings?tab=maintenance&stuckRecord=draft-job:31");
+    expect(await screen.findByText("Maintenance actions", { exact: true })).toBeVisible();
+  });
+
   beforeEach(() => {
     mockGetSettings.mockReset().mockResolvedValue(mockSettings);
     mockTestConnections.mockReset().mockResolvedValue({});

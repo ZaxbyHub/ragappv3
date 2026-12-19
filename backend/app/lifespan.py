@@ -15,10 +15,15 @@ from typing import Union, get_args, get_origin
 
 from fastapi import FastAPI
 
-from app.api.routes.settings import PERSISTED_FUNCTIONAL_FIELDS
+from app.api.routes.settings import (
+    PERSISTED_FUNCTIONAL_FIELDS,
+    SettingsUpdate,
+    _same_editorial_origin,
+)
 from app.config import Settings, canonicalize_vector_metric, settings
 from app.middleware.logging import SensitiveFieldFilter
 from app.models.database import SQLiteConnectionPool, get_pool, run_migrations
+from app.models.db_lease import rearm_lease_executor, shutdown_lease_executor
 from app.models.migration_journal import MIGRATION_CONNECT_TIMEOUT_SECONDS
 from app.security import CSRFManager
 from app.services.audit_redaction import run_startup_audit_redaction
@@ -310,6 +315,7 @@ def _validation_key(key: str) -> str:
 # PERSISTED_FUNCTIONAL_FIELDS when either contract changes.
 _PERSISTED_VALIDATION_GROUPS = (
     ("chunk_size_chars", "chunk_overlap_chars"),
+    ("editorial_chat_url", "editorial_api_key"),
     (
         "jobs_heartbeat_interval_seconds",
         "jobs_lease_reclaim_timeout_seconds",
@@ -431,6 +437,7 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             # key survives restart (mirror of PERSISTED_FUNCTIONAL_FIELDS).
             "chat_api_key",
             "instant_api_key",
+            "editorial_api_key",
             "default_chat_mode",
             "ingestion_llm_mode",
             "instant_initial_retrieval_top_k",
@@ -580,6 +587,34 @@ def _load_persisted_settings(sqlite_path: str) -> None:
                 converted_pairs[key] = converted
             except Exception:
                 logger.warning("Failed to restore persisted setting %s", key)
+        editorial_fields = ("editorial_chat_url", "editorial_api_key")
+        editorial_values = {
+            name: converted_pairs[name] for name in editorial_fields
+            if name in converted_pairs
+        }
+        if editorial_values:
+            try:
+                editorial = SettingsUpdate(**editorial_values)
+                if editorial.editorial_chat_url:
+                    assert_url_safe(editorial.editorial_chat_url)
+                    if (
+                        editorial.editorial_api_key is None
+                        and settings.editorial_api_key
+                        and not _same_editorial_origin(
+                            editorial.editorial_chat_url, settings.editorial_chat_url
+                        )
+                    ):
+                        # A database-only URL cannot borrow an environment key
+                        # configured for a different provider.
+                        converted_pairs["editorial_api_key"] = ""
+                elif editorial.editorial_api_key and "editorial_chat_url" not in editorial_values:
+                    # A saved credential without its destination is ambiguous.
+                    converted_pairs.pop("editorial_api_key")
+                    logger.warning("Ignoring persisted Editorial credential without its endpoint")
+            except (ValueError, URLBlocked):
+                for name in editorial_fields:
+                    converted_pairs.pop(name, None)
+                logger.warning("Persisted Editorial endpoint or credential failed validation")
         if converted_pairs and _batch_validate_persisted(converted_pairs):
             for key, converted in converted_pairs.items():
                 setattr(settings, key, converted)
@@ -736,6 +771,10 @@ async def validate_fts_index(table) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown events."""
+    # Issue #1292: re-arm the request-connection executor FIRST. Shutdown stops it
+    # permanently, and an early failure below must not leave a later startup (or a
+    # second in-process lifespan) unable to submit request-connection work.
+    rearm_lease_executor()
     # Apply the configured log level to the root logger so application
     # ``logger.info(...)`` calls (e.g. the ``[query]`` retrieval-phase traces)
     # actually emit. Historically ``settings.log_level`` / ``LOG_LEVEL`` was
@@ -939,23 +978,17 @@ async def lifespan(app: FastAPI):
     # The await below genuinely blocks startup until the migration completes,
     # which is what the comment above promises. A failure still must not
     # brick boot (try/except below, unchanged).
+    app.state.upload_migration_error_count = 0
     try:
         from app.services.upload_path import migrate_uploads
 
         logger.info("Checking for upload migration...")
         _migration_started = time.monotonic()
-        await asyncio.to_thread(migrate_uploads, False)
-        # Record the outcome for readiness (#799 AC6): healthz reads this
-        # attribute and reports degraded (503) when a migration FAILED while
-        # the app deliberately continued ("continuing anyway" must stay
-        # observable to the health probe that exists to surface exactly
-        # this degradation). The readiness signal covers that RAISED path
-        # only: a PER-FILE migration error (a copy, a size mismatch, a row
-        # update) is logged at ERROR by the migration helper but is not
-        # reflected in readiness, because the migration result's failure list
-        # also carries benign skips (an unknown vault, an orphaned file, an
-        # existing destination) and the .migrated backups of files that
-        # already migrated -- it cannot be used as a readiness signal.
+        migration = await asyncio.to_thread(migrate_uploads, False)
+        # Publish only the count to the unauthenticated health probe. A
+        # raised migration still degrades readiness (#799 AC6); per-file
+        # errors are advisory (#1237).
+        app.state.upload_migration_error_count = len(migration.errors)
         app.state.upload_migration_ok = True
         logger.info(
             "Upload migration finished in %.1fs",
@@ -1880,6 +1913,36 @@ async def _finalize_turns_and_close_pool(app, remaining=None) -> tuple[bool, boo
         logger.warning(
             "Durable turn finalizer shutdown check failed: %s", type(exc).__name__
         )
+    # Issue #1292: stop accepting request-connection work and drain the lease
+    # executor BEFORE the pool closes, so no worker thread outlives the pool it
+    # borrowed from (Python's ThreadPoolExecutor joins its workers at interpreter
+    # exit, so a stranded one would also block shutdown). The join is bounded by
+    # the remaining aggregate budget: if it does not fit, the pool is left open
+    # rather than closed underneath a running worker.
+    lease_budget = remaining() if remaining is not None else None
+    try:
+        if lease_budget is None:
+            await asyncio.to_thread(shutdown_lease_executor)
+        elif lease_budget > 0:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(shutdown_lease_executor), timeout=lease_budget
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Request-connection executor drain exceeded the aggregate "
+                    "shutdown budget; leaving the pool open for its workers"
+                )
+                return turn_finalizers_drained, pool_closed
+        else:
+            logger.warning(
+                "Request-connection executor drain skipped: aggregate shutdown "
+                "budget exhausted; leaving the pool open for its workers"
+            )
+            return turn_finalizers_drained, pool_closed
+    except Exception:  # noqa: BLE001 — shutdown must not mask the envelope
+        logger.warning("db_lease_executor_shutdown_failed", exc_info=True)
+
     if turn_finalizers_drained:
         close_budget = remaining() if remaining is not None else None
         if close_budget is None:

@@ -667,7 +667,7 @@ curl -H "X-API-Key: ${HEALTH_CHECK_API_KEY:?set HEALTH_CHECK_API_KEY}" \
 | GET | `/api/auth/me` | Get current authenticated user profile |
 | PATCH | `/api/auth/me` | Update current user profile (full_name only; use POST /change-password for password) |
 | POST | `/api/auth/change-password` | Change current user's password (requires fingerprint-bound access token). Changing the password bumps the `password_changed_at` epoch, invalidating all previously-issued access tokens — users must re-authenticate. |
-| POST | `/api/auth/revoke-all` | Revoke all active sessions for the current user (admin+) |
+| DELETE | `/api/auth/refresh/sessions` | Revoke the signed-in user's other sessions and keep the current session |
 
 ### Service Accounts
 

@@ -27,6 +27,8 @@ from app.services.circuit_breaker import (
     is_outage_status,
     reranking_cb,
 )
+from app.services.egress_guard import authorize_request_url
+from app.services.model_provider_policy import ProviderPolicyError
 from app.services.ssrf import assert_url_safe
 from app.services.telemetry import (
     correlation_headers as _correlation_headers,
@@ -237,6 +239,8 @@ class RerankingService:
                 scored = await self._rerank_via_endpoint(query, texts, n)
             else:
                 scored = await self._rerank_local(query, texts, n)
+        except ProviderPolicyError:
+            raise
         except CircuitBreakerError as e:
             # Expected self-healing condition (reranker circuit open) — log at
             # WARNING with backend context so it's distinguishable from a
@@ -307,8 +311,16 @@ class RerankingService:
         equivalent to a single un-split request. At or below the cap the
         request is byte-identical to the historical single-shot call.
         """
-        url = f"{self.reranker_url}/rerank"
-        await asyncio.to_thread(assert_url_safe, self.reranker_url)
+        # One snapshot feeds every check and the POST below: a live settings
+        # update between the awaited checks must not split the destination
+        # the policy judged from the destination the request hits (#1443).
+        reranker_url = self.reranker_url
+        url = f"{reranker_url}/rerank"
+        # Draft-only authorizer runs BEFORE the DNS-capable SSRF check so a
+        # host this policy rejects never causes an outbound DNS lookup
+        # (SPEC §9.2 ordering contract, draft_provider_policy.py:49-52).
+        await authorize_request_url(url)
+        await asyncio.to_thread(assert_url_safe, reranker_url)
         if self._http_client is None:
             # SSRFSafeTransport re-validates the resolved IP at request time to
             # close the DNS-rebinding TOCTOU gap the per-call guard leaves open.
@@ -331,6 +343,10 @@ class RerankingService:
 
         merged: List[Tuple[int, float]] = []
         for offset, batch_texts, request_top_n in batches:
+            # Each text-bearing POST reauthorizes against CURRENT policy: a
+            # mid-operation allowlist revocation stops later batches before
+            # any further manuscript-derived text leaves.
+            await authorize_request_url(url)
             payload = {
                 "query": query,
                 "texts": batch_texts,

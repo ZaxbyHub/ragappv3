@@ -32,6 +32,7 @@ _RE_HASH8 = re.compile(r"^(?=[0-9a-f]{8}$)(?=[0-9a-f]*[a-f])[0-9a-f]{8}$")
 FALLBACK_SCORE_FLOOR = 0.5
 
 from app.config import settings  # noqa: E402
+from app.services.evidence_trace import record_stage  # noqa: E402
 from app.services.vector_store import VectorStoreError  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,55 @@ def attach_file_hashes(chunks, conn) -> None:
             chunk.metadata["_file_hash"] = None
             continue
         chunk.metadata["_file_hash"] = table_hash
+
+
+# Issue #1343: retrieval visibility shared by query(), the eval/source
+# helpers, the agentic RetrievalTool, MCP retrieval and POST /search.
+def indexed_file_ids_for(conn, vault_id: Optional[int]) -> Set[str]:
+    """File ids (as str) whose status is 'indexed', optionally per vault."""
+    if vault_id is not None:
+        rows = conn.execute(
+            "SELECT id FROM files WHERE status='indexed' AND vault_id=?", (vault_id,)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT id FROM files WHERE status='indexed'").fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def superseded_file_ids_for(conn, vault_id: Optional[int]) -> Set[str]:
+    """File ids (as str) hidden by a fully indexed successor in the same vault.
+
+    ``files.supersedes_file_id`` is set on the NEWER file and names the older
+    one. Only an ``indexed`` successor hides the older file; a ``partial``
+    successor leaves it retrievable (the currency warning covers that case).
+    """
+    sql = (
+        "SELECT DISTINCT old.id FROM files AS old "
+        "JOIN files AS new ON new.supersedes_file_id = old.id "
+        "AND new.vault_id = old.vault_id "
+        "WHERE new.status = 'indexed'"
+    )
+    params: Tuple[Any, ...] = ()
+    if vault_id is not None:
+        sql += " AND old.vault_id = ?"
+        params = (vault_id,)
+    return {str(row[0]) for row in conn.execute(sql, params).fetchall()}
+
+
+def exclude_superseded(
+    rows: List[Dict[str, Any]],
+    superseded_file_ids: Set[str],
+    keep_file_ids: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Drop raw search rows of superseded files (ledger stage ``supersession``).
+
+    ``keep_file_ids`` are files the caller explicitly selected
+    (``document_ids``): an explicit selection still retrieves a superseded file.
+    """
+    hidden = superseded_file_ids - (keep_file_ids or set())
+    kept = [row for row in rows if str(row.get("file_id", "")) not in hidden]
+    record_stage("supersession", kept)
+    return kept
 
 
 def _strip_reupload_hash(uid: str) -> str:
@@ -542,6 +592,7 @@ class DocumentRetrievalService:
         # When reranking has been applied, skip distance threshold — the reranker
         # score is the quality signal; _distance is stale.
         skip_distance_filter = reranked
+        visible_rows: List[Dict[str, Any]] = []
 
         for record in results:
             # Issue #13: Atomic visibility — skip chunks from non-indexed files
@@ -553,6 +604,7 @@ class DocumentRetrievalService:
                         chunk_file_id,
                     )
                     continue
+                visible_rows.append(record)
 
             distance = record.get("_distance")
             fts_sourced = False
@@ -679,6 +731,11 @@ class DocumentRetrievalService:
                 )
             )
 
+        # Issue #1343: evidence ledger stages (no-op unless a ledger is bound).
+        if indexed_file_ids is not None:
+            record_stage("visibility", visible_rows)
+        record_stage("threshold", sources)
+
         if distances:
             initial_count = len(distances)
             filtered_count = len(sources)
@@ -754,10 +811,12 @@ class DocumentRetrievalService:
                     settings.per_doc_chunk_cap,
                     settings.unique_docs_in_top_k,
                 )
+            record_stage("group_dedup", sources)
 
         # Apply window expansion if enabled
         if self.retrieval_window > 0:
             sources = await self.expand_window(sources)
+            record_stage("window_expand", sources)
 
         # When all results exceed threshold, signal no_match instead of returning top-k
         if input_count > 0 and len(sources) == 0:
