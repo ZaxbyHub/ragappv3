@@ -271,15 +271,17 @@ def _find_bash() -> str:
     if which is not None and "system32" not in which.replace("\\", "/").lower():
         return which
     for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
-              r"C:\Tools\MinGit\cmd\bash.exe", r"C:\Program Files\Git\bin\bash.exe",
+              r"C:\Tools\MinGit\cmd\bash.exe", r"C:\Tools\MinGit\ucrt64\bin\ash.exe",
+              r"C:\Program Files\Git\bin\bash.exe",
               r"C:\Program Files\Git\usr\bin\bash.exe"):
         if os.path.exists(p):
             return p
     for root in (r"C:\Tools\MinGit", r"C:\Program Files\Git"):
         if os.path.isdir(root):
             for dirpath, _dirnames, filenames in os.walk(root):
-                if "bash.exe" in filenames:
-                    return os.path.join(dirpath, "bash.exe")
+                for name in ("bash.exe", "ash.exe"):
+                    if name in filenames:
+                        return os.path.join(dirpath, name)
     sh = shutil.which("sh")
     if sh is not None:
         return sh
@@ -311,15 +313,18 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     shim = tmp_path / "shims"
     shim.mkdir(exist_ok=True)
     bash = _find_bash()
+    # The shims' shebang must name the shell that will actually run them:
+    # bash on dev boxes, busybox ash in the MinGit container image.
+    shell = Path(bash).stem
     if gh_succeeds:
         gh_body = (
-            "#!/usr/bin/env bash\n"
+            f"#!/usr/bin/env {shell}\n"
             'echo \'{"base": {"ref": "master"}, '
             '"head": {"sha": "cafe000000000000000000000000000000000000"}}\'\n'
             "exit 0\n"
         )
     else:
-        gh_body = "#!/usr/bin/env bash\necho 'gh: api down' >&2\nexit 3\n"
+        gh_body = f"#!/usr/bin/env {shell}\necho 'gh: api down' >&2\nexit 3\n"
     (shim / "gh").write_text(gh_body, encoding="utf-8")
     # Windows CreateProcess cannot exec an extensionless shebang script; a
     # .cmd twin on the same PATH dir lets the bare name resolve via PATHEXT.
@@ -329,7 +334,7 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
         )
     git_fail = "" if git_succeeds else "echo 'git: failed' >&2\nexit 128\n"
     (shim / "git").write_text(
-        "#!/usr/bin/env bash\n"
+        f"#!/usr/bin/env {shell}\n"
         f'echo "$*" >> "{git_calls_file}"\n'
         + git_fail
         + "exit 0\n",
@@ -339,7 +344,7 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     # workflow JSON fields from stdin (keyed on the -c program's argv, value
     # extracted from the actual payload).
     (shim / "python").write_text(
-        "#!/usr/bin/env bash\n"
+        f"#!/usr/bin/env {shell}\n"
         f'echo "$*" >> "{calls_file}"\n'
         "case \"$*\" in\n"
         "  *evaluate*) exit 0 ;;\n"
