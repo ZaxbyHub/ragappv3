@@ -274,6 +274,15 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     git_calls_file = str(tmp_path / "git.calls").replace("\\", "/")
     shim = tmp_path / "shims"
     shim.mkdir(exist_ok=True)
+    bash = shutil.which("bash")
+    if bash is None or "system32" in bash.replace("\\", "/").lower():
+        # Don't hardcode one Git install layout: the CI image ships MinGit
+        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
+        bash = next(
+            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
+            None,
+        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
     if gh_succeeds:
         gh_body = (
             "#!/usr/bin/env bash\n"
@@ -319,15 +328,6 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     for name in ("gh", "git", "python"):
         os.chmod(shim / name, (shim / name).stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    bash = shutil.which("bash")
-    if bash is None or "system32" in bash.replace("\\", "/").lower():
-        # Don't hardcode one Git install layout: the CI image ships MinGit
-        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
-        bash = next(
-            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
-                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
-            None,
-        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
     out_file = tmp_path / "github_output"
     env = {
         "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
