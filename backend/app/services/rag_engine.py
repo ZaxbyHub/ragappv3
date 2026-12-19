@@ -74,6 +74,7 @@ from app.services.llm_client import (
     thinking_endpoint_configured,
 )
 from app.services.memory_store import MemoryStore
+from app.services.model_provider_policy import ProviderPolicyError
 from app.services.prompt_builder import (
     CHAT_HISTORY_WINDOW,
     PromptBuilderService,
@@ -1728,6 +1729,8 @@ class RAGEngine:
                     logger.info("Follow-up rewrite applied")
                     retrieval_query = rewritten
                     trace.followup_rewrite = rewritten
+            except ProviderPolicyError:
+                raise
             except Exception as exc:  # noqa: BLE001 — defensive
                 logger.warning("Follow-up rewrite skipped: %s", exc)
 
@@ -1763,6 +1766,8 @@ class RAGEngine:
                         len(transformed_queries),
                     )
                 trace.transformed_queries = [t[1] for t in transformed_queries]
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query transformation failed (%s): %s, using original query only", type(e).__name__, e
@@ -1791,6 +1796,8 @@ class RAGEngine:
                         "Query plan: %s",
                         plan,
                     )
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query planner failed (%s): %s, query_plan left empty",
@@ -3632,6 +3639,8 @@ class RAGEngine:
                         len(deduped),
                         consolidated_success,
                     )
+                except ProviderPolicyError:
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "[_orchestrate_sub_query_retrieval] consolidated rerank "
@@ -3979,6 +3988,8 @@ class RAGEngine:
                         "[_execute_retrieval] After reranking: result_count=%d",
                         len(vector_results),
                     )
+                except ProviderPolicyError:
+                    raise
                 except Exception as e:
                     logger.warning("Reranking failed, using original results: %s", e)
                     # #715 T1-32-K-06: the rerank WAS attempted and failed —
@@ -4041,6 +4052,10 @@ class RAGEngine:
             raise
         except SearchSemaphoreTimeoutError:
             # Propagate search semaphore timeouts so callers can return 503
+            raise
+        except ProviderPolicyError:
+            # Draft-only egress denials must settle the compile with their
+            # policy code, never degrade to partial results (#1443).
             raise
         except Exception as search_error:
             # Handle paraphrase/search task failures - log and return empty results
@@ -5191,6 +5206,8 @@ class RAGEngine:
             try:
                 query_transformer = self._get_query_transformer(self.aux_llm_client)
                 transformed_queries = await query_transformer.transform(query)
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query transformation failed (%s): %s, using original query only",
@@ -5217,6 +5234,14 @@ class RAGEngine:
 
         query_embeddings: List[Tuple[str, List[float]]] = []
         variants_dropped: List[str] = []
+
+        # A policy denial wins over a coincident transient failure: a
+        # non-policy error on one variant must not mask a later variant's
+        # denial (#1443), so scan every gather result before the
+        # fatal/degrade split.
+        for result in raw_embeddings:
+            if isinstance(result, ProviderPolicyError):
+                raise result
 
         for (variant_label, _), result in zip(transformed_queries, raw_embeddings):
             if isinstance(result, BaseException):
@@ -5576,6 +5601,8 @@ class RAGEngine:
                         query, vault_id, limit
                     )
                 )
+            except ProviderPolicyError:
+                raise
             except Exception as exc:
                 logger.warning("retrieve_sources: document retrieval failed: %s", exc)
                 failed_kinds.add("document")
