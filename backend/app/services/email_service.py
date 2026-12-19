@@ -661,7 +661,7 @@ class EmailIngestionService:
         Returns:
             First matching vault name or None
         """
-        # Pattern for [VaultName] - captures content inside brackets
+        # First non-empty [VaultName] group (empty pairs such as "[]" are skipped)
         bracketed = _first_bracketed(subject)
         if bracketed is not None:
             return bracketed.strip()

@@ -136,3 +136,49 @@ def test_linear_growth(fn, make):
     t_large = _best_time(fn, large)
     # Quadratic growth would be ~16x for 4x input; allow generous slack.
     assert t_large / t_small < 6, (t_small, t_large)
+
+
+# --- entry-point pins: the public callers, not the private helpers ----------
+
+def test_markdown_link_masks_target_via_mask_excluded_spans():
+    text = "see [docs](https://example.com/a) now"
+    masked = draft_quality.mask_excluded_spans(text).masked
+    assert len(masked) == len(text)
+    assert "example.com" not in masked
+    assert masked.startswith("see [docs](") and masked.endswith(") now")
+
+
+def test_json_fence_extract_json_entry():
+    assert wiki_curator_client.extract_json('pre ```json\n{"a": 1}\n``` post') == {"a": 1}
+    assert wiki_curator_client.extract_json("```json\n[1, 2]\n```") == [1, 2]
+
+
+def test_nested_array_planner_entry():
+    planner = query_transformer.QueryPlanner.__new__(query_transformer.QueryPlanner)
+    assert planner._parse_plan_response('Plan: ["alpha", "beta"] done') == ["alpha", "beta"]
+    assert planner._parse_plan_response('x [["a"], ["b"]] y') == ["a"]
+
+
+def test_nested_array_bracket_only_still_raises_recursion_error():
+    # Bracket-only input is not valid JSON. The parse error is not caught, so
+    # RecursionError escapes from both public parsers. This pins that behaviour.
+    with pytest.raises(RecursionError):
+        wiki_curator_client.extract_json("[" * 100_000)
+    planner = query_transformer.QueryPlanner.__new__(query_transformer.QueryPlanner)
+    with pytest.raises(RecursionError):
+        planner._parse_plan_response("[" * 100_000)
+
+
+def test_mail_subject_vault_name_entry():
+    service = email_service.EmailIngestionService.__new__(email_service.EmailIngestionService)
+    assert service._extract_vault_name("[] [Vault] x") == "Vault"
+    assert service._extract_vault_name("Re: notes #Work") == "Work"
+    assert service._extract_vault_name("[ unclosed #tag") == "tag"
+    assert service._extract_vault_name("nothing here") is None
+
+
+def test_toc_leader_classification_entry():
+    toc = "Contents\nIntro .......... 1\nMethod ...... 2-4\nAppendix ...... iv"
+    assert content_classifiers.is_toc_only_text(toc)
+    assert content_classifiers.is_toc_text("Intro .......... 1\nMethod ...... 2-4\nAppendix ...... iv")
+    assert not content_classifiers.is_toc_only_text("Intro is 5 long.\nMore is 6 long.")
