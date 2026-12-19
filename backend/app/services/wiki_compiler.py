@@ -185,20 +185,21 @@ _ORG_POSSESSIVE_RE = re.compile(
 
 # Every role pattern above contains a literal "\s+is\s+" after the name. A sentence
 # without one cannot match any of them, so the three finditer scans are skipped.
-# Without this guard each scan restarts at every capitalised word of a long run
-# of names and is quadratic in the run length. Case-insensitive, so it is a superset.
-_ROLE_CANDIDATE_RE = re.compile(r"\s+is\s+", re.IGNORECASE)
+# The guards start with (?<!\s): an unanchored leading \s+ would be retried at every
+# whitespace position inside a whitespace run, which is quadratic. With the lookbehind
+# each guard only starts at the first whitespace of a run, so the search is linear.
+# Case-insensitive, so it is a superset of the patterns it guards.
+_ROLE_CANDIDATE_RE = re.compile(r"(?<!\s)\s+is\s+", re.IGNORECASE)
 
 # The tail of each role pattern (everything after the name group). If the tail does
 # not occur anywhere in the sentence, the pattern cannot match, so its finditer scan
-# is skipped. This avoids the quadratic restart when a long name run is followed by
-# an "is" that does not start a role claim. Same flags as the pattern it guards.
+# is skipped. Same lookbehind and flags as the pattern it guards.
 _ROLE_TAIL_RE = re.compile(
-    r"\s+is\s+(?:the\s+)?([A-Z]{2,})\s+"
+    r"(?<!\s)\s+is\s+(?:the\s+)?([A-Z]{2,})\s+"
     r"(?:Chief|Deputy|Director|Lead|Head|Manager|Officer|Coordinator|Supervisor|Chair|President|VP|Secretary|Administrator|Analyst|Specialist|Engineer)",
 )
-_PRONOUN_TAIL_RE = re.compile(r"\s+is\s+(?:his|her|their|its)\s+", re.IGNORECASE)
-_ORG_TAIL_RE = re.compile(r"\s+is\s+[A-Z][A-Z0-9]{1,}'s\s+", re.IGNORECASE)
+_PRONOUN_TAIL_RE = re.compile(r"(?<!\s)\s+is\s+(?:his|her|their|its)\s+", re.IGNORECASE)
+_ORG_TAIL_RE = re.compile(r"(?<!\s)\s+is\s+[A-Z][A-Z0-9]{1,}'s\s+", re.IGNORECASE)
 
 # Pronouns that indicate subject coreference — skip as standalone subjects
 _PRONOUN_SUBJECT_RE = re.compile(r"^(?:he|she|they|it|his|her|their|its)\b", re.IGNORECASE)
