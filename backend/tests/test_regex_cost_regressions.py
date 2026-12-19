@@ -120,7 +120,15 @@ def _best_time(fn, arg, repeats=9):
         (query_transformer._first_nested_array, lambda n: "[ " * n),
         (lambda s: list(draft_quality._MD_LINK_RE.finditer(s)), lambda n: "[" * n),
     ],
-    ids=["untrusted", "toc-ws", "toc-dots", "bracket", "fence", "nested", "md-link"],
+    ids=[
+        "untrusted_tag",
+        "toc_leader-ws",
+        "toc_leader-dots",
+        "mail_subject_bracket",
+        "json_fence",
+        "nested_array",
+        "markdown_link",
+    ],
 )
 def test_linear_growth(fn, make):
     small, large = make(20_000), make(80_000)
