@@ -180,7 +180,49 @@ _STRAIGHT_DOUBLE_QUOTE_RE = re.compile(r'"[^"\n]*"')
 _CURLY_DOUBLE_QUOTE_RE = re.compile(r"“[^”\n]*”")
 _CURLY_SINGLE_QUOTE_RE = re.compile(r"‘[^’\n]*’")
 _CITATION_LABEL_RE = re.compile(r"\[(?:S|M|W|K|D)\d+\]")
-_MD_LINK_RE = re.compile(r"\[[^\]\[]*\]\(([^)]*)\)")
+_BRACKET_RE = re.compile(r"[\[\]]")
+
+
+def _md_link_target_spans(text: str) -> list[tuple[int, int]]:
+    r"""Return (start, end) of the target in each ``[text](target)`` link.
+
+    Same matches as ``\[[^\]\[]*\]\(([^)]*)\)`` with finditer, computed in
+    linear time. A candidate start ``[`` needs the next ``]`` or ``[`` to be a
+    ``]`` followed by ``(``; the target then ends at the next ``)``. Both
+    "next" positions only move forward, so each is cached and the search
+    resumes where the last one ended instead of rescanning the text for every
+    ``[a](`` that has no closing ``)``.
+    """
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    bracket = None  # (searched_from, found_at or -1)
+    paren = None  # (searched_from, found_at or -1)
+
+    def next_bracket(p: int) -> int:
+        nonlocal bracket
+        if bracket is None or (bracket[1] != -1 and bracket[1] < p) or (bracket[1] == -1 and bracket[0] > p):
+            m = _BRACKET_RE.search(text, p)
+            bracket = (p, m.start() if m else -1)
+        return bracket[1]
+
+    def next_paren(p: int) -> int:
+        nonlocal paren
+        if paren is None or (paren[1] != -1 and paren[1] < p) or (paren[1] == -1 and paren[0] > p):
+            found = text.find(")", p)
+            paren = (p, found)
+        return paren[1]
+
+    i = text.find("[")
+    while i != -1:
+        j = next_bracket(i + 1)
+        if j != -1 and text[j] == "]" and j + 1 < n and text[j + 1] == "(":
+            k = next_paren(j + 2)
+            if k != -1:
+                spans.append((j + 2, k))
+                i = text.find("[", k + 1)
+                continue
+        i = text.find("[", i + 1)
+    return spans
 _URL_RE = re.compile(r"https?://\S+")
 _FRONT_MATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
 
@@ -343,8 +385,8 @@ def mask_excluded_spans(
     # Markdown link targets before bare citation labels: a citation-shaped
     # link label such as "[S1](https://...)" must still have its target
     # masked even though the bracket also matches the citation-label shape.
-    for m in _MD_LINK_RE.finditer(current()):
-        add(m.start(1), m.end(1), "link_target")
+    for start, end in _md_link_target_spans(current()):
+        add(start, end, "link_target")
 
     for m in _CITATION_LABEL_RE.finditer(current()):
         add(m.start(), m.end(), "citation_label")

@@ -75,8 +75,7 @@ def test_rewrites_match_originals_on_random_text(seed):
         assert email_service._first_bracketed(text) == _orig_bracketed(text), text
         assert wiki_curator_client._json_fence_body(text) == _orig_json_fence(text), text
         assert query_transformer._first_nested_array(text) == _orig_nested_array(text), text
-        got = [(m.start(1), m.end(1)) for m in draft_quality._MD_LINK_RE.finditer(text)]
-        assert got == _orig_md_links(text), text
+        assert draft_quality._md_link_target_spans(text) == _orig_md_links(text), text
 
 
 def test_untrusted_tag_pins():
@@ -118,7 +117,7 @@ def _best_time(fn, arg, repeats=9):
         (email_service._first_bracketed, lambda n: "[" * n),
         (wiki_curator_client._json_fence_body, lambda n: "```[" * (n // 4)),
         (query_transformer._first_nested_array, lambda n: "[ " * n),
-        (lambda s: list(draft_quality._MD_LINK_RE.finditer(s)), lambda n: "[" * n),
+        (draft_quality._md_link_target_spans, lambda n: "[a](" * (n // 4)),
     ],
     ids=[
         "untrusted_tag",
