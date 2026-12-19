@@ -180,7 +180,7 @@ _STRAIGHT_DOUBLE_QUOTE_RE = re.compile(r'"[^"\n]*"')
 _CURLY_DOUBLE_QUOTE_RE = re.compile(r"“[^”\n]*”")
 _CURLY_SINGLE_QUOTE_RE = re.compile(r"‘[^’\n]*’")
 _CITATION_LABEL_RE = re.compile(r"\[(?:S|M|W|K|D)\d+\]")
-_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]*)\)")
+_MD_LINK_RE = re.compile(r"\[[^\]\[]*\]\(([^)]*)\)")
 _URL_RE = re.compile(r"https?://\S+")
 _FRONT_MATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
 

@@ -34,6 +34,7 @@ balanced-brace scan, and trailing-prose strip in order.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import logging
 import re
@@ -337,7 +338,37 @@ class CuratorClient:
 # (and so it's easy to unit test without standing up a CuratorClient).
 # ---------------------------------------------------------------------------
 
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
+def _json_fence_body(raw: str) -> Optional[str]:
+    """Body of the first ```` ```(json)? {...} or [...] ``` ```` fence.
+
+    Same match as ``re.search(r"```(?:json)?\\s*(\\{.*?\\}|\\[.*?\\])\\s*```", raw, re.S)``
+    but linear. A body ends at the first ``}`` (or ``]``) that is followed by
+    optional whitespace and a closing fence; those closers are found once, and
+    each opener is answered with a bisect.
+    """
+    n = len(raw)
+    closers: dict[str, list[int]] = {"}": [], "]": []}
+    for q, ch in enumerate(raw):
+        if ch in closers:
+            j = q + 1
+            while j < n and raw[j].isspace():
+                j += 1
+            if raw.startswith("```", j):
+                closers[ch].append(q)
+    i = raw.find("```")
+    while i >= 0:
+        k = i + 3
+        if raw.startswith("json", k):
+            k += 4
+        while k < n and raw[k].isspace():
+            k += 1
+        if k < n and raw[k] in "{[":
+            ends = closers["}" if raw[k] == "{" else "]"]
+            idx = bisect.bisect_right(ends, k)
+            if idx < len(ends):
+                return raw[k:ends[idx] + 1]
+        i = raw.find("```", i + 1)
+    return None
 
 
 def extract_json(text: str) -> Optional[Any]:
@@ -359,10 +390,10 @@ def extract_json(text: str) -> Optional[Any]:
     except json.JSONDecodeError:
         pass
     # 2. ```json fenced block.
-    m = _JSON_FENCE_RE.search(raw)
-    if m:
+    body = _json_fence_body(raw)
+    if body is not None:
         try:
-            return json.loads(m.group(1))
+            return json.loads(body)
         except json.JSONDecodeError:
             pass
     # 3. Balanced-brace scan.

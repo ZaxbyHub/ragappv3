@@ -1,5 +1,6 @@
 """Query transformation and planning services."""
 
+import bisect
 import hashlib
 import hmac
 import json
@@ -42,6 +43,36 @@ MAX_PLAN_SUBQUERIES = 5
 # ------------------------------------------------------------------
 # Simple-query heuristic for the no-over-decompose guard
 # ------------------------------------------------------------------
+
+
+def _first_nested_array(text: str) -> Optional[str]:
+    """First match of ``\\[\\s*\\[.*?\\]\\s*\\]`` (DOTALL) in ``text``, in linear time.
+
+    Each ``]`` that is followed by whitespace and another ``]`` closes a match,
+    so those closers are found once and each ``[[`` opener is answered with a
+    bisect.
+    """
+    n = len(text)
+    closers: list[tuple[int, int]] = []  # (q, r): text[q] and text[r] are both ']'
+    for q, ch in enumerate(text):
+        if ch == "]":
+            j = q + 1
+            while j < n and text[j].isspace():
+                j += 1
+            if j < n and text[j] == "]":
+                closers.append((q, j))
+    starts = [q for q, _ in closers]
+    s = text.find("[")
+    while s >= 0:
+        t = s + 1
+        while t < n and text[t].isspace():
+            t += 1
+        if t < n and text[t] == "[":
+            idx = bisect.bisect_left(starts, t + 1)
+            if idx < len(closers):
+                return text[s:closers[idx][1] + 1]
+        s = text.find("[", s + 1)
+    return None
 
 
 def _is_simple_query(query: str) -> bool:
@@ -1677,10 +1708,10 @@ class QueryPlanner:
         # Try to extract a JSON array from any position in the text.
         # This handles both nested arrays (nested_match) and bare flat arrays.
         # First: nested arrays [[...]]
-        nested_match = re.search(r"\[\s*\[.*?\]\s*\]", text, re.DOTALL)
-        if nested_match:
+        nested_text = _first_nested_array(text)
+        if nested_text is not None:
             try:
-                parsed = json.loads(nested_match.group(0))
+                parsed = json.loads(nested_text)
                 if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
                     return parsed
             except json.JSONDecodeError:
