@@ -119,7 +119,11 @@ DRAFT_SENSITIVE_ALLOWED_MODEL_ORIGINS=
   membership in the other.
 
 An administrator must populate at least `DRAFT_ALLOWED_MODEL_ORIGINS` before any
-compile can succeed.
+compile can succeed. The same allowlist also governs retrieval-stage egress: the
+query-rewrite (aux) LLM, embedding service (including any serving-generation identity
+origin active during a staged rebuild), and a configured remote reranker. If one of
+these origins is not allowlisted on the applicable tier, the compile fails closed
+with a provider-policy error before sending text to that destination.
 
 **Normalization and matching rules** (`backend/app/services/draft_provider_policy.py`):
 
