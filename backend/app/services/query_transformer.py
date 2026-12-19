@@ -16,6 +16,7 @@ from app.services.llm_client import (
     auxiliary_chat_completion,
     no_think_call_kwargs,
 )
+from app.services.model_provider_policy import ProviderPolicyError
 from app.services.redis_io import redis_call
 
 logger = logging.getLogger(__name__)
@@ -1300,6 +1301,8 @@ class QueryTransformer:
                 else:
                     variants: List[Tuple[str, str]] = [('original', query)]
 
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query transformation failed: %s, using original query only", e
@@ -1470,6 +1473,8 @@ class QueryTransformer:
                 temperature=settings.query_transform_temperature,
                 **no_think_call_kwargs(self._llm_client),
             )
+        except ProviderPolicyError:
+            raise
         except Exception as exc:  # noqa: BLE001 — defensive
             logger.warning("Follow-up rewrite failed: %s", exc)
             return None
@@ -1538,6 +1543,8 @@ class QueryTransformer:
             logger.debug("HyDE passage generated for query '%s'", query[:60])
             logger.info("HyDE passage generated")
             return response
+        except ProviderPolicyError:
+            raise
         except Exception as e:
             logger.warning("HyDE generation failed: %s", e)
             return None
@@ -1825,6 +1832,8 @@ class QueryPlanner:
                 temperature=0.0,
                 **no_think_call_kwargs(self._llm_client),
             )
+        except ProviderPolicyError:
+            raise
         except Exception as e:
             logger.warning("QueryPlanner LLM call failed: %s", e)
             return [query]
