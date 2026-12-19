@@ -25,6 +25,12 @@ def test_long_name_run_without_is_is_linear_time():
     assert _cpu_seconds(lambda: extract_entities_from_text(text)) < 0.5
 
 
+def test_long_name_run_before_non_role_is_is_linear_time():
+    # "is his deputy" has no org-role tail, so the ROLE and ORG scans are skipped.
+    text = " ".join(["Abcd"] * 4000) + " is his deputy."
+    assert _cpu_seconds(lambda: extract_entities_from_text(text)) < 0.5
+
+
 def test_sentence_without_is_extracts_nothing_from_role_patterns():
     result = extract_entities_from_text(
         "Justice Sakyi, Major Justin Woods and Alice Smith attended the AFOMIS Chief briefing."

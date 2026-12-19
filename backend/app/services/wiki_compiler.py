@@ -189,6 +189,17 @@ _ORG_POSSESSIVE_RE = re.compile(
 # of names and is quadratic in the run length. Case-insensitive, so it is a superset.
 _ROLE_CANDIDATE_RE = re.compile(r"\s+is\s+", re.IGNORECASE)
 
+# The tail of each role pattern (everything after the name group). If the tail does
+# not occur anywhere in the sentence, the pattern cannot match, so its finditer scan
+# is skipped. This avoids the quadratic restart when a long name run is followed by
+# an "is" that does not start a role claim. Same flags as the pattern it guards.
+_ROLE_TAIL_RE = re.compile(
+    r"\s+is\s+(?:the\s+)?([A-Z]{2,})\s+"
+    r"(?:Chief|Deputy|Director|Lead|Head|Manager|Officer|Coordinator|Supervisor|Chair|President|VP|Secretary|Administrator|Analyst|Specialist|Engineer)",
+)
+_PRONOUN_TAIL_RE = re.compile(r"\s+is\s+(?:his|her|their|its)\s+", re.IGNORECASE)
+_ORG_TAIL_RE = re.compile(r"\s+is\s+[A-Z][A-Z0-9]{1,}'s\s+", re.IGNORECASE)
+
 # Pronouns that indicate subject coreference — skip as standalone subjects
 _PRONOUN_SUBJECT_RE = re.compile(r"^(?:he|she|they|it|his|her|their|its)\b", re.IGNORECASE)
 
@@ -256,9 +267,12 @@ def extract_entities_from_text(text: str) -> ExtractionResult:
 
         # The role scans below cannot match without "\s+is\s+" in the sentence.
         role_candidate = _ROLE_CANDIDATE_RE.search(sentence) is not None
+        poss_candidate = role_candidate and _ORG_TAIL_RE.search(sentence) is not None
+        role_tail_candidate = role_candidate and _ROLE_TAIL_RE.search(sentence) is not None
+        pronoun_candidate = role_candidate and _PRONOUN_TAIL_RE.search(sentence) is not None
 
         # 2. Org possessive: "Person is ORG's Role" — finditer for all matches
-        for poss_match in (_ORG_POSSESSIVE_RE.finditer(sentence) if role_candidate else ()):
+        for poss_match in (_ORG_POSSESSIVE_RE.finditer(sentence) if poss_candidate else ()):
             person = _extract_name_with_title(poss_match.group(1))
             org = poss_match.group(2).upper()
             role = poss_match.group(3).strip().lower()
@@ -274,7 +288,7 @@ def extract_entities_from_text(text: str) -> ExtractionResult:
 
         # 3. Explicit role with org acronym: "[Person] is the [ORG] [Role]"
         # Uses finditer so multiple role clauses in one sentence are all captured.
-        for role_match in (_ROLE_RE.finditer(sentence) if role_candidate else ()):
+        for role_match in (_ROLE_RE.finditer(sentence) if role_tail_candidate else ()):
             person = _extract_name_with_title(role_match.group(1))
             org = role_match.group(2).strip()  # already uppercase-only by regex
             role = role_match.group(3).strip().lower()
@@ -290,7 +304,7 @@ def extract_entities_from_text(text: str) -> ExtractionResult:
 
         # 4. Pronoun-subject role: "[Person] is his/her/their [Role]"
         # Also uses finditer; dedup prevents double-counting overlap with ROLE_RE.
-        for pronoun_match in (_PRONOUN_ROLE_RE.finditer(sentence) if role_candidate else ()):
+        for pronoun_match in (_PRONOUN_ROLE_RE.finditer(sentence) if pronoun_candidate else ()):
             person = _extract_name_with_title(pronoun_match.group(1))
             role = pronoun_match.group(2).strip().lower()
             if current_org_context:
