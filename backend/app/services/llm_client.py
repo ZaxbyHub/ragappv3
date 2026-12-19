@@ -1265,6 +1265,14 @@ class LLMClient:
                 metrics_sink.update(metrics)
             return content
         except ProviderPolicyError:
+            # Terminal metrics state for the denial, mirroring the sibling
+            # error handlers below, so a denial never leaves this client's
+            # last_metrics reporting an in-flight request (#1443).
+            self.last_metrics = {
+                "provider_url": self.base_url,
+                "model": self.model,
+                "status": "provider_policy_denied",
+            }
             raise
         except CircuitBreakerError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "circuit_open"}

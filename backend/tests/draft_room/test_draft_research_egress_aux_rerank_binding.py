@@ -13,16 +13,10 @@ _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.join(_TEST_DIR, ".."))
 
-import test_draft_research_egress_allowlist as egress_tests  # noqa: E402
-from test_draft_pipeline import (  # noqa: E402
-    FakeClock,
-    FakeModel,
-    PipelineTestBase,
-    happy_responses,
-)
 from test_rag_engine import FakeMemoryStore  # noqa: E402
 
 from app.config import settings  # noqa: E402
+from app.services import reranking as reranking_module  # noqa: E402
 from app.services.draft_pipeline import CompileFailure, PipelineDeps, run_compile
 from app.services.draft_provider_policy import (  # noqa: E402
     ProviderPolicyError,
@@ -35,6 +29,15 @@ from app.services.egress_guard import (  # noqa: E402
 from app.services.llm_client import LLMClient  # noqa: E402
 from app.services.rag_engine import RAGEngine  # noqa: E402
 from app.services.reranking import RerankingService  # noqa: E402
+from draft_room import (
+    test_draft_research_egress_allowlist as egress_tests,  # noqa: E402
+)
+from draft_room.test_draft_pipeline import (  # noqa: E402
+    FakeClock,
+    FakeModel,
+    PipelineTestBase,
+    happy_responses,
+)
 
 CHAT_ORIGIN = egress_tests.CHAT_ORIGIN
 AUX_ORIGIN = egress_tests.AUX_ORIGIN
@@ -262,6 +265,116 @@ class TestRerankBatchRevocation(unittest.IsolatedAsyncioTestCase):
             [f"{remote_origin}/rerank"] * 3,  # 1 pre-SSRF + 2 per-batch
         )
         self.assertEqual(post_calls[0][1], ["first candidate passage"])
+
+
+class TestRerankUrlSnapshot(unittest.IsolatedAsyncioTestCase):
+    """The SSRF check, authorizations and POST must share one URL snapshot.
+
+    A live settings update DURING the awaited authorize must not split the
+    destination the policy judged from the destination the request hits
+    (#1443): reranking.py snapshots reranker_url once so the awaited policy
+    checks and the POST all observe the same URL.
+    """
+
+    async def test_ssrf_check_and_post_share_one_url_snapshot(self):
+        url_patch = patch.object(settings, "reranker_url", RERANK_ORIGIN)
+        url_patch.start()
+        self.addCleanup(url_patch.stop)
+        local_patch = patch.object(settings, "allow_local_services", True)
+        local_patch.start()
+        self.addCleanup(local_patch.stop)
+        reranker = RerankingService()
+        self.addAsyncCleanup(reranker.close)
+
+        ssrf_checked: list[str] = []
+        real_assert_url_safe = reranking_module.assert_url_safe
+
+        def recording_assert_url_safe(url: str):
+            ssrf_checked.append(str(url))
+            return real_assert_url_safe(url)
+
+        ssrf_patch = patch.object(
+            reranking_module, "assert_url_safe", recording_assert_url_safe
+        )
+        ssrf_patch.start()
+        self.addCleanup(ssrf_patch.stop)
+
+        post_calls: list[str] = []
+
+        async def record_post(url: str, payload: dict):
+            post_calls.append(str(url))
+            return [
+                {"index": index, "score": 1.0 - index / 10}
+                for index in range(len(payload["texts"]))
+            ]
+
+        reranker._post_rerank_batch = record_post
+
+        async def authorize_and_move(url: str) -> None:
+            # Mutates the LIVE setting inside the awaited authorize — the
+            # exact window where a re-read of reranker_url would split the
+            # SSRF-validated URL from the POST target.
+            settings.reranker_url = RERANK_NEXT_ORIGIN
+
+        token = set_egress_authorizer(authorize_and_move)
+        chunks = [
+            {"text": "first candidate passage"},
+            {"text": "second candidate passage"},
+        ]
+        try:
+            await reranker.rerank("manuscript-derived query", chunks, top_n=2)
+        finally:
+            reset_egress_authorizer(token)
+
+        self.assertEqual(
+            ssrf_checked,
+            [RERANK_ORIGIN],
+            "the SSRF check must judge the same snapshot the authorize judged; "
+            f"checked: {ssrf_checked!r}",
+        )
+        self.assertEqual(
+            post_calls,
+            [f"{RERANK_ORIGIN}/rerank"],
+            f"the POST must hit the snapshotted URL; posted: {post_calls!r}",
+        )
+
+
+class TestAuxPostDenialMetrics(unittest.IsolatedAsyncioTestCase):
+    """A policy denial at the aux POST must leave terminal client metrics.
+
+    Every sibling error handler records a terminal status (circuit_open,
+    timeout); the ProviderPolicyError handler must do the same instead of
+    leaving last_metrics reporting an in-flight request (#1443).
+    """
+
+    async def test_policy_denial_sets_terminal_metrics(self):
+        local_patch = patch.object(settings, "allow_local_services", True)
+        local_patch.start()
+        self.addCleanup(local_patch.stop)
+        client = LLMClient(base_url=AUX_ORIGIN, model="offline-aux")
+        self.addAsyncCleanup(client.close)
+
+        async def deny(url: str) -> None:
+            raise ProviderPolicyError(
+                "denied by the test authorizer",
+                code="provider_origin_not_allowed",
+            )
+
+        token = set_egress_authorizer(deny)
+        try:
+            with self.assertRaises(ProviderPolicyError) as caught:
+                await client.chat_completion(
+                    [{"role": "user", "content": "manuscript-derived query"}]
+                )
+        finally:
+            reset_egress_authorizer(token)
+
+        self.assertEqual(caught.exception.code, "provider_origin_not_allowed")
+        self.assertEqual(
+            client.last_metrics.get("status"),
+            "provider_policy_denied",
+            f"the denial must record terminal metrics; got {client.last_metrics!r}",
+        )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Pin Draft Room embedding egress to the destination it authorized."""
 
+import asyncio
 import os
 import sys
 from datetime import datetime, timezone
@@ -9,13 +10,6 @@ _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.join(_TEST_DIR, ".."))
 
-import test_draft_research_egress_allowlist as egress_tests  # noqa: E402
-from test_draft_pipeline import (  # noqa: E402
-    FakeClock,
-    FakeModel,
-    PipelineTestBase,
-    happy_responses,
-)
 from test_rag_engine import FakeMemoryStore, FakeVectorStore
 
 from app.config import settings
@@ -25,8 +19,30 @@ from app.services.draft_pipeline import (
     PipelineDeps,
     run_compile,
 )
-from app.services.embeddings import EmbeddingIdentity, EmbeddingService
+from app.services.draft_provider_policy import (
+    ProviderPolicyError,
+    assert_provider_allowed,
+)
+from app.services.egress_guard import (
+    reset_egress_authorizer,
+    set_egress_authorizer,
+)
+from app.services.embeddings import (
+    EmbeddingIdentity,
+    EmbeddingService,
+    _EmbeddingRequestConfig,
+    _pinned_request_config,
+)
 from app.services.rag_engine import RAGEngine
+from draft_room import (
+    test_draft_research_egress_allowlist as egress_tests,  # noqa: E402
+)
+from draft_room.test_draft_pipeline import (  # noqa: E402
+    FakeClock,
+    FakeModel,
+    PipelineTestBase,
+    happy_responses,
+)
 
 AUX_ORIGIN = egress_tests.AUX_ORIGIN
 CHAT_ORIGIN = egress_tests.CHAT_ORIGIN
@@ -168,9 +184,26 @@ class TestDraftResearchEgressDestinationBinding(PipelineTestBase):
             "authorized retrieval must flow into the research evidence snapshot; "
             f"snapshot rows: {[tuple(row) for row in rows]!r}",
         )
-        self.assertTrue(
-            failure is None or failure.code != "provider_origin_not_allowed",
+        self.assertIsNotNone(
+            failure,
+            "the outline sentinel must stop the compile after research retrieval",
+        )
+        self.assertNotEqual(
+            failure.code,
+            "provider_origin_not_allowed",
             f"the authorized destination should remain usable: {failure!r}",
+        )
+        self.assertEqual(
+            failure.code,
+            "provider_unavailable",
+            f"the outline sentinel must settle provider_unavailable deterministically: {failure!r}",
+        )
+        # Same-task isolation check: the gate's finally must reset the
+        # embedding pin, so a later non-draft embed in this context is never
+        # pinned to the draft's captured destination (#1443).
+        self.assertIsNone(
+            _pinned_request_config.get(),
+            "the retrieval gate must reset the embedding pin after retrieval",
         )
 
     async def test_capture_failure_fails_compile_closed(self):
@@ -214,10 +247,14 @@ class TestDraftResearchEgressDestinationBinding(PipelineTestBase):
 
         service._embed_with_prefix = record_embed_attempt
         original_capture = service.capture_request_config
+        captured_configs: list[object] = []
 
         async def capture_then_change_destination():
             config = await original_capture()
-            self.assertIsNone(config)
+            # Record instead of asserting here: an AssertionError raised
+            # inside this capture callback would be swallowed by the
+            # pipeline's capture-side fail-closed handler, not fail the test.
+            captured_configs.append(config)
             settings.ollama_embedding_url = DENIED_EMBED_URL
             return config
 
@@ -248,6 +285,11 @@ class TestDraftResearchEgressDestinationBinding(PipelineTestBase):
         self.assertEqual(request_records, [])
         self.assertEqual(embed_attempts, [])
         self.assertEqual(settings.ollama_embedding_url, DENIED_EMBED_URL)
+        self.assertEqual(len(captured_configs), 1)
+        self.assertIsNone(
+            captured_configs[0],
+            "the unconfigured embedder must capture no destination config",
+        )
 
     async def test_midfacet_capture_failure_preserves_code(self):
         allowlist_patch = patch.object(
@@ -327,6 +369,80 @@ class TestDraftResearchEgressDestinationBinding(PipelineTestBase):
         self.assertEqual(embed_attempts, [])
         stage_names = [stage.stage for stage in self._stages()]
         self.assertIn("research", stage_names)
+
+    async def test_pinned_embed_post_denied_after_revocation(self):
+        """A revoked pinned destination must be denied at the embed POST itself.
+
+        The REAL EmbeddingService pinned branches authorize ``pinned.url``
+        before every embed (embeddings.py embed_single/embed_passage). This
+        check pins the service to a destination the allowlist does not
+        contain and asserts the denial fires with zero HTTP POSTs — removing
+        the per-POST authorize from either pinned branch makes this RED (the
+        embed would POST to the revoked destination).
+        """
+        service = EmbeddingService(validate_url=False)
+        self.addAsyncCleanup(service._client.aclose)
+        request_records: list[tuple[str, object]] = []
+
+        async def record_post(url, *, json, **kwargs):
+            request_records.append((str(url), json))
+
+            class Response:
+                status_code = 200
+                text = ""
+
+                @staticmethod
+                def json():
+                    return {"embedding": [0.1, 0.2]}
+
+            return Response()
+
+        service._client.post = record_post
+        denied_config = _EmbeddingRequestConfig(
+            url=DENIED_EMBED_URL,
+            mode="ollama",
+            ollama_style=None,
+            model="offline-identity-model",
+            doc_prefix="",
+            query_prefix="",
+        )
+        allowlist_patch = patch.object(
+            settings,
+            "draft_allowed_model_origins",
+            [CHAT_ORIGIN, AUX_ORIGIN, LIVE_EMBED_ORIGIN],
+        )
+        allowlist_patch.start()
+        self.addCleanup(allowlist_patch.stop)
+
+        # Production installs the request-time authorizer for the whole
+        # gated retrieval; mirror that here, or authorize_request_url is a
+        # no-op and the pinned branch would never deny.
+        async def authorize(url: str) -> None:
+            await asyncio.to_thread(
+                assert_provider_allowed, url, sensitive=False
+            )
+
+        authorizer_token = set_egress_authorizer(authorize)
+        try:
+            for embed_call in (service.embed_single, service.embed_passage):
+                pin_token = _pinned_request_config.set(denied_config)
+                try:
+                    with self.assertRaises(ProviderPolicyError) as caught:
+                        await embed_call("manuscript-derived query text")
+                finally:
+                    _pinned_request_config.reset(pin_token)
+                self.assertEqual(
+                    caught.exception.code,
+                    "provider_origin_not_allowed",
+                )
+        finally:
+            reset_egress_authorizer(authorizer_token)
+        self.assertEqual(
+            request_records,
+            [],
+            "the revoked pinned destination must record zero HTTP POSTs; "
+            f"recorded: {request_records!r}",
+        )
 
 if __name__ == "__main__":
     import unittest

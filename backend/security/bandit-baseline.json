@@ -3721,7 +3721,7 @@
       },
       "issue_severity": "HIGH",
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 807,
+      "line_number": 823,
       "line_range": [
         807
       ],
@@ -3741,7 +3741,7 @@
       },
       "issue_severity": "HIGH",
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 808,
+      "line_number": 824,
       "line_range": [
         808
       ],
@@ -3761,7 +3761,7 @@
       },
       "issue_severity": "HIGH",
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 809,
+      "line_number": 825,
       "line_range": [
         809
       ],
@@ -3781,7 +3781,7 @@
       },
       "issue_severity": "HIGH",
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 810,
+      "line_number": 826,
       "line_range": [
         810
       ],
@@ -3801,10 +3801,10 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1660,
+      "line_number": 1694,
       "line_range": [
-        1660,
-        1661
+        1694,
+        1695
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
@@ -4057,7 +4057,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2171,
+      "line_number": 2178,
       "line_range": [
         2170,
         2171,
@@ -4081,7 +4081,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2172,
+      "line_number": 2179,
       "line_range": [
         2170,
         2171,
@@ -4105,7 +4105,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2173,
+      "line_number": 2180,
       "line_range": [
         2170,
         2171,
@@ -4129,7 +4129,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2325,
+      "line_number": 2332,
       "line_range": [
         2324,
         2325,
@@ -4153,7 +4153,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2326,
+      "line_number": 2333,
       "line_range": [
         2324,
         2325,
@@ -4177,7 +4177,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2327,
+      "line_number": 2334,
       "line_range": [
         2324,
         2325,
@@ -4201,7 +4201,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2376,
+      "line_number": 2383,
       "line_range": [
         2375,
         2376,
@@ -4225,7 +4225,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2377,
+      "line_number": 2384,
       "line_range": [
         2375,
         2376,
@@ -4249,7 +4249,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 2378,
+      "line_number": 2385,
       "line_range": [
         2375,
         2376,
@@ -4273,7 +4273,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4072,
+      "line_number": 4087,
       "line_range": [
         4071,
         4072,
@@ -4297,7 +4297,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4073,
+      "line_number": 4088,
       "line_range": [
         4071,
         4072,
@@ -4321,7 +4321,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4074,
+      "line_number": 4089,
       "line_range": [
         4071,
         4072,
@@ -4345,7 +4345,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4648,
+      "line_number": 4663,
       "line_range": [
         4647,
         4648,
@@ -4369,7 +4369,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4649,
+      "line_number": 4664,
       "line_range": [
         4647,
         4648,
@@ -4393,7 +4393,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4650,
+      "line_number": 4665,
       "line_range": [
         4647,
         4648,
@@ -4417,7 +4417,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4825,
+      "line_number": 4840,
       "line_range": [
         4824,
         4825,
@@ -4441,7 +4441,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4826,
+      "line_number": 4841,
       "line_range": [
         4824,
         4825,
@@ -4465,7 +4465,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4827,
+      "line_number": 4842,
       "line_range": [
         4824,
         4825,
@@ -4489,7 +4489,7 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: '0'",
-      "line_number": 4846,
+      "line_number": 4861,
       "line_range": [
         4843,
         4844,
@@ -4513,7 +4513,7 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 4940,
+      "line_number": 4955,
       "line_range": [
         4940,
         4941,

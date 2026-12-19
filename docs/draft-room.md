@@ -125,6 +125,15 @@ origin active during a staged rebuild), and a configured remote reranker. If one
 these origins is not allowlisted on the applicable tier, the compile fails closed
 with a provider-policy error before sending text to that destination.
 
+Two retrieval-stage behaviors matter when tuning this allowlist: the aux LLM origin
+is checked on every retrieval-seam invocation even when query transformation is
+disabled (the lane is wired unconditionally), and an embedding service that cannot
+resolve its destination — unconfigured, or a capture failure — fails the compile
+with `retrieval_unavailable` rather than `research_blocked`. A mid-operation
+allowlist revocation (for example a settings write between two reranker batches)
+settles the compile with the provider-policy error instead of degrading to partial
+results.
+
 **Normalization and matching rules** (`backend/app/services/draft_provider_policy.py`):
 
 - Entries must be exact `http://host:port` or `https://host:port` origins — no

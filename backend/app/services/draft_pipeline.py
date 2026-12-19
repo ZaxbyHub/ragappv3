@@ -1410,31 +1410,29 @@ class _CompileRun:
 
         embedding_service = engine.embedding_service
         capture_config = getattr(embedding_service, "capture_request_config", None)
-        if capture_config is not None:
-            try:
-                pinned_config = await capture_config()
-            except Exception:
-                # A capture-side failure is a fail-closed condition, never a
-                # license to delegate unpinned (the config could become
-                # resolvable — and unauthorized — before the embed).
-                pinned_config = None
-            if pinned_config is not None:
-                origins.append(pinned_config.url)
-            else:
-                raise CompileFailure(
-                    CODE_RETRIEVAL_UNAVAILABLE,
-                    retryable=False,
-                    message="embedding destination could not be resolved for retrieval",
-                )
-        else:
-            effective_urls = getattr(embedding_service, "effective_egress_urls", None)
-            if effective_urls is not None:
-                origins.extend(await effective_urls())
-            else:
-                # Compatibility for older engine doubles without the public seam.
-                embedding_url = getattr(embedding_service, "embeddings_url", None)
-                if embedding_url:
-                    origins.append(embedding_url)
+        if capture_config is None:
+            # Fail closed: a service without the capture seam cannot prove the
+            # destination its embeds will target, so retrieval must never
+            # proceed unpinned (#1443).
+            raise CompileFailure(
+                CODE_RETRIEVAL_UNAVAILABLE,
+                retryable=False,
+                message="embedding service does not expose the capture seam",
+            )
+        try:
+            pinned_config = await capture_config()
+        except Exception:
+            # A capture-side failure is a fail-closed condition, never a
+            # license to delegate unpinned (the config could become
+            # resolvable — and unauthorized — before the embed).
+            pinned_config = None
+        if pinned_config is None:
+            raise CompileFailure(
+                CODE_RETRIEVAL_UNAVAILABLE,
+                retryable=False,
+                message="embedding destination could not be resolved for retrieval",
+            )
+        origins.append(pinned_config.url)
 
         reranking_service = getattr(engine, "reranking_service", None)
         if (

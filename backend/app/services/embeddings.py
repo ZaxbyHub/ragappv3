@@ -421,28 +421,6 @@ class EmbeddingService:
         """Live read of the resolved embeddings endpoint URL."""
         return self._resolved_url_and_mode()[1]
 
-    async def effective_egress_urls(self) -> list[str]:
-        """Deduplicated endpoint URLs embed_single/embed_passage can target now.
-
-        Live resolution plus, when a serving-generation identity is active, the
-        identity's resolved URL (issue #696 machinery) — the request-equivalent
-        destinations a caller-side origin gate must authorize.
-        """
-        urls: list[str] = []
-        try:
-            urls.append(self._resolved_url_and_mode()[1])
-        except EmbeddingError:
-            pass
-
-        identity = await self._serving_identity_or_none()
-        if identity is not None:
-            try:
-                urls.append(self._resolved_url_and_mode(identity.url)[1])
-            except EmbeddingError:
-                pass
-
-        return list(dict.fromkeys(urls))
-
     def _resolved_url_and_mode(self, base_url: Optional[str] = None) -> tuple:
         """Resolve provider mode and embeddings URL from the settings.
 

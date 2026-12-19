@@ -14,20 +14,6 @@ _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _TEST_DIR)
 sys.path.insert(0, os.path.join(_TEST_DIR, ".."))
 
-from test_draft_pipeline import (  # noqa: E402
-    FakeClock,
-    FakeModel,
-    PipelineTestBase,
-    happy_responses,
-)
-from test_draft_research_egress_allowlist import (  # noqa: E402
-    AUX_ORIGIN,
-    CHAT_ORIGIN,
-    AuxLLMSpy,
-    EmbeddingSpy,
-    EngineVectorStore,
-    NoEvidenceAdapter,
-)
 from test_rag_engine import FakeMemoryStore  # noqa: E402
 
 from app.config import settings  # noqa: E402
@@ -43,6 +29,20 @@ from app.services.draft_prompts import FactClaim  # noqa: E402
 from app.services.draft_provider_policy import assert_provider_allowed  # noqa: E402
 from app.services.draft_store import DraftStore  # noqa: E402
 from app.services.rag_engine import RAGEngine  # noqa: E402
+from draft_room.test_draft_pipeline import (  # noqa: E402
+    FakeClock,
+    FakeModel,
+    PipelineTestBase,
+    happy_responses,
+)
+from draft_room.test_draft_research_egress_allowlist import (  # noqa: E402
+    AUX_ORIGIN,
+    CHAT_ORIGIN,
+    AuxLLMSpy,
+    EmbeddingSpy,
+    EngineVectorStore,
+    NoEvidenceAdapter,
+)
 
 PROVIDER_URL = "https://provider.example.test"
 PUBLIC_IP = "93.184.216.34"

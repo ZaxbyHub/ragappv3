@@ -4053,6 +4053,10 @@ class RAGEngine:
         except SearchSemaphoreTimeoutError:
             # Propagate search semaphore timeouts so callers can return 503
             raise
+        except ProviderPolicyError:
+            # Draft-only egress denials must settle the compile with their
+            # policy code, never degrade to partial results (#1443).
+            raise
         except Exception as search_error:
             # Handle paraphrase/search task failures - log and return empty results
             logger.warning(
@@ -5231,12 +5235,16 @@ class RAGEngine:
         query_embeddings: List[Tuple[str, List[float]]] = []
         variants_dropped: List[str] = []
 
+        # A policy denial wins over a coincident transient failure: a
+        # non-policy error on one variant must not mask a later variant's
+        # denial (#1443), so scan every gather result before the
+        # fatal/degrade split.
+        for result in raw_embeddings:
+            if isinstance(result, ProviderPolicyError):
+                raise result
+
         for (variant_label, _), result in zip(transformed_queries, raw_embeddings):
             if isinstance(result, BaseException):
-                # Draft-only authorizer denials must propagate, not degrade.
-                # ProviderPolicyError is already imported at module level (:77).
-                if isinstance(result, ProviderPolicyError):
-                    raise result
                 if variant_label == "original":
                     raise RAGEngineError(f"Original query embedding failed: {result}") from result
                 logger.warning(

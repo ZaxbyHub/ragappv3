@@ -58,6 +58,10 @@ from app.services.draft_pipeline import (  # noqa: E402
 )
 from app.services.draft_prompts import FactClaim  # noqa: E402
 from app.services.draft_store import DraftStore  # noqa: E402
+from app.services.embeddings import (  # noqa: E402
+    _EmbeddingRequestConfig,
+    _pinned_request_config,
+)
 from app.services.rag_engine import RAGEngine  # noqa: E402
 from draft_room import test_draft_pipeline as tdp  # noqa: E402
 
@@ -94,17 +98,32 @@ class AuxLLMSpy:
 
 
 class EmbeddingSpy:
-    """Stands in for the embedding service of one endpoint origin."""
+    """Stands in for the embedding service of one endpoint origin.
+
+    Mirrors the production capture seam (embeddings.py): the gate captures
+    this config and pins it on the request ContextVar. The embed methods
+    deliberately do NOT authorize the pinned URL themselves — the ENTRY gate
+    is the seam these checks discriminate, and a spy-side authorize would let
+    a regression that drops the origin from the gate's origin set still pass
+    on the spy's own denial. Per-POST authorize coverage lives in the
+    real-service destination-binding tests.
+    """
 
     def __init__(self, embeddings_url: str) -> None:
         self._embeddings_url = embeddings_url
         self.embed_calls: list = []
 
-    @property
-    def embeddings_url(self) -> str:
-        # Mirrors EmbeddingService.embeddings_url (embeddings.py): the live
-        # resolved endpoint URL.
-        return self._embeddings_url
+    async def capture_request_config(self):
+        # The single resolution surface the gate consults: this spy has no
+        # serving identity, so only the live endpoint is reachable.
+        return _EmbeddingRequestConfig(
+            url=self._embeddings_url,
+            mode="ollama",
+            ollama_style=None,
+            model="offline-spy-model",
+            doc_prefix="",
+            query_prefix="",
+        )
 
     async def embed_single(self, text: str):
         self.embed_calls.append(text)
@@ -113,12 +132,6 @@ class EmbeddingSpy:
     async def embed_passage(self, text: str):
         self.embed_calls.append(text)
         return [0.1, 0.2]
-
-    async def effective_egress_urls(self):
-        # The single resolution surface the gate consults: every URL the embed
-        # methods can target right now. This spy has no serving identity, so
-        # only the live endpoint is reachable.
-        return [self._embeddings_url]
 
 
 class ServingIdentityEmbeddingSpy:
@@ -128,10 +141,11 @@ class ServingIdentityEmbeddingSpy:
     serving-identity path): while a staged rebuild is open, every embed call is
     pinned to the OLD generation's endpoint URL; otherwise it targets the live
     resolved endpoint. Records (url_used, text) per embed call and exposes the
-    same resolution surface the gate must judge: ``effective_egress_urls()``
-    lists every URL the embed methods can target right now (the live URL, plus
-    the identity URL while an identity is active), mirroring the live
-    ``_resolved_url_and_mode()[1]`` plus the identity-resolved URL pair.
+    same capture seam the gate must judge: ``capture_request_config()`` returns
+    the config whose URL is exactly the endpoint the embed methods target right
+    now (the identity URL while an identity is active, the live URL otherwise).
+    Like EmbeddingSpy, the embed methods do not authorize the pinned URL —
+    the entry gate must be the discriminator here.
     """
 
     def __init__(self, live_url: str, identity_url: str) -> None:
@@ -140,11 +154,16 @@ class ServingIdentityEmbeddingSpy:
         self._identity_url = identity_url
         self.embed_calls: list = []
 
-    @property
-    def embeddings_url(self) -> str:
-        # The LIVE resolved URL, exactly what EmbeddingService.embeddings_url
-        # reports; the identity URL is a second, separate egress target.
-        return self._live_url
+    async def capture_request_config(self):
+        url = self._identity_url or self._live_url
+        return _EmbeddingRequestConfig(
+            url=url,
+            mode="ollama",
+            ollama_style=None,
+            model="offline-spy-model",
+            doc_prefix="",
+            query_prefix="",
+        )
 
     async def embed_single(self, text: str):
         url_used = self._identity_url or self._live_url
@@ -155,13 +174,6 @@ class ServingIdentityEmbeddingSpy:
         url_used = self._identity_url or self._live_url
         self.embed_calls.append((url_used, text))
         return [0.1, 0.2]
-
-    async def effective_egress_urls(self):
-        urls = [self._live_url]
-        if self._identity_url:
-            urls.append(self._identity_url)
-        # Deduplicated, order-preserving: live first, then the identity URL.
-        return list(dict.fromkeys(urls))
 
 
 class RerankerSpy:
@@ -474,9 +486,9 @@ class TestResearchEgressAllowlist(tdp.PipelineTestBase):
             "allowed retrieval must flow into the research evidence snapshot; "
             f"snapshot rows: {[tuple(row) for row in rows]!r}",
         )
-        self.assertTrue(
-            failure is None or failure.code != PROVIDER_POLICY_CODE,
-            f"allowed destinations must not be blocked; got failure {failure!r}",
+        self.assertIsNone(
+            failure,
+            f"allowed destinations must compile without failure; got {failure!r}",
         )
 
     # -- AC6: Fact-stage claim-audit retrieval denial -----------------------
