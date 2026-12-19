@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import anyio.from_thread
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import DotEnvSettingsSource, EnvSettingsSource, SettingsError
 
 from app.api.deps import get_csrf_manager, get_current_active_user, get_db, require_role
@@ -22,6 +22,7 @@ from app.config import (
     apply_legacy_settings_conversion,
     canonicalize_vector_metric,
     settings,
+    settings_publication_lock,
 )
 from app.limiter import limiter
 from app.security import CSRFManager, csrf_protect, issue_csrf_token
@@ -126,6 +127,7 @@ class SettingsUpdate(BaseModel):
     # redacted below admin, never logged. An empty string clears.
     chat_api_key: Optional[str] = None
     instant_api_key: Optional[str] = None
+    editorial_api_key: Optional[str] = Field(default=None, repr=False)
     default_chat_mode: Optional[str] = None
     ingestion_llm_mode: Optional[str] = None
 
@@ -857,7 +859,7 @@ class SettingsUpdate(BaseModel):
             raise ValueError("wiki_llm_curator_model must not contain control characters")
         return v
 
-    @field_validator("chat_api_key", "instant_api_key")
+    @field_validator("chat_api_key", "instant_api_key", "editorial_api_key")
     @classmethod
     def validate_api_key(cls, value: Optional[str]) -> Optional[str]:
         return _validate_api_key(value)
@@ -918,6 +920,7 @@ ALLOWED_FIELDS = [
     # Operator-supplied API keys (issue #622; write-only secrets)
     "chat_api_key",
     "instant_api_key",
+    "editorial_api_key",
     "default_chat_mode",
     "ingestion_llm_mode",
     "instant_initial_retrieval_top_k",
@@ -1048,6 +1051,7 @@ def _persist_settings(conn: sqlite3.Connection, update: SettingsUpdate) -> None:
                 if getattr(update, field) is not None
             }
         )
+        _prepare_editorial_settings_write(conn, update, values)
         for field, value in values.items():
             conn.execute(
                 "INSERT OR REPLACE INTO settings_kv (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
@@ -1226,8 +1230,10 @@ class SettingsResponse(BaseModel):
     # banner consumes them; values stay hidden from every non-admin).
     chat_api_key: str = ""
     instant_api_key: str = ""
+    editorial_api_key: str = ""
     chat_api_key_set: bool = False
     instant_api_key_set: bool = False
+    editorial_api_key_set: bool = False
     chat_configured: bool = False
     instant_configured: bool = False
     default_chat_mode: str = "thinking"
@@ -1415,8 +1421,10 @@ def _build_settings_dict() -> dict:
         # wire; only presence flags are exposed (and redacted below admin).
         "chat_api_key": "",
         "instant_api_key": "",
+        "editorial_api_key": "",
         "chat_api_key_set": bool(settings.chat_api_key),
         "instant_api_key_set": bool(settings.instant_api_key),
+        "editorial_api_key_set": bool(settings.editorial_api_key),
         # Role-safe configured signals (server-computed from the unredacted
         # pairs; the first-login banner consumes these, gap G5).
         "chat_configured": bool(settings.ollama_chat_url and settings.chat_model),
@@ -1580,14 +1588,16 @@ INFRA_REDACTED_FIELDS: tuple[str, ...] = (
     # is in use is itself a configuration fact a non-admin should not learn.
     "chat_api_key",
     "instant_api_key",
+    "editorial_api_key",
     "chat_api_key_set",
     "instant_api_key_set",
+    "editorial_api_key_set",
 )
 
 # Redaction blanking is type-aware: these response fields must become False
 # (not "") below admin or SettingsResponse validation would fail.
 _REDACT_TO_FALSE_FIELDS: frozenset[str] = frozenset(
-    {"chat_api_key_set", "instant_api_key_set"}
+    {"chat_api_key_set", "instant_api_key_set", "editorial_api_key_set"}
 )
 
 # These feature flags can reveal which optional services are configured. Hide
@@ -1979,8 +1989,9 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
 
 def _apply_validated_settings(values: dict[str, object]) -> SettingsResponse:
     """Apply already-validated settings to the live singleton."""
-    for field, value in values.items():
-        setattr(settings, field, value)
+    with settings_publication_lock:
+        for field, value in values.items():
+            setattr(settings, field, value)
     return SettingsResponse.model_validate(_build_settings_dict())
 
 
@@ -2219,6 +2230,87 @@ def get_settings(
 # Settings writes run in worker threads of a single app process. Keep validation
 # against live settings, the SQLite commit, and publication in writer order.
 _SETTINGS_SAVE_LOCK = threading.Lock()
+
+
+def _editorial_origin(url: str) -> tuple[str, bytes, int] | None:
+    if not url:
+        return None
+    scheme, _, port = _parse_strict_origin(url, allow_path=True)
+    # Use the same hostname normalization as the HTTP transport.
+    return scheme, httpx.URL(url).raw_host.rstrip(b"."), port
+
+
+def _same_editorial_origin(left: str, right: str) -> bool:
+    try:
+        return _editorial_origin(left) == _editorial_origin(right)
+    except (ProviderPolicyError, ValueError, httpx.InvalidURL):
+        return False
+
+
+def _prepare_editorial_settings_write(
+    conn: sqlite3.Connection, update: SettingsUpdate, values: dict
+) -> None:
+    """Keep credential and endpoint updates ordered across SQLite writers."""
+    if update.editorial_chat_url is None and update.editorial_api_key is None:
+        return
+    if not conn.in_transaction:
+        # Serialize the origin read and write across independent SQLite connections.
+        conn.execute("BEGIN IMMEDIATE")
+    stored = dict(conn.execute(
+        "SELECT key, value FROM settings_kv WHERE key IN "
+        "('editorial_chat_url', 'editorial_api_key')"
+    ))
+    stored_url = None
+    if "editorial_chat_url" in stored:
+        raw_url = stored["editorial_chat_url"]
+        try:
+            stored_url = json.loads(raw_url)
+        except (TypeError, ValueError):
+            stored_url = raw_url
+
+    current_url = settings.editorial_chat_url
+    destination = current_url if update.editorial_chat_url is None else update.editorial_chat_url
+    if update.editorial_api_key and not destination:
+        raise HTTPException(
+            status_code=422,
+            detail="Configure the Editorial endpoint before saving its API key.",
+        )
+    if update.editorial_api_key and update.editorial_chat_url is None:
+        if stored_url is not None and (
+            not isinstance(stored_url, str)
+            or not _same_editorial_origin(stored_url, current_url)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "The saved Editorial provider changed. Reload settings and verify "
+                    "the saved endpoint before entering its key again. If this conflict "
+                    "persists, ask your operator to restart the stale worker before retrying."
+                ),
+            )
+        # Persist the current destination with the key so an environment
+        # change on a later boot cannot redirect the credential.
+        values["editorial_chat_url"] = current_url if stored_url is None else stored_url
+
+    if not update.editorial_chat_url or update.editorial_api_key is not None:
+        return
+    raw_key = stored.get("editorial_api_key")
+    try:
+        stored_key_set = bool(json.loads(raw_key)) if raw_key is not None else False
+    except (TypeError, ValueError):
+        stored_key_set = True
+    if (
+        settings.editorial_api_key and not _same_editorial_origin(destination, current_url)
+    ) or (
+        stored_key_set and (
+            not isinstance(stored_url, str)
+            or not _same_editorial_origin(destination, stored_url)
+        )
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Replace or clear the Editorial API key when changing provider.",
+        )
 
 
 def _save_settings(

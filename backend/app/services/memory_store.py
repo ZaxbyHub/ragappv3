@@ -33,6 +33,13 @@ import numpy as np
 
 from app.config import settings
 from app.models.database import SQLiteConnectionPool
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    embedding_admission_held,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.fts_query import build_fts_match_query
 from app.services.store_utils import cosine_similarity as _cosine_similarity_shared
 from app.utils.fusion import rrf_fuse
@@ -442,22 +449,32 @@ class MemoryStore:
         # round). Test doubles and older service shapes without the bound
         # method fall back to embed_passage + a separate label read.
         with_label = getattr(self.embedding_service, "embed_passage_with_label", None)
-        if callable(with_label):
-            try:
-                embedding, model_used = await with_label(text)
-            except Exception as exc:  # noqa: BLE001 — defensive, optional path
-                logger.debug("Memory embedding failed (continuing FTS-only): %s", exc)
-                return None, "failed", ""
-            if embedding is None:
-                return None, "failed", ""
-            return embedding, "ok", model_used
+
+        async def embed():
+            if callable(with_label):
+                return await with_label(text)
+            return await self.embedding_service.embed_passage(text), None
+
         try:
-            embedding = await self.embedding_service.embed_passage(text)
+            if embedding_admission_held():
+                embedding, model_used = await embed()
+            else:
+                async with get_admission_controller().admit(
+                    AdmissionClass.EMBEDDING,
+                    deadline=bounded_embedding_deadline(
+                        settings.admission_deadline_seconds
+                    ),
+                    foreground=False,
+                ) as lease:
+                    with mark_embedding_admission(lease):
+                        embedding, model_used = await embed()
         except Exception as exc:  # noqa: BLE001 — defensive, optional path
             logger.debug("Memory embedding failed (continuing FTS-only): %s", exc)
             return None, "failed", ""
         if embedding is None:
             return None, "failed", ""
+        if model_used is not None:
+            return embedding, "ok", model_used
         try:
             model_used = await self.embedding_service.effective_embedding_model()
         except Exception:  # noqa: BLE001 - stub/alternative embedders
@@ -481,7 +498,17 @@ class MemoryStore:
         if self.embedding_service is None or not query or not query.strip():
             return None
         try:
-            query_emb = await self.embedding_service.embed_single(query)
+            if embedding_admission_held():
+                query_emb = await self.embedding_service.embed_single(query)
+            else:
+                async with get_admission_controller().admit(
+                    AdmissionClass.EMBEDDING,
+                    deadline=bounded_embedding_deadline(
+                        settings.admission_deadline_seconds
+                    ),
+                ) as lease:
+                    with mark_embedding_admission(lease):
+                        query_emb = await self.embedding_service.embed_single(query)
         except Exception as exc:  # noqa: BLE001 — best effort, observable
             logger.warning(
                 "Memory query embedding failed; dense memory search "
@@ -743,8 +770,9 @@ class MemoryStore:
                                 # contend with the interactive query
                                 # precompute on the shared 4-slot budget.
                                 foreground=False,
-                            ):
-                                return await self.embed_and_store(mid, text)
+                            ) as lease:
+                                with mark_embedding_admission(lease):
+                                    return await self.embed_and_store(mid, text)
                     except asyncio.TimeoutError:
                         return "deferred:budget"
                     except AdmissionRejected:
@@ -755,7 +783,7 @@ class MemoryStore:
                 return_exceptions=True,
             )
             for (memory_id, _content), res in zip(batch, results):
-                if isinstance(res, Exception):
+                if isinstance(res, (Exception, asyncio.CancelledError)):
                     logger.warning("Backfill failed for memory %d: %s", memory_id, res)
                     summary["failed"] += 1
                 elif res == "stored":

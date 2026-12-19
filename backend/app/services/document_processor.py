@@ -32,9 +32,11 @@ from . import artifact_store, near_duplicates
 from .chunk_enrichment import ChunkEnrichmentService
 from .chunking import (
     EmbeddingSemanticChunker,
+    PlainTextElement,
     ProcessedChunk,
     SemanticChunker,
     compute_parent_windows,
+    partition_plain_text,
 )
 from .contextual_chunking import ContextualChunker
 from .document_artifacts import (
@@ -119,7 +121,17 @@ def _parser_version() -> str:
         return "unknown"
 
 
-def _compile_generation(file_hash: str) -> tuple[str, str]:
+_PLAIN_TEXT_EXTENSIONS = frozenset({".md", ".txt", ".py"})
+_PLAIN_TEXT_PARSER = "stdlib-utf8"
+_PLAIN_TEXT_PARSER_VERSION = "1"
+
+
+def _compile_generation(
+    file_hash: str,
+    *,
+    parser_name: str = DEFAULT_PARSER_NAME,
+    parser_version: Optional[str] = None,
+) -> tuple[str, str]:
     """Compute the generation fingerprint and parser-fingerprint for ingestion.
 
     Returns ``(generation_hash, parser_fingerprint)``. The generation is keyed by
@@ -130,15 +142,21 @@ def _compile_generation(file_hash: str) -> tuple[str, str]:
     # Coerced to str so a mocked/None config value can never crash the
     # json.dumps inside compute_generation_hash with a non-serializable object
     # (e.g. a MagicMock when tests patch settings).
-    config_version = str(getattr(settings, "document_parsing_strategy", "") or "")
+    if parser_version is None:
+        parser_version = str(_parser_version())
+    config_version = (
+        str(getattr(settings, "document_parsing_strategy", "") or "")
+        if parser_name == DEFAULT_PARSER_NAME
+        else ""
+    )
     generation_hash = compute_generation_hash(
         file_hash,
-        parser_name=DEFAULT_PARSER_NAME,
-        parser_version=str(_parser_version()),
+        parser_name=parser_name,
+        parser_version=parser_version,
         config_version=config_version,
         schema_version=ATOM_SCHEMA_VERSION,
     )
-    parser_fingerprint = f"{DEFAULT_PARSER_NAME}:{_parser_version()}"
+    parser_fingerprint = f"{parser_name}:{parser_version}"
     return generation_hash, parser_fingerprint
 
 
@@ -683,7 +701,17 @@ class DocumentParser:
         try:
             # Lazy import: unstructured can hang at module level when it
             # tries to download models or reach a network resource.
-            from unstructured.partition.auto import partition
+            try:
+                from unstructured.partition.auto import partition
+            except ImportError:
+                suffix = path.suffix.lower()
+                if suffix not in _PLAIN_TEXT_EXTENSIONS:
+                    raise
+                return partition_plain_text(
+                    path.read_text(encoding="utf-8-sig"),
+                    markdown=suffix == ".md",
+                    filename=path.name,
+                )
 
             # Use unstructured with configured strategy from settings
             elements = partition(
@@ -4170,6 +4198,8 @@ class DocumentProcessor:
         stage_timings: Optional[dict[str, float]] = None,
         generation_hash: str = "",
         parser_fingerprint: str = "",
+        *,
+        source_file_hash: Optional[str] = None,
     ) -> Tuple[List[ProcessedChunk], str, ParsedDocument]:
         """
         Process a document file using DocumentParser and SemanticChunker.
@@ -4180,6 +4210,7 @@ class DocumentProcessor:
             stage_timings: optional timing accumulator
             generation_hash: Source generation fingerprint.
             parser_fingerprint: Parser provenance string.
+            source_file_hash: Hash of the source bytes for fallback provenance.
 
         Returns:
             Tuple of (List of ProcessedChunk objects, document text as string,
@@ -4192,6 +4223,16 @@ class DocumentProcessor:
             stage_timings=stage_timings,
             timing_key="parse_ms",
         )
+        actual_generation = None
+        if elements and isinstance(elements[0], PlainTextElement):
+            if source_file_hash is None:
+                source_file_hash = await asyncio.to_thread(compute_file_hash, file_path)
+            generation_hash, parser_fingerprint = _compile_generation(
+                source_file_hash,
+                parser_name=_PLAIN_TEXT_PARSER,
+                parser_version=_PLAIN_TEXT_PARSER_VERSION,
+            )
+            actual_generation = generation_hash
         # Parse-quality diagnostics (issue #514 PRODUCT-ENH-06): derived from
         # the elements this parse actually produced and persisted as JSON so
         # the status payload can reveal omissions (low-content pages, dropped
@@ -4231,6 +4272,7 @@ class DocumentProcessor:
             raw_projection=document_text,
             normalized_projection=project_text(atoms),
             parser_fingerprint=parser_fingerprint,
+            generation_hash=actual_generation,
         )
 
         # Check if multi-scale indexing is enabled
@@ -4280,7 +4322,9 @@ class DocumentProcessor:
             if isinstance(active_chunker, EmbeddingSemanticChunker):
                 # Embedding-based chunking is async (it embeds sentence windows)
                 # and operates on the joined document text rather than elements.
-                chunks = await active_chunker.chunk_text(document_text)
+                chunks = await active_chunker.chunk_text(
+                    document_text, fallback_elements=elements
+                )
             else:
                 chunks = await asyncio.to_thread(
                     active_chunker.chunk_elements, elements
@@ -4782,7 +4826,9 @@ class DocumentProcessor:
                     stage_timings,
                     generation_hash,
                     parser_fingerprint,
+                    source_file_hash=file_hash,
                 )
+                generation_hash = parsed.generation_hash or generation_hash
 
             await set_phase(
                 self.pool,
@@ -5639,7 +5685,9 @@ class DocumentProcessor:
                     stage_timings,
                     generation_hash,
                     parser_fingerprint,
+                    source_file_hash=file_hash,
                 )
+                generation_hash = parsed.generation_hash or generation_hash
 
             await set_phase(
                 self.pool,

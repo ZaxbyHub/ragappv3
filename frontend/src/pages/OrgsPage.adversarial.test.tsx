@@ -37,11 +37,9 @@ vi.mock('@/lib/api', () => ({
       return Promise.resolve({ data: mockOrgs });
     }),
     post: vi.fn().mockResolvedValue({ data: { id: 3, name: 'New Org', description: null, member_count: 0, vault_count: 0, created_at: '2024-03-01' } }),
-
+    patch: vi.fn(),
     delete: vi.fn().mockResolvedValue({ data: {} }),
   },
-  withMethodOverride: () => ({ 'X-HTTP-Method-Override': 'PATCH' }),
-  METHOD_OVERRIDE_HEADER: 'X-HTTP-Method-Override',
   ERROR_CODE_HEADER: 'X-Meridian-Error-Code',
 }));
 
@@ -407,8 +405,9 @@ describe('OrgsPage ADVERSARIAL', () => {
       });
 
       await waitFor(() => {
-        expect(api.default.post).toHaveBeenCalled();
+        expect(api.default.post).toHaveBeenCalledWith('/organizations/1/members/1', { role: 'member' });
       });
+      expect(api.default.patch).not.toHaveBeenCalled();
 
       // Component should still render
       // #771: table-scoped (below-sm card list duplicates the text)

@@ -116,7 +116,7 @@ The core is the required minimum. For issues whose fix has real design surface, 
 
 ### Filing follow-up issues
 
-This section covers work found during a PR review or a PR-feedback round that the PR does not fix. Agents and contributors handle it the same way. Issue-tracer closeouts keep their own full-resolution contract (the issue-tracer skill's `references/full-resolution-contract.md`): a separable concern there is fixed or filed with the user's acknowledgment, and this section does not waive any of its clauses. Collation and the title convention below still apply to issues filed from a trace. Anything the PR introduced is fixed in the PR, not routed here; a small pre-existing item inside the PR's files and scope is fixed only with the maintainer's go-ahead. Nothing is silently dropped. Equally, not every leftover becomes an issue: most review findings are never acted on, and filing all of them turns review noise into backlog noise.
+This section covers work found during a PR review or a PR-feedback round that the PR does not fix. Agents and contributors handle it the same way. Issue-tracer closeouts keep their own closure contract (`.agents/skills/issue-tracer/SKILL.md`: the "No-Gap Closure Checklist" and the "Closure reconciliation" clause of its contract addendum): any partial closure there carries explicit deferment authority (a filed follow-up issue or a quoted user decision), and this section does not waive any of its clauses. Collation and the title convention below still apply to issues filed from a trace. Anything the PR introduced is fixed in the PR, not routed here; a small pre-existing item inside the PR's files and scope is fixed only with the maintainer's go-ahead. Nothing is silently dropped. Equally, not every leftover becomes an issue: most review findings are never acted on, and filing all of them turns review noise into backlog noise.
 
 **1. Give every unfixed item exactly one disposition.**
 
@@ -232,13 +232,9 @@ frontend, and embedding/LLM services together.
 
 ## Before you push — run the CI gates locally
 
-CI (`.github/workflows/ci.yml`) runs eleven jobs — Frontend, Playwright e2e
-smoke, Playwright a11y matrix, Playwright a11y gate extensions, Quality
-contracts, Detect docker scope, CPU operator runbook smoke, Docker build
-smoke, Native lock install (Windows + macOS), SAST (bandit), and
-Backend (full inventory:
-`docs/engineering/testing.md`, section 4). Reproduce them locally so your PR
-goes green on the first try:
+CI (`.github/workflows/ci.yml`) includes the path-filtered Windows grouped stop
+smoke. See the full job inventory in `docs/engineering/testing.md`, section 4.
+Run the relevant checks locally before pushing.
 
 **Backend** (from `backend/`):
 

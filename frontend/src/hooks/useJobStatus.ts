@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Document } from "@/lib/api/core";
-import type { ActivityJob } from "@/lib/api/activity";
+import type { ActivityJob, UploadActivity } from "@/lib/api/activity";
 import { getActivityJobs } from "@/lib/api";
 import { documentProgress } from "@/components/documents/documentProgress";
 
@@ -195,6 +195,7 @@ export interface ActivityJobRow {
   vaultId?: number;
   draftId?: number;
   fileId?: string;
+  upload?: UploadActivity;
 }
 
 const ACTIVITY_TRAY_INTERVAL_MS = 8000;
@@ -250,21 +251,24 @@ function ingestPhaseLabel(job: ActivityJob): string {
 
 function mapActivityJob(job: ActivityJob) {
   switch (job.family) {
-    case "ingest":
+    case "ingest": {
+      const terminal = Boolean(job.historical_upload) || isTerminalJobStatus(job.status) || job.status === "indexed" || job.status === "partial" || job.status === "error";
       return {
         family: "ingest" as const,
-        key: `ingest-${job.file_id ?? job.id}`,
+        key: job.historical_upload
+          ? `ingest-${job.file_id ?? job.id}-attempt-${job.attempt_number}`
+          : `ingest-${job.file_id ?? job.id}`,
         title: job.title,
-        phase: ingestPhaseLabel(job),
+        phase: job.historical_upload && job.status === "unknown" ? "Outcome unavailable" : ingestPhaseLabel(job),
         status: job.status,
-        // The server only returns the two live ingest statuses, but the
-        // classification stays status-derived, never hard-coded.
-        terminal: isTerminalJobStatus(job.status),
-        cancellable: !isTerminalJobStatus(job.status),
+        terminal,
+        cancellable: !terminal,
+        ...(job.attempt_number != null && { upload: job }),
         retryable: false,
         fileId: job.file_id ?? undefined,
         vaultId: job.vault_id ?? undefined,
-      };
+      } satisfies ActivityJobRow;
+    }
     case "wiki":
       return {
         family: "wiki" as const,
@@ -332,7 +336,7 @@ async function fetchAllActivityRows(): Promise<ActivityJobRow[]> {
   // aggregate call RETAINS the previous snapshot for that tick (last-known
   // state beats a blank tray); the next successful tick replaces it.
   const response = await getActivityJobs();
-  const mapped = response.jobs.map(mapActivityJob);
+  const mapped = [...response.jobs, ...(response.upload_history ?? [])].map(mapActivityJob);
   // Retention stays PER FAMILY (the <=3-terminal-rows budget each family's
   // adapter held): one global pass would spend the whole budget on a single
   // family's backlog and hide a just-failed job from every other family.
@@ -342,7 +346,31 @@ async function fetchAllActivityRows(): Promise<ActivityJobRow[]> {
     list.push(row);
     byFamily.set(row.family, list);
   }
-  return [...byFamily.values()].flatMap((familyRows) => retainRows(familyRows));
+  return [...byFamily.values()].flatMap((familyRows) => {
+    const ungrouped: ActivityJobRow[] = [];
+    const grouped = new Map<string, ActivityJobRow[]>();
+    for (const row of familyRows) {
+      const key = "upload" in row ? row.upload?.upload_group_key : null;
+      if (!key) {
+        ungrouped.push(row);
+        continue;
+      }
+      const group = grouped.get(key);
+      if (group) group.push(row);
+      else grouped.set(key, [row]);
+    }
+    const visible = retainRows(ungrouped);
+    let terminalGroupCount = 0;
+    for (const group of grouped.values()) {
+      if (group.some((row) => !row.terminal)) {
+        visible.push(...group);
+      } else if (terminalGroupCount < ACTIVITY_TERMINAL_RETENTION) {
+        visible.push(...group);
+        terminalGroupCount += 1;
+      }
+    }
+    return visible;
+  });
 }
 
 export interface UseActivityJobsOptions {

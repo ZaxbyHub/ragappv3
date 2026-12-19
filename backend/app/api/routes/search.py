@@ -5,11 +5,11 @@ Semantic (vector) search for document chunks, chunk context expansion, and
 the unified cross-entity discovery endpoint (Issue #515 / PRODUCT-ENH-11).
 """
 
-import asyncio
 import json
 import logging
 import sqlite3
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -31,12 +31,26 @@ from app.api.routes.documents import (
 )
 from app.config import settings
 from app.limiter import limiter
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
+from app.services.admission import (
+    AdmissionClass,
+    AdmissionRejected,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.document_retrieval import (
     _strip_reupload_hash,
+    exclude_superseded,
+    indexed_file_ids_for,
     sanitize_wire_filename,
+    superseded_file_ids_for,
     whitelist_metadata_for_wire,
 )
 from app.services.embeddings import EmbeddingError, EmbeddingService
+from app.services.evidence_trace import EvidenceLedger, bind_ledger
 from app.services.kms_store import KMSStore
 from app.services.vector_store import (
     SearchSemaphoreTimeoutError,
@@ -80,6 +94,10 @@ class SearchResponse(BaseModel):
 
     results: List[SearchResult]
     search_type: str = "diagnostic"
+    # Issue #1343: ``{"evidence": <ledger>}`` (the same serialized ledger as
+    # the chat trace), present only when ``rag_trace_in_response`` is on AND
+    # the caller is an admin; null otherwise.
+    trace: Optional[Dict[str, Any]] = None
 
 
 class ChunkContextResponse(BaseModel):
@@ -131,6 +149,47 @@ def _coerce_int(value: Any) -> int | None:
         return None
 
 
+async def _apply_retrieval_visibility(
+    db: Any,
+    rows: List[Any],
+    vault_id: Optional[int],
+    ledger: Optional[EvidenceLedger] = None,
+) -> List[Any]:
+    """Chat's retrieval visibility on POST /search results (issue #1343).
+
+    Rows of files that are not ``indexed`` (pending, processing, deleted
+    with leftover vectors) and of files superseded by a fully indexed
+    successor are dropped, through the same helpers query() uses. Fail-open:
+    when the lookup fails the rows are returned unfiltered, as chat does.
+    Both lookups share one try, so a failure of either disables both
+    filters (all-or-nothing).
+
+    ``ledger`` (issue #1343) records the ``supersession`` and ``visibility``
+    stages and the vault's indexed-file snapshot.
+    """
+    dict_rows = [row for row in rows if isinstance(row, dict)]
+    if not dict_rows:
+        return rows
+    try:
+        indexed = await to_thread_on_connection(db, indexed_file_ids_for, db, vault_id)
+        superseded = await to_thread_on_connection(
+            db, superseded_file_ids_for, db, vault_id
+        )
+    except Exception as exc:  # noqa: BLE001 — fail-open like the chat path
+        logger.warning("Search visibility lookup failed (filter disabled): %s", exc)
+        return rows
+    with bind_ledger(ledger):
+        visible = exclude_superseded(dict_rows, superseded)
+    visible = [
+        row for row in visible
+        if not row.get("file_id") or str(row.get("file_id")) in indexed
+    ]
+    if ledger is not None:
+        ledger.indexed_file_ids = set(indexed)
+        ledger.record("visibility", visible)
+    return visible
+
+
 @router.post("/search", response_model=SearchResponse)
 @limiter.limit(settings.search_rate_limit)
 async def search(
@@ -178,7 +237,14 @@ async def search(
 
     try:
         # Generate embedding for the query
-        query_embedding = await embedding_service.embed_single(body.query)
+        async with get_admission_controller().admit(
+            AdmissionClass.EMBEDDING,
+            deadline=bounded_embedding_deadline(
+                settings.admission_deadline_seconds
+            ),
+        ) as lease:
+            with mark_embedding_admission(lease):
+                query_embedding = await embedding_service.embed_single(body.query)
 
         # Initialize vector store table only when it is not already open
         # (issue #718): init_table unconditionally acquires the store write
@@ -193,6 +259,15 @@ async def search(
         vault_id_str = str(body.vault_id) if body.vault_id is not None else None
         raw_results = await vector_store.search(
             embedding=query_embedding, limit=body.limit, vault_id=vault_id_str
+        )
+        # Issue #1343: the evidence ledger is emitted only to admins, and
+        # only with rag_trace_in_response on (the chat trace's rule).
+        ledger: Optional[EvidenceLedger] = None
+        if settings.rag_trace_in_response and user.get("role") in ("superadmin", "admin"):
+            ledger = EvidenceLedger()
+            ledger.record("search", [r for r in raw_results if isinstance(r, dict)])
+        raw_results = await _apply_retrieval_visibility(
+            db, raw_results, body.vault_id, ledger
         )
 
         # Transform results to response model
@@ -237,9 +312,11 @@ async def search(
                 )
             )
 
-        return SearchResponse(results=results)
+        if ledger is None:
+            return SearchResponse(results=results)
+        return SearchResponse(results=results, trace={"evidence": ledger.to_dict()})
 
-    except SearchSemaphoreTimeoutError:
+    except (SearchSemaphoreTimeoutError, AdmissionRejected):
         raise HTTPException(status_code=503, detail="Search temporarily unavailable")
     except EmbeddingError as e:
         # Log the underlying error server-side; return a generic message so
@@ -253,6 +330,91 @@ async def search(
         # Catch-all: never echo raw internal exception text into the response.
         logger.error("Search operation failed: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail="Internal error during search")
+
+
+@dataclass(frozen=True)
+class ReadableChunk:
+    """A chunk the caller may read, resolved by :func:`resolve_readable_chunk`."""
+
+    chunk: Any
+    metadata: Dict[str, Any]
+    file_id: str
+    filename: str
+    vault_id: int
+
+
+async def resolve_readable_chunk(
+    chunk_id: str,
+    *,
+    user: dict,
+    db: Any,
+    vector_store: Any,
+    evaluate: Callable,
+) -> Optional[ReadableChunk]:
+    """Look up one chunk by id and enforce vault read (GET .../context logic).
+
+    Shared by GET /search/chunks/{chunk_id}/context and the MCP retrieval
+    ``open`` argument (issue #1348). Returns None for every not-readable
+    outcome — unknown id, no ``files`` row, no vault, or a vault-read denial —
+    so callers can answer missing and denied identically. A vector-store
+    failure propagates as :class:`VectorStoreError` (unavailability, not
+    absence).
+    """
+    # Exact-match lookup first (preserves precedence for current ids).
+    chunks = await vector_store.get_chunks_by_uid([chunk_id])
+    if not chunks:
+        # PRR-010: a caller (e.g. a persisted chat source captured before
+        # a reprocess) may hold an id whose hash segment no longer
+        # matches the stored uid. Retry once with the reupload hash
+        # segment stripped so those legacy-format counterparts resolve
+        # instead of 404ing. Ids without a hash segment are unchanged by
+        # the strip, so the retry is skipped entirely for them.
+        normalized_id = _strip_reupload_hash(chunk_id)
+        if normalized_id != chunk_id:
+            chunks = await vector_store.get_chunks_by_uid([normalized_id])
+    if not chunks:
+        return None
+
+    chunk = chunks[0]
+    metadata = _parse_metadata(chunk)
+    file_id = str(_record_get(chunk, "file_id", metadata.get("file_id", "")) or "")
+    filename = (
+        metadata.get("source_file")
+        or metadata.get("filename")
+        or metadata.get("section_title")
+        or "Unknown document"
+    )
+
+    file_id_int = _coerce_int(file_id)
+    if file_id_int is None:
+        return None
+
+    cursor = await to_thread_on_connection(db,
+        db.execute,
+        "SELECT file_name, vault_id FROM files WHERE id = ?",
+        (file_id_int,),
+    )
+    row = await to_thread_on_connection(db, cursor.fetchone)
+    if not row:
+        return None
+
+    # PR #481 (PRR-001): prefer the DB file_name; if it's NULL/empty, fall back to
+    # the metadata-derived name but SANITIZE it so a stored server-absolute
+    # ``source_file`` never reaches the wire filename field.
+    filename = row["file_name"] or sanitize_wire_filename(filename)
+    vault_id = _coerce_int(row["vault_id"])
+    if vault_id is None:
+        return None
+
+    if not await evaluate(user, "vault", vault_id, "read"):
+        return None
+    return ReadableChunk(
+        chunk=chunk,
+        metadata=metadata,
+        file_id=file_id,
+        filename=str(filename),
+        vault_id=vault_id,
+    )
 
 
 @router.get("/search/chunks/{chunk_id}/context", response_model=ChunkContextResponse)
@@ -274,18 +436,9 @@ async def get_chunk_context(
     query performance characteristics.
     """
     try:
-        # Exact-match lookup first (preserves precedence for current ids).
-        chunks = await vector_store.get_chunks_by_uid([chunk_id])
-        if not chunks:
-            # PRR-010: a caller (e.g. a persisted chat source captured before
-            # a reprocess) may hold an id whose hash segment no longer
-            # matches the stored uid. Retry once with the reupload hash
-            # segment stripped so those legacy-format counterparts resolve
-            # instead of 404ing. Ids without a hash segment are unchanged by
-            # the strip, so the retry is skipped entirely for them.
-            normalized_id = _strip_reupload_hash(chunk_id)
-            if normalized_id != chunk_id:
-                chunks = await vector_store.get_chunks_by_uid([normalized_id])
+        resolved = await resolve_readable_chunk(
+            chunk_id, user=user, db=db, vector_store=vector_store, evaluate=evaluate
+        )
     except VectorStoreError:
         # Issue #718: a store failure is unavailability, not absence — 503
         # with a fixed generic detail (no exception text; the old branch was
@@ -294,44 +447,14 @@ async def get_chunk_context(
             "Chunk context lookup failed: vector store unavailable", exc_info=True
         )
         raise HTTPException(status_code=503, detail="vector store unavailable")
-
-    if not chunks:
+    if resolved is None:
         raise HTTPException(status_code=404, detail="Chunk not found")
-
-    chunk = chunks[0]
-    metadata = _parse_metadata(chunk)
-    file_id = str(_record_get(chunk, "file_id", metadata.get("file_id", "")) or "")
-    vault_id = _coerce_int(_record_get(chunk, "vault_id", metadata.get("vault_id")))
-    filename = (
-        metadata.get("source_file")
-        or metadata.get("filename")
-        or metadata.get("section_title")
-        or "Unknown document"
+    chunk, metadata, file_id, filename = (
+        resolved.chunk,
+        resolved.metadata,
+        resolved.file_id,
+        resolved.filename,
     )
-
-    file_id_int = _coerce_int(file_id)
-    if file_id_int is None:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-
-    cursor = await asyncio.to_thread(
-        db.execute,
-        "SELECT file_name, vault_id FROM files WHERE id = ?",
-        (file_id_int,),
-    )
-    row = await asyncio.to_thread(cursor.fetchone)
-    if not row:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-
-    # PR #481 (PRR-001): prefer the DB file_name; if it's NULL/empty, fall back to
-    # the metadata-derived name but SANITIZE it so a stored server-absolute
-    # ``source_file`` never reaches the wire filename field.
-    filename = row["file_name"] or sanitize_wire_filename(filename)
-    vault_id = _coerce_int(row["vault_id"])
-    if vault_id is None:
-        raise HTTPException(status_code=404, detail="Chunk not found")
-
-    if not await evaluate(user, "vault", vault_id, "read"):
-        raise HTTPException(status_code=404, detail="Chunk not found")
 
     chunk_text = str(_record_get(chunk, "text", "") or "")
     parent_window_text = metadata.get("parent_window_text")
@@ -412,15 +535,8 @@ async def get_chunk_context(
 # Unified cross-entity discovery search (Issue #515 / PRODUCT-ENH-11)
 # ---------------------------------------------------------------------------
 
-class UnifiedSearchResult(BaseModel):
-    """One cross-entity discovery hit (Issue #515).
-
-    ``type`` discriminates the entity kind so clients can pick a renderer;
-    ``url_hint`` is the frontend path that opens the entity; ``score`` is
-    bm25-derived for documents and a deterministic title > summary > body
-    tier proxy for the FTS-backed stores whose public search APIs do not
-    expose a rank.
-    """
+class UnifiedSearchRepresentation(BaseModel):
+    """A visible search hit grouped with another representation of its source."""
 
     type: str
     id: int
@@ -430,6 +546,19 @@ class UnifiedSearchResult(BaseModel):
     vault_id: int
     url_hint: str
     score: float
+
+
+class UnifiedSearchResult(UnifiedSearchRepresentation):
+    """One cross-entity discovery hit (Issue #515).
+
+    ``type`` discriminates the entity kind so clients can pick a renderer;
+    ``url_hint`` is the frontend path that opens the entity; ``score`` is
+    bm25-derived for documents and a deterministic title > summary > body
+    tier proxy for the FTS-backed stores whose public search APIs do not
+    expose a rank.
+    """
+
+    representations: List[UnifiedSearchRepresentation] = Field(default_factory=list)
 
 
 class UnifiedSearchResponse(BaseModel):
@@ -530,8 +659,8 @@ async def unified_search(
             raise HTTPException(status_code=403, detail="Access denied to vault")
         scope_vaults: List[int] = [vault_id]
     elif user.get("role") in ("admin", "superadmin"):
-        cursor = await asyncio.to_thread(db.execute, "SELECT id FROM vaults ORDER BY id")
-        scope_vaults = [int(row[0]) for row in await asyncio.to_thread(cursor.fetchall)]
+        cursor = await to_thread_on_connection(db, db.execute, "SELECT id FROM vaults ORDER BY id")
+        scope_vaults = [int(row[0]) for row in await to_thread_on_connection(db, cursor.fetchall)]
     else:
         scope_vaults = await get_user_accessible_vault_ids(user, db)
         if not scope_vaults:
@@ -543,6 +672,9 @@ async def unified_search(
     fts_query = _build_files_fts_query(query_text)
 
     results: List[UnifiedSearchResult] = []
+    # Identity is tracked only for already-authorized, matching result rows.
+    # Wiki attachments are resolved after the per-type limit has been applied.
+    source_files: Dict[tuple[str, int, int], int] = {}
 
     if "document" in requested_types and fts_query:
         # Direct reuse of the ranked documents search — it re-applies the same
@@ -561,6 +693,7 @@ async def unified_search(
             evaluate=evaluate,
         )
         for hit in doc_response.results:
+            source_files[("document", hit.vault_id, hit.id)] = hit.id
             results.append(
                 UnifiedSearchResult(
                     type="document",
@@ -599,12 +732,15 @@ async def unified_search(
 
     if "kms" in requested_types and fts_query and scope_vaults:
         kms_store = KMSStore(db)
-        # PRR-003 (#531): same TOTAL-per-type cap as the wiki arm above.
+        # Let KMS sanitize the original query so it can remove stop words
+        # before capping content terms and preserve literal acronyms.
         kms_typed: List[UnifiedSearchResult] = []
         for scope_vault in scope_vaults:
             for entry in kms_store.list_entries(
-                scope_vault, search=fts_query, page=1, per_page=limit
+                scope_vault, search=query_text, page=1, per_page=limit
             ):
+                if entry.file_id is not None and entry.source_type == "document":
+                    source_files[("kms", entry.vault_id, entry.id)] = entry.file_id
                 kms_typed.append(
                     UnifiedSearchResult(
                         type="kms",
@@ -652,8 +788,8 @@ async def unified_search(
             chat_params.append(user.get("id"))
         chat_sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
         chat_params.append(limit)
-        cursor = await asyncio.to_thread(db.execute, chat_sql, chat_params)
-        for row in await asyncio.to_thread(cursor.fetchall):
+        cursor = await to_thread_on_connection(db, db.execute, chat_sql, chat_params)
+        for row in await to_thread_on_connection(db, cursor.fetchall):
             # A NULL title can never satisfy the LIKE, so matched rows
             # always carry a non-empty title.
             results.append(
@@ -670,4 +806,38 @@ async def unified_search(
 
     # Deterministic ordering: entity type, then score descending, then id.
     results.sort(key=lambda r: (_UNIFIED_TYPE_ORDER[r.type], -r.score, r.id))
-    return UnifiedSearchResponse(results=results)
+
+    # A page attached to more than one file represents an ambiguous association
+    # and must stay independent. Query associations only for visible wiki hits.
+    wiki_ids = [result.id for result in results if result.type == "wiki"]
+    if wiki_ids:
+        placeholders = ",".join("?" for _ in wiki_ids)
+        cursor = await to_thread_on_connection(
+            db,
+            db.execute,
+            f"SELECT page_id, vault_id, file_id FROM wiki_page_files WHERE page_id IN ({placeholders})",  # nosec B608
+            wiki_ids,
+        )
+        associations: Dict[tuple[int, int], List[int]] = {}
+        for row in await to_thread_on_connection(db, cursor.fetchall):
+            associations.setdefault((int(row[0]), int(row[1])), []).append(int(row[2]))
+        for result in results:
+            if result.type == "wiki":
+                file_ids = associations.get((result.id, result.vault_id), [])
+                if len(file_ids) == 1:
+                    source_files[("wiki", result.vault_id, result.id)] = file_ids[0]
+
+    grouped: List[UnifiedSearchResult] = []
+    by_source: Dict[tuple[int, int], UnifiedSearchResult] = {}
+    for result in results:
+        file_id = source_files.get((result.type, result.vault_id, result.id))
+        key = (result.vault_id, file_id) if file_id is not None else None
+        if key is None or key not in by_source:
+            grouped.append(result)
+            if key is not None:
+                by_source[key] = result
+        else:
+            by_source[key].representations.append(
+                UnifiedSearchRepresentation(**result.model_dump(exclude={"representations"}))
+            )
+    return UnifiedSearchResponse(results=grouped)

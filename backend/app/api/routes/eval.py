@@ -1,10 +1,13 @@
 """
 Evaluation API routes for RAG pipeline metrics.
 
-NOTE: the heuristic evaluation route computes **lexical-overlap
-approximation** metrics (bigram/trigram overlap, keyword overlap,
-query/ground-truth word-set overlap, optional embedding cosine), NOT metrics
-from any external library. The canonical route is ``POST /eval/heuristic``
+NOTE: the heuristic evaluation route computes deterministic heuristic metrics,
+NOT metrics from any external library: ``faithfulness`` is a claim-level
+support ratio (see ``eval_support``), the diagnostics under
+``details.lexical_overlap`` are **lexical-overlap approximations** (bigram/
+trigram overlap, keyword overlap, query/ground-truth word-set overlap), and
+``answer_similarity`` is an optional embedding cosine. The canonical route is
+``POST /eval/heuristic``
 (issue #343 recorded this rename); ``POST /eval/ragas`` remains as a
 deprecated alias for API stability. ``answer_similarity`` is a raw cosine on
 ``[-1, 1]`` — anti-correlated embeddings are valid and score negative. The
@@ -14,12 +17,21 @@ from all requirements files); the endpoints are gated solely on
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.api.deps import get_embedding_service, get_rag_engine, require_admin_role
+from app.config import settings
+from app.security import csrf_protect
+from app.services.admission import (
+    AdmissionClass,
+    AdmissionRejected,
+    bounded_embedding_deadline,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.embeddings import EmbeddingService
 from app.services.rag_engine import RAGEngine
 
@@ -28,37 +40,70 @@ logger = logging.getLogger(__name__)
 
 
 class HeuristicEvaluationRequest(BaseModel):
-    """Request model for the lexical-overlap evaluation endpoint.
+    """Request model for the heuristic evaluation endpoint.
 
-    The metrics computed here are lexical-overlap approximations, not values
-    from any external evaluation library.
+    The metrics computed here are deterministic heuristics, not values from any
+    external evaluation library: ``faithfulness`` is a claim-level support
+    ratio, ``answer_similarity`` is an embedding cosine, and the remaining
+    metrics are lexical-overlap approximations.
     """
 
-    query: str = Field(..., min_length=1, description="User query to evaluate")
-    answer: str = Field(..., description="Generated answer to evaluate")
-    contexts: List[str] = Field(
+    query: str = Field(
+        ...,
+        min_length=1,
+        max_length=4000,
+        description="User query to evaluate",
+    )
+    answer: str = Field(
+        ...,
+        max_length=20000,
+        description="Generated answer to evaluate",
+    )
+    contexts: List[Annotated[str, StringConstraints(max_length=20000)]] = Field(
         ...,
         min_length=1,
         max_length=50,
         description="Retrieved context chunks (issue #718: bounded per request)",
     )
     ground_truth: Optional[str] = Field(
-        None, description="Ground truth answer for comparison"
+        None,
+        max_length=20000,
+        description="Ground truth answer for comparison",
     )
 
 
 class HeuristicMetrics(BaseModel):
-    """Lexical-overlap approximation metrics.
+    """Deterministic heuristic metrics (not library-computed).
 
-    Each field below is a hand-rolled heuristic (n-gram/keyword/word-set
-    overlap, or embedding cosine for ``answer_similarity``). ``answer_similarity``
-    is a raw embedding cosine on [-1, 1]: 1.0 = identical direction,
-    0.0 = orthogonal or zero-norm vector, -1.0 = anti-correlated — a negative
-    value is a valid measurement of semantic disagreement, not an error.
+    ``faithfulness`` is NOT an overlap score: it is the ratio of answer claims
+    affirmatively supported by the deterministic claim-level verdict layer
+    (see ``details.claim_verdicts`` / ``details.support_state``), and it reads
+    0.0 for an unscored answer the same as for a fully unsupported one. Its
+    denominator is ``details.claims_checked`` plus
+    ``details.claims_unevaluated`` for the request work budget. Skipped sentences
+    and claims with unresolvable citation labels are excluded, so faithfulness
+    can be 1.0 while ``details.support_state`` is ``partial``.
+    Consult the state and verdicts for the answer-level assessment. The
+    ``answer_relevancy`` and ``context_*`` fields are lexical-overlap
+    approximations (keyword/word-set overlap).
+    ``answer_similarity`` is a raw embedding cosine on [-1, 1]: 1.0 = identical
+    direction, 0.0 = orthogonal or zero-norm vector, -1.0 = anti-correlated — a
+    negative value is a valid measurement of semantic disagreement, not an
+    error.
     """
 
     faithfulness: float = Field(
-        0.0, ge=0.0, le=1.0, description="Answer grounded in context"
+        0.0,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Supported / (details.claims_checked + details.claims_unevaluated); "
+            "excludes skipped sentences and unresolvable citations. "
+            "See details.support_state for the answer-level assessment. "
+            "This is a deterministic lexical heuristic, not an entailment judge, "
+            "and it can overstate support (for example for range endpoints or "
+            "plan qualifiers)."
+        ),
     )
     answer_relevancy: float = Field(
         0.0, ge=0.0, le=1.0, description="Answer relevant to query"
@@ -79,10 +124,12 @@ class HeuristicMetrics(BaseModel):
 
 
 class HeuristicEvaluationResponse(BaseModel):
-    """Response model for the lexical-overlap evaluation endpoint.
+    """Response model for the heuristic evaluation endpoint.
 
-    Note: ``metrics`` are lexical-overlap approximations, not library-computed
-    reference metrics.
+    Note: ``metrics`` are deterministic heuristics, not library-computed
+    reference metrics. ``faithfulness`` is a claim-level support ratio,
+    ``answer_similarity`` is an embedding cosine, and the other metrics are
+    lexical-overlap approximations.
     """
 
     metrics: HeuristicMetrics
@@ -404,8 +451,15 @@ async def _calculate_answer_similarity(
         return None
 
     try:
-        answer_embedding = await embedding_service.embed_single(answer)
-        truth_embedding = await embedding_service.embed_single(ground_truth)
+        async with get_admission_controller().admit(
+            AdmissionClass.EMBEDDING,
+            deadline=bounded_embedding_deadline(
+                settings.admission_deadline_seconds
+            ),
+        ) as lease:
+            with mark_embedding_admission(lease):
+                answer_embedding = await embedding_service.embed_single(answer)
+                truth_embedding = await embedding_service.embed_single(ground_truth)
 
         # Calculate cosine similarity
         import math
@@ -423,6 +477,9 @@ async def _calculate_answer_similarity(
         # near-perfect score into an HTTP 500.
         similarity = dot_product / (norm1 * norm2)
         return max(-1.0, min(1.0, similarity))
+    except (AdmissionRejected, TimeoutError) as e:
+        logger.warning("Embedding admission unavailable for evaluation: %s", e)
+        return None
     except Exception as e:
         logger.warning("Failed to calculate answer similarity: %s", e)
         return None
@@ -434,23 +491,39 @@ async def _calculate_answer_similarity(
     deprecated=True,
     description="Deprecated alias of /eval/heuristic (kept for API stability; see issue #343).",
 )
-@router.post("/eval/heuristic", response_model=HeuristicEvaluationResponse)
+@router.post(
+    "/eval/heuristic",
+    response_model=HeuristicEvaluationResponse,
+    description=(
+        "Lexical-overlap diagnostics and deterministic claim-level verification; "
+        "faithfulness is the claim-support ratio, not an independent judge."
+    ),
+)
 async def heuristic_evaluation(
     request: HeuristicEvaluationRequest,
     embedding_service: EmbeddingService = Depends(get_embedding_service),
     user: dict = Depends(require_admin_role),
+    _csrf_token: str = Depends(csrf_protect),
 ):
     """
-    Evaluate RAG pipeline output with lexical-overlap approximation metrics.
+    Evaluate RAG output with lexical-overlap metrics and claim-level checks.
 
-    NOTE: these are **hand-rolled lexical heuristics**, NOT metrics computed
-    by any external evaluation library (none is a dependency). They are
-    intended for quick local sanity-checks, not rigorous evaluation. The
-    canonical route is ``/eval/heuristic``; ``/eval/ragas`` is a deprecated
+    NOTE: these are **hand-rolled deterministic heuristics** (lexical-overlap
+    diagnostics, a claim-level support ratio and an optional embedding
+    cosine), NOT metrics computed by any external evaluation library (none is
+    a dependency). Faithfulness is the ratio of claims supported by
+    deterministic lexical relation checks; it is not an independent
+    claim-level judge or entailment model. The original overlap diagnostics
+    remain labeled in ``details.lexical_overlap``.
+    The canonical route is ``/eval/heuristic``; ``/eval/ragas`` is a deprecated
     alias returning identical results.
 
-    Calculates (all lexical-overlap approximations unless noted):
-    - Faithfulness: answer-sentence n-gram overlap with retrieved contexts
+    Calculates (lexical-overlap approximations, except faithfulness and
+    answer similarity, which are noted below):
+    - Faithfulness (a claim-level support ratio, NOT an overlap score):
+      supported / (claims checked + claims left unevaluated by the
+      work budget); skipped sentences and unresolvable citations are excluded
+      (see support_state)
     - Answer Relevancy: keyword overlap between query and answer
     - Context Precision: query/contexts word-set overlap
     - Context Recall: ground-truth/contexts word-set overlap
@@ -478,7 +551,8 @@ async def heuristic_evaluation(
     # NOTE: no external evaluation library is imported here. The route
     # previously gated on an ``import ragas`` install-presence check, but the
     # library was never called and is absent from all requirements files.
-    # The metrics above are lexical-overlap heuristics; the gate is solely
+    # The metrics here are deterministic heuristics (a claim-support ratio,
+    # lexical-overlap diagnostics, an embedding cosine); the gate is solely
     # ``eval_enabled`` (see module docstring).
 
     import time
@@ -486,8 +560,32 @@ async def heuristic_evaluation(
     start_time = time.time()
 
     try:
-        # Calculate all metrics
-        faithfulness = _calculate_faithfulness(request.answer, request.contexts)
+        # Preserve the historical overlap computation as an honest diagnostic
+        # and keep its exception path inside this route's sanitization boundary.
+        lexical_faithfulness = _calculate_faithfulness(request.answer, request.contexts)
+        from app.services.eval_support import score_support_with_budget
+
+        (
+            claim_verdicts,
+            claims_checked,
+            support_state,
+            skipped_sentences,
+            _work_budget_exhausted,
+        ) = score_support_with_budget(request.answer, request.contexts)
+        supported_count = sum(
+            verdict.verdict == "supported" for verdict in claim_verdicts
+        )
+        claims_unevaluated = sum(
+            verdict.verdict == "unevaluated" for verdict in claim_verdicts
+        )
+        faithfulness_denominator = claims_checked + claims_unevaluated
+        faithfulness = (
+            supported_count / faithfulness_denominator
+            if faithfulness_denominator
+            else 0.0
+        )
+        if claims_checked == 0 and claims_unevaluated:
+            support_state = "partial"
         answer_relevancy = _calculate_answer_relevancy(request.query, request.answer)
         context_precision = _calculate_context_precision(
             request.contexts, request.query
@@ -518,6 +616,29 @@ async def heuristic_evaluation(
             "answer_length": len(request.answer),
             "context_count": len(request.contexts),
             "ground_truth_provided": request.ground_truth is not None,
+            # Labels the ``lexical_overlap`` diagnostics below (and the
+            # relevancy/context_* metrics), NOT the whole response:
+            # ``metrics.faithfulness`` is a claim-level support ratio and
+            # ``answer_similarity`` is an embedding cosine.
+            "metric_kind": "lexical-overlap",
+            "lexical_overlap": {
+                "faithfulness": lexical_faithfulness,
+                "answer_relevancy": answer_relevancy,
+                "context_precision": context_precision,
+                "context_recall": context_recall,
+                "context_relevancy": context_relevancy,
+            },
+            "claim_verdicts": [verdict.as_dict() for verdict in claim_verdicts],
+            "claims_checked": claims_checked,
+            "claims_unevaluated": claims_unevaluated,
+            "support_state": support_state,
+            # N-02: non-refusal sentences below the checkability threshold are
+            # reported instead of silently leaving the denominator; a non-empty
+            # list is why support_state reads "partial" with all verdicts
+            # "supported".
+            "skipped_sentences": skipped_sentences,
+            "skipped_count": len(skipped_sentences),
+            "work_budget_exhausted": claims_unevaluated > 0,
         }
 
         logger.info(
@@ -581,6 +702,14 @@ class LiveEvalRequest(BaseModel):
         le=200,
         description="Override recall@k / nDCG@k k value (issue #718: ceiling)",
     )
+    baseline_run_id: Optional[str] = Field(
+        None,
+        description=(
+            "Issue #1343: a stored run to compare against; each relevant id it "
+            "retrieved and this run did not is attributed to the first "
+            "evidence-ledger stage where the two runs diverge"
+        ),
+    )
 
     @model_validator(mode="after")
     def _reject_duplicate_benchmark_ids(self) -> "LiveEvalRequest":
@@ -603,7 +732,11 @@ class LiveEvalResponse(BaseModel):
     top_k: int = Field(description="Requested cutoff for recall and nDCG")
     metric_version: str = Field(description="Version of the file-ranking metrics")
     query_metrics: List[Dict[str, Any]] = Field(
-        description="Per-query metrics including effective_top_k (scored rank slots)"
+        description=(
+            "Per-query metrics including effective_top_k (scored rank slots), "
+            "retrieved_ids, the evidence ledger and, with baseline_run_id, "
+            "divergence"
+        )
     )
     mrr_mean: Optional[float] = Field(None, description="Mean Reciprocal Rank")
     ndcg_mean: Optional[float] = Field(None, description="Mean nDCG@k")
@@ -618,6 +751,7 @@ async def live_eval(
     request: LiveEvalRequest,
     rag_engine: RAGEngine = Depends(get_rag_engine),
     user: dict = Depends(require_admin_role),
+    _csrf_token: str = Depends(csrf_protect),
 ):
     """Run a live retrieval benchmark against the RAG pipeline (FR-001).
 
@@ -643,11 +777,27 @@ async def live_eval(
     Returns:
         LiveEvalResponse with run metadata and computed metrics.
 
+    With ``baseline_run_id``, each per-query record also carries
+    ``divergence``: for every relevant id the baseline run retrieved and this
+    run did not, ``{"file_id", "stage"}`` with the first evidence-ledger stage
+    where the two runs diverge (``stage`` is null when the ledgers agree).
+    ``divergence`` is null for an item missing from the baseline run or
+    without a ledger on either side.
+
     Raises:
-        HTTPException: 501 if eval is disabled, 500 on internal failure.
+        HTTPException: 501 if eval is disabled, 400 for a malformed or
+        unreadable baseline run, 404 for an unknown one, 500 on internal
+        failure.
     """
     from app.config import settings
-    from app.services.eval_adapter import BenchmarkItem, LiveEvalAdapter
+    from app.services.eval_adapter import (
+        BaselineScopeMismatch,
+        BenchmarkItem,
+        InvalidRunId,
+        LiveEvalAdapter,
+        attribute_regressions,
+        load_run_query_metrics,
+    )
 
     if not settings.eval_enabled:
         raise HTTPException(
@@ -657,6 +807,23 @@ async def live_eval(
                 "Set EVAL_ENABLED=true to enable."
             ),
         )
+
+    baseline: Optional[Dict[str, Dict[str, Any]]] = None
+    if request.baseline_run_id is not None:
+        try:
+            baseline = load_run_query_metrics(
+                request.baseline_run_id, vault_id=request.vault_id
+            )
+        except InvalidRunId:
+            raise HTTPException(status_code=400, detail="Invalid baseline_run_id")
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Baseline run not found")
+        except BaselineScopeMismatch:
+            raise HTTPException(
+                status_code=400, detail="Baseline run used a different vault_id"
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Baseline run report is unreadable")
 
     try:
         # Build the adapter
@@ -690,13 +857,19 @@ async def live_eval(
                 "Live eval run %s completed but the run record was NOT persisted",
                 result.run_id,
             )
+        query_metrics = [dict(qm.__dict__) for qm in result.query_metrics]
+        if baseline is not None:
+            divergence = attribute_regressions(benchmark_items, baseline, result)
+            for record in query_metrics:
+                if record["query_id"] in divergence:
+                    record["divergence"] = divergence[record["query_id"]]
         return LiveEvalResponse(
             run_id=result.run_id,
             timestamp=result.timestamp,
             release_id=result.release_id,
             top_k=result.top_k,
             metric_version=result.metric_version,
-            query_metrics=[qm.__dict__ for qm in result.query_metrics],
+            query_metrics=query_metrics,
             mrr_mean=result.mrr_mean,
             ndcg_mean=result.ndcg_mean,
             recall_mean=result.recall_mean,

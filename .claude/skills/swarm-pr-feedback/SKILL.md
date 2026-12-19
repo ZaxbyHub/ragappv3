@@ -1,11 +1,11 @@
 ---
 name: swarm-pr-feedback
-description: Ingest an external PR review bundle (from swarm-pr-review, a human reviewer, or CI), verify each finding against current code, fix confirmed findings, add regression tests, amend the commit, and push. Use when given a structured review output with classified findings to resolve on an existing PR branch. Adapter pointing to the canonical repo skill; refer to that for the full protocol.
+description: "Ingest and resolve known pull request feedback with skeptical source verification. Use when addressing pasted PR feedback, GitHub review comments or threads, requested changes, CI/check failures, merge conflicts, stale PR branches, or PR follow-up work that must close all known issues without dropping findings, then drive the PR to green CI, merge, session retrospective, and memory closeout. Supports multi-round bot reviews (a new bot review after every push) via the iterative pattern documented in the body. Stage A (structural pre-checks) and Stage B (reviewer + test_engineer) gates and the reviewer + critic closeout gate are MANDATORY for any change made as part of this process. Adapter pointing to the canonical repo skill; refer to that for the full protocol."
 metadata:
   adapter_for: ".agents/skills/swarm-pr-feedback/SKILL.md"
 ---
 
-# swarm pr feedback (Claude Code adapter)
+# swarm-pr-feedback (Claude Code adapter)
 
 This is a thin pointer to the canonical skill at
 `.agents/skills/swarm-pr-feedback/SKILL.md`. Claude Code runners should load the canonical SKILL.md

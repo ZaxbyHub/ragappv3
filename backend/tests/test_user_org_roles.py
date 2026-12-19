@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-for-testing-only")
 os.environ.setdefault("USERS_ENABLED", "true")
 
-from backend.tests.schema_constants import TEST_SCHEMA
+from backend.tests.user_route_helpers import setup_test_db
 
 from app.api.routes import users as users_router_module
 from app.services.auth_service import (
@@ -25,30 +25,6 @@ from app.services.auth_service import (
     create_access_token,
     hash_password,
 )
-
-# Local supplements for this file's schema variations:
-# 1. Simplified organizations table (created_by column kept for the #722
-#    delete_user FK fix; no updated_at)
-# 2. Extra csrf_tokens table (not in shared schema)
-_ORGANIZATIONS_SIMPLIFIED = """
-DROP TABLE IF EXISTS organizations;
-CREATE TABLE IF NOT EXISTS organizations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    description TEXT DEFAULT '',
-    slug TEXT UNIQUE,
-    created_by INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-"""
-_CSRF_TOKENS = """
-CREATE TABLE IF NOT EXISTS csrf_tokens (
-    token TEXT PRIMARY KEY,
-    user_id INTEGER,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    expires_at TIMESTAMP
-);
-"""
 
 ADMIN_ID = 1
 TARGET_ID = 2
@@ -79,12 +55,7 @@ def setup_db(monkeypatch):
             pool.close_all()
         _pool_cache.clear()
 
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(TEST_SCHEMA)
-    conn.executescript(_ORGANIZATIONS_SIMPLIFIED)
-    conn.executescript(_CSRF_TOKENS)
+    conn = setup_test_db(db_path)
 
     pw = hash_password("Password1!")
     conn.execute(

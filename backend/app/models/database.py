@@ -18,6 +18,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 
 from app.config import settings
+from app.models.db_lease import ConnectionLease, lease_checkout, unregister_lease
 from app.models.migration_journal import (
     MIGRATION_CONNECT_TIMEOUT_SECONDS,
     MIGRATION_JOURNAL_DDL,
@@ -750,6 +751,24 @@ CREATE TABLE IF NOT EXISTS files (
     FOREIGN KEY (vault_id) REFERENCES vaults(id)
 );
 
+-- User initiated ingest attempts retain provenance across file retries.
+CREATE TABLE IF NOT EXISTS file_ingest_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    vault_id INTEGER NOT NULL REFERENCES vaults(id),
+    actor_id TEXT NOT NULL,
+    batch_id TEXT,
+    original_filename TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('upload', 'retry')),
+    attempt_number INTEGER NOT NULL,
+    job_id INTEGER,
+    settled_status TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(file_id, attempt_number)
+);
+CREATE INDEX IF NOT EXISTS idx_file_ingest_attempts_batch
+    ON file_ingest_attempts(vault_id, actor_id, batch_id);
+
 -- Per-chunk failure records for partial-embedding retry (Issue #396).
 -- Unlike files.chunks_failed (an aggregate counter), this table stores the
 -- identity + rebuild metadata of each chunk that failed to embed so a
@@ -1171,6 +1190,21 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
     UNIQUE(vault_id, slug)
 );
 
+
+CREATE TABLE IF NOT EXISTS wiki_memory_promotions (
+    id INTEGER PRIMARY KEY,
+    memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    page_id INTEGER REFERENCES wiki_pages(id) ON DELETE SET NULL,
+    detached_memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    vault_id INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_memory
+    ON wiki_memory_promotions(memory_id) WHERE memory_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_detached
+    ON wiki_memory_promotions(detached_memory_id, page_id) WHERE detached_memory_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wiki_memory_promotions_page
+    ON wiki_memory_promotions(page_id);
+
 CREATE TABLE IF NOT EXISTS wiki_entities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     vault_id INTEGER NOT NULL,
@@ -1403,6 +1437,14 @@ CREATE TABLE IF NOT EXISTS wiki_activity_log (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_vault ON wiki_activity_log(vault_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_page_created_target
+    ON wiki_activity_log(vault_id, target_id)
+    WHERE action = 'page_created' AND target_type = 'page';
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_source_memory
+    ON wiki_activity_log(json_extract(
+        CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.source_memory_id'
+    ))
+    WHERE action = 'page_created' AND target_type = 'page';
 
 -- ============================================================
 -- KMS / Knowledge Management tables (user-curated documentation)
@@ -2046,6 +2088,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_wiki_supporting_tables(sqlite_path)
     migrate_add_wiki_claims_normalized_text(sqlite_path)
     migrate_add_wiki_claims_unique_claim_text(sqlite_path)
+    migrate_add_wiki_memory_promotions(sqlite_path)
     # Issue #721: purge orphaned group_members rows BEFORE the Default-vault
     # orphan backfill below, so the backfill's has-access predicate never
     # counts an orphaned group grant as access.
@@ -3243,6 +3286,9 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
       strings (issue #510 AC-17: warnings persist across history reloads).
     - ``citation_enforcement`` TEXT — JSON object of the required-citations
       enforcement status (issue #510 UI-004).
+    - ``clarification`` TEXT — JSON object of a pending person-pronoun
+      clarification (issue #1343 AC4: candidates, pending question and its
+      hash), so the follow-up turn can resume after a history reload.
     - ``runner_id`` INTEGER — the user whose request produced the row (PR
       #1300): the author of the turn's personal memories, which every other
       viewer gets redacted. NULL on legacy rows (readers fall back to the
@@ -3263,12 +3309,32 @@ def migrate_add_chat_turn_columns(sqlite_path: str) -> None:
             added_seq = True
         for name in (
             "turn_id", "status", "citation_confidence", "unverifiable_claims",
-            "currency_warnings", "citation_enforcement",
+            "currency_warnings", "citation_enforcement", "clarification",
         ):
             if name not in existing_msg_cols:
-                conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {name} TEXT")  # column names are a fixed literal set, not user input
+                try:
+                    conn.execute(f"ALTER TABLE chat_messages ADD COLUMN {name} TEXT")  # column names are a fixed literal set, not user input
+                except sqlite3.OperationalError as exc:
+                    # Another startup may have added this column after our
+                    # schema read (same tolerance as published_kms_in_context).
+                    if str(exc).lower() != f"duplicate column name: {name}":
+                        raise
         if "runner_id" not in existing_msg_cols:
             conn.execute("ALTER TABLE chat_messages ADD COLUMN runner_id INTEGER")
+        if "published_kms_in_context" not in existing_msg_cols:
+            try:
+                conn.execute(
+                    "ALTER TABLE chat_messages ADD COLUMN published_kms_in_context INTEGER"
+                )
+            except sqlite3.OperationalError as exc:
+                # Another startup may have added this column after our schema read.
+                if str(exc).lower() != "duplicate column name: published_kms_in_context":
+                    raise
+                current_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(chat_messages)")
+                }
+                if "published_kms_in_context" not in current_columns:
+                    raise
 
         # Backfill whenever rows still lack a seq. added_seq alone is not a
         # sufficient guard: ALTER TABLE ADD COLUMN auto-commits outside the
@@ -6455,6 +6521,38 @@ def migrate_add_wiki_supporting_tables(sqlite_path: str) -> None:
         conn.close()
 
 
+def migrate_add_wiki_memory_promotions(sqlite_path: str) -> None:
+    """Add durable promotion identities without altering existing records."""
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        conn.executescript("""
+CREATE TABLE IF NOT EXISTS wiki_memory_promotions (
+    id INTEGER PRIMARY KEY,
+    memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    page_id INTEGER REFERENCES wiki_pages(id) ON DELETE SET NULL,
+    detached_memory_id INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    vault_id INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_memory
+    ON wiki_memory_promotions(memory_id) WHERE memory_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_memory_promotions_detached
+    ON wiki_memory_promotions(detached_memory_id, page_id) WHERE detached_memory_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wiki_memory_promotions_page
+    ON wiki_memory_promotions(page_id);
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_page_created_target
+    ON wiki_activity_log(vault_id, target_id)
+    WHERE action = 'page_created' AND target_type = 'page';
+CREATE INDEX IF NOT EXISTS idx_wiki_activity_log_source_memory
+    ON wiki_activity_log(json_extract(
+        CASE WHEN json_valid(details_json) THEN details_json ELSE '{}' END, '$.source_memory_id'
+    ))
+    WHERE action = 'page_created' AND target_type = 'page';
+""")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def migrate_add_wiki_claims_normalized_text(sqlite_path: str) -> None:
     """Migration: add normalized_text column + index to wiki_claims and backfill
     existing rows. Idempotent. Mirrors normalize_claim_text in wiki_store."""
@@ -7016,6 +7114,47 @@ class SQLiteConnectionPool:
             work.add_done_callback(lambda _f: _release_if_acquired())
             raise
 
+    def new_lease(self, conn: sqlite3.Connection) -> ConnectionLease:
+        """Create the per-checkout lease that gates this connection's release.
+
+        The caller publishes the lease for its request scope through
+        ``app.models.db_lease.lease_checkout`` (which calls ``register_lease``)
+        and releases through
+        ``ConnectionLease.release_when_idle`` instead of calling
+        ``release_connection`` directly, so a worker thread still using the
+        connection cannot be undercut by the release (issue #1292).
+        """
+        return ConnectionLease(self, conn)
+
+    def _discard_connection(self, conn: sqlite3.Connection, *, reason: str) -> None:
+        """Close an unusable handle and free its pool slot exactly once.
+
+        Used when a release cannot prove the handle is transaction-free: a
+        rolled-back-but-still-dirty or uninspectable connection must never be
+        handed to the next borrower (issue #1292, AC2). The created-count
+        decrement is in ``finally`` so a failing ``close()`` cannot inflate it.
+        """
+        logger.warning(
+            "pool_release_discarded sqlite_path=%s reason=%s",
+            self.sqlite_path,
+            reason,
+        )
+        try:
+            conn.close()
+        except sqlite3.Error:
+            logger.warning(
+                "pool_release_discard_close_failed sqlite_path=%s", self.sqlite_path
+            )
+        finally:
+            with self._lock:
+                if self._created_count > 0:
+                    self._created_count -= 1
+                else:
+                    logger.warning(
+                        "pool_release_discard_count_underflow sqlite_path=%s",
+                        self.sqlite_path,
+                    )
+
     def release_connection(self, conn: sqlite3.Connection) -> None:
         """
         Release a connection back to the pool.
@@ -7058,7 +7197,10 @@ class SQLiteConnectionPool:
         try:
             dirty = conn.in_transaction
         except sqlite3.Error:
-            dirty = False
+            # An uninspectable (closed/corrupt) handle cannot be proven clean, so
+            # it must not be requeued (issue #1292, AC2).
+            self._discard_connection(conn, reason="uninspectable")
+            return
         if dirty:
             logger.warning(
                 "pool_release_rollback sqlite_path=%s dirty_release=1",
@@ -7071,6 +7213,16 @@ class SQLiteConnectionPool:
                     "pool_release_rollback sqlite_path=%s rollback_failed=1",
                     self.sqlite_path,
                 )
+                self._discard_connection(conn, reason="rollback_failed")
+                return
+            try:
+                still_dirty = conn.in_transaction
+            except sqlite3.Error:
+                self._discard_connection(conn, reason="uninspectable_after_rollback")
+                return
+            if still_dirty:
+                self._discard_connection(conn, reason="still_dirty_after_rollback")
+                return
 
         try:
             self._pool.put_nowait(conn)
@@ -7154,13 +7306,30 @@ class SQLiteConnectionPool:
                 results = cursor.fetchall()
         """
         conn = None
+        lease = None
         try:
             conn = await self.get_connection_async(max_wait_attempts)
+            # Issue #1292: lease the checkout so a worker thread still using it
+            # defers the release instead of racing it. Every request path that
+            # takes this context manager is therefore covered without the caller
+            # having to do anything.
+            try:
+                lease = lease_checkout(self, conn)
+            except BaseException:
+                # ``lease_checkout`` already released the raw checkout; clearing
+                # ``conn`` keeps the finally below from releasing it a second
+                # time (issue #1292 review, PC-2).
+                conn = None
+                raise
             yield conn
         finally:
             if conn is not None:
                 try:
-                    self.release_connection(conn)
+                    if lease is not None:
+                        unregister_lease(conn)
+                        lease.release_when_idle()
+                    else:
+                        self.release_connection(conn)
                 except (RuntimeError, sqlite3.Error):
                     # Ignore release errors to avoid masking original exception
                     pass
@@ -7200,6 +7369,17 @@ def get_pool(sqlite_path: str, max_size: int = 5) -> SQLiteConnectionPool:
 
     with _pool_cache_lock:
         cached = _pool_cache.get(sqlite_path)
+        if cached is not None and cached._closed:
+            # Issue #1292: a previous lifespan closed this pool; reusing it would
+            # hand out connections from a dead pool (every checkout raises).
+            # Drop the cache entry and build a fresh pool for the new lifespan.
+            logger.warning(
+                "get_pool: sqlite_path=%s cached pool is closed; replacing it "
+                "for the new lifespan",
+                sqlite_path,
+            )
+            _pool_cache.pop(sqlite_path, None)
+            cached = None
         if cached is None:
             cached = SQLiteConnectionPool(sqlite_path, max_size)
             _pool_cache[sqlite_path] = cached

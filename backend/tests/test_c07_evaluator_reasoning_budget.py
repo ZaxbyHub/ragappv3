@@ -80,15 +80,9 @@ class _ReasoningFakeClient:
 
 async def test_no_match_reachable_under_reasoning_client():
     """AC6: evaluator must budget for (or disable) reasoning tokens."""
-    saved_fail_open_count = RetrievalEvaluator.fail_open_count
-    try:
-        verdict = await RetrievalEvaluator(_ReasoningFakeClient()).evaluate(
-            "q", [{"text": "unrelated"}]
-        )
-    finally:
-        # The fail-open branch increments this class counter; restore it so
-        # the base run does not leak state into other suites.
-        RetrievalEvaluator.fail_open_count = saved_fail_open_count
+    verdict = await RetrievalEvaluator(_ReasoningFakeClient()).evaluate(
+        "q", [{"text": "unrelated"}]
+    )
     assert verdict == "NO_MATCH"
 
 

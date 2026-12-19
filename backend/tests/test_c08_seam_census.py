@@ -298,7 +298,8 @@ def test_self_test_keyword_form_revert_bites_p1():
             "                        vector_results, relevance_hint, eval_result, "
             "rerank_success, score_type, hybrid_status, fts_exceptions, "
             "rerank_status, variants_dropped, exact_match_promoted, "
-            "token_pack_stats = await self._execute_retrieval(\n"
+            # Issue #1343: the call is wrapped in self._bound(ledger, ...).
+            "token_pack_stats = await self._bound(ledger, self._execute_retrieval(\n"
             "                            query_embeddings,\n"
             "                            retrieval_query,\n"
             "                            vault_id,"
@@ -366,7 +367,8 @@ def test_self_test_positional_revert_bites_p1():
             "                        vector_results, relevance_hint, eval_result, "
             "rerank_success, score_type, hybrid_status, fts_exceptions, "
             "rerank_status, variants_dropped, exact_match_promoted, "
-            "token_pack_stats = await self._execute_retrieval(\n"
+            # Issue #1343: the call is wrapped in self._bound(ledger, ...).
+            "token_pack_stats = await self._bound(ledger, self._execute_retrieval(\n"
             "                            query_embeddings,\n"
             "                            retrieval_query,\n"
             "                            vault_id,"

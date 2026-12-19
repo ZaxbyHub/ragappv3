@@ -790,7 +790,7 @@ class WikiCompileProcessor:
     def _dispatch(self, job) -> dict:
         """Dispatch a job to the appropriate handler. Runs in a thread."""
         from app.config import settings
-        from app.services.wiki_compiler import WikiCompiler
+        from app.services.wiki_compiler import MemoryAlreadyPromotedError, WikiCompiler
         from app.services.wiki_store import WikiStore
 
         # WIKI-001 (#515): the enqueue-side gate can race a settings flip —
@@ -869,9 +869,12 @@ class WikiCompileProcessor:
                 # (the only user-facing caller) passes the role-derived value;
                 # here we run as a privileged worker so global memories may be
                 # promoted (issue #404).
-                return compiler.promote_memory(
-                    memory_id=memory_id, vault_id=job.vault_id, is_admin=True
-                )
+                try:
+                    return compiler.promote_memory(
+                        memory_id=memory_id, vault_id=job.vault_id, is_admin=True
+                    )
+                except MemoryAlreadyPromotedError:
+                    return {"skipped": True, "reason": "memory already promoted"}
 
             if job.trigger_type in ("manual", "settings_reindex"):
                 return self._handle_reindex(job, store, compiler, input_json)
@@ -891,7 +894,7 @@ class WikiCompileProcessor:
         if memory_id:
             # Trusted system job — see is_admin note at the trigger_type=="memory" call above.
             return compiler.promote_memory(
-                memory_id=memory_id, vault_id=vault_id, is_admin=True
+                memory_id=memory_id, vault_id=vault_id, is_admin=True, refresh_existing=True
             )
 
         stale_claims = store.list_claims(vault_id=vault_id, status="superseded")
@@ -910,7 +913,9 @@ class WikiCompileProcessor:
         for memory_id in seen_memory_ids:
             try:
                 # Trusted system job — see is_admin note at the trigger_type=="memory" call above.
-                compiler.promote_memory(memory_id=memory_id, vault_id=vault_id, is_admin=True)
+                compiler.promote_memory(
+                    memory_id=memory_id, vault_id=vault_id, is_admin=True, refresh_existing=True
+                )
                 reprocessed += 1
             except Exception as exc:
                 logger.warning(

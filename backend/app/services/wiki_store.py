@@ -595,6 +595,7 @@ class WikiStore:
         created_by: Optional[int] = None,
         parent_id: Optional[int] = None,
         activity_details: Optional[dict] = None,
+        commit: bool = True,
     ) -> WikiPage:
         if not slug:
             slug = normalize_slug(title)
@@ -620,14 +621,179 @@ class WikiStore:
             details=activity_details,
             commit=False,
         )
-        self._db.commit()
+        if commit:
+            self._db.commit()
         page = self.get_page(cur.lastrowid)  # type: ignore[arg-type]
         if page:
             # DD-C030: resolve [[slug]] wiki-links in the new page's body so
             # backlinks exist as soon as the page is created.
             if markdown:
-                self.sync_page_links(page.id, vault_id, markdown)
+                self.sync_page_links(page.id, vault_id, markdown, commit=commit)
         return page  # type: ignore[return-value]
+
+    def get_memory_promotion(self, memory_id: int) -> Optional[dict]:
+        row = self._db.execute(
+            "SELECT memory_id, page_id, vault_id FROM wiki_memory_promotions WHERE memory_id = ?",
+            (memory_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def _legacy_memory_promotion_pages(
+        self, memory_id: int, memory_vault_id: Optional[int], *, limit: Optional[int] = None
+    ) -> list:
+        sql = """WITH candidates AS (
+                 SELECT DISTINCT p.id, p.vault_id
+                 FROM wiki_pages p JOIN wiki_activity_log a
+                   ON a.target_id = p.id AND a.vault_id = p.vault_id
+                 WHERE a.action = 'page_created' AND a.target_type = 'page'
+                   AND json_extract(CASE WHEN json_valid(a.details_json)
+                                         THEN a.details_json ELSE '{}' END,
+                                    '$.source_memory_id') = ?
+                   AND json_type(CASE WHEN json_valid(a.details_json)
+                                      THEN a.details_json ELSE '{}' END,
+                                 '$.source_memory_id') = 'integer'
+                   AND (? IS NULL OR p.vault_id = ?)
+                 UNION
+                 SELECT DISTINCT p.id, p.vault_id
+                 FROM wiki_claim_sources s JOIN wiki_claims c ON c.id = s.claim_id
+                 JOIN wiki_pages p ON p.id = c.page_id AND p.vault_id = c.vault_id
+                 WHERE s.memory_id = ? AND (? IS NULL OR p.vault_id = ?)
+                 )
+                 SELECT id, vault_id FROM candidates c
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM wiki_memory_promotions mp
+                     WHERE mp.detached_memory_id = ? AND mp.page_id = c.id
+                 )"""
+        params = (memory_id, memory_vault_id, memory_vault_id,
+                  memory_id, memory_vault_id, memory_vault_id, memory_id)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params += (limit,)
+        return self._db.execute(sql, params).fetchall()
+
+    def resolve_memory_promotion(
+        self, memory_id: int, memory_vault_id: Optional[int], *, repair: bool = True
+    ) -> tuple[Optional[dict], bool]:
+        """Resolve legacy evidence under the caller's authorized transaction."""
+        existing = self.get_memory_promotion(memory_id)
+        if existing:
+            return existing, False
+        rows = self._legacy_memory_promotion_pages(memory_id, memory_vault_id, limit=2)
+        if len(rows) > 1:
+            return None, True
+        if not rows:
+            return None, False
+        page_id, vault_id = rows[0][0], rows[0][1]
+        if repair:
+            self._db.execute(
+                "INSERT INTO wiki_memory_promotions(memory_id, page_id, vault_id) VALUES (?, ?, ?)",
+                (memory_id, page_id, vault_id),
+            )
+        return {"memory_id": memory_id, "page_id": page_id, "vault_id": vault_id}, False
+
+    def detach_memory_promotions(
+        self, memory_id: int, memory_vault_id: Optional[int], *, keep_vault_id: Optional[int] = None
+    ) -> set[int]:
+        """Detach source evidence and return affected vault IDs."""
+        if not self._db.in_transaction:
+            raise RuntimeError("promotion detachment requires a write transaction")
+        candidates = {
+            (page_id, vault_id)
+            for page_id, vault_id in self._legacy_memory_promotion_pages(memory_id, memory_vault_id)
+        }
+        affected: set[int] = set()
+        existing = self.get_memory_promotion(memory_id)
+        if existing and existing["vault_id"] != keep_vault_id:
+            affected.add(existing["vault_id"])
+            if existing["page_id"] is not None:
+                candidates.add((existing["page_id"], existing["vault_id"]))
+            self._db.execute("DELETE FROM wiki_memory_promotions WHERE memory_id = ?", (memory_id,))
+        for page_id, vault_id in candidates:
+            if vault_id == keep_vault_id:
+                continue
+            # Suppress only this source when the memory returns to this vault.
+            # Keeping the tombstone's page FK preserves the removed-source marker
+            # when the memory is permanently deleted.
+            self._db.execute(
+                """INSERT INTO wiki_memory_promotions(detached_memory_id, page_id, vault_id)
+                   VALUES (?, ?, ?) ON CONFLICT DO NOTHING""",
+                (memory_id, page_id, vault_id),
+            )
+            affected.add(vault_id)
+        return affected
+
+    def _has_deleted_legacy_source(self, page_id: int) -> bool:
+        """Detect a deleted source only when exact page provenance survives."""
+        row = self._db.execute(
+            """WITH retained_sources AS (
+                   SELECT json_extract(
+                              CASE WHEN json_valid(a.details_json) THEN a.details_json ELSE '{}' END,
+                              '$.source_memory_id'
+                          ) AS memory_id
+                   FROM wiki_pages p
+                   JOIN wiki_activity_log a ON a.vault_id = p.vault_id AND a.target_id = p.id
+                   WHERE p.id = ? AND a.action = 'page_created' AND a.target_type = 'page'
+                     AND json_type(CASE WHEN json_valid(a.details_json)
+                                        THEN a.details_json ELSE '{}' END,
+                                   '$.source_memory_id') = 'integer'
+                   UNION ALL
+                   SELECT s.memory_id
+                   FROM wiki_pages p
+                   JOIN wiki_claims c ON c.page_id = p.id AND c.vault_id = p.vault_id
+                   JOIN wiki_claim_sources s ON s.claim_id = c.id
+                   WHERE p.id = ? AND s.source_kind = 'memory'
+               )
+               SELECT 1 FROM retained_sources r
+               WHERE typeof(r.memory_id) = 'integer' AND r.memory_id > 0
+                 AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = r.memory_id)
+               LIMIT 1""",
+            (page_id, page_id),
+        ).fetchone()
+        return row is not None
+
+    def page_source_memory_missing(self, page_id: int) -> bool:
+        row = self._db.execute(
+            """SELECT COUNT(*), COUNT(memory_id) FROM wiki_memory_promotions WHERE page_id = ?""",
+            (page_id,),
+        ).fetchone()
+        if row[1] or (not row[0] and not self._has_deleted_legacy_source(page_id)):
+            return False
+        # A legacy source can still be live even when it has not been repaired.
+        # Scope predicates match the legacy resolver and ignore stale evidence
+        # for a memory already associated with a different page.
+        live = self._db.execute(
+            """SELECT 1
+               FROM wiki_pages p
+               JOIN wiki_activity_log a ON a.target_id = p.id AND a.vault_id = p.vault_id
+               JOIN memories m ON m.id = json_extract(
+                   CASE WHEN json_valid(a.details_json) THEN a.details_json ELSE '{}' END,
+                   '$.source_memory_id')
+               WHERE p.id = ? AND a.action = 'page_created' AND a.target_type = 'page'
+                 AND json_type(CASE WHEN json_valid(a.details_json)
+                                    THEN a.details_json ELSE '{}' END,
+                               '$.source_memory_id') = 'integer'
+                 AND m.scope IS NOT 'personal' AND (m.vault_id IS NULL OR m.vault_id = p.vault_id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM wiki_memory_promotions mp
+                     WHERE (mp.memory_id = m.id AND (mp.page_id IS NULL OR mp.page_id != p.id))
+                         OR (mp.detached_memory_id = m.id AND mp.page_id = p.id)
+                 )
+               UNION ALL
+               SELECT 1
+               FROM wiki_pages p JOIN wiki_claims c ON c.page_id = p.id AND c.vault_id = p.vault_id
+               JOIN wiki_claim_sources s ON s.claim_id = c.id
+               JOIN memories m ON m.id = s.memory_id AND s.source_kind = 'memory'
+               WHERE p.id = ? AND m.scope IS NOT 'personal'
+                 AND (m.vault_id IS NULL OR m.vault_id = p.vault_id)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM wiki_memory_promotions mp
+                     WHERE (mp.memory_id = m.id AND (mp.page_id IS NULL OR mp.page_id != p.id))
+                         OR (mp.detached_memory_id = m.id AND mp.page_id = p.id)
+                 )
+               LIMIT 1""",
+            (page_id, page_id),
+        ).fetchone()
+        return live is None
 
     def get_page(self, page_id: int, load_relations: bool = True) -> Optional[WikiPage]:
         row = self._db.execute(

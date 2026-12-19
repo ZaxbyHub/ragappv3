@@ -69,6 +69,8 @@ PINNED_BLOCKED = [
     ("POST", "/api/auth/register"),
     ("GET", "/api/auth/register"),
     ("POST", "/api/auth/sessions"),
+    ("GET", "/api/auth/refresh/sessions"),
+    ("DELETE", "/api/auth/refresh/sessions"),
     ("DELETE", "/api/auth/sessions/7"),
     # Only GET /auth/me is me-read exempt in deps.py today: every other
     # method on /auth/me stays blocked for flagged users (and mutation

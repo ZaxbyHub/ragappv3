@@ -17,7 +17,18 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -38,6 +49,9 @@ from app.config import settings
 from app.limiter import limiter
 from app.models.chat_mode import ChatMode
 from app.models.database import get_pool
+from app.models.db_lease import (
+    to_thread_on_connection,
+)
 from app.security import csrf_protect
 from app.services.admission import (
     AdmissionClass,
@@ -54,6 +68,11 @@ from app.services.llm_client import (
     thinking_endpoint_configured,
 )
 from app.services.metadata_filter import MetadataFilter
+from app.services.query_transformer import (
+    CLARIFICATION_MAX_CANDIDATE_CHARS,
+    CLARIFICATION_MAX_CANDIDATES,
+    CLARIFICATION_MAX_QUESTION_CHARS,
+)
 from app.services.rag_engine import RAGEngine, RAGEngineError
 from app.services.telemetry import (
     current_turn_id,
@@ -833,6 +852,26 @@ def require_mode_configured(mode: Optional[str]) -> None:
         )
 
 
+class ClarificationMarker(BaseModel):
+    """Pending person-pronoun clarification (issue #1343 AC4).
+
+    Emitted on the done payload of a clarification turn, stored with the
+    assistant message, and echoed back by the client on that message in the
+    next request's history so the engine can render the name the user picks
+    into the pending question. Untrusted client input on the way back in:
+    bounded here. The engine uses it only for the immediately following
+    reply and only when ``pending_question_hash`` is the server's HMAC for
+    the asking user, the pending question and the candidates
+    (``clarification_marker_digest``).
+    """
+
+    candidates: List[Annotated[str, Field(max_length=CLARIFICATION_MAX_CANDIDATE_CHARS)]] = Field(
+        max_length=CLARIFICATION_MAX_CANDIDATES
+    )
+    pending_question: str = Field(max_length=CLARIFICATION_MAX_QUESTION_CHARS)
+    pending_question_hash: str = Field(max_length=64)
+
+
 class ChatResponse(BaseModel):
     """Response model for non-streaming chat endpoint."""
 
@@ -841,6 +880,7 @@ class ChatResponse(BaseModel):
     memories_used: List[UsedMemory] = Field(default_factory=list)
     wiki_used: List[Dict[str, Any]] = Field(default_factory=list)
     kms_used: List[Dict[str, Any]] = Field(default_factory=list)
+    published_kms_in_context: Optional[bool] = None
     answer_contract: Optional[Dict[str, Any]] = None
     llm_metrics: Optional[Dict[str, Any]] = None
     # Issue #510 honesty fields (parity with the streaming done payload).
@@ -868,12 +908,16 @@ class ChatResponse(BaseModel):
     # SC-017: A/B experiment metadata for outcome comparison
     ab_experiment_id: Optional[int] = Field(default=None)
     ab_variant: Optional[str] = Field(default=None)
+    # Issue #1343 AC4: set when the turn asks which person a pronoun means.
+    clarification: Optional[ClarificationMarker] = None
 
 
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     name: Optional[str] = None
+    # Issue #1343 AC4: echoed from the stored assistant message.
+    clarification: Optional[ClarificationMarker] = None
 
 
 class ChatStreamRequest(BaseModel):
@@ -937,6 +981,8 @@ class AddMessageRequest(BaseModel):
     # warnings persist across reloads (same bounded-payload approach).
     currency_warnings: Optional[List[str]] = Field(default=None, max_length=50)
     citation_enforcement: Optional[Dict[str, Any]] = None
+    # Issue #1343 AC4: pending clarification marker of an assistant turn.
+    clarification: Optional[ClarificationMarker] = None
 
 
 class BatchAddMessagesRequest(BaseModel):
@@ -1099,7 +1145,7 @@ async def _enqueue_wiki_compile_job(
             )
 
         async with pool.connection_async() as conn:
-            await asyncio.to_thread(_create_job, conn)
+            await to_thread_on_connection(conn, _create_job, conn)
     except Exception as exc:
         logger.warning("Failed to enqueue wiki compile job for vault %d: %s", vault_id, exc)
 
@@ -1531,6 +1577,30 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
     )
     mode = payload.get("mode")
     runner_id = payload.get("runner_id")
+    message_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(chat_messages)")
+    }
+    clarification_json = (
+        json.dumps(payload["clarification"]) if payload.get("clarification") else None
+    )
+
+    def save_published_kms_context(message_id: int) -> None:
+        if "published_kms_in_context" in message_columns:
+            conn.execute(
+                "UPDATE chat_messages SET published_kms_in_context = ? WHERE id = ?",
+                (
+                    None if payload.get("published_kms_in_context") is None
+                    else int(payload["published_kms_in_context"] is True),
+                    message_id,
+                ),
+            )
+        # Issue #1343 AC4: the clarification marker (column added by
+        # migrate_add_chat_turn_columns; probed like the column above).
+        if "clarification" in message_columns:
+            conn.execute(
+                "UPDATE chat_messages SET clarification = ? WHERE id = ?",
+                (clarification_json, message_id),
+            )
 
     existing = conn.execute(
         "SELECT id FROM chat_messages "
@@ -1551,6 +1621,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                 currency_json, enforcement_json, runner_id, existing[0],
             ),
         )
+        save_published_kms_context(existing[0])
         return
 
     try:
@@ -1574,6 +1645,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                 runner_id, new_id,
             ),
         )
+        save_published_kms_context(new_id)
     except sqlite3.IntegrityError as exc:
         if not is_unique_violation(exc):
             raise
@@ -1601,6 +1673,7 @@ def _upsert_assistant_turn(conn, payload: Dict[str, Any]) -> None:
                 currency_json, enforcement_json, runner_id, existing[0],
             ),
         )
+        save_published_kms_context(existing[0])
 
 
 def _finalize_durable_turn_sync(db_pool, turn_state: Dict[str, Any], status: str) -> bool:
@@ -1661,6 +1734,20 @@ def _redact_llm_metrics(
     redacted.pop("provider_url", None)
     redacted.pop("fallback_from", None)
     return redacted
+
+
+def _trace_for_caller(
+    trace: Dict[str, Any], *, is_admin: bool
+) -> Dict[str, Any]:
+    """The opted-in trace as this caller may see it (issue #1343).
+
+    ``evidence`` (the per-stage ledger: chunk and file ids of every row the
+    search surfaced, including rows later hidden by visibility or
+    supersession) is admin-only. Other callers keep the count-only trace.
+    """
+    if is_admin or "evidence" not in trace:
+        return trace
+    return {key: value for key, value in trace.items() if key != "evidence"}
 
 
 def _canonical_done_content(
@@ -1773,6 +1860,7 @@ def stream_chat_response(
             "unverifiable_claims": None,
             "currency_warnings": None,
             "citation_enforcement": None,
+            "clarification": None,
             # PR #1300: the user whose request runs this turn.
             "runner_id": user_id,
         },
@@ -1793,6 +1881,7 @@ def stream_chat_response(
         personal_memory_labels: List[str] = []
         wiki_used: List[Dict[str, Any]] = []
         kms_used: List[Dict[str, Any]] = []
+        published_kms_in_context = None
         answer_contract = None
         llm_metrics = None
         # Default to "distance" so the frontend always has a well-defined
@@ -1809,6 +1898,7 @@ def stream_chat_response(
         # Issue #510 honesty fields (parity with the nonstream capture)
         currency_warnings: Optional[list] = None
         citation_enforcement: Optional[dict] = None
+        clarification: Optional[dict] = None
         # rag_trace_in_response (issue #688): the engine attaches its RAGTrace
         # to the done message only when the flag is on; the route forwards it
         # under the same flag so `trace` stays absent otherwise.
@@ -1892,7 +1982,7 @@ def stream_chat_response(
                         if error_code == "ADMISSION_REJECTED" and turn_state.get("prewrite_ok"):
                             error_code = "ADMISSION_REJECTED_PREWRITTEN"
                         yield f"data: {json.dumps({'type': 'error', 'message': 'Chat stream failed', 'code': error_code})}\n\n"
-                        yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
                         return
                     elif chunk_type == "fallback":
                         content = chunk.get("content", "")
@@ -1928,6 +2018,7 @@ def stream_chat_response(
                         )
                         wiki_used = chunk.get("wiki_used", [])
                         kms_used = chunk.get("kms_used", [])
+                        published_kms_in_context = chunk.get("published_kms_in_context")
                         score_type = chunk.get("score_type", score_type)
                         # SC-015/SC-017: extract A/B metadata from done chunk
                         ab_experiment_id = chunk.get("ab_experiment_id")
@@ -1938,6 +2029,7 @@ def stream_chat_response(
                         unverifiable_claims = chunk.get("unverifiable_claims")
                         currency_warnings = chunk.get("currency_warnings")
                         citation_enforcement = chunk.get("citation_enforcement")
+                        clarification = chunk.get("clarification")
                         trace_payload = chunk.get("trace")
                         answer_contract = chunk.get("answer_contract")
                         # Non-admin callers never receive the configured
@@ -1953,10 +2045,12 @@ def stream_chat_response(
                             "memories": memories_used,
                             "wiki_refs": wiki_used,
                             "kms_refs": kms_used,
+                            "published_kms_in_context": published_kms_in_context,
                             "citation_confidence": citation_confidence,
                             "unverifiable_claims": unverifiable_claims,
                             "currency_warnings": currency_warnings,
                             "citation_enforcement": citation_enforcement,
+                            "clarification": clarification,
                         })
             finally:
                 # Client disconnect or terminal return: drop the pending
@@ -1988,7 +2082,7 @@ def stream_chat_response(
             turn_state["status"] = _TURN_STATUS_FAILED
             error_msg = "Chat processing failed"
             yield f"data: {json.dumps({'type': 'error', 'message': error_msg, 'code': 'CHAT_PROCESSING_FAILED'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
         except SearchSemaphoreTimeoutError as exc:
             logger.warning(
@@ -1997,7 +2091,7 @@ def stream_chat_response(
             turn_state["status"] = _TURN_STATUS_FAILED
             error_msg = "Search temporarily unavailable"
             yield f"data: {json.dumps({'type': 'error', 'message': error_msg, 'code': 'SEARCH_UNAVAILABLE'})}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
         except Exception as e:
             logger.exception(
@@ -2018,7 +2112,7 @@ def stream_chat_response(
             # ENH-016: every terminal path must emit the protocol completion
             # marker, or clients treating transport close as protocol EOF will
             # classify the failure as a stalled/interrupted stream.
-            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'turn_id': current_turn_id()})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'sources': [], 'memories_used': [], 'wiki_used': [], 'kms_used': [], 'score_type': score_type, 'clarification': None, 'turn_id': current_turn_id()})}\n\n"
             return
 
         # Citation validation pass: parse the assembled assistant content and
@@ -2068,6 +2162,7 @@ def stream_chat_response(
             "memories_used": memories_used,
             "wiki_used": wiki_used,
             "kms_used": kms_used,
+            "published_kms_in_context": published_kms_in_context,
             "score_type": score_type,
         }
         if answer_contract is not None:
@@ -2100,13 +2195,17 @@ def stream_chat_response(
             done_payload["currency_warnings"] = currency_warnings
         if citation_enforcement is not None:
             done_payload["citation_enforcement"] = citation_enforcement
+        # Issue #1343 AC4: always present (null when not a clarification
+        # turn), matching ChatResponse.clarification.
+        done_payload["clarification"] = clarification
         # Issue #688: forward the engine's opted-in trace. The flag gate is
         # defense in depth — the engine already attaches `trace` only when
         # rag_trace_in_response is on, and the constraint is that `trace`
         # stays absent unless the flag is (even for an engine that always
         # attaches one).
+        # Issue #1343: the evidence ledger is admin-only.
         if settings.rag_trace_in_response and trace_payload is not None:
-            done_payload["trace"] = trace_payload
+            done_payload["trace"] = _trace_for_caller(trace_payload, is_admin=is_admin)
         yield f"data: {json.dumps(done_payload)}\n\n"
 
         # Enqueue post-answer wiki compile job (non-blocking).
@@ -2606,6 +2705,7 @@ async def non_stream_chat_response(
     personal_memory_labels: List[str] = []
     wiki_used: List[Dict[str, Any]] = []
     kms_used: List[Dict[str, Any]] = []
+    published_kms_in_context = None
     score_type = "distance"
     # SC-015/SC-017: A/B experiment tagging
     ab_experiment_id: Optional[int] = None
@@ -2619,6 +2719,7 @@ async def non_stream_chat_response(
     # consumer reads, so both response shapes carry identical metadata.
     citation_confidence = None
     unverifiable_claims = None
+    clarification = None
 
     # Keep the JSON response contract while using the provider's per-chunk
     # read timeout for thinking requests.
@@ -2659,6 +2760,7 @@ async def non_stream_chat_response(
                 personal_memory_labels = list(chunk.get("personal_memory_labels") or [])
                 wiki_used = chunk.get("wiki_used", [])
                 kms_used = chunk.get("kms_used", [])
+                published_kms_in_context = chunk.get("published_kms_in_context")
                 score_type = chunk.get("score_type", score_type)
                 # SC-015/SC-017: extract A/B metadata from done chunk
                 ab_experiment_id = chunk.get("ab_experiment_id")
@@ -2669,6 +2771,7 @@ async def non_stream_chat_response(
                 citation_confidence = chunk.get("citation_confidence")
                 unverifiable_claims = chunk.get("unverifiable_claims")
                 answer_contract = chunk.get("answer_contract")
+                clarification = chunk.get("clarification")
                 # Non-admin callers never receive configured provider URLs
                 # (issue #717). is_admin defaults False = redact (fail-closed),
                 # matching the stream path's polarity.
@@ -2740,6 +2843,7 @@ async def non_stream_chat_response(
         memories_used=[UsedMemory(**m) for m in memories_used] if memories_used else [],
         wiki_used=wiki_used,
         kms_used=kms_used,
+        published_kms_in_context=published_kms_in_context,
         score_type=score_type,
         prompt_version=prompt_version,
         ab_experiment_id=ab_experiment_id,
@@ -2750,6 +2854,7 @@ async def non_stream_chat_response(
         citation_enforcement=citation_enforcement,
         citation_confidence=citation_confidence,
         unverifiable_claims=unverifiable_claims,
+        clarification=clarification,
     )
 
 
@@ -3157,8 +3262,8 @@ async def list_sessions(
             """
             params = (user_id,)
 
-    result = await asyncio.to_thread(conn.execute, query, params)
-    rows = await asyncio.to_thread(result.fetchall)
+    result = await to_thread_on_connection(conn, conn.execute, query, params)
+    rows = await to_thread_on_connection(conn, result.fetchall)
 
     # Map rows to dicts
     sessions_with_count = []
@@ -3204,8 +3309,8 @@ async def get_session(
     """
     # Get session
     session_query = "SELECT id, vault_id, title, created_at, updated_at, user_id FROM chat_sessions WHERE id = ?"
-    session_result = await asyncio.to_thread(conn.execute, session_query, (session_id,))
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_result = await to_thread_on_connection(conn, conn.execute, session_query, (session_id,))
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
 
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -3217,10 +3322,10 @@ async def get_session(
     # for every viewer but their author below (PR #1300).
 
     # Detect optional columns (older databases may lack them).
-    table_info_cursor = await asyncio.to_thread(
+    table_info_cursor = await to_thread_on_connection(conn,
         conn.execute, "PRAGMA table_info(chat_messages)"
     )
-    table_info_rows = await asyncio.to_thread(table_info_cursor.fetchall)
+    table_info_rows = await to_thread_on_connection(conn, table_info_cursor.fetchall)
     col_names = {row[1] for row in table_info_rows}
     has_memories_col = "memories" in col_names
     has_wiki_refs_col = "wiki_refs" in col_names
@@ -3242,33 +3347,33 @@ async def get_session(
             "SELECT id, role, content, sources, created_at, feedback "
             "FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC"
         )
-    messages_result = await asyncio.to_thread(
+    messages_result = await to_thread_on_connection(conn,
         conn.execute, messages_query, (session_id,)
     )
-    message_rows = await asyncio.to_thread(messages_result.fetchall)
+    message_rows = await to_thread_on_connection(conn, messages_result.fetchall)
 
     # Side-fetch the persisted chat mode per message so we don't have to
     # bifurcate the existing branched SELECTs above.
     mode_by_id: Dict[int, Optional[str]] = {}
     if has_mode_col:
-        mode_result = await asyncio.to_thread(
+        mode_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, mode FROM chat_messages WHERE session_id = ?",
             (session_id,),
         )
-        for mid, mval in await asyncio.to_thread(mode_result.fetchall):
+        for mid, mval in await to_thread_on_connection(conn, mode_result.fetchall):
             mode_by_id[mid] = mval
 
     # Side-fetch persisted KMS reference cards per message (parallel to mode).
     # Keeps the branched SELECTs above untouched.
     kms_by_id: Dict[int, Optional[list]] = {}
     if has_kms_refs_col:
-        kms_result = await asyncio.to_thread(
+        kms_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, kms_refs FROM chat_messages WHERE session_id = ?",
             (session_id,),
         )
-        for kid, kval in await asyncio.to_thread(kms_result.fetchall):
+        for kid, kval in await to_thread_on_connection(conn, kms_result.fetchall):
             if kval:
                 try:
                     kms_by_id[kid] = json.loads(kval)
@@ -3281,7 +3386,7 @@ async def get_session(
     # mode/kms so the branched SELECTs above stay untouched. Legacy rows carry
     # NULLs; the frontend mapper normalizes status NULL -> 'complete'.
     turn_info_by_id: Dict[int, Dict[str, Any]] = {}
-    turn_result = await asyncio.to_thread(
+    turn_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, seq, turn_id, status, citation_confidence, unverifiable_claims, "
         "currency_warnings, citation_enforcement "
@@ -3289,7 +3394,7 @@ async def get_session(
         (session_id,),
     )
     for tid, tseq, tturn, tstatus, tcit, tclaims, tcurrency, tenf in (
-        await asyncio.to_thread(turn_result.fetchall)
+        await to_thread_on_connection(conn, turn_result.fetchall)
     ):
         entry: Dict[str, Any] = {"seq": tseq, "turn_id": tturn, "status": tstatus}
         entry["citation_confidence"] = _safe_json_loads(tcit)
@@ -3297,6 +3402,32 @@ async def get_session(
         entry["currency_warnings"] = _safe_json_loads(tcurrency)
         entry["citation_enforcement"] = _safe_json_loads(tenf)
         turn_info_by_id[tid] = entry
+
+    if "published_kms_in_context" in col_names:
+        context_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, published_kms_in_context FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(conn, context_result.fetchall):
+            turn_info_by_id.setdefault(message_id, {})["published_kms_in_context"] = (
+                None if value is None else value == 1
+            )
+
+    # Issue #1343 AC4: the pending-clarification marker survives history
+    # reload; the client echoes it on the message in the next request.
+    if "clarification" in col_names:
+        clarification_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, clarification FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(
+            conn, clarification_result.fetchall
+        ):
+            turn_info_by_id.setdefault(message_id, {})["clarification"] = (
+                _safe_json_loads(value)
+            )
 
     # Parse messages with JSON sources, memories, wiki_refs, and kms_refs.
     messages = []
@@ -3376,7 +3507,7 @@ async def get_session(
             )
 
     if has_memories_col:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _redact_foreign_personal_memories, conn, messages, user["id"], session_row[5]
         )
 
@@ -3409,16 +3540,16 @@ async def create_session(
         raise HTTPException(status_code=403, detail="No write access to this vault")
 
     query = "INSERT INTO chat_sessions (vault_id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
-    cursor = await asyncio.to_thread(
+    cursor = await to_thread_on_connection(conn,
         conn.execute, query, (body.vault_id, user["id"], body.title)
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
 
     # Get the created session
     session_id = cursor.lastrowid
     select_query = "SELECT id, vault_id, title, created_at, updated_at FROM chat_sessions WHERE id = ?"
-    result = await asyncio.to_thread(conn.execute, select_query, (session_id,))
-    row = await asyncio.to_thread(result.fetchone)
+    result = await to_thread_on_connection(conn, conn.execute, select_query, (session_id,))
+    row = await to_thread_on_connection(conn, result.fetchone)
 
     if row is None:
         raise HTTPException(status_code=500, detail="Session was created but could not be retrieved")
@@ -3452,12 +3583,12 @@ async def fork_session(
     400). The new session preserves vault context and renumbers its rows 1..n.
     """
     # Fetch original session
-    session_result = await asyncio.to_thread(
+    session_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id, title, user_id FROM chat_sessions WHERE id = ?",
         (session_id,),
     )
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
 
@@ -3479,10 +3610,10 @@ async def fork_session(
     anchor_params = (session_id, body.through_seq) if body.through_seq is not None else (session_id,)
 
     # Detect optional columns on chat_messages.
-    table_info_cursor = await asyncio.to_thread(
+    table_info_cursor = await to_thread_on_connection(conn,
         conn.execute, "PRAGMA table_info(chat_messages)"
     )
-    table_info_rows = await asyncio.to_thread(table_info_cursor.fetchall)
+    table_info_rows = await to_thread_on_connection(conn, table_info_cursor.fetchall)
     fork_col_names = {row[1] for row in table_info_rows}
     has_memories_col = "memories" in fork_col_names
     has_wiki_refs_col = "wiki_refs" in fork_col_names
@@ -3495,27 +3626,27 @@ async def fork_session(
 
     # Fetch messages up to the anchor, including all available columns.
     if has_memories_col and has_wiki_refs_col:
-        messages_result = await asyncio.to_thread(
+        messages_result = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT role, content, sources, memories, wiki_refs, created_at FROM chat_messages "
             f"WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
             anchor_params,
         )
     elif has_memories_col:
-        messages_result = await asyncio.to_thread(
+        messages_result = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT role, content, sources, memories, created_at FROM chat_messages "
             f"WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
             anchor_params,
         )
     else:
-        messages_result = await asyncio.to_thread(
+        messages_result = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT role, content, sources, created_at FROM chat_messages "
             f"WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
             anchor_params,
         )
-    all_rows = await asyncio.to_thread(messages_result.fetchall)
+    all_rows = await to_thread_on_connection(conn, messages_result.fetchall)
 
     if body.through_seq is not None:
         # Durable anchor: all_rows is already seq-filtered by the SQL cutoff.
@@ -3541,38 +3672,63 @@ async def fork_session(
     # existing INSERT branches below.
     source_modes: List[Optional[str]] = []
     if has_mode_col:
-        source_mode_result = await asyncio.to_thread(
+        source_mode_result = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT mode FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
             anchor_params,
         )
-        source_mode_rows = await asyncio.to_thread(source_mode_result.fetchall)
+        source_mode_rows = await to_thread_on_connection(conn, source_mode_result.fetchall)
         source_modes = [r[0] for r in source_mode_rows[: len(forked_rows)]]
 
     # Side-fetch source kms_refs in row order so they can be re-applied to the
     # copied rows without bifurcating the INSERT branches below.
     source_kms_refs: List[Optional[str]] = []
     if has_kms_refs_col:
-        source_kms_result = await asyncio.to_thread(
+        source_kms_result = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT kms_refs FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
             anchor_params,
         )
-        source_kms_rows = await asyncio.to_thread(source_kms_result.fetchall)
+        source_kms_rows = await to_thread_on_connection(conn, source_kms_result.fetchall)
         source_kms_refs = [r[0] for r in source_kms_rows[: len(forked_rows)]]
+
+    source_published_context: List[Optional[int]] = []
+    if "published_kms_in_context" in fork_col_names:
+        source_context_result = await to_thread_on_connection(
+            conn, conn.execute,
+            f"SELECT published_kms_in_context FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is a fixed literal
+            anchor_params,
+        )
+        source_published_context = [
+            row[0] for row in await to_thread_on_connection(conn, source_context_result.fetchall)
+        ][: len(forked_rows)]
+
+    # Issue #1343 AC4: copy the clarification marker positionally too, so a
+    # fork taken at a clarification turn can still be resumed.
+    source_clarification: List[Optional[str]] = []
+    if "clarification" in fork_col_names:
+        source_clarification_result = await to_thread_on_connection(
+            conn, conn.execute,
+            f"SELECT clarification FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is a fixed literal
+            anchor_params,
+        )
+        source_clarification = [
+            row[0]
+            for row in await to_thread_on_connection(conn, source_clarification_result.fetchall)
+        ][: len(forked_rows)]
 
     # Side-fetch durable turn-lifecycle fields (issue #507, extended by
     # issue #510 AC-17/UI-004) in row order so the fork preserves turn
     # linkage, terminal status, assessment evidence, and the honesty fields.
     source_turn_rows: List[tuple] = []
-    turn_source_result = await asyncio.to_thread(
+    turn_source_result = await to_thread_on_connection(conn,
         conn.execute,
         f"SELECT turn_id, status, citation_confidence, unverifiable_claims, "
         f"currency_warnings, citation_enforcement "
         f"FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
         anchor_params,
     )
-    source_turn_all = await asyncio.to_thread(turn_source_result.fetchall)
+    source_turn_all = await to_thread_on_connection(conn, turn_source_result.fetchall)
     source_turn_rows = source_turn_all[: len(forked_rows)]
 
     # PR #1300: each copied row's recorded runner, positionally, so the copy
@@ -3583,13 +3739,13 @@ async def fork_session(
     has_runner_col = "runner_id" in fork_col_names
     source_runners: List[Any] = [None] * len(forked_rows)
     if has_runner_col:
-        source_runner_result = await asyncio.to_thread(
+        source_runner_result = await to_thread_on_connection(conn,
             conn.execute,
             f"SELECT runner_id FROM chat_messages WHERE session_id = ?{anchor_filter} ORDER BY seq ASC, id ASC",  # nosec B608 - anchor_filter is the in-file constant "" or " AND seq <= ?"; all values bind as parameters (#684)
             anchor_params,
         )
         source_runners = [
-            r[0] for r in (await asyncio.to_thread(source_runner_result.fetchall))[: len(forked_rows)]
+            r[0] for r in (await to_thread_on_connection(conn, source_runner_result.fetchall))[: len(forked_rows)]
         ]
 
     # PR #1300: the copy is the forking user's own session, so it stores only
@@ -3600,7 +3756,7 @@ async def fork_session(
     # memory — or, for a forker other than the author, citing a label no
     # visible entry covers — are dropped from the copied content too.
     fork_redacted: List[Tuple[Optional[str], Optional[str], Optional[str]]] = (
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _redact_memories_json_for_viewer,
             conn, [(row[1], row[3]) for row in forked_rows], user["id"], session_row[3],
             [row[0] for row in forked_rows], source_runners,
@@ -3619,8 +3775,8 @@ async def fork_session(
     # Create new forked session and copy messages atomically.
     fork_title = f"Branch of {session_row[2] or 'conversation'}"
     try:
-        await asyncio.to_thread(conn.execute, "BEGIN")
-        cursor = await asyncio.to_thread(
+        await to_thread_on_connection(conn, conn.execute, "BEGIN")
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             "INSERT INTO chat_sessions (vault_id, user_id, title, forked_from_session_id, fork_message_index, created_at, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
             (vault_id, user["id"], fork_title, session_id, fork_cutoff),
@@ -3630,7 +3786,7 @@ async def fork_session(
         # Copy messages into the new session — preserve sources, memories, and wiki_refs.
         if has_memories_col and has_wiki_refs_col:
             for row, (content, mem_json, _claims) in zip(forked_rows, fork_redacted):
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "INSERT INTO chat_messages (session_id, role, content, sources, memories, wiki_refs, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
@@ -3638,7 +3794,7 @@ async def fork_session(
                 )
         elif has_memories_col:
             for row, (content, mem_json, _claims) in zip(forked_rows, fork_redacted):
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "INSERT INTO chat_messages (session_id, role, content, sources, memories, created_at) "
                     "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
@@ -3646,7 +3802,7 @@ async def fork_session(
                 )
         else:
             for row in forked_rows:
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "INSERT INTO chat_messages (session_id, role, content, sources, created_at) "
                     "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
@@ -3656,15 +3812,15 @@ async def fork_session(
         # Apply mode values positionally to the newly-inserted rows so that
         # forked assistant rows keep their original instant/thinking label.
         if has_mode_col and source_modes:
-            new_id_result = await asyncio.to_thread(
+            new_id_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT id FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
                 (new_session_id,),
             )
-            new_id_rows = await asyncio.to_thread(new_id_result.fetchall)
+            new_id_rows = await to_thread_on_connection(conn, new_id_result.fetchall)
             for (new_id,), mode_val in zip(new_id_rows, source_modes):
                 if mode_val is not None:
-                    await asyncio.to_thread(
+                    await to_thread_on_connection(conn,
                         conn.execute,
                         "UPDATE chat_messages SET mode = ? WHERE id = ?",
                         (mode_val, new_id),
@@ -3672,15 +3828,15 @@ async def fork_session(
 
         # Apply kms_refs positionally to the newly-inserted rows (parallel to mode).
         if has_kms_refs_col and source_kms_refs:
-            new_id_result_kms = await asyncio.to_thread(
+            new_id_result_kms = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT id FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
                 (new_session_id,),
             )
-            new_id_rows_kms = await asyncio.to_thread(new_id_result_kms.fetchall)
+            new_id_rows_kms = await to_thread_on_connection(conn, new_id_result_kms.fetchall)
             for (new_id,), kms_val in zip(new_id_rows_kms, source_kms_refs):
                 if kms_val is not None:
-                    await asyncio.to_thread(
+                    await to_thread_on_connection(conn,
                         conn.execute,
                         "UPDATE chat_messages SET kms_refs = ? WHERE id = ?",
                         (kms_val, new_id),
@@ -3690,13 +3846,32 @@ async def fork_session(
         # fork preserves ordering, turn linkage, terminal status, and assessment
         # evidence (issue #507). Contiguity here also keeps fork_message_index
         # semantics aligned with the source session's row order.
-        new_id_result_turn = await asyncio.to_thread(
+        new_id_result_turn = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id FROM chat_messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
             (new_session_id,),
         )
-        new_id_rows_turn = await asyncio.to_thread(new_id_result_turn.fetchall)
+        new_id_rows_turn = await to_thread_on_connection(conn, new_id_result_turn.fetchall)
         for pos, (new_id,) in enumerate(new_id_rows_turn, start=1):
+            if pos - 1 < len(source_published_context):
+                await to_thread_on_connection(
+                    conn, conn.execute,
+                    "UPDATE chat_messages SET published_kms_in_context = ? WHERE id = ?",
+                    (
+                        None if source_published_context[pos - 1] is None
+                        else int(source_published_context[pos - 1] == 1),
+                        new_id,
+                    ),
+                )
+            if (
+                pos - 1 < len(source_clarification)
+                and source_clarification[pos - 1] is not None
+            ):
+                await to_thread_on_connection(
+                    conn, conn.execute,
+                    "UPDATE chat_messages SET clarification = ? WHERE id = ?",
+                    (source_clarification[pos - 1], new_id),
+                )
             turn_vals = (
                 source_turn_rows[pos - 1]
                 if pos - 1 < len(source_turn_rows)
@@ -3707,7 +3882,7 @@ async def fork_session(
             if pos - 1 < len(fork_redacted):
                 claims_raw = fork_redacted[pos - 1][2]
             if has_fork_honesty_cols:
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "UPDATE chat_messages SET seq = ?, turn_id = ?, status = ?, "
                     "citation_confidence = ?, unverifiable_claims = ?, "
@@ -3716,65 +3891,65 @@ async def fork_session(
                      currency_raw, enforcement_raw, new_id),
                 )
             else:
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "UPDATE chat_messages SET seq = ?, turn_id = ?, status = ?, "
                     "citation_confidence = ?, unverifiable_claims = ? WHERE id = ?",
                     (pos, turn_id_val, status_val, cit_raw, claims_raw, new_id),
                 )
             if has_runner_col and pos - 1 < len(source_runners):
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "UPDATE chat_messages SET runner_id = ? WHERE id = ?",
                     (source_runners[pos - 1], new_id),
                 )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except Exception:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         raise
 
     # Return new session info with the newly inserted message IDs.
     if has_memories_col and has_wiki_refs_col:
-        copied_result = await asyncio.to_thread(
+        copied_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, role, content, sources, memories, wiki_refs, created_at FROM chat_messages "
             "WHERE session_id = ? ORDER BY seq ASC, id ASC",
             (new_session_id,),
         )
     elif has_memories_col:
-        copied_result = await asyncio.to_thread(
+        copied_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, role, content, sources, memories, created_at FROM chat_messages "
             "WHERE session_id = ? ORDER BY seq ASC, id ASC",
             (new_session_id,),
         )
     else:
-        copied_result = await asyncio.to_thread(
+        copied_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, role, content, sources, created_at FROM chat_messages "
             "WHERE session_id = ? ORDER BY seq ASC, id ASC",
             (new_session_id,),
         )
-    copied_rows = await asyncio.to_thread(copied_result.fetchall)
+    copied_rows = await to_thread_on_connection(conn, copied_result.fetchall)
 
     fork_mode_by_id: Dict[int, Optional[str]] = {}
     if has_mode_col:
-        fork_mode_result = await asyncio.to_thread(
+        fork_mode_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, mode FROM chat_messages WHERE session_id = ?",
             (new_session_id,),
         )
-        for mid, mval in await asyncio.to_thread(fork_mode_result.fetchall):
+        for mid, mval in await to_thread_on_connection(conn, fork_mode_result.fetchall):
             fork_mode_by_id[mid] = mval
 
     fork_kms_by_id: Dict[int, Optional[list]] = {}
     if has_kms_refs_col:
-        fork_kms_result = await asyncio.to_thread(
+        fork_kms_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id, kms_refs FROM chat_messages WHERE session_id = ?",
             (new_session_id,),
         )
-        for kid, kval in await asyncio.to_thread(fork_kms_result.fetchall):
+        for kid, kval in await to_thread_on_connection(conn, fork_kms_result.fetchall):
             if kval:
                 try:
                     fork_kms_by_id[kid] = json.loads(kval)
@@ -3785,7 +3960,7 @@ async def fork_session(
 
     # Side-fetch durable turn-lifecycle fields for the copied rows (issue #507).
     fork_turn_by_id: Dict[int, Dict[str, Any]] = {}
-    fork_turn_result = await asyncio.to_thread(
+    fork_turn_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, seq, turn_id, status, citation_confidence, unverifiable_claims, "
         "currency_warnings, citation_enforcement "
@@ -3793,7 +3968,7 @@ async def fork_session(
         (new_session_id,),
     )
     for ftid, ftseq, ftturn, ftstatus, ftcit, ftclaims, ftcurrency, ftenf in (
-        await asyncio.to_thread(fork_turn_result.fetchall)
+        await to_thread_on_connection(conn, fork_turn_result.fetchall)
     ):
         fork_turn_by_id[ftid] = {
             "seq": ftseq,
@@ -3804,6 +3979,30 @@ async def fork_session(
             "currency_warnings": _safe_json_loads(ftcurrency),
             "citation_enforcement": _safe_json_loads(ftenf),
         }
+
+    if "published_kms_in_context" in fork_col_names:
+        fork_context_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, published_kms_in_context FROM chat_messages WHERE session_id = ?",
+            (new_session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(conn, fork_context_result.fetchall):
+            fork_turn_by_id.setdefault(message_id, {})["published_kms_in_context"] = (
+                None if value is None else value == 1
+            )
+
+    if "clarification" in fork_col_names:
+        fork_clarification_result = await to_thread_on_connection(
+            conn, conn.execute,
+            "SELECT id, clarification FROM chat_messages WHERE session_id = ?",
+            (new_session_id,),
+        )
+        for message_id, value in await to_thread_on_connection(
+            conn, fork_clarification_result.fetchall
+        ):
+            fork_turn_by_id.setdefault(message_id, {})["clarification"] = (
+                _safe_json_loads(value)
+            )
 
     messages = []
     for row in copied_rows:
@@ -3881,7 +4080,7 @@ async def fork_session(
             )
 
     if has_memories_col:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             _redact_foreign_personal_memories, conn, messages, user["id"], session_row[3]
         )
 
@@ -3962,10 +4161,10 @@ async def _auto_name_session(
         async with pool.connection_async() as conn:
             # Get current title for guard check
             check_query = "SELECT title FROM chat_sessions WHERE id = ?"
-            check_result = await asyncio.to_thread(
+            check_result = await to_thread_on_connection(conn,
                 conn.execute, check_query, (session_id,)
             )
-            current_title = await asyncio.to_thread(check_result.fetchone)
+            current_title = await to_thread_on_connection(conn, check_result.fetchone)
 
             # Only update if the title hasn't been changed manually
             existing_title = current_title[0] if current_title else None
@@ -3985,12 +4184,12 @@ async def _auto_name_session(
                         UPDATE chat_sessions SET title = ?, updated_at = CURRENT_TIMESTAMP
                         WHERE id = ? AND title = ?
                     """
-                    cursor = await asyncio.to_thread(
+                    cursor = await to_thread_on_connection(conn,
                         conn.execute, update_query, (title, session_id, existing_title)
                     )
                     affected = cursor.rowcount
                     if affected > 0:
-                        await asyncio.to_thread(conn.commit)
+                        await to_thread_on_connection(conn, conn.commit)
                         logger.info(
                             "Auto-named session %d (rows_affected=%d, title_len=%d)",
                             session_id,
@@ -4012,12 +4211,12 @@ async def _auto_name_session(
                     UPDATE chat_sessions SET title = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ? AND (title IS NULL OR title = '')
                 """
-                cursor = await asyncio.to_thread(
+                cursor = await to_thread_on_connection(conn,
                     conn.execute, update_query, (title, session_id)
                 )
                 affected = cursor.rowcount
                 if affected > 0:
-                    await asyncio.to_thread(conn.commit)
+                    await to_thread_on_connection(conn, conn.commit)
                     logger.info(
                         "Auto-named untitled session %d (title_len=%d)",
                         session_id,
@@ -4039,11 +4238,11 @@ async def _auto_name_session(
                     UPDATE chat_sessions SET title = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ? AND title IS NULL
                 """
-                cursor = await asyncio.to_thread(
+                cursor = await to_thread_on_connection(conn,
                     conn.execute, update_query, (auto_title, session_id)
                 )
                 if cursor.rowcount > 0:
-                    await asyncio.to_thread(conn.commit)
+                    await to_thread_on_connection(conn, conn.commit)
         except Exception:
             logger.error("Auto-name fallback also failed for session %d", session_id)
 
@@ -4070,8 +4269,8 @@ async def add_message(
     """
     # Verify session exists
     session_query = "SELECT id, title, vault_id, user_id FROM chat_sessions WHERE id = ?"
-    session_result = await asyncio.to_thread(conn.execute, session_query, (session_id,))
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_result = await to_thread_on_connection(conn, conn.execute, session_query, (session_id,))
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
 
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -4086,8 +4285,8 @@ async def add_message(
 
     # Check if this is the first message
     count_query = "SELECT COUNT(*) FROM chat_messages WHERE session_id = ?"
-    count_result = await asyncio.to_thread(conn.execute, count_query, (session_id,))
-    message_count_row = await asyncio.to_thread(count_result.fetchone)
+    count_result = await to_thread_on_connection(conn, conn.execute, count_query, (session_id,))
+    message_count_row = await to_thread_on_connection(conn, count_result.fetchone)
     is_first_message = message_count_row[0] == 0
 
     # Auto-title if this is the first *user* message and the session has no title.
@@ -4111,7 +4310,7 @@ async def add_message(
                 "UPDATE chat_sessions SET title = ?, updated_at = CURRENT_TIMESTAMP "
                 "WHERE id = ? AND (title IS NULL OR title = '')"
             )
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 conn.execute, update_title_query, (auto_title, session_id)
             )
 
@@ -4131,10 +4330,10 @@ async def add_message(
     )
 
     # Detect optional columns (older deployments may lack them).
-    table_info_cursor = await asyncio.to_thread(
+    table_info_cursor = await to_thread_on_connection(conn,
         conn.execute, "PRAGMA table_info(chat_messages)"
     )
-    table_info_rows = await asyncio.to_thread(table_info_cursor.fetchall)
+    table_info_rows = await to_thread_on_connection(conn, table_info_cursor.fetchall)
     col_names_add = {row[1] for row in table_info_rows}
     has_memories_col = "memories" in col_names_add
     has_wiki_refs_col = "wiki_refs" in col_names_add
@@ -4146,7 +4345,7 @@ async def add_message(
             INSERT INTO chat_messages (session_id, role, content, sources, memories, wiki_refs, created_at)
             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         """
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             insert_query,
             (session_id, body.role, persisted_content, sources_json, memories_json, wiki_refs_json),
@@ -4156,7 +4355,7 @@ async def add_message(
             INSERT INTO chat_messages (session_id, role, content, sources, memories, created_at)
             VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         """
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             insert_query,
             (session_id, body.role, persisted_content, sources_json, memories_json),
@@ -4166,7 +4365,7 @@ async def add_message(
             INSERT INTO chat_messages (session_id, role, content, sources, created_at)
             VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
         """
-        cursor = await asyncio.to_thread(
+        cursor = await to_thread_on_connection(conn,
             conn.execute,
             insert_query,
             (session_id, body.role, persisted_content, sources_json),
@@ -4176,7 +4375,7 @@ async def add_message(
     update_query = (
         "UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?"
     )
-    await asyncio.to_thread(conn.execute, update_query, (session_id,))
+    await to_thread_on_connection(conn, conn.execute, update_query, (session_id,))
 
     # Get the created message
     message_id = cursor.lastrowid
@@ -4186,7 +4385,7 @@ async def add_message(
     persisted_mode: Optional[str] = None
     if has_mode_col and body.mode and body.role == "assistant":
         persisted_mode = body.mode
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE chat_messages SET mode = ? WHERE id = ?",
             (persisted_mode, message_id),
@@ -4194,16 +4393,31 @@ async def add_message(
 
     # Persist KMS reference cards via side-write (keeps INSERT branching unchanged).
     if has_kms_refs_col and kms_refs_json is not None:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE chat_messages SET kms_refs = ? WHERE id = ?",
             (kms_refs_json, message_id),
         )
 
+    # Issue #1343 AC4: the assistant turn's pending-clarification marker.
+    clarification_out = (
+        body.clarification.model_dump()
+        if body.clarification is not None and body.role == "assistant"
+        else None
+    )
+    if "clarification" in col_names_add and clarification_out is not None:
+        await to_thread_on_connection(conn,
+            conn.execute,
+            "UPDATE chat_messages SET clarification = ? WHERE id = ?",
+            (json.dumps(clarification_out), message_id),
+        )
+    elif "clarification" not in col_names_add:
+        clarification_out = None
+
     # PR #1300: the caller is the row's author (whose personal memories its
     # citations may resolve to; every other viewer gets them redacted).
     if "runner_id" in col_names_add:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE chat_messages SET runner_id = ? WHERE id = ?",
             (user["id"], message_id),
@@ -4228,7 +4442,7 @@ async def add_message(
         and "citation_enforcement" in col_names_add
     )
     if has_honesty_cols:
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE chat_messages SET seq = (SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?), "
             "turn_id = ?, status = ?, citation_confidence = ?, unverifiable_claims = ?, "
@@ -4240,7 +4454,7 @@ async def add_message(
         )
     else:
         # Original #507 field set (pre-honesty-columns deployments).
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE chat_messages SET seq = (SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?), "
             "turn_id = ?, status = ?, citation_confidence = ?, unverifiable_claims = ? WHERE id = ?",
@@ -4249,11 +4463,11 @@ async def add_message(
                 message_id,
             ),
         )
-    await asyncio.to_thread(conn.commit)
-    seq_result = await asyncio.to_thread(
+    await to_thread_on_connection(conn, conn.commit)
+    seq_result = await to_thread_on_connection(conn,
         conn.execute, "SELECT seq FROM chat_messages WHERE id = ?", (message_id,)
     )
-    seq_row = await asyncio.to_thread(seq_result.fetchone)
+    seq_row = await to_thread_on_connection(conn, seq_result.fetchone)
     persisted_seq = seq_row[0] if seq_row else None
     if has_memories_col and has_wiki_refs_col:
         select_query = (
@@ -4268,8 +4482,8 @@ async def add_message(
         select_query = (
             "SELECT id, role, content, sources, created_at FROM chat_messages WHERE id = ?"
         )
-    result = await asyncio.to_thread(conn.execute, select_query, (message_id,))
-    row = await asyncio.to_thread(result.fetchone)
+    result = await to_thread_on_connection(conn, conn.execute, select_query, (message_id,))
+    row = await to_thread_on_connection(conn, result.fetchone)
 
     if row is None:
         raise HTTPException(status_code=500, detail="Message was created but could not be retrieved")
@@ -4328,6 +4542,7 @@ async def add_message(
         "unverifiable_claims": body.unverifiable_claims,
         "currency_warnings": body.currency_warnings,
         "citation_enforcement": body.citation_enforcement,
+        "clarification": clarification_out,
     }
 
 
@@ -4352,8 +4567,8 @@ async def add_messages_batch(
     a retry can never duplicate a successful sibling write.
     """
     session_query = "SELECT id, title, vault_id, user_id FROM chat_sessions WHERE id = ?"
-    session_result = await asyncio.to_thread(conn.execute, session_query, (session_id,))
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_result = await to_thread_on_connection(conn, conn.execute, session_query, (session_id,))
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
 
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -4372,13 +4587,13 @@ async def add_messages_batch(
         existing_id: Optional[int] = None
         existing_length = 0
         if item.turn_id:
-            existing_result = await asyncio.to_thread(
+            existing_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "SELECT id, LENGTH(content) FROM chat_messages "
                 "WHERE session_id = ? AND turn_id = ? AND role = ?",
                 (session_id, item.turn_id, item.role),
             )
-            existing_row = await asyncio.to_thread(existing_result.fetchone)
+            existing_row = await to_thread_on_connection(conn, existing_result.fetchone)
             if existing_row is not None:
                 existing_id, existing_length = existing_row[0], existing_row[1] or 0
         if item.role == "user":
@@ -4408,6 +4623,12 @@ async def add_messages_batch(
                 "claims_json": json.dumps(item.unverifiable_claims) if item.unverifiable_claims else None,
                 "currency_json": json.dumps(item.currency_warnings) if item.currency_warnings else None,
                 "enforcement_json": json.dumps(item.citation_enforcement) if item.citation_enforcement else None,
+                # Issue #1343 AC4: assistant rows only (see add_message).
+                "clarification_json": (
+                    json.dumps(item.clarification.model_dump())
+                    if item.clarification is not None and item.role == "assistant"
+                    else None
+                ),
                 "existing_id": existing_id,
             }
         )
@@ -4440,7 +4661,7 @@ async def add_messages_batch(
         # is inserted as before. The author's own reconcile (an admin
         # reconciling a turn it ran in another user's session included)
         # proceeds.
-        stored_runners = await asyncio.to_thread(
+        stored_runners = await to_thread_on_connection(conn,
             _message_runner_ids,
             conn,
             [row["existing_id"] for row in prepared if row["existing_id"] is not None],
@@ -4450,7 +4671,7 @@ async def add_messages_batch(
             turn_author = stored_runners.get(existing_id, session_row[3])
             if existing_id is not None and turn_author != user["id"] and (
                 turn_author is not None
-                or await asyncio.to_thread(
+                or await to_thread_on_connection(conn,
                     _reconcile_would_lose_hidden_memories,
                     conn, existing_id, row["memories_json"], user["id"],
                 )
@@ -4465,12 +4686,15 @@ async def add_messages_batch(
                 # clause — atomic against a racing finalize, no
                 # read-then-write TOCTOU. Non-complete rows reconcile as
                 # before.
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "UPDATE chat_messages SET content = ?, sources = ?, memories = ?, "
                     "wiki_refs = ?, status = ?, citation_confidence = ?, "
                     "unverifiable_claims = ?, currency_warnings = ?, "
-                    "citation_enforcement = ?, mode = ?, kms_refs = ?, runner_id = ? "
+                    "citation_enforcement = ?, mode = ?, kms_refs = ?, runner_id = ?, "
+                    # A client that omits the marker (a restore path or an
+                    # older bundle) never clears a server-written one.
+                    "clarification = COALESCE(?, clarification) "
                     "WHERE id = ? AND (status IS NULL OR status != 'complete')",
                     (
                         row["content"],
@@ -4488,6 +4712,7 @@ async def add_messages_batch(
                         # the row's runner — a legacy row it reconciles is
                         # no longer legacy.
                         user["id"],
+                        row["clarification_json"],
                         existing_id,
                     ),
                 )
@@ -4495,7 +4720,7 @@ async def add_messages_batch(
                 # the response below returns the row the client must adopt.
                 saved_ids.append(existing_id)
                 continue
-            cursor = await asyncio.to_thread(
+            cursor = await to_thread_on_connection(conn,
                 conn.execute,
                 """
                 INSERT INTO chat_messages
@@ -4512,12 +4737,12 @@ async def add_messages_batch(
                 ),
             )
             new_id = cursor.lastrowid
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 conn.execute,
                 "UPDATE chat_messages SET seq = (SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE session_id = ?), "
                 "turn_id = ?, status = ?, citation_confidence = ?, unverifiable_claims = ?, "
                 "currency_warnings = ?, citation_enforcement = ?, "
-                "mode = ?, kms_refs = ?, runner_id = ? WHERE id = ?",
+                "mode = ?, kms_refs = ?, runner_id = ?, clarification = ? WHERE id = ?",
                 (
                     session_id,
                     row["turn_id"],
@@ -4529,19 +4754,20 @@ async def add_messages_batch(
                     row["mode"],
                     row["kms_refs_json"],
                     user["id"],
+                    row["clarification_json"],
                     new_id,
                 ),
             )
             saved_ids.append(new_id)
 
-        await asyncio.to_thread(
+        await to_thread_on_connection(conn,
             conn.execute,
             "UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             (session_id,),
         )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except Exception:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         raise
 
     # Auto-title on the turn that carries the session's first user message
@@ -4553,13 +4779,13 @@ async def add_messages_batch(
     # user rows) and never firing on later turns.
     user_rows_in_payload = sum(1 for row in prepared if row["role"] == "user")
     if user_rows_in_payload > 0 and session_row[1] is None:
-        user_count_result = await asyncio.to_thread(
+        user_count_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT COUNT(*) FROM chat_messages "
             "WHERE session_id = ? AND role = 'user'",
             (session_id,),
         )
-        user_count_row = await asyncio.to_thread(user_count_result.fetchone)
+        user_count_row = await to_thread_on_connection(conn, user_count_result.fetchone)
         if user_count_row[0] == user_rows_in_payload:
             first_user_row = next(
                 row for row in prepared if row["role"] == "user"
@@ -4573,27 +4799,27 @@ async def add_messages_batch(
                 _background_tasks.add(task)
                 task.add_done_callback(_background_tasks.discard)
             else:
-                await asyncio.to_thread(
+                await to_thread_on_connection(conn,
                     conn.execute,
                     "UPDATE chat_sessions SET title = 'New conversation', updated_at = CURRENT_TIMESTAMP "
                     "WHERE id = ? AND title IS NULL",
                     (session_id,),
                 )
-                await asyncio.to_thread(conn.commit)
+                await to_thread_on_connection(conn, conn.commit)
 
     # Return the saved rows in insertion order with their assigned seq values.
     placeholders = ",".join("?" for _ in saved_ids)
-    saved_result = await asyncio.to_thread(
+    saved_result = await to_thread_on_connection(conn,
         conn.execute,
         f"""
         SELECT id, role, content, sources, memories, wiki_refs, kms_refs, mode,
                created_at, seq, turn_id, status, citation_confidence, unverifiable_claims,
-               currency_warnings, citation_enforcement
+               currency_warnings, citation_enforcement, clarification
         FROM chat_messages WHERE id IN ({placeholders}) ORDER BY seq ASC, id ASC
         """,  # nosec B608 — placeholders is a fixed '?,?,...' literal, values are bound
         (*saved_ids,),
     )
-    saved_rows = await asyncio.to_thread(saved_result.fetchall)
+    saved_rows = await to_thread_on_connection(conn, saved_result.fetchall)
 
     messages_out = []
     for row in saved_rows:
@@ -4615,13 +4841,14 @@ async def add_messages_batch(
                 "unverifiable_claims": _safe_json_loads(row[13]),
                 "currency_warnings": _safe_json_loads(row[14]),
                 "citation_enforcement": _safe_json_loads(row[15]),
+                "clarification": _safe_json_loads(row[16]),
             }
         )
 
     # PR #1300: a reconciled row echoes what is STORED — the turn author's
     # memories when the completion fence kept the row — so the caller sees
     # only the personal memories they authored.
-    await asyncio.to_thread(
+    await to_thread_on_connection(conn,
         _redact_foreign_personal_memories, conn, messages_out, user["id"], session_row[3]
     )
 
@@ -4671,8 +4898,8 @@ async def truncate_session_messages(
         )
     boundary = body.keep_seq if body.keep_seq is not None else body.keep_count
     session_query = "SELECT id, vault_id, user_id FROM chat_sessions WHERE id = ?"
-    session_result = await asyncio.to_thread(conn.execute, session_query, (session_id,))
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_result = await to_thread_on_connection(conn, conn.execute, session_query, (session_id,))
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
 
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -4686,12 +4913,12 @@ async def truncate_session_messages(
     # (stale tab that missed rows, or a client-ahead view after another writer
     # truncated) means this request may not delete rows on the client's behalf.
     if body.expected_tail_seq is not None:
-        tail_probe = await asyncio.to_thread(
+        tail_probe = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE session_id = ?",
             (session_id,),
         )
-        current_tail = (await asyncio.to_thread(tail_probe.fetchone))[0]
+        current_tail = (await to_thread_on_connection(conn, tail_probe.fetchone))[0]
         if body.expected_tail_seq != current_tail:
             raise HTTPException(
                 status_code=409,
@@ -4704,13 +4931,13 @@ async def truncate_session_messages(
         # ABA-proof arm: the tail row's PRIMARY KEY is never reused, so an
         # equal seq on a resaved session cannot masquerade as the observed
         # tail (issue #684 review).
-        tail_id_probe = await asyncio.to_thread(
+        tail_id_probe = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT id FROM chat_messages WHERE session_id = ? "
             "ORDER BY seq DESC, id DESC LIMIT 1",
             (session_id,),
         )
-        tail_id_row = await asyncio.to_thread(tail_id_probe.fetchone)
+        tail_id_row = await to_thread_on_connection(conn, tail_id_probe.fetchone)
         current_tail_id = tail_id_row[0] if tail_id_row else 0
         if body.expected_tail_id != current_tail_id:
             raise HTTPException(
@@ -4730,7 +4957,7 @@ async def truncate_session_messages(
         # between the pre-check above and this delete cannot be silently
         # removed by a stale request (#684).
         if body.expected_tail_id is not None:
-            delete_result = await asyncio.to_thread(
+            delete_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "DELETE FROM chat_messages WHERE session_id = ? AND seq > ? "
                 "AND ? = (SELECT id FROM chat_messages WHERE session_id = ? "
@@ -4738,19 +4965,19 @@ async def truncate_session_messages(
                 (session_id, boundary, body.expected_tail_id, session_id),
             )
         elif body.expected_tail_seq is not None:
-            delete_result = await asyncio.to_thread(
+            delete_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "DELETE FROM chat_messages WHERE session_id = ? AND seq > ? "
                 "AND ? = (SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE session_id = ?)",
                 (session_id, boundary, body.expected_tail_seq, session_id),
             )
         else:
-            delete_result = await asyncio.to_thread(
+            delete_result = await to_thread_on_connection(conn,
                 conn.execute,
                 "DELETE FROM chat_messages WHERE session_id = ? AND seq > ?",
                 (session_id, boundary),
             )
-        deleted = await asyncio.to_thread(lambda: delete_result.rowcount)
+        deleted = await to_thread_on_connection(conn, lambda: delete_result.rowcount)
         if (
             body.expected_tail_seq is not None
             and deleted == 0
@@ -4760,39 +4987,40 @@ async def truncate_session_messages(
             # implies at least one row above the boundary existed, so a
             # zero rowcount here can only mean the tail moved between the
             # check and the guarded delete: refuse, never silently apply.
-            await asyncio.to_thread(conn.rollback)
+            await to_thread_on_connection(conn, conn.rollback)
             raise HTTPException(
                 status_code=409,
                 detail="stale view: the session changed during the truncate - refetch and retry",
             )
-        tail_result = await asyncio.to_thread(
+        tail_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE session_id = ?",
             (session_id,),
         )
-        tail_row = await asyncio.to_thread(tail_result.fetchone)
+        tail_row = await to_thread_on_connection(conn, tail_result.fetchone)
         tail_seq = tail_row[0] if tail_row else 0
-        count_result = await asyncio.to_thread(
+        count_result = await to_thread_on_connection(conn,
             conn.execute,
             "SELECT COUNT(*) FROM chat_messages WHERE session_id = ?",
             (session_id,),
         )
-        count_row = await asyncio.to_thread(count_result.fetchone)
+        count_row = await to_thread_on_connection(conn, count_result.fetchone)
         remaining = count_row[0] if count_row else 0
         if deleted:
-            await asyncio.to_thread(
+            await to_thread_on_connection(conn,
                 conn.execute,
                 "UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 (session_id,),
             )
-        await asyncio.to_thread(conn.commit)
+        await to_thread_on_connection(conn, conn.commit)
     except Exception:
-        await asyncio.to_thread(conn.rollback)
+        await to_thread_on_connection(conn, conn.rollback)
         raise
 
     return {"remaining_count": remaining, "tail_seq": tail_seq}
 
 
+@router.post("/chat/sessions/{session_id}/messages/{message_id}/feedback", include_in_schema=False)
 @router.patch("/chat/sessions/{session_id}/messages/{message_id}/feedback")
 @limiter.limit(settings.chat_rate_limit)
 async def set_message_feedback(
@@ -4821,12 +5049,12 @@ async def set_message_feedback(
     # Verify session exists and get vault_id/owner for authorization.
     # Feedback is treated as a per-user signal on owned sessions; admin roles can
     # moderate any session, while legacy ownerless sessions keep vault-write access.
-    session_result = await asyncio.to_thread(
+    session_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, vault_id, user_id FROM chat_sessions WHERE id = ?",
         (session_id,),
     )
-    session_row = await asyncio.to_thread(session_result.fetchone)
+    session_row = await to_thread_on_connection(conn, session_result.fetchone)
     if session_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
 
@@ -4842,30 +5070,30 @@ async def set_message_feedback(
         raise HTTPException(status_code=403, detail="Cannot update feedback for another user's session")
 
     # Verify message belongs to session
-    check_result = await asyncio.to_thread(
+    check_result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id FROM chat_messages WHERE id = ? AND session_id = ?",
         (message_id, session_id),
     )
-    check_row = await asyncio.to_thread(check_result.fetchone)
+    check_row = await to_thread_on_connection(conn, check_result.fetchone)
     if check_row is None:
         raise HTTPException(status_code=404, detail="Message not found in this session")
 
     # Update feedback
-    await asyncio.to_thread(
+    await to_thread_on_connection(conn,
         conn.execute,
         "UPDATE chat_messages SET feedback = ? WHERE id = ?",
         (body.rating, message_id),
     )
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.commit)
 
     # Return updated message
-    result = await asyncio.to_thread(
+    result = await to_thread_on_connection(conn,
         conn.execute,
         "SELECT id, role, content, sources, created_at, feedback FROM chat_messages WHERE id = ?",
         (message_id,),
     )
-    row = await asyncio.to_thread(result.fetchone)
+    row = await to_thread_on_connection(conn, result.fetchone)
 
     sources = None
     if row[3]:
@@ -4902,8 +5130,8 @@ async def update_session(
     """
     # Verify session exists and get vault_id
     select_query = "SELECT id, vault_id, user_id FROM chat_sessions WHERE id = ?"
-    select_result = await asyncio.to_thread(conn.execute, select_query, (session_id,))
-    select_row = await asyncio.to_thread(select_result.fetchone)
+    select_result = await to_thread_on_connection(conn, conn.execute, select_query, (session_id,))
+    select_row = await to_thread_on_connection(conn, select_result.fetchone)
 
     if select_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -4914,13 +5142,13 @@ async def update_session(
 
     # Update session
     update_query = "UPDATE chat_sessions SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
-    await asyncio.to_thread(conn.execute, update_query, (body.title, session_id))
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.execute, update_query, (body.title, session_id))
+    await to_thread_on_connection(conn, conn.commit)
 
     # Get updated session (fetch all needed fields)
     fetch_query = "SELECT id, vault_id, title, created_at, updated_at FROM chat_sessions WHERE id = ?"
-    result = await asyncio.to_thread(conn.execute, fetch_query, (session_id,))
-    row = await asyncio.to_thread(result.fetchone)
+    result = await to_thread_on_connection(conn, conn.execute, fetch_query, (session_id,))
+    row = await to_thread_on_connection(conn, result.fetchone)
 
     if row is None:
         raise HTTPException(status_code=404, detail="Session not found after update")
@@ -4952,8 +5180,8 @@ async def delete_session(
     """
     # Verify session exists and get vault_id
     select_query = "SELECT id, vault_id, user_id FROM chat_sessions WHERE id = ?"
-    select_result = await asyncio.to_thread(conn.execute, select_query, (session_id,))
-    select_row = await asyncio.to_thread(select_result.fetchone)
+    select_result = await to_thread_on_connection(conn, conn.execute, select_query, (session_id,))
+    select_row = await to_thread_on_connection(conn, select_result.fetchone)
 
     if select_row is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -4964,7 +5192,7 @@ async def delete_session(
 
     # Delete session (CASCADE will delete messages)
     delete_query = "DELETE FROM chat_sessions WHERE id = ?"
-    await asyncio.to_thread(conn.execute, delete_query, (session_id,))
-    await asyncio.to_thread(conn.commit)
+    await to_thread_on_connection(conn, conn.execute, delete_query, (session_id,))
+    await to_thread_on_connection(conn, conn.commit)
 
     return {"status": "deleted", "session_id": session_id}

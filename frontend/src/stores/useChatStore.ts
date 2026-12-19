@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/shallow";
-import type { Source, UsedMemory, WikiReference, KMSReference, CitationEnforcement } from "@/lib/api";
+import type { Source, UsedMemory, WikiReference, KMSReference, CitationEnforcement, ChatClarification } from "@/lib/api";
 import type { MessagePart } from "@/lib/messageParts";
 
 export interface Message {
@@ -27,6 +27,8 @@ export interface Message {
   wikiRefs?: WikiReference[];
   /** KMS evidence cited as [K#] in this assistant message. */
   kmsRefs?: KMSReference[];
+  /** Explicit backend signal that a published KMS article supported this answer. */
+  publishedKmsInContext?: boolean;
   /** Chat mode used to generate this assistant message. */
   mode?: "instant" | "thinking";
   /** Citation confidence scores per citation label, from the done event. */
@@ -37,6 +39,12 @@ export interface Message {
   currencyWarnings?: string[];
   /** Citation-mode enforcement outcome from the done event (issue #510 UI-004). */
   citationEnforcement?: CitationEnforcement;
+  /**
+   * Pending clarification marker from the done event (issue #1343): the
+   * assistant asked which person was meant. Persisted with the turn and
+   * echoed back on this history item with the next request.
+   */
+  clarification?: ChatClarification;
   /** Durable turn linkage (issue #507): shared by a turn's user+assistant rows. */
   turnId?: string;
   /** Assistant terminal state (issue #507). "complete" is the default; "interrupted"/"partial" render retryable.

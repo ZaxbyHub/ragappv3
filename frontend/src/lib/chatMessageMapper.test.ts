@@ -136,3 +136,9 @@ describe("mapSessionMessage (issue #507)", () => {
     expect(mapped.seq).toBeNull();
   });
 });
+
+it("preserves the server's published knowledge indicator without inventing a legacy value", () => {
+  expect(mapSessionMessage({ ...fullRow, published_kms_in_context: true }).publishedKmsInContext).toBe(true);
+  expect(mapSessionMessage({ ...fullRow, published_kms_in_context: false }).publishedKmsInContext).toBe(false);
+  expect(mapSessionMessage(fullRow).publishedKmsInContext).toBeUndefined();
+});

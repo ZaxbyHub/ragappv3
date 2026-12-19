@@ -79,6 +79,10 @@ def _make_engine(vector_results):
         retrieval_window=0,
     )
     mock_engine._sync_document_retrieval_settings = MagicMock()
+    # Issue #1343: RetrievalTool runs the shared visibility lookup; report
+    # "no indexed filter, nothing superseded" (the fail-open values).
+    mock_engine._get_indexed_file_ids = MagicMock(return_value=None)
+    mock_engine._get_superseded_file_ids = MagicMock(return_value=set())
     return mock_engine
 
 

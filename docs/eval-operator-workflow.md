@@ -47,8 +47,9 @@ python -m tests.eval.run_eval \
 The report states actual sample counts, per-metric denominators
 (`metric_n`, `metric_skipped`), deterministic uncertainty intervals
 (`uncertainty`, method `normal_approx_95_clamped`) and metric definitions.
-Lexical-overlap numbers from `/api/eval/heuristic` are sanity checks, not
-calibrated truth — never report them as reference-based metrics.
+The `/api/eval/heuristic` faithfulness value is a claim-support ratio; its
+separate `details.lexical_overlap` values remain lexical-overlap diagnostics.
+Both are deterministic sanity checks, not calibrated or reference-based truth.
 
 ## 3a. The deterministic retrieval gold corpus (issue #658)
 
@@ -104,6 +105,12 @@ persisted TWICE under `data/eval-runs/` — the append-only audit log
 one JSON object, so a multi-run JSONL file is not a valid input). Commit
 both artifacts per experiment so downstream consumers (F2 / #36) can
 re-derive comparisons.
+
+The eval POST routes (`/api/eval/live`, `/api/eval/heuristic` and the
+`/api/eval/ragas` alias) are CSRF-protected (issue #1296): a scripted
+client must send the CSRF cookie from `GET /api/csrf-token` together with
+the same value as the `X-CSRF-Token` header, even with a bearer token. See
+the reindex curl example in `README.md`.
 
 Live runs record the requested `top_k`, each query's `effective_top_k`,
 and `metric_version` in the response and stored reports. Effective depth

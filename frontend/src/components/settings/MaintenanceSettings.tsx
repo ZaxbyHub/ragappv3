@@ -44,6 +44,8 @@ import {
 } from "@/lib/api";
 import type { WikiCompileJob } from "@/lib/api";
 import { useAuthOwner } from "@/hooks/useAuthOwner";
+import { AdminGuard } from "@/components/auth/RoleGuard";
+import { StuckStatesPanel } from "@/components/admin/StuckStatesPanel";
 import {
   captureAuthPrincipalGeneration,
   isCurrentAuthOwner,
@@ -335,6 +337,7 @@ function MaintenanceSettingsState({
 
   return (
     <div className="space-y-4">
+      <AdminGuard fallback={null} inline><StuckStatesPanel /></AdminGuard>
       <Card>
         <CardHeader>
           <CardTitle>Maintenance actions</CardTitle>

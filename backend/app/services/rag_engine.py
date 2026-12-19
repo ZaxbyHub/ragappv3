@@ -31,6 +31,7 @@ from app.services.admission import (
     AdmissionRejected,
     chat_gate_held,
     get_admission_controller,
+    mark_embedding_admission,
 )
 from app.services.answer_contract import build_answer_contract
 from app.services.citation_validator import (
@@ -46,7 +47,9 @@ from app.services.document_retrieval import (
     RAGSource,
     artifact_fields_from_metadata,
     attach_file_hashes,
+    exclude_superseded,
     source_dedup_key,
+    superseded_file_ids_for,
 )
 from app.services.embeddings import EmbeddingError, EmbeddingService
 from app.services.eval_adapter import (
@@ -54,6 +57,13 @@ from app.services.eval_adapter import (
     STAGE_READING,
     STAGE_SEARCHING,
     RetrievalOutcome,
+)
+from app.services.evidence_trace import (
+    EvidenceLedger,
+    active_ledger,
+    bind_ledger,
+    chunk_hash8,
+    record_stage,
 )
 from app.services.feedback_reranker import FeedbackReranker
 from app.services.llm_client import (
@@ -64,7 +74,12 @@ from app.services.llm_client import (
     thinking_endpoint_configured,
 )
 from app.services.memory_store import MemoryStore
-from app.services.prompt_builder import PromptBuilderService, calculate_primary_count
+from app.services.model_provider_policy import ProviderPolicyError
+from app.services.prompt_builder import (
+    CHAT_HISTORY_WINDOW,
+    PromptBuilderService,
+    calculate_primary_count,
+)
 from app.services.query_transformer import QueryPlanner, QueryTransformer
 from app.services.rag_trace import RAGTrace
 from app.services.retrieval_evaluator import RetrievalEvaluator
@@ -159,6 +174,58 @@ def _get_pool():
     return get_pool(str(settings.sqlite_path))
 
 
+def _finalize_ledger(
+    ledger: EvidenceLedger, sources: List[Dict[str, Any]], answer: str
+) -> None:
+    """Record labels, cited revisions and the ``cited`` stage (issue #1343).
+
+    ``sources`` are the done-payload source dicts (``id`` = chunk id,
+    ``source_label`` = S#, ``file_hash`` = answer-time file revision).
+    """
+    from app.services.citation_validator import _CITATION_RE
+
+    cited_labels = {f"{kind}{num}" for kind, num in _CITATION_RE.findall(answer or "")}
+    cited: List[Dict[str, Any]] = []
+    for src in sources:
+        chunk_id = str(src.get("id") or "")
+        label = str(src.get("source_label") or "")
+        if label:
+            ledger.labels[label] = chunk_id
+        if chunk_id:
+            ledger.revisions[chunk_id] = {
+                "hash8": chunk_hash8(chunk_id, str(src.get("file_id") or "")),
+                "file_hash": src.get("file_hash"),
+            }
+        if label and label in cited_labels:
+            cited.append(src)
+    ledger.record("cited", cited)
+
+
+async def load_retrieval_visibility(
+    engine: Any, vault_id: Optional[int]
+) -> Tuple[Optional[Set[str]], Set[str]]:
+    """Return ``(indexed_file_ids, superseded_file_ids)`` for one retrieval.
+
+    Issue #1343: the one visibility lookup shared by the agentic
+    RetrievalTool, MCP retrieval and the eval/source helpers. Each half fails
+    open independently (``None`` = no indexed filter, empty = nothing hidden),
+    matching query()'s Issue #13 behaviour.
+    """
+    indexed: Optional[Set[str]] = None
+    superseded: Set[str] = set()
+    try:
+        indexed = await asyncio.to_thread(engine._get_indexed_file_ids, vault_id)
+    except Exception as exc:
+        logger.warning("Indexed-set lookup failed (visibility filter disabled): %s", exc)
+    try:
+        superseded = set(
+            await asyncio.to_thread(engine._get_superseded_file_ids, vault_id) or ()
+        )
+    except Exception as exc:
+        logger.warning("Superseded-set lookup failed (nothing hidden): %s", exc)
+    return indexed, superseded
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -188,6 +255,18 @@ class RAGEngineError(Exception):
 # ---------------------------------------------------------------------------
 
 RAGSourceKind = Literal["document", "wiki", "kms"]
+
+def _published_kms_in_context(
+    evidence: list, rendered_labels: Optional[set[str]]
+) -> Optional[bool]:
+    """Report published KMS evidence actually included in the final prompt."""
+    if rendered_labels is None:
+        return None
+    return any(
+        item.status == "published" and item.label_placeholder in rendered_labels
+        for item in evidence
+    )
+
 
 _ALL_RAG_SOURCE_KINDS: FrozenSet[RAGSourceKind] = frozenset({"document", "wiki", "kms"})
 
@@ -985,6 +1064,35 @@ class RAGEngine:
             raise ValueError(
                 "vault_id is required when require_vault=True"
             )
+        # Issue #1343: request-scoped evidence ledger and stage timings, both
+        # measured from query() entry. The ledger is a LOCAL object; it is
+        # bound to the contextvar only around non-yielding awaits.
+        _query_started = time.perf_counter()
+        ledger = EvidenceLedger()
+        timings: Dict[str, float] = {}
+
+        def _mark(name: str) -> None:
+            if name not in timings:
+                timings[name] = round((time.perf_counter() - _query_started) * 1000.0, 3)
+
+        # Issue #1343 AC4: a clarification marker echoed on the previous
+        # assistant message (untrusted client input), then stripped so it never
+        # reaches the prompt builder (which copies history entry dicts).
+        pending_clarification: Optional[Dict[str, Any]] = None
+        if chat_history:
+            # The marker applies only to the immediately following user reply:
+            # it counts only when it sits on the last history entry, an
+            # assistant message (no user turn in between).
+            _last = chat_history[-1]
+            if isinstance(_last, dict) and _last.get("role") == "assistant":
+                _marker = _last.get("clarification")
+                pending_clarification = _marker if isinstance(_marker, dict) else None
+            chat_history = [
+                {k: v for k, v in entry.items() if k != "clarification"}
+                if isinstance(entry, dict)
+                else entry
+                for entry in chat_history
+            ]
         logger.info(
             "[query] START: user_input_len=%d, vault_id=%s, stream=%s",
             len(user_input),
@@ -1050,6 +1158,7 @@ class RAGEngine:
         # single-query path — inherits the restriction without any per-seam
         # threading. Local by the same PRR-001 rule as the controls above.
         if document_ids:
+            ledger.scope_file_ids = {str(doc_id) for doc_id in document_ids}
             scope_expr = _document_scope_filter_expr(document_ids)
             active_filter_expr = (
                 f"{active_filter_expr} AND {scope_expr}"
@@ -1078,7 +1187,9 @@ class RAGEngine:
         # early (line 672). The early return skips:
         #   - answer_contract enforcement (no structured JSON contract)
         #   - citation repair (no citation normalization/repair pass)
-        #   - full trace assembly (no extended trace logged to evidence)
+        #   - full trace assembly (issue #1343: the agentic trace carries only
+        #     final sources, evidence ledger, timings and reference; no
+        #     citation-level fields)
         # Use the standard pipeline below for those features.
         # ------------------------------------------------------------------
         # PRR-003 (#715 feedback): under maintenance the agentic path would
@@ -1095,6 +1206,91 @@ class RAGEngine:
                 mode = ChatMode(settings.default_chat_mode)
             except ValueError:
                 mode = ChatMode.THINKING
+
+        # Issue #1343 AC4: person-pronoun reference analysis, before the
+        # agentic branch and before any retrieval ("Ask, never guess"). A reply
+        # that selects one candidate of a pending clarification resolves it:
+        # the selected name is rendered into the pending question, which then
+        # drives retrieval and the answer. Otherwise an ambiguous pronoun after
+        # a topic change returns a short clarification question instead of an
+        # answer; any other classification ("unambiguous" included) is a
+        # trace label only and the question is searched as asked.
+        from app.services.query_transformer import (
+            analyze_pronoun_reference,
+            clarification_marker_digest,
+            clarification_prompt,
+            resolve_pending_clarification,
+        )
+
+        reference = resolve_pending_clarification(
+            user_input, pending_clarification, user_id=user_id
+        )
+        memory_directive = False
+        if reference is None:
+            # Only the turns the prompt builder sends can be the antecedent.
+            reference = analyze_pronoun_reference(
+                user_input, (chat_history or [])[-CHAT_HISTORY_WINDOW:]
+            )
+            if reference is not None and reference["status"] == "needs_clarification":
+                # A "remember ..." directive is stored, not answered: it must
+                # not be swallowed by a clarification.
+                try:
+                    memory_directive = bool(self.memory_store.detect_memory_intent(user_input))
+                except Exception:  # noqa: BLE001 — memory intent detection below decides
+                    memory_directive = False
+        if (
+            reference is not None
+            and reference["status"] == "needs_clarification"
+            and not memory_directive
+        ):
+            clarification_text = clarification_prompt(
+                reference["pronouns"][0], reference["candidates"]
+            )
+            clarification_trace = RAGTrace(
+                original_query=user_input, answer_source_mode="clarification"
+            )
+            clarification_trace.reference = dict(reference, applied_to_retrieval=False)
+            _mark("first_text_ms")
+            yield {"type": "content", "content": clarification_text}
+            clarification_done: Dict[str, Any] = {
+                "type": "done",
+                "sources": [],
+                "memories_used": [],
+                "answer_source_mode": "clarification",
+                "clarification": {
+                    "candidates": list(reference["candidates"]),
+                    "pending_question": user_input,
+                    "pending_question_hash": clarification_marker_digest(
+                        user_id, user_input, reference["candidates"]
+                    ),
+                },
+                # Not an answer: the contract records an abstention and no
+                # citation enforcement applies to this turn.
+                "answer_contract": build_answer_contract(
+                    clarification_text,
+                    sources=[],
+                    memories_used=[],
+                    wiki_used=[],
+                    kms_used=[],
+                    abstention_decision=True,
+                ),
+            }
+            _mark("completion_ms")
+            clarification_trace.timings = dict(timings)
+            clarification_trace.log()
+            if settings.rag_trace_in_response:
+                clarification_done["trace"] = clarification_trace.to_dict()
+            yield clarification_done
+            return
+        # Only a user-selected name (a resolved clarification) changes the
+        # question. ``applied_to_retrieval`` turns true where that question
+        # is handed to retrieval below.
+        reference_query: Optional[str] = None
+        if reference is not None:
+            if reference["status"] == "clarification_resolved":
+                reference_query = reference.get("rewritten_query")
+            reference = dict(reference, applied_to_retrieval=False)
+        effective_input = reference_query or user_input
 
         agentic_active = settings.agentic_rag_enabled and not self.maintenance_mode
         if agentic_active:
@@ -1133,6 +1329,7 @@ class RAGEngine:
                     engine=self,
                     retrieval_mode=active_retrieval_mode,
                     filter_expr=active_filter_expr,
+                    selected_file_ids=ledger.scope_file_ids,
                 )
                 agentic_client = (
                     self.instant_client
@@ -1147,7 +1344,14 @@ class RAGEngine:
                 registry.register(retrieval_tool)
                 registry.register(synthesis_tool)
                 planner = AgenticPlanner(registry, llm_client=self.aux_llm_client)
-                result = await planner.plan_and_execute(user_input, vault_id=vault_id)
+                # Issue #1343: RetrievalTool records into the bound ledger.
+                # plan_and_execute is a single non-yielding await.
+                if reference_query:
+                    reference["applied_to_retrieval"] = True
+                with bind_ledger(ledger):
+                    result = await planner.plan_and_execute(
+                        effective_input, vault_id=vault_id
+                    )
                 # #715 TQ-instruction-batch-4-07: the planner's source dicts
                 # carried a private _chunk_text evidence channel for
                 # SynthesisTool. Strip it in place BEFORE any yield — both
@@ -1156,6 +1360,7 @@ class RAGEngine:
                 # may ship full chunk text to the client.
                 for _agentic_src in result.all_sources:
                     _agentic_src.pop("_chunk_text", None)
+                _mark("first_text_ms")
                 yield {"type": "content", "content": result.output}
                 agentic_done: Dict[str, Any] = {
                     "sources": result.all_sources,
@@ -1234,6 +1439,21 @@ class RAGEngine:
                         "version": 1,
                         "candidates": list(result.all_sources),
                     }
+                # Issue #1343 (PC-17): the agentic path is traced too.
+                _finalize_ledger(ledger, result.all_sources, result.output or "")
+                _mark("completion_ms")
+                agentic_trace = RAGTrace(
+                    original_query=user_input, answer_source_mode="agentic"
+                )
+                agentic_trace.final_sources = [
+                    str(src.get("id", "")) for src in result.all_sources
+                ]
+                agentic_trace.evidence = ledger.to_dict()
+                agentic_trace.timings = dict(timings)
+                agentic_trace.reference = reference
+                agentic_trace.log()
+                if settings.rag_trace_in_response:
+                    agentic_done["trace"] = agentic_trace.to_dict()
                 yield {"type": "done", **agentic_done}
                 return
             except Exception as exc:  # noqa: BLE001
@@ -1242,7 +1462,8 @@ class RAGEngine:
                     type(exc).__name__,
                     exc,
                 )
-                # Fall through to standard pipeline
+                # Fall through to standard pipeline with a fresh ledger.
+                ledger.reset()
 
         # Per-mode retrieval budget (mode resolved above, before the agentic
         # branch, so both paths honor the selected mode).
@@ -1279,6 +1500,7 @@ class RAGEngine:
         # the done message only when ``rag_trace_in_response`` is on.
         trace = RAGTrace(original_query=user_input)
         trace.distance_threshold = self.max_distance_threshold
+        trace.reference = reference
         # Memory intent detection
         memory_content: Optional[str] = None
         try:
@@ -1391,16 +1613,8 @@ class RAGEngine:
                         if await self.memory_store.memory_embedding_is_null(
                             memory.id
                         ):
-                            # Admitted + budgeted (r2 review F-004): the
-                            # same admit(EMBEDDING) + budget-window pattern
-                            # the query-side precompute and the healer use,
-                            # so a re-sent directive cannot hold an
-                            # unbudgeted provider call inside the chat SSE
-                            # (the client's 60s timeout previously pinned
-                            # the "Memory stored" frame AND a CHAT admission
-                            # slot). Budget expiry / a saturated budget
-                            # degrade to the same three-healer WARNING as
-                            # any other failed outcome.
+                            # Admitted + budgeted (r2 review F-004): bound
+                            # admission and provider work on the chat SSE path.
                             from app.config import settings as _settings
 
                             try:
@@ -1409,14 +1623,23 @@ class RAGEngine:
                                 ):
                                     async with get_admission_controller().admit(
                                         AdmissionClass.EMBEDDING
-                                    ):
-                                        outcome = await (
-                                            self.memory_store.embed_and_store(
-                                                memory.id, memory_content
+                                    ) as lease:
+                                        with mark_embedding_admission(lease):
+                                            outcome = await (
+                                                self.memory_store.embed_and_store(
+                                                    memory.id, memory_content
+                                                )
                                             )
-                                        )
                             except asyncio.TimeoutError:
-                                outcome = "deferred:budget"
+                                # The write may have committed before lease
+                                # cleanup exhausted the remaining budget.
+                                outcome = (
+                                    "deferred:budget"
+                                    if await self.memory_store.memory_embedding_is_null(
+                                        memory.id
+                                    )
+                                    else "stored"
+                                )
                             except AdmissionRejected:
                                 outcome = "deferred:admission"
                             if outcome != "stored":
@@ -1466,19 +1689,29 @@ class RAGEngine:
         # Follow-up rewriting: when the latest user message is a short or
         # referential follow-up ("try again", "continue", "expand on that"),
         # retrieve against a self-contained rewrite of the question so the
-        # retrieval signal isn't lost. The ORIGINAL ``user_input`` is still
-        # threaded into ``build_messages`` below so the conversation flow stays
-        # natural in the prompt.
+        # retrieval signal isn't lost. ``effective_input`` (the question as
+        # asked, or the pending question with a user-selected name on a
+        # resolved clarification) is threaded into ``build_messages`` below,
+        # not this rewrite, so the conversation flow stays natural in the prompt.
         retrieval_query = user_input
-        from app.services.query_transformer import is_followup_query
+        from app.services.query_transformer import has_person_pronoun, is_followup_query
         skip_followup_rewrite = (
             mode == ChatMode.INSTANT and settings.instant_skip_followup_rewrite
         )
-        if (
+        if reference_query:
+            # Issue #1343 AC4: the user-selected name already makes the
+            # question standalone; the LLM follow-up rewrite is not needed.
+            retrieval_query = reference_query
+            reference["applied_to_retrieval"] = True
+        elif (
             chat_history
             and active_client is not None
             and not skip_followup_rewrite
             and is_followup_query(user_input)
+            # Issue #1343 AC4 ("Ask, never guess"): a person pronoun is never
+            # resolved by inference, so the auxiliary rewrite must not put a
+            # name into retrieval either ("What about her limit?").
+            and not has_person_pronoun(user_input)
         ):
             try:
                 followup_transformer = self._get_query_transformer(self.aux_llm_client)
@@ -1496,6 +1729,8 @@ class RAGEngine:
                     logger.info("Follow-up rewrite applied")
                     retrieval_query = rewritten
                     trace.followup_rewrite = rewritten
+            except ProviderPolicyError:
+                raise
             except Exception as exc:  # noqa: BLE001 — defensive
                 logger.warning("Follow-up rewrite skipped: %s", exc)
 
@@ -1531,6 +1766,8 @@ class RAGEngine:
                         len(transformed_queries),
                     )
                 trace.transformed_queries = [t[1] for t in transformed_queries]
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query transformation failed (%s): %s, using original query only", type(e).__name__, e
@@ -1559,6 +1796,8 @@ class RAGEngine:
                         "Query plan: %s",
                         plan,
                     )
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query planner failed (%s): %s, query_plan left empty",
@@ -1633,12 +1872,13 @@ class RAGEngine:
                             ):
                                 async with get_admission_controller().admit(
                                     AdmissionClass.EMBEDDING
-                                ):
-                                    query_embedding = (
-                                        await self.memory_store.embed_query(
-                                            user_input
+                                ) as lease:
+                                    with mark_embedding_admission(lease):
+                                        query_embedding = (
+                                            await self.memory_store.embed_query(
+                                                effective_input
+                                            )
                                         )
-                                    )
                         except asyncio.TimeoutError:
                             # asyncio.timeout's TimeoutError carries no
                             # message (str() is empty), so name the budget
@@ -1680,7 +1920,7 @@ class RAGEngine:
                         search_kwargs["user_id"] = user_id
                     candidates = await asyncio.to_thread(
                         self.memory_store.search_memories,
-                        user_input,
+                        effective_input,
                         settings.memory_retrieval_top_k,
                         **search_kwargs,
                     )
@@ -1782,6 +2022,7 @@ class RAGEngine:
                 time.perf_counter() - _planning_started,
             )
             _searching_started = time.perf_counter()
+            _mark("first_progress_ms")
             yield {"type": "stage", "stage": STAGE_SEARCHING}
 
             # ------------------------------------------------------------------
@@ -1970,7 +2211,7 @@ class RAGEngine:
                         rerank_success,
                         hybrid_status,
                         rerank_status,
-                    ) = await self._orchestrate_sub_query_retrieval(
+                    ) = await self._bound(ledger, self._orchestrate_sub_query_retrieval(
                         plan=plan,
                         vault_id=vault_id,
                         user_input=retrieval_query,
@@ -1984,7 +2225,7 @@ class RAGEngine:
                         filter_expr=active_filter_expr,
                         original_query_text=original_query_text,
                         original_query_embedding=original_query_embedding,
-                    )
+                    ))
                     _skip_standard_retrieval = True
                     _multi_sub_query_results = vector_results
                     _multi_sub_score_type = score_type
@@ -2016,6 +2257,8 @@ class RAGEngine:
                         exc,
                     )
                     _skip_standard_retrieval = False
+                    # The fallback retrieval starts a fresh evidence ledger.
+                    ledger.reset()
 
             if _skip_standard_retrieval and _multi_sub_query_results is not None:
                 # Use multi-sub-query results; skip standard retrieval.
@@ -2095,12 +2338,14 @@ class RAGEngine:
                 if self.maintenance_mode:
                     fallback_reason = "RAG index is under maintenance"
                     vector_results = []
+                    ledger.gate = "maintenance"
                 elif not raw_rag_needed:
                     logger.info("[query] Skipping raw RAG: wiki evidence directly answers (query_type=%s)", query_type)
                     vector_results = []
+                    ledger.gate = "wiki_gate"
                 else:
                     try:
-                        vector_results, relevance_hint, eval_result, rerank_success, score_type, hybrid_status, fts_exceptions, rerank_status, variants_dropped, exact_match_promoted, token_pack_stats = await self._execute_retrieval(
+                        vector_results, relevance_hint, eval_result, rerank_success, score_type, hybrid_status, fts_exceptions, rerank_status, variants_dropped, exact_match_promoted, token_pack_stats = await self._bound(ledger, self._execute_retrieval(
                             query_embeddings,
                             retrieval_query,
                             vault_id,
@@ -2112,7 +2357,7 @@ class RAGEngine:
                             mode=mode,
                             retrieval_mode=active_retrieval_mode,
                             filter_expr=active_filter_expr,
-                        )
+                        ))
                         logger.info(
                             "[query] _execute_retrieval returned: result_count=%d, first_3_distances=%s",
                             len(vector_results),
@@ -2126,6 +2371,7 @@ class RAGEngine:
                     except Exception as exc:
                         fallback_reason = str(exc)
                         vector_results = []
+                        ledger.gate = "search_error"
                         rerank_success = None  # Default for fallback case
                         rerank_status = "disabled"  # Default for fallback
                         score_type = "distance"  # Default for fallback
@@ -2178,16 +2424,34 @@ class RAGEngine:
             trace.token_pack_included = token_pack_stats.get("token_pack_included", 0)
             trace.token_pack_skipped = token_pack_stats.get("token_pack_skipped", 0)
             trace.token_pack_truncated = token_pack_stats.get("token_pack_truncated", 0)
+            ledger.indexed_file_ids = (
+                set(indexed_file_ids) if indexed_file_ids is not None else None
+            )
+
+            # Issue #1343 AC5: hide files superseded by a fully indexed
+            # successor (shared helper; explicitly selected files are kept).
+            if vector_results:
+                superseded_ids: Set[str] = set()
+                try:
+                    superseded_ids = await asyncio.to_thread(
+                        self._get_superseded_file_ids, vault_id
+                    )
+                except Exception as _exc:
+                    logger.warning("Superseded-set lookup failed (nothing hidden): %s", _exc)
+                with bind_ledger(ledger):
+                    vector_results = exclude_superseded(
+                        vector_results, superseded_ids, keep_file_ids=ledger.scope_file_ids
+                    )
 
             # Filter relevant chunks using document retrieval service.
             # Push live settings to the service before each call so admin Settings
             # UI changes (and per-instance test overrides) take effect immediately.
             self._sync_document_retrieval_settings()
-            relevant_chunks = await self.document_retrieval.filter_relevant(
+            relevant_chunks = await self._bound(ledger, self.document_retrieval.filter_relevant(
                 vector_results,
                 reranked=rerank_success if rerank_success is not None else False,
                 indexed_file_ids=indexed_file_ids,
-            )
+            ))
             logger.info(
                 "[query] After filter_relevant: relevant_chunk_count=%d",
                 len(relevant_chunks),
@@ -2202,6 +2466,7 @@ class RAGEngine:
                 try:
                     fb_reranker = self._get_feedback_reranker()
                     relevant_chunks = await fb_reranker.rerank_async(relevant_chunks, vault_id)
+                    ledger.record("feedback_rerank", relevant_chunks)
                     logger.info(
                         "[query] Feedback reranking applied: vault_id=%s, chunk_count=%d",
                         vault_id,
@@ -2281,6 +2546,7 @@ class RAGEngine:
                         trace.token_pack_truncated = repack_stats.get(
                             "token_pack_truncated", trace.token_pack_truncated
                         )
+                    ledger.record("distill", relevant_chunks)
                 except SearchSemaphoreTimeoutError:
                     _cancel_overlap_tasks()
                     raise
@@ -2292,6 +2558,7 @@ class RAGEngine:
             # source.parent_window_text; prompt_builder renders it with [[MATCH:]] markers.
             if settings.parent_retrieval_enabled and relevant_chunks:
                 relevant_chunks = self._expand_parent_windows(relevant_chunks)
+                ledger.record("parent_expand", relevant_chunks)
                 trace.parent_windows_expanded = sum(
                     1 for c in relevant_chunks if getattr(c, "parent_window_text", None)
                 )
@@ -2354,6 +2621,7 @@ class RAGEngine:
                 time.perf_counter() - _searching_started,
             )
             _reading_started = time.perf_counter()
+            _mark("first_progress_ms")
             yield {"type": "stage", "stage": STAGE_READING}
 
             # Issue #462 — retrieval-first vision evidence (LATE FUSION). Runs ONLY
@@ -2378,7 +2646,7 @@ class RAGEngine:
                             AdmissionClass.VISION
                         ):
                             vision_result = await vision_context.service.run(
-                                query=user_input,
+                                query=effective_input,
                                 sources=relevant_chunks,
                                 vault_id=vault_id,
                                 user=vision_context.user,
@@ -2457,8 +2725,10 @@ class RAGEngine:
                 reserve = self._candidate_output_reserve(context_limit, requested)
                 budget_kwargs["max_prompt_tokens"] = context_limit - reserve
             label_capture: Dict[str, set[str]] = {}
+            # Issue #1343 AC4: on a resolved clarification the answer model
+            # gets the effective question, not the bare reply ("Rowan").
             prompt = self.prompt_builder.build_messages(
-                user_input, chat_history, relevant_chunks, memories, relevance_hint,
+                effective_input, chat_history, relevant_chunks, memories, relevance_hint,
                 wiki_evidence=wiki_evidence if wiki_evidence else None,
                 kms_evidence=kms_evidence if kms_evidence else None,
                 system_prompt_override=effective_prompt_override,
@@ -2487,8 +2757,31 @@ class RAGEngine:
             "reading",
             time.perf_counter() - _reading_started,
         )
+        # Issue #1343: first progress is whichever stage event comes first
+        # (the searching stage is skipped on some paths).
+        _mark("first_progress_ms")
         yield {"type": "stage", "stage": STAGE_DRAFTING}
         _generation_started = time.perf_counter()
+
+        # Issue #1343 AC2: first model text, and first text carrying a
+        # citation label the prompt actually offered (supported text).
+        _label_tail = ""
+
+        def _note_content(text: str) -> None:
+            nonlocal _label_tail
+            if not text:
+                return
+            _mark("first_text_ms")
+            if "first_supported_text_ms" in timings:
+                return
+            window = _label_tail + text
+            offered = set().union(*offered_by_prompt.values()) if offered_by_prompt else set()
+            if any(
+                f"{kind}{num}" in offered
+                for kind, num in re.findall(r"\[(S|M|W|K|D)(\d+)\]", window)
+            ):
+                _mark("first_supported_text_ms")
+            _label_tail = window[-16:]
 
         # E3 admission (issue #518): generation-phase budget, shared by every
         # chat/instant consumer. When the chat route already holds the
@@ -2528,6 +2821,7 @@ class RAGEngine:
                         logger.debug("[query] Yielding '%s' chunk (stream)", chunk_type)
                         if chunk_type == "content":
                             assembled_response.append(chunk.get("content", ""))
+                            _note_content(chunk.get("content", ""))
                         yield chunk
                 else:
                     async for chunk in self._get_llm_response(
@@ -2542,6 +2836,7 @@ class RAGEngine:
                         logger.debug("[query] Yielding '%s' chunk (non-stream)", chunk_type)
                         if chunk_type == "content":
                             assembled_response.append(chunk.get("content", ""))
+                            _note_content(chunk.get("content", ""))
                         yield chunk
         except AdmissionRejected as exc:
             _merge_request_llm_failure(
@@ -2633,11 +2928,18 @@ class RAGEngine:
             kms_candidates=kms_evidence,
             cited_kms_labels=only_rendered(set(cited_kms)),
         )
+        done_msg["published_kms_in_context"] = _published_kms_in_context(
+            kms_evidence or [], rendered_labels
+        )
         if rendered_labels is not None:
             done_msg["sources"] = [
                 source for source in done_msg["sources"]
                 if source.get("source_label") in rendered_labels
             ]
+        # Issue #1343: the sources of the prompt actually sent, then the
+        # label->chunk mapping, cited revisions and the ``cited`` stage.
+        ledger.record("prompt_shed", done_msg.get("sources") or [])
+        _finalize_ledger(ledger, done_msg.get("sources") or [], full_response)
         # Abstention decision (issue #510 RAG-007) — explicit and structural,
         # never a substring guess over the prose: a true abstention is an
         # answer with NO citations AND no citable evidence; any citation
@@ -2845,6 +3147,11 @@ class RAGEngine:
         except Exception:  # pragma: no cover — defensive
             trace.citation_confidence = {}
             trace.unverifiable_claims = []
+
+        # Issue #1343: evidence ledger + stage timings on the trace.
+        _mark("completion_ms")
+        trace.evidence = ledger.to_dict()
+        trace.timings = dict(timings)
 
         # Always log the trace; embed in done payload only when the operator
         # opts in via ``settings.rag_trace_in_response``.
@@ -3108,8 +3415,23 @@ class RAGEngine:
         # per-sub-query rerank (defer_rerank=True) — ONE consolidated rerank
         # runs after fusion (Phase 4 below) instead.
         retrieval_tasks: List[Tuple[str, asyncio.Task]] = []
-        for sq, emb in sub_query_embeddings:
-            task = asyncio.create_task(
+        # Issue #1343: one child ledger per sub-query (no shared mutation
+        # under gather); each task binds its own child in its copied context.
+        parent_ledger = active_ledger()
+        child_ledgers: List[Optional[EvidenceLedger]] = []
+
+        async def _with_child_ledger(child: Optional[EvidenceLedger], coro):
+            with bind_ledger(child):
+                return await coro
+
+        for sq_index, (sq, emb) in enumerate(sub_query_embeddings):
+            child_ledger = (
+                parent_ledger.child(f"subquery_{sq_index}")
+                if parent_ledger is not None
+                else None
+            )
+            child_ledgers.append(child_ledger)
+            task = asyncio.create_task(_with_child_ledger(child_ledger,
                 self._execute_retrieval(
                     [(sq, emb)],
                     user_input,
@@ -3125,7 +3447,7 @@ class RAGEngine:
                     retrieval_mode=retrieval_mode,
                     filter_expr=filter_expr,
                 )
-            )
+            ))
             retrieval_tasks.append((sq, task))
 
         gathered = await asyncio.gather(
@@ -3214,6 +3536,12 @@ class RAGEngine:
             k=_SUB_QUERY_RRF_K,
             limit=None,
         )
+        # Issue #1343 ledger: the parent's ``search`` is the union of every
+        # sub-query's search; drops inside a sub-query resolve via children.
+        for child_ledger in child_ledgers:
+            if child_ledger is not None:
+                record_stage("search", child_ledger.stages.get("search", []))
+        record_stage("subquery_fuse", fused)
 
         # Deduplicate preserving RRF rank order (first-seen wins). Identity-aware
         # key (issue #462): artifact proxids with identical proxy text but distinct
@@ -3227,9 +3555,11 @@ class RAGEngine:
             if key not in seen:
                 seen.add(key)
                 deduped.append(record)
+        record_stage("identity_dedup", deduped)
 
         # Cap to effective_initial_top_k to match standard retrieval path sizing.
         deduped = deduped[:effective_initial_top_k]
+        record_stage("initial_cap", deduped)
 
         logger.info(
             "[_orchestrate_sub_query_retrieval] fused %d sub-query result lists "
@@ -3309,6 +3639,8 @@ class RAGEngine:
                         len(deduped),
                         consolidated_success,
                     )
+                except ProviderPolicyError:
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "[_orchestrate_sub_query_retrieval] consolidated rerank "
@@ -3319,6 +3651,7 @@ class RAGEngine:
                     # "fallback" here too, mirroring _execute_retrieval's
                     # exception semantics, never the turned-off "disabled".
                     agg_rerank_success = False
+                record_stage("consolidated_rerank", deduped)
             score_type = "rerank" if agg_rerank_success else "distance"
             if agg_rerank_success is True:
                 agg_rerank_status = "ok"
@@ -3344,6 +3677,7 @@ class RAGEngine:
         defer_rerank: bool = False,
         retrieval_mode: Optional[str] = None,
         filter_expr: Optional[str] = None,
+        override_top_k: Optional[int] = None,
     ) -> tuple[List[Dict[str, Any]], Optional[str], str, Optional[bool], str, str, int, str, List[str], bool, Dict[str, int]]:
         """Execute vector search and retrieval evaluation.
 
@@ -3372,16 +3706,23 @@ class RAGEngine:
                 Passed explicitly by query()-internal callers; standalone
                 retrieval surfaces (retrieve_sources, eval) pass None for
                 engine defaults.
+            override_top_k: Per-call replacement for ``retrieval_top_k``
+                (fetch size when reranking is off, and the final cap). The
+                agentic RetrievalTool passes its ``top_k`` argument here
+                instead of mutating the shared engine (issue #1343).
 
         Returns:
             Tuple of (vector_results, relevance_hint, eval_result, rerank_success, score_type,
             hybrid_status, fts_exceptions, rerank_status, variants_dropped, exact_match_promoted,
             token_pack_stats)
         """
+        final_top_k = (
+            override_top_k if override_top_k is not None else self.retrieval_top_k
+        )
         logger.info(
             "[_execute_retrieval] ENTER: vault_id=%s, top_k=%s, query_embeddings=%d",
             vault_id,
-            self.retrieval_top_k,
+            final_top_k,
             len(query_embeddings),
         )
         # OPS-005 (issue #494) / #715 T1-32-K-08: single choke point. Every
@@ -3421,9 +3762,9 @@ class RAGEngine:
             fetch_k = (
                 effective_initial
                 if self.reranking_enabled
-                else self.retrieval_top_k
+                else final_top_k
             )
-            top_k_value = fetch_k if fetch_k is not None else self.retrieval_top_k
+            top_k_value = fetch_k if fetch_k is not None else final_top_k
 
             # Search with all query embeddings concurrently and fuse results.
             # retrieval_mode (issue #510 UI-004) overrides the hybrid
@@ -3492,6 +3833,8 @@ class RAGEngine:
                         variant_type,
                         len(result),
                     )
+            # Issue #1343 ledger: every row any variant surfaced.
+            record_stage("search", [row for rows in all_results for row in rows])
 
             # Compute recency scores for tiebreaking in multi-query fusion
             recency_scores: Optional[Dict[str, float]] = None
@@ -3594,6 +3937,7 @@ class RAGEngine:
                                 "Exact-match promotion: moved original top-1 from position %d to rank 5",
                                 promote_idx,
                             )
+                record_stage("fuse", vector_results)
             else:
                 vector_results = all_results[0] if all_results else []
                 exact_match_promoted = False
@@ -3644,6 +3988,8 @@ class RAGEngine:
                         "[_execute_retrieval] After reranking: result_count=%d",
                         len(vector_results),
                     )
+                except ProviderPolicyError:
+                    raise
                 except Exception as e:
                     logger.warning("Reranking failed, using original results: %s", e)
                     # #715 T1-32-K-06: the rerank WAS attempted and failed —
@@ -3651,6 +3997,7 @@ class RAGEngine:
                     # turned-off value), so operators can tell a reranker
                     # outage from a configuration choice.
                     rerank_success = False
+                record_stage("rerank", vector_results)
 
             # Determine final rerank_success value
             # rerank_success is set inside the reranking block (from unpacking)
@@ -3706,6 +4053,10 @@ class RAGEngine:
         except SearchSemaphoreTimeoutError:
             # Propagate search semaphore timeouts so callers can return 503
             raise
+        except ProviderPolicyError:
+            # Draft-only egress denials must settle the compile with their
+            # policy code, never degrade to partial results (#1443).
+            raise
         except Exception as search_error:
             # Handle paraphrase/search task failures - log and return empty results
             logger.warning(
@@ -3719,6 +4070,9 @@ class RAGEngine:
             fts_exceptions = 0
             rerank_status = "disabled"
             exact_match_promoted = False
+            ledger = active_ledger()
+            if ledger is not None:
+                ledger.gate = "search_error"
         finally:
             # #715 T1-32-S-06: close the attribution window on every exit
             # path. On the normal path the get_fts_exceptions() read above
@@ -3780,9 +4134,11 @@ class RAGEngine:
                         token_pack_stats["token_pack_skipped"],
                         token_pack_stats["token_pack_truncated"],
                     )
+                    record_stage("token_pack", vector_results)
 
-                # Final limit to retrieval_top_k
-                vector_results = vector_results[: self.retrieval_top_k]
+                # Final limit to retrieval_top_k (or the per-call override)
+                vector_results = vector_results[:final_top_k]
+                record_stage("top_k_cap", vector_results)
 
                 # Retrieval evaluation (CRAG-style self-evaluation)
                 relevance_hint_eval: Optional[str] = None
@@ -4596,7 +4952,7 @@ class RAGEngine:
                     # currency warning surfaces it exactly like an indexed
                     # successor. Indexed-only was pre-#693 drift, not design.
                     sql = (
-                        f"SELECT file_name FROM files "
+                        f"SELECT id FROM files "
                         f"WHERE supersedes_file_id IN ({placeholders}) "
                         f"AND status IN ('indexed', 'partial')"
                     )
@@ -4605,11 +4961,14 @@ class RAGEngine:
 
             rows = await asyncio.to_thread(_query)
             if rows:
-                newer_names = [r[0] for r in rows]
+                # Ids and counts only: file names are user content and stay
+                # out of the default logs (issue #1343 M3-04).
                 logger.warning(
-                    "Supersession warning: retrieved file_ids %s have been superseded by %s",
-                    file_ids,
-                    newer_names,
+                    "Supersession warning: %d retrieved file(s) %s superseded by %d newer file(s) %s",
+                    len(file_ids),
+                    sorted(file_ids),
+                    len(rows),
+                    sorted(str(r[0]) for r in rows),
                 )
                 return (
                     "\u26a0\ufe0f Note: One or more retrieved documents may have been superseded by a "
@@ -4675,6 +5034,34 @@ class RAGEngine:
             # state leaking into prompts when the DB layer fails.
             logger.warning("_get_indexed_file_ids failed: %s", exc)
             return None
+
+    @staticmethod
+    async def _bound(ledger: EvidenceLedger, awaitable):
+        """Await ``awaitable`` with ``ledger`` bound (issue #1343).
+
+        Set and reset inside the same generator step: query() only binds
+        around non-yielding awaits, because the streaming route runs each
+        generator step in a fresh context copy.
+        """
+        with bind_ledger(ledger):
+            return await awaitable
+
+    def _get_superseded_file_ids(self, vault_id: Optional[int]) -> Set[str]:
+        """File ids hidden by a fully indexed successor (issue #1343 AC5).
+
+        Fail-open like the indexed-set lookup: an unavailable lookup hides
+        nothing rather than blocking the query.
+        """
+        try:
+            pool = _get_pool()
+            conn = pool.get_connection()
+            try:
+                return superseded_file_ids_for(conn, vault_id)
+            finally:
+                pool.release_connection(conn)
+        except Exception as exc:
+            logger.warning("_get_superseded_file_ids failed: %s", exc)
+            return set()
 
     def _get_scoped_partial_file_ids(
         self, document_ids: List[int], vault_id: Optional[int]
@@ -4819,6 +5206,8 @@ class RAGEngine:
             try:
                 query_transformer = self._get_query_transformer(self.aux_llm_client)
                 transformed_queries = await query_transformer.transform(query)
+            except ProviderPolicyError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Query transformation failed (%s): %s, using original query only",
@@ -4845,6 +5234,14 @@ class RAGEngine:
 
         query_embeddings: List[Tuple[str, List[float]]] = []
         variants_dropped: List[str] = []
+
+        # A policy denial wins over a coincident transient failure: a
+        # non-policy error on one variant must not mask a later variant's
+        # denial (#1443), so scan every gather result before the
+        # fatal/degrade split.
+        for result in raw_embeddings:
+            if isinstance(result, ProviderPolicyError):
+                raise result
 
         for (variant_label, _), result in zip(transformed_queries, raw_embeddings):
             if isinstance(result, BaseException):
@@ -4919,16 +5316,14 @@ class RAGEngine:
         # Execute retrieval (reuse internal method)
         effective_alpha = self.hybrid_alpha
 
-        # Fetch indexed file IDs for atomic visibility filter (Issue #13)
-        indexed_file_ids: Optional[Set[str]] = None
-        try:
-            indexed_file_ids = await asyncio.to_thread(
-                self._get_indexed_file_ids, vault_id
-            )
-        except Exception as _exc:
-            logger.warning(
-                "Failed to fetch indexed_file_ids (visibility filter disabled): %s",
-                _exc,
+        # Fetch indexed file IDs for atomic visibility filter (Issue #13) and
+        # the superseded set (issue #1343 AC5) through the shared helper.
+        indexed_file_ids, superseded_ids = await load_retrieval_visibility(self, vault_id)
+        # Issue #1343: the live eval runner binds a per-query ledger.
+        ledger = active_ledger()
+        if ledger is not None:
+            ledger.indexed_file_ids = (
+                set(indexed_file_ids) if indexed_file_ids is not None else None
             )
 
         try:
@@ -4953,7 +5348,11 @@ class RAGEngine:
             # failure) must be `unavailable`, not an empty result that looks like
             # zero recall (and not an exception that aborts the eval run).
             logger.warning("retrieve_eval: retrieval unavailable (%s)", exc)
+            if ledger is not None:
+                ledger.gate = "search_error"
             return RetrievalOutcome(status="unavailable")
+
+        vector_results = exclude_superseded(vector_results, superseded_ids)
 
         # Filter to indexed files only
         if indexed_file_ids is not None:
@@ -5000,17 +5399,9 @@ class RAGEngine:
         query_embeddings, variants_dropped = await self._build_query_embeddings(query)
 
         effective_alpha = self.hybrid_alpha
-        indexed_file_ids: Optional[Set[str]] = None
-        try:
-            indexed_file_ids = await asyncio.to_thread(
-                self._get_indexed_file_ids, vault_id
-            )
-        except Exception as exc:
-            logger.warning(
-                "retrieve_sources: failed to fetch indexed_file_ids "
-                "(visibility filter disabled): %s",
-                exc,
-            )
+        # Issue #13 visibility + issue #1343 supersession (shared helper,
+        # each half fail-open).
+        indexed_file_ids, superseded_ids = await load_retrieval_visibility(self, vault_id)
 
         # Carry the ACTUAL rerank status into the retrieval-only path too
         # (issue #510 RAG-006 defect class: never hardcode reranked=False
@@ -5034,6 +5425,7 @@ class RAGEngine:
             effective_alpha=effective_alpha,
             variants_dropped=variants_dropped,
         )
+        vector_results = exclude_superseded(vector_results, superseded_ids)
 
         if indexed_file_ids is not None:
             vector_results = [
@@ -5209,6 +5601,8 @@ class RAGEngine:
                         query, vault_id, limit
                     )
                 )
+            except ProviderPolicyError:
+                raise
             except Exception as exc:
                 logger.warning("retrieve_sources: document retrieval failed: %s", exc)
                 failed_kinds.add("document")
