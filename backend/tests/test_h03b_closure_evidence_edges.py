@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -258,6 +259,42 @@ def _extract_evaluate_block() -> str:
     return _extract_run_blocks()[0]
 
 
+def _find_bash() -> str:
+    """Locate a real bash, not the WSL stub and not one install layout.
+
+    ``shutil.which("bash")`` returns ``C:\\windows\\system32\\bash.exe`` (WSL)
+    on dev boxes; the CI image ships busybox MinGit under C:\\Tools\\MinGit
+    whose bash/sh may live under cmd or usr\\bin. Walk the known Git roots
+    before falling back to ``sh``.
+    """
+    which = shutil.which("bash")
+    if which is not None and "system32" not in which.replace("\\", "/").lower():
+        return which
+    for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+              r"C:\Tools\MinGit\cmd\bash.exe", r"C:\Program Files\Git\bin\bash.exe",
+              r"C:\Program Files\Git\usr\bin\bash.exe"):
+        if os.path.exists(p):
+            return p
+    for root in (r"C:\Tools\MinGit", r"C:\Program Files\Git"):
+        if os.path.isdir(root):
+            for dirpath, _dirnames, filenames in os.walk(root):
+                if "bash.exe" in filenames:
+                    return os.path.join(dirpath, "bash.exe")
+    sh = shutil.which("sh")
+    if sh is not None:
+        return sh
+    raise RuntimeError("no bash/sh executable found for the closure-evidence workflow tests")
+
+
+def _msys_path(path: Path) -> str:
+    """Windows path -> MSYS path (D:\\x\\y -> /d/x/y) for bash PATH exports."""
+    s = str(path).replace("\\", "/")
+    m = re.match(r"^([A-Za-z]):/(.*)$", s)
+    if m:
+        return f"/{m.group(1).lower()}/{m.group(2)}"
+    return s
+
+
 def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool, dispatch: bool = False):
     """Run the REAL evaluate block under bash -e with controllable shims.
 
@@ -267,22 +304,13 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     the git shim records its argument lines so the tests assert WHICH ref
     and pathspec the restore touched (#1049 review PRR-008).
     """
-    import shutil
     import stat
 
     calls_file = str(tmp_path / "python.calls").replace("\\", "/")
     git_calls_file = str(tmp_path / "git.calls").replace("\\", "/")
     shim = tmp_path / "shims"
     shim.mkdir(exist_ok=True)
-    bash = shutil.which("bash")
-    if bash is None or "system32" in bash.replace("\\", "/").lower():
-        # Don't hardcode one Git install layout: the CI image ships MinGit
-        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
-        bash = next(
-            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
-                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
-            None,
-        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
+    bash = _find_bash()
     if gh_succeeds:
         gh_body = (
             "#!/usr/bin/env bash\n"
@@ -341,8 +369,12 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     for key in ("SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP"):
         if key in os.environ:
             env[key] = os.environ[key]
+    # Git Bash (and MinGit's bash) PREPEND their own bin dirs to the inherited
+    # PATH, so a shim dir passed only via env loses to the real git/gh. Export
+    # the shim dir first inside the shell so the shims win.
+    shim_export = f'export PATH="{_msys_path(shim)}:$PATH"\n'
     proc = subprocess.run(
-        [bash, "-e", "-c", _extract_evaluate_block()],
+        [bash, "-e", "-c", shim_export + _extract_evaluate_block()],
         cwd=str(tmp_path),
         env=env,
         capture_output=True,
@@ -537,18 +569,8 @@ def test_gate_ran_output_is_wired_into_apply_env():
 
 def _run_apply_block(tmp_path: Path, *, gate_ran: str, mode: str):
     """Execute the REAL Apply run block under bash -e with given outputs."""
-    import shutil
-
     apply_block = _extract_run_blocks()[2]
-    bash = shutil.which("bash")
-    if bash is None or "system32" in bash.replace("\\", "/").lower():
-        # Don't hardcode one Git install layout: the CI image ships MinGit
-        # (C:\Tools\MinGit\...), dev boxes use Git for Windows.
-        bash = next(
-            (p for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
-                         r"C:\Program Files\Git\bin\bash.exe") if os.path.exists(p)),
-            None,
-        ) or shutil.which("sh") or r"C:\Program Files\Git\bin\bash.exe"
+    bash = _find_bash()
     env = {
         "PATH": os.environ.get("PATH", ""),
         "EVAL_RC": "1",
