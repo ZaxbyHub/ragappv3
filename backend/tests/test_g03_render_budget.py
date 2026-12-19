@@ -45,6 +45,11 @@ def _engine(monkeypatch, *, parent_windows=()):
     monkeypatch.setattr(settings, "retrieval_evaluation_enabled", False)
     monkeypatch.setattr(settings, "wiki_enabled", False)
     monkeypatch.setattr(settings, "kms_enabled", False)
+    # Distillation dedups near-identical sentences; the fake embedding service
+    # returns ONE vector for every text, so it would collapse the deliberately
+    # repetitive parent windows into a single source and the budget assertions
+    # would measure nothing. This test is about render budgets, not dedup.
+    monkeypatch.setattr(settings, "context_distillation_enabled", False)
 
     results = []
     for index, parent in enumerate(parent_windows):
