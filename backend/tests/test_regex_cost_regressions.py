@@ -94,12 +94,12 @@ def test_nested_array_and_fence_pins():
 
 # --- timing: 4x input must not cost ~16x ----------------------------------
 
-def _best_time(fn, arg, repeats=3):
+def _best_time(fn, arg, repeats=9):
     best = float("inf")
     for _ in range(repeats):
-        start = time.perf_counter()
+        start = time.process_time()
         fn(arg)
-        best = min(best, time.perf_counter() - start)
+        best = min(best, time.process_time() - start)
     return best
 
 
