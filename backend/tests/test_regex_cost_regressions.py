@@ -54,6 +54,11 @@ def _orig_json_fence(raw: str):
     return match.group(1) if match else None
 
 
+def _orig_fence(text: str):
+    match = re.search(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE)
+    return match.group(1) if match else None
+
+
 def _orig_nested_array(text: str):
     match = re.search(r"\[\s*\[.*?\]\s*\]", text, re.DOTALL)
     return match.group(0) if match else None
@@ -75,6 +80,7 @@ def test_rewrites_match_originals_on_random_text(seed):
         assert email_service._first_bracketed(text) == _orig_bracketed(text), text
         assert wiki_curator_client._json_fence_body(text) == _orig_json_fence(text), text
         assert query_transformer._first_nested_array(text) == _orig_nested_array(text), text
+        assert query_transformer._fence_body(text) == _orig_fence(text), text
         assert draft_quality._md_link_target_spans(text) == _orig_md_links(text), text
 
 
@@ -117,6 +123,7 @@ def _best_time(fn, arg, repeats=9):
         (email_service._first_bracketed, lambda n: "[" * n),
         (wiki_curator_client._json_fence_body, lambda n: "```[" * (n // 4)),
         (query_transformer._first_nested_array, lambda n: "[ " * n),
+        (query_transformer._fence_body, lambda n: "```" + "\n " * (n // 2)),
         (draft_quality._md_link_target_spans, lambda n: "[a](" * (n // 4)),
     ],
     ids=[
@@ -126,6 +133,7 @@ def _best_time(fn, arg, repeats=9):
         "mail_subject_bracket",
         "json_fence",
         "nested_array",
+        "fence_body",
         "markdown_link",
     ],
 )
@@ -158,6 +166,13 @@ def test_nested_array_planner_entry():
     assert planner._parse_plan_response('x [["a"], ["b"]] y') == ["a"]
 
 
+def test_fence_body_pins():
+    assert query_transformer._fence_body('pre ```json\n["a"]\n``` post') == '["a"]'
+    assert query_transformer._fence_body("```\n[1]\n```") == "[1]"
+    assert query_transformer._fence_body("```json [1]```") is None
+    assert query_transformer._fence_body("no fence here") is None
+
+
 def test_nested_array_bracket_only_still_raises_recursion_error():
     # Bracket-only input is not valid JSON. The parse error is not caught, so
     # RecursionError escapes from both public parsers. This pins that behaviour.
@@ -181,3 +196,18 @@ def test_toc_leader_classification_entry():
     assert content_classifiers.is_toc_only_text(toc)
     assert content_classifiers.is_toc_text("Intro .......... 1\nMethod ...... 2-4\nAppendix ...... iv")
     assert not content_classifiers.is_toc_only_text("Intro is 5 long.\nMore is 6 long.")
+
+
+def test_planner_entry_adversarial_fence_returns_fast():
+    # Entry-point pin for the changed caller: the pathological fence input
+    # goes through the public parser, not only the helper. It must return
+    # promptly, and at most one item, which plan() collapses to the original
+    # query (the fallback). A multi-item plan here would be a regression.
+    import time
+
+    planner = query_transformer.QueryPlanner.__new__(query_transformer.QueryPlanner)
+    raw = "```" + "\n " * 20_000
+    started = time.perf_counter()
+    parsed = planner._parse_plan_response(raw)
+    assert time.perf_counter() - started < 1.0
+    assert len(parsed) <= 1

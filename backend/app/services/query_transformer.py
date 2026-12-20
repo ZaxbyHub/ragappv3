@@ -76,6 +76,46 @@ def _first_nested_array(text: str) -> Optional[str]:
     return None
 
 
+_FENCE_JSON_RE = re.compile(r"json", re.IGNORECASE)
+
+
+def _fence_body(text: str) -> Optional[str]:
+    """Return group 1 of the first ```json-or-plain fence, in linear time.
+
+    Same result as ``re.search(r"```(?:json)?\\s*\\n(.*?)\\n```", text, re.DOTALL | re.IGNORECASE)``.
+
+    The original pattern backtracks over whitespace runs, which is quadratic on
+    input such as many newlines before an unclosed fence. This scanner finds the
+    same body by checking each opening fence once, using a cached search for the
+    next closing newline-fence after the whitespace run.
+    """
+    n = len(text)
+    json_re = _FENCE_JSON_RE
+    i = text.find("```")
+    close_q = -2  # position q for which close_k was computed (cache)
+    close_k = -1  # first "\\n```" at index >= close_q, or -1
+    while i != -1:
+        p = i + 3
+        m = json_re.match(text, p)
+        if m:
+            p = m.end()
+        q = p
+        while q < n and text[q].isspace():
+            q += 1
+        newline_positions = [k for k in range(p, q) if text[k] == "\n"]
+        if newline_positions:
+            if not (close_q != -2 and close_q <= q and (close_k == -1 or q <= close_k)):
+                close_k = text.find("\n```", q) if q < n else -1
+                close_q = q
+            tail_close = q - 1 if (q - 1 >= p and text.startswith("\n```", q - 1)) else -1
+            for r in reversed(newline_positions):
+                k = tail_close if (tail_close != -1 and tail_close >= r + 1) else close_k
+                if k != -1 and k >= r + 1:
+                    return text[r + 1:k]
+        i = text.find("```", i + 1)
+    return None
+
+
 def _is_simple_query(query: str) -> bool:
     """Cheap heuristic to detect single-facet queries that should NOT be decomposed.
 
@@ -1701,12 +1741,10 @@ class QueryPlanner:
             pass
 
         # Try to extract JSON from markdown code fences.
-        fence_match = re.search(
-            r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE
-        )
-        if fence_match:
+        fence_body = _fence_body(text)
+        if fence_body is not None:
             try:
-                parsed = json.loads(fence_match.group(1).strip())
+                parsed = json.loads(fence_body.strip())
                 if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
                     return parsed
             except json.JSONDecodeError:
