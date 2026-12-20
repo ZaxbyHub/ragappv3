@@ -196,3 +196,18 @@ def test_toc_leader_classification_entry():
     assert content_classifiers.is_toc_only_text(toc)
     assert content_classifiers.is_toc_text("Intro .......... 1\nMethod ...... 2-4\nAppendix ...... iv")
     assert not content_classifiers.is_toc_only_text("Intro is 5 long.\nMore is 6 long.")
+
+
+def test_planner_entry_adversarial_fence_returns_fast():
+    # Entry-point pin for the changed caller: the pathological fence input
+    # goes through the public parser, not only the helper. It must return
+    # promptly, and at most one item, which plan() collapses to the original
+    # query (the fallback). A multi-item plan here would be a regression.
+    import time
+
+    planner = query_transformer.QueryPlanner.__new__(query_transformer.QueryPlanner)
+    raw = "```" + "\n " * 20_000
+    started = time.perf_counter()
+    parsed = planner._parse_plan_response(raw)
+    assert time.perf_counter() - started < 1.0
+    assert len(parsed) <= 1
