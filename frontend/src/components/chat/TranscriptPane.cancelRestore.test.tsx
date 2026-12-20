@@ -287,11 +287,18 @@ describe("TranscriptPane cancel-restore (issue #991 review PRR-003(b))", () => {
   it("Leg A: a submit predating the raised flag cancels the revision, re-appends server-side, leaves the transcript intact", async () => {
     // Two durable turns on the server (seq 1..4); the revision targets the
     // second turn.
+    // Issue #1343: the targeted answer carries a pending clarification
+    // marker, which the re-append must keep.
+    const marker = {
+      candidates: ["Avery Chen", "Rowan"],
+      pending_question: "question-2",
+      pending_question_hash: "a".repeat(64),
+    };
     server.rows = [
       seedRow(1, "user", "question-1", 1),
       seedRow(2, "assistant", "answer-1", 2),
       seedRow(3, "user", "question-2", 3),
-      seedRow(4, "assistant", "answer-2", 4),
+      Object.assign(seedRow(4, "assistant", "answer-2", 4), { clarification: marker }),
     ];
     useChatStore.getState().loadChat("42", server.rows.map(mapSessionMessage), 7);
 
@@ -367,6 +374,7 @@ describe("TranscriptPane cancel-restore (issue #991 review PRR-003(b))", () => {
     expect(addChatMessagesBatchMock.mock.calls[0][0]).toBe(42);
     const cancelPayload = addChatMessagesBatchMock.mock.calls[0][1] as AddMessageRequest[];
     expect(cancelPayload.map((m) => m.content)).toEqual(["question-2", "answer-2"]);
+    expect(cancelPayload.map((m) => m.clarification)).toEqual([undefined, marker]);
 
     // The local transcript is untouched: the removal never ran, and the
     // foreign send's pair is present at the tail.

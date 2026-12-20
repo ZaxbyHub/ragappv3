@@ -29,6 +29,7 @@ __all__ = [
     "classify_blocks",
     "content_text",
     "entry_summary",
+    "is_toc_only_text",
     "is_toc_text",
     "extract_procedures",
     "document_has_qualifying_items",
@@ -49,7 +50,9 @@ _FENCE_OPEN_RE = re.compile(r"^\s*(```|~~~)")
 _NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)[.)]\s+\S")
 _TOC_LEADER_RE = re.compile(
     # "Entry text ........ 12" / "Entry .... 3-4" / "Entry …… iv"
-    r"\s*[.\u2026]{2,}\s*(?:\d+(?:\s*[-\u2013]\s*\d+)?|[ivxlcdm]+)\s*$",
+    # Starts only at the first dot of a run (lookbehind), so a long dot run is
+    # scanned once instead of once per start position.
+    r"(?<![.\u2026])[.\u2026]{2,}\s*(?:\d+(?:\s*[-\u2013]\s*\d+)?|[ivxlcdm]+)\s*$",
     re.IGNORECASE,
 )
 _CONTENTS_HEADING_RE = re.compile(r"^\s*(table of contents|contents)\s*:?\s*$", re.IGNORECASE)
@@ -164,6 +167,20 @@ def is_toc_text(block_text: str) -> bool:
     if not lines:
         return False
     return _classify_block(lines) == "toc"
+
+
+def is_toc_only_text(block_text: str) -> bool:
+    """Recognize a TOC with no substantive lines, allowing one opening heading."""
+    lines = [line for line in block_text.splitlines() if line.strip()]
+    if not lines or _FENCE_OPEN_RE.match(lines[0]):
+        return False
+    if _CONTENTS_HEADING_RE.match(lines[0]) and len(lines) == 1:
+        return True
+    if _CONTENTS_HEADING_RE.match(lines[0]) or _HEADING_RE.match(lines[0]):
+        lines = lines[1:]
+    return len(lines) >= _TOC_MIN_ENTRIES and all(
+        _TOC_LEADER_RE.search(line) for line in lines
+    )
 
 
 def entry_summary(body: str, limit: int = ENTRY_SUMMARY_CHARS) -> str:

@@ -7,6 +7,13 @@ from dataclasses import dataclass, field
 from html import escape as _xml_escape
 from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
+from app.services.admission import (
+    AdmissionClass,
+    bounded_embedding_deadline,
+    embedding_admission_held,
+    get_admission_controller,
+    mark_embedding_admission,
+)
 from app.services.store_utils import cosine_similarity as _cosine_similarity_shared
 
 logger = logging.getLogger(__name__)
@@ -359,7 +366,19 @@ class ContextDistiller:
             sentence_map = sentence_map[:max_sentences]
 
         # Embed all sentences in one batch call
-        embeddings = await self._embedding_service.embed_batch(all_sentences)
+        if embedding_admission_held():
+            embeddings = await self._embedding_service.embed_batch(all_sentences)
+        else:
+            async with get_admission_controller().admit(
+                AdmissionClass.EMBEDDING,
+                deadline=bounded_embedding_deadline(
+                    settings.admission_deadline_seconds
+                ),
+            ) as lease:
+                with mark_embedding_admission(lease):
+                    embeddings = await self._embedding_service.embed_batch(
+                        all_sentences
+                    )
 
         # Greedy dedup: keep sentence if not too similar to any previously
         # kept sentence. Runs OFF the event loop — see _greedy_dedup.

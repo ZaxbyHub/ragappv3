@@ -44,8 +44,10 @@
     JSON-schema input descriptions (top-level type `object`, non-empty
     `properties`), independent of `settings.agentic_rag_enabled`.
   - `POST /api/mcp/tools/call` validates a strict argument envelope
-    (exact key sets, unknown top-level keys rejected; `retrieval` requires
-    `query` + `vault_id`; `wiki_read` requires `page_id`; non-boolean
+    (unknown top-level keys rejected; `wiki_read` takes exactly `page_id`;
+    `retrieval` requires `query` + `vault_id` and, since #1348, also
+    accepts the optional `max_bytes`, `cursor` and `open`, any other key
+    being a 400; non-boolean
     positive integers inside the SQLite integer range; non-blank 1-1000
     char queries), then authorizes before executing: `retrieval` denies
     with 403 on the adapter-owned gate (nothing executed), while
@@ -63,10 +65,9 @@
     (tool-level failures — including a vault-policy evaluator fault —
     surface as `success=false` with empty output/sources).
   - Retrieval runs through the engine when present (the engine's
-    `retrieval_top_k` governs — with the pre-existing caveat that
-    `RetrievalTool` can overwrite that value on the shared engine, so a
-    prior agentic call in the same process can change it; the adapter
-    writes no persistent engine state — the one in-memory touch is the
+    `retrieval_top_k` governs; since #1343 `RetrievalTool` applies its
+    `top_k` to its own call and no longer overwrites the shared engine's
+    value; the adapter writes no persistent engine state — the one in-memory touch is the
     engine's own `_sync_document_retrieval_settings()` refresh, the same
     call `RetrievalTool` makes) or through a typed minimal pipeline over
     the DI-resolved services; results carry `S<n>`/`W<n>` labels that

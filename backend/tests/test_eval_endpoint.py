@@ -40,6 +40,7 @@ except ImportError:
     sys.modules["ragas"] = types.ModuleType("ragas")
 
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 # Import metric functions directly
 from app.api.routes.eval import (
@@ -529,6 +530,32 @@ class TestRAGASModels(unittest.TestCase):
                 contexts=["context"],
             )
 
+    def _bounded_request(self, **overrides) -> HeuristicEvaluationRequest:
+        payload = {
+            "query": "q",
+            "answer": "Revenue was 640.",
+            "contexts": ["Revenue was 640."],
+        }
+        payload.update(overrides)
+        return HeuristicEvaluationRequest(**payload)
+
+    def test_request_caps_accept_boundary_lengths(self):
+        """R4: the string caps accept exactly-at-boundary payloads.
+
+        The same model validates both /eval/heuristic and the deprecated
+        /eval/ragas alias, so this pins the shared route boundary.
+        """
+        request = self._bounded_request(
+            query="q" * 4000,
+            answer="a" * 20000,
+            contexts=["c" * 20000],
+            ground_truth="g" * 20000,
+        )
+        self.assertEqual(len(request.query), 4000)
+        self.assertEqual(len(request.answer), 20000)
+        self.assertEqual(len(request.contexts[0]), 20000)
+        self.assertEqual(len(request.ground_truth), 20000)
+
     def test_request_empty_contexts_fails(self):
         """Empty contexts list should fail validation (min_length=1)."""
         with self.assertRaises(Exception):  # ValidationError
@@ -537,6 +564,26 @@ class TestRAGASModels(unittest.TestCase):
                 answer="answer",
                 contexts=[],
             )
+
+    def test_request_query_over_cap_rejected(self):
+        """R4: a query beyond the cap is rejected with a validation error."""
+        with self.assertRaises(ValidationError):
+            self._bounded_request(query="q" * 4001)
+
+    def test_request_answer_over_cap_rejected(self):
+        """R4: an answer beyond the cap is rejected with a validation error."""
+        with self.assertRaises(ValidationError):
+            self._bounded_request(answer="a" * 20001)
+
+    def test_request_context_item_over_cap_rejected(self):
+        """R4: a single context item beyond the cap is rejected."""
+        with self.assertRaises(ValidationError):
+            self._bounded_request(contexts=["c" * 20001])
+
+    def test_request_ground_truth_over_cap_rejected(self):
+        """R4: ground truth beyond the cap is rejected."""
+        with self.assertRaises(ValidationError):
+            self._bounded_request(ground_truth="g" * 20001)
 
     def test_metrics_defaults(self):
         """HeuristicMetrics should have correct defaults."""
@@ -651,6 +698,139 @@ class TestRAGASEndpointIntegration(unittest.TestCase):
         data = response.json()
         self.assertIsNone(data["metrics"]["answer_similarity"])
         self.assertFalse(data["details"]["ground_truth_provided"])
+
+    def test_skipped_sentence_qualifies_checked_only_faithfulness(self):
+        response = self.client.post(
+            "/api/eval/heuristic",
+            json={
+                "query": "What was revenue?",
+                "answer": "Revenue was 640. Paris is big.",
+                "contexts": ["Revenue was 640."],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["metrics"]["faithfulness"], 1.0)
+        self.assertEqual(body["details"]["claims_checked"], 1)
+        self.assertEqual(body["details"]["claims_unevaluated"], 0)
+        self.assertFalse(body["details"]["work_budget_exhausted"])
+        self.assertEqual(body["details"]["skipped_count"], 1)
+        self.assertEqual(body["details"]["support_state"], "partial")
+
+    def test_supported_claim_with_unresolvable_citation_is_partial(self):
+        response = self.client.post(
+            "/api/eval/heuristic",
+            json={
+                "query": "What was revenue?",
+                "answer": "Revenue was 640. [S2] The fee was 310.",
+                "contexts": ["Revenue was 640."],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["metrics"]["faithfulness"], 1.0)
+        self.assertEqual(body["details"]["claims_checked"], 1)
+        self.assertEqual(body["details"]["claims_unevaluated"], 0)
+        self.assertFalse(body["details"]["work_budget_exhausted"])
+        self.assertEqual(body["details"]["support_state"], "partial")
+        self.assertEqual(
+            [item["verdict"] for item in body["details"]["claim_verdicts"]],
+            ["supported", "unverifiable_citation"],
+        )
+
+    def test_oversized_citation_is_unverifiable_without_server_error(self):
+        response = self.client.post(
+            "/api/eval/heuristic",
+            json={
+                "query": "What was revenue?",
+                "answer": "[S" + "9" * 5000 + "] Revenue was 640.",
+                "contexts": ["Revenue was 640."],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["details"]["claims_checked"], 0)
+        self.assertEqual(body["details"]["claims_unevaluated"], 0)
+        self.assertFalse(body["details"]["work_budget_exhausted"])
+        self.assertEqual(body["details"]["support_state"], "unscored")
+        self.assertEqual(body["details"]["claim_verdicts"][0]["verdict"], "unverifiable_citation")
+
+    def test_invalid_citation_is_reported_as_unverifiable(self):
+        response = self.client.post(
+            "/api/eval/heuristic",
+            json={
+                "query": "What is the invoice total?",
+                "answer": "[S2] The invoice total is USD 640.",
+                "contexts": ["The invoice total is USD 640."],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["verdict"] for item in response.json()["details"]["claim_verdicts"]],
+            ["unverifiable_citation"],
+        )
+
+    def test_route_reports_request_wide_work_budget_exhaustion(self):
+        from app.services import eval_support
+
+        payload = {
+            "query": "What are the totals?",
+            "answer": "Revenue was 640. Profit was 310. Margin was 12%.",
+            "contexts": [
+                "Revenue was 640.",
+                "Profit was 310.",
+                "Margin was 12%.",
+            ],
+        }
+        with patch.object(eval_support, "_MAX_REQUEST_COMPARISONS", 2):
+            with patch.object(eval_support, "_MAX_REQUEST_INPUT_CHARS", 1_020_000):
+                response = self.client.post("/api/eval/heuristic", json=payload)
+
+        self.assertEqual(response.status_code, 200)
+        details = response.json()["details"]
+        self.assertTrue(details["work_budget_exhausted"])
+        self.assertEqual(details["claims_checked"], 1)
+        self.assertEqual(details["claims_unevaluated"], 2)
+        self.assertEqual(details["support_state"], "partial")
+        self.assertAlmostEqual(
+            response.json()["metrics"]["faithfulness"], 1 / 3
+        )
+        self.assertEqual(
+            [item["verdict"] for item in details["claim_verdicts"]],
+            ["supported", "unevaluated", "unevaluated"],
+        )
+        self.assertEqual(
+            details["claim_verdicts"][1]["reason"],
+            "request work budget exhausted",
+        )
+        self.assertEqual(
+            details["claim_verdicts"][2]["reason"],
+            "request work budget exhausted",
+        )
+
+    def test_all_budget_exhausted_claims_are_partial_and_reduce_faithfulness(self):
+        from app.services import eval_support
+
+        payload = {
+            "query": "What are the totals?",
+            "answer": "Revenue was 640. Profit was 310.",
+            "contexts": ["Unrelated evidence reports 50."],
+        }
+        with patch.object(eval_support, "_MAX_REQUEST_COMPARISONS", 0):
+            with patch.object(eval_support, "_MAX_REQUEST_INPUT_CHARS", 1_020_000):
+                response = self.client.post("/api/eval/heuristic", json=payload)
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["metrics"]["faithfulness"], 0.0)
+        self.assertEqual(body["details"]["claims_checked"], 0)
+        self.assertEqual(body["details"]["claims_unevaluated"], 2)
+        self.assertEqual(body["details"]["support_state"], "partial")
+        self.assertTrue(body["details"]["work_budget_exhausted"])
+        self.assertEqual(
+            [item["verdict"] for item in body["details"]["claim_verdicts"]],
+            ["unevaluated", "unevaluated"],
+        )
 
     def test_endpoint_empty_query_returns_422(self):
         """Empty query should return 422 validation error."""

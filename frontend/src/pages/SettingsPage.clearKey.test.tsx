@@ -197,12 +197,11 @@ describe("SettingsPage failed clear-key (AC8)", () => {
     });
     fireEvent.click(clearButton);
 
-    // The clear PUTs only the key; the unrelated edit must survive the
-    // post-clear re-init and stay dirty (feedback F-001).
+    // The clear PUTs ONLY the key — exact body, not a subset match, so a
+    // regression that merges the dirty form into the clear request fails
+    // here (feedback F-001 + r2 TINF-002).
     await waitFor(() => {
-      expect(mockUpdateSettings).toHaveBeenCalledWith(
-        expect.objectContaining({ chat_api_key: "" }),
-      );
+      expect(mockUpdateSettings).toHaveBeenCalledWith({ chat_api_key: "" });
     });
     await waitFor(() => {
       expect(useSettingsStore.getState().formData.retrieval_top_k).toBe(99);

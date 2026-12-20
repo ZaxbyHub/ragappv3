@@ -77,7 +77,31 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 #: case and with arbitrary attributes or internal whitespace, so a payload
 #: cannot close the security boundary and have its remainder read as trusted
 #: instructions.
-_UNTRUSTED_TAG_RE = re.compile(r"<\s*/?\s*untrusted_data\b[^>]*>", re.IGNORECASE)
+_UNTRUSTED_TAG_HEAD_RE = re.compile(r"<\s*(?:/\s*)?untrusted_data\b", re.IGNORECASE)
+_BOUNDARY_TAG_REPLACEMENT = "[redacted-boundary-tag]"
+
+
+def _neutralize_boundary_tags(text: str) -> str:
+    """Replace every ``<untrusted_data ...>`` tag, same result as the regex
+    ``<\\s*/?\\s*untrusted_data\\b[^>]*>`` but in linear time.
+
+    The tag ends at the first ``>`` after its name. When no ``>`` follows a
+    head, no later head can close either, so scanning stops there.
+    """
+    parts: list[str] = []
+    pos = 0
+    while True:
+        head = _UNTRUSTED_TAG_HEAD_RE.search(text, pos)
+        if head is None:
+            break
+        close = text.find(">", head.end())
+        if close < 0:
+            break
+        parts.append(text[pos:head.start()])
+        parts.append(_BOUNDARY_TAG_REPLACEMENT)
+        pos = close + 1
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def neutralize_untrusted(value: object) -> str:
@@ -98,7 +122,7 @@ def neutralize_untrusted(value: object) -> str:
         The neutralized string.
     """
     text = value if isinstance(value, str) else str(value)
-    return _UNTRUSTED_TAG_RE.sub("[redacted-boundary-tag]", text)
+    return _neutralize_boundary_tags(text)
 
 
 @dataclass(frozen=True)

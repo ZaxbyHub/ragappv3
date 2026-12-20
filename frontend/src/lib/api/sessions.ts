@@ -1,5 +1,6 @@
 import { apiClient, API_BASE_URL, _jwtAccessToken, getCsrfCookie, getCsrfToken, ChatStreamCallbacks, ChatMessage, Source, UsedMemory, WikiReference, KMSReference, CitationValidationDebug, ChatMetadataFilter, CitationEnforcement, ChatSession, ChatSessionDetail, ChatSessionMessage, CreateSessionRequest, AddMessageRequest, ChatHistoryItem, ensureCsrfToken, refreshAccessToken, isTokenNearExpiry, httpStatusOf } from "./core";
 import { setChatHistory as storageSetChatHistory, getChatHistory as storageGetChatHistory } from "../storage";
+import { isChatClarification } from "../clarification";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner, subscribeAuthPrincipal } from "./auth-lifecycle";
 
 // ============================================================================
@@ -285,6 +286,10 @@ export async function parseSSEStream(
             if (parsed.citation_enforcement && typeof parsed.citation_enforcement === "object") {
               callbacks.onCitationEnforcement?.(parsed.citation_enforcement as CitationEnforcement);
             }
+            // Issue #1343: a pending clarification marker (null when none).
+            if (isChatClarification(parsed.clarification)) {
+              callbacks.onClarification?.(parsed.clarification);
+            }
             if (eventType === "done") {
               // Issue #554: reasoning accounting rides the done event inside
               // llm_metrics (optional — older backends omit the keys).
@@ -393,18 +398,23 @@ export function chatStream(
   };
   const guardCallback = <Args extends unknown[]>(callback: ((...args: Args) => void) | undefined) =>
     (...args: Args): void => { if (isCurrent()) callback?.(...args); };
-  const ownedCallbacks: ChatStreamCallbacks = {
+  // Every callback except onRetired (called directly by retire) must be
+  // forwarded: Required<> makes a missing entry a compile error, so a new
+  // ChatStreamCallbacks member cannot be silently dropped here.
+  const ownedCallbacks: Required<Omit<ChatStreamCallbacks, "onRetired">> = {
     onMessage: guardCallback(callbacks.onMessage),
     onSources: guardCallback(callbacks.onSources),
     onMemories: guardCallback(callbacks.onMemories),
     onWiki: guardCallback(callbacks.onWiki),
     onKMS: guardCallback(callbacks.onKMS),
+    onPublishedKmsInContext: guardCallback(callbacks.onPublishedKmsInContext),
     onCitationValidation: guardCallback(callbacks.onCitationValidation),
     onFinalContent: guardCallback(callbacks.onFinalContent),
     onCitationConfidence: guardCallback(callbacks.onCitationConfidence),
     onUnverifiableClaims: guardCallback(callbacks.onUnverifiableClaims),
     onCurrencyWarnings: guardCallback(callbacks.onCurrencyWarnings),
     onCitationEnforcement: guardCallback(callbacks.onCitationEnforcement),
+    onClarification: guardCallback(callbacks.onClarification),
     onMode: guardCallback(callbacks.onMode),
     onStage: guardCallback(callbacks.onStage),
     onEvidenceCandidates: guardCallback(callbacks.onEvidenceCandidates),

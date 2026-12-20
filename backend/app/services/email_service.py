@@ -49,6 +49,24 @@ _CONNECT_BACKOFF_SECONDS = (5, 15, 30, 60)
 _IMAP_COMMAND_TIMEOUT = 30
 
 
+def _first_bracketed(subject: str) -> Optional[str]:
+    """Content of the first ``[...]`` holding at least one character.
+
+    Same result as ``re.search(r'\\[([^\\]]+)\\]', subject).group(1)`` but
+    linear: the closing ``]`` for a ``[`` is the next ``]``, and a ``[``
+    followed directly by ``]`` is skipped.
+    """
+    i = subject.find("[")
+    while i >= 0:
+        j = subject.find("]", i + 1)
+        if j < 0:
+            return None
+        if j > i + 1:
+            return subject[i + 1:j]
+        i = subject.find("[", j)
+    return None
+
+
 class _IMAPAuthenticationError(Exception):
     """The poller needs corrected credentials before it can resume."""
 
@@ -643,11 +661,10 @@ class EmailIngestionService:
         Returns:
             First matching vault name or None
         """
-        # Pattern for [VaultName] - captures content inside brackets
-        bracket_pattern = r'\[([^\]]+)\]'
-        match = re.search(bracket_pattern, subject)
-        if match:
-            return match.group(1).strip()
+        # First non-empty [VaultName] group (empty pairs such as "[]" are skipped)
+        bracketed = _first_bracketed(subject)
+        if bracketed is not None:
+            return bracketed.strip()
 
         # Pattern for #vaultname - captures hashtag word
         hashtag_pattern = r'#(\w+)'

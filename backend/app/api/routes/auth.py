@@ -1064,7 +1064,8 @@ async def change_password(
     }
 
 
-@router.get("/sessions")
+@router.get("/sessions", responses={401: {"description": "Authentication required"}})
+@router.get("/refresh/sessions", responses={401: {"description": "Authentication required"}})
 async def list_sessions(
     request: Request,
     user: dict = Depends(get_current_active_user),
@@ -1177,7 +1178,20 @@ async def revoke_session(
     return Response(status_code=204)
 
 
-@router.delete("/sessions")
+@router.delete(
+    "/sessions",
+    responses={
+        401: {"description": "Authentication or refresh token required"},
+        403: {"description": "CSRF validation failed"},
+    },
+)
+@router.delete(
+    "/refresh/sessions",
+    responses={
+        401: {"description": "Authentication or refresh token required"},
+        403: {"description": "CSRF validation failed"},
+    },
+)
 async def revoke_all_sessions(
     response: Response,
     request: Request,

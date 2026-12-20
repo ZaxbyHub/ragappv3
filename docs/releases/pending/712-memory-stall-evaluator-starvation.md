@@ -43,8 +43,10 @@
   client's own `reasoning_effort`, because a deployment whose client sends
   none can still be served by a model that reasons, which is the starvation
   this change removes. A provider that validates the enum and rejects
-  `"none"` (e.g. vLLM before it gained `"none"` support) therefore fails
-  every evaluation open to a VISIBLE counter, never silently. An empty
+  `"none"` (e.g. vLLM before it gained `"none"` support) is repaired by the
+  #1397 compatibility retry, which re-issues the call once without either
+  control; only when that repair also fails does the evaluation fail open to
+  a VISIBLE counter, never silently. An empty
   response retries once with a widened budget plus, only for model families
   that document it, the family-gated template control from
   `select_no_think_chat_template_kwargs`.
@@ -68,10 +70,9 @@ backfill heals them (same outcome as a down embedding service before);
 no `query_embedding` now logs a WARNING naming the required helper.
 
 ## Known limitations
-- A provider that rejects the `reasoning_effort` field on the evaluator path
-  (enum-validating servers older than their `"none"` support) fails every
-  retrieval evaluation open; the outage is counted and alertable, and the
-  per-deployment remedy is to remove the override.
+- Providers rejecting the evaluator's `reasoning_effort` control receive one
+  bounded compatibility retry without the controls; see the #1397 release note
+  for the optimistic 400/422 repair boundary and residual limitations.
 - Memory FTS recall/precision changes are disclosed above; an operator who
   relied on bare OR/AND/NOT behaving as query operators must adapt.
 - A provider that ignores BOTH no-think controls keeps the evaluator verdict

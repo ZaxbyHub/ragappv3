@@ -48,11 +48,17 @@ import time
 import weakref
 from abc import abstractmethod
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Callable, Deque, Dict, Optional, Set
 
 logger = logging.getLogger(__name__)
+
+
+def bounded_embedding_deadline(configured: Optional[float]) -> float:
+    """Bound a provider wait while preserving an explicit zero deadline."""
+    return min(60.0, max(0.0, 5.0 if configured is None else configured))
 
 
 class AdmissionClass(str, Enum):
@@ -363,6 +369,9 @@ class _Hub:
         # wakeup: mark the hub dirty and re-pump when the running pump ends
         # (its store reads may have observed the pre-release state).
         self.pump_dirty = False
+        self.retry_handle: Optional[asyncio.TimerHandle] = None
+        self.retry_loop: Optional[asyncio.AbstractEventLoop] = None
+        self.retry_deadline: Optional[float] = None
 
     def lane(self, admission_class: AdmissionClass, foreground: bool):
         return (
@@ -382,6 +391,65 @@ class _Hub:
             self.pump_scheduled = False
             return
         loop.create_task(self.pump())
+
+    def cancel_retry_timer(self) -> None:
+        if self.retry_handle is not None:
+            self.retry_handle.cancel()
+        self.retry_handle = None
+        self.retry_loop = None
+        self.retry_deadline = None
+
+    def refresh_retry_timer(self) -> None:
+        """Recheck blocked lanes after an external store holder may expire."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.cancel_retry_timer()
+            return
+
+        head_waiters = []
+        stale_head = False
+        for admission_class in AdmissionClass:
+            for lane in (self.fg[admission_class], self.bg[admission_class]):
+                if not lane:
+                    continue
+                waiter = lane[0]
+                if waiter.gone or waiter.future.done():
+                    stale_head = True
+                elif not waiter.controller._shutdown:
+                    head_waiters.append(waiter)
+
+        if not head_waiters:
+            self.cancel_retry_timer()
+            if stale_head:
+                self.schedule_pump()
+            return
+
+        delay = max(
+            0.05,
+            min(1.0, min(waiter.controller.ttl_seconds / 3.0 for waiter in head_waiters)),
+        )
+        deadline = loop.time() + delay
+        if (
+            self.retry_handle is not None
+            and self.retry_loop is loop
+            and self.retry_deadline is not None
+            and self.retry_deadline <= deadline
+        ):
+            return
+
+        self.cancel_retry_timer()
+        self.retry_loop = loop
+        self.retry_deadline = deadline
+        self.retry_handle = loop.call_at(deadline, self._retry_pump, loop)
+
+    def _retry_pump(self, loop: asyncio.AbstractEventLoop) -> None:
+        if self.retry_loop is not loop:
+            return
+        self.retry_handle = None
+        self.retry_loop = None
+        self.retry_deadline = None
+        self.schedule_pump()
 
     async def pump(self) -> None:
         try:
@@ -404,7 +472,10 @@ class _Hub:
             self.pump_scheduled = False
             if self.pump_dirty:
                 self.pump_dirty = False
+                self.cancel_retry_timer()
                 self.schedule_pump()
+            else:
+                self.refresh_retry_timer()
 
 
 _HUBS: "weakref.WeakKeyDictionary[AdmissionStore, _Hub]" = weakref.WeakKeyDictionary()
@@ -441,6 +512,10 @@ class _Lease:
         self.revoked = False
         self._released = False
         self._renewer: Optional["asyncio.Task"] = None
+        self._renewal_stop_requested = False
+        self._replacement_renewal_started = False
+        self._release_task: Optional["asyncio.Task"] = None
+        self._detached_release_task: Optional["asyncio.Task"] = None
 
     def _start_renewal(self) -> None:
         """Heartbeat the store TTL so a live holder outlives ttl_seconds.
@@ -453,126 +528,254 @@ class _Lease:
         if not self._store_bound:
             return
         interval = max(self._controller.ttl_seconds / 3.0, 0.05)
+        self._renewal_stop_requested = False
+        self._replacement_renewal_started = False
         self._renewer = asyncio.get_running_loop().create_task(
             self._renew_loop(interval)
         )
 
-    async def _renew_loop(self, interval: float) -> None:
+    async def _renew_loop(self, interval: float, *, replacement: bool = False) -> None:
         controller = self._controller
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                alive = await controller.store.refresh(
-                    self.key, self.holder, controller.ttl_seconds
-                )
-            except Exception:  # noqa: BLE001 — store outage: keep trying
-                controller._mark_degraded()
-                continue
-            if alive:
-                controller._clear_degraded_if_set()
-            if not alive:
-                if self.revoked:
-                    # Deliberately evicted (foreground preemption): the
-                    # refresh miss is expected, not a store anomaly — stay
-                    # quiet and stop renewing (#687, T1-28-K-08).
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    alive = await controller.store.refresh(
+                        self.key, self.holder, controller.ttl_seconds
+                    )
+                except Exception:  # noqa: BLE001 — store outage: keep trying
+                    controller._mark_degraded()
+                    continue
+                if alive:
+                    controller._clear_degraded_if_set()
+                if not alive:
+                    if self.revoked:
+                        # Deliberately evicted (foreground preemption): the
+                        # refresh miss is expected, not a store anomaly — stay
+                        # quiet and stop renewing (#687, T1-28-K-08).
+                        return
+                    # Slot was swept while we were still running (store-side
+                    # race). Do not resurrect it: mark revoked so release()
+                    # skips the store release, and surface the anomaly.
+                    controller._mark_degraded()
+                    self.revoked = True
+                    logger.warning(
+                        "admission lease %s/%s lost its slot mid-flight "
+                        "(refresh miss); device may be oversubscribed",
+                        self.key,
+                        self.holder,
+                    )
                     return
-                # Slot was swept while we were still running (store-side
-                # race). Do not resurrect it: mark revoked so release()
-                # skips the store release, and surface the anomaly.
-                controller._mark_degraded()
-                self.revoked = True
+        except asyncio.CancelledError:
+            if self._renewal_stop_requested:
+                return
+            controller._mark_degraded()
+            if replacement:
                 logger.warning(
-                    "admission lease %s/%s lost its slot mid-flight "
-                    "(refresh miss); device may be oversubscribed",
+                    "replacement admission renewal for %s/%s was cancelled; "
+                    "relying on store TTL",
                     self.key,
                     self.holder,
                 )
                 return
 
+            if self._released or self.revoked:
+                return
+            owner = self.task
+            if owner is not None and not owner.done():
+                owner.cancel()
+            if self._replacement_renewal_started:
+                logger.warning(
+                    "admission renewal for %s/%s was cancelled more than once; "
+                    "relying on store TTL",
+                    self.key,
+                    self.holder,
+                )
+                return
+
+            self._replacement_renewal_started = True
+            replacement_task = asyncio.get_running_loop().create_task(
+                self._renew_loop(interval, replacement=True)
+            )
+            self._renewer = replacement_task
+
     async def _stop_renewal(self) -> None:
-        if self._renewer is not None:
-            self._renewer.cancel()
-            try:
-                await self._renewer
-            except asyncio.CancelledError:
-                # The renewer's own cancellation surfaces here, but so does a
-                # cancellation delivered to the CALLING task while it was
-                # awaiting (the preemption path sits inside _acquire's
-                # cancel-scoped try). Swallowing that would defeat the
-                # cancellation coverage (#827 review F-004): re-raise when
-                # the current task is itself being cancelled.
-                if asyncio.current_task().cancelling():
-                    raise
-            self._renewer = None
+        self._renewal_stop_requested = True
+        renewer = self._renewer
+        if renewer is None:
+            return
+        renewer.cancel()
+        try:
+            await renewer
+        except asyncio.CancelledError:
+            # Preserve cancellation delivered to the caller while it awaited
+            # the renewer; the renewer's own stop is otherwise intentional.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        finally:
+            if self._renewer is renewer:
+                self._renewer = None
 
     async def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        # Cancellation-completes-release (#939 review, implementation
-        # review finding 1; wakeup ordering sharpened by swarm-review
-        # F-002): when the holder is being cancelled (e.g. an
-        # asyncio.timeout budget window firing mid-hold), _stop_renewal
-        # surfaces the pending cancellation (the #827 coverage contract)
-        # and an unshielded store release would never run — the device
-        # slot then stays held until the store TTL. Complete the release
-        # anyway: await the renewal stop (swallowing ITS cancellation so
-        # the release below still runs), keep the sync local accounting,
-        # shield the store release so the cancellation cannot abort it
-        # mid-flight, and re-raise the cancellation at the END.
-        cancelled_during_release = False
+        """Complete one owned, bounded release despite repeated cancellation."""
+        if self._release_task is None:
+            self._released = True
+            self._release_task = asyncio.get_running_loop().create_task(
+                self._release_owned()
+            )
+
+        release_task = self._release_task
+        cancelled_while_waiting = False
+        while not release_task.done():
+            try:
+                await asyncio.shield(release_task)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    cancelled_while_waiting = True
+                if release_task.done():
+                    break
+
+        try:
+            release_task.result()
+        except asyncio.CancelledError:
+            if cancelled_while_waiting:
+                raise asyncio.CancelledError()
+            raise
+        except Exception:
+            if cancelled_while_waiting:
+                raise asyncio.CancelledError()
+            raise
+
+        if cancelled_while_waiting:
+            raise asyncio.CancelledError()
+
+    async def _release_owned(self) -> None:
+        controller = self._controller
+        cancelled_during_cleanup = False
         try:
             await self._stop_renewal()
         except asyncio.CancelledError:
-            # The renewer ends cancelled; drop the reference so it is
-            # not re-cancelled, and continue the release below (the
-            # shield keeps the store release alive through the pending
-            # cancellation).
-            cancelled_during_release = True
-            if self._renewer is not None:
-                self._renewer.cancel()
-                self._renewer = None
+            # The owned cleanup still releases local bookkeeping and bounds
+            # store I/O before surfacing cancellation to its caller.
+            cancelled_during_cleanup = True
+        except Exception:  # noqa: BLE001 — cleanup must still release store slot
+            controller._mark_degraded()
+
         if self._reentrant:
-            # Reentrant leases are store-unbound (no renewer, no store
-            # release), so cancelled_during_release cannot be set here.
+            if cancelled_during_cleanup:
+                raise asyncio.CancelledError()
             return
-        controller = self._controller
+
         controller._forget_lease(self)
         if self._store_bound and not self.revoked:
-            # ensure_future holds a strong reference to the detached
-            # release even when this task is cancelled mid-await.
-            inner = asyncio.ensure_future(
+            release_operation = asyncio.get_running_loop().create_task(
                 controller.store.release(self.key, self.holder)
             )
+            timeout = max(0.05, min(controller.ttl_seconds / 3.0, 5.0))
             try:
-                await asyncio.shield(inner)
-            except asyncio.CancelledError:
-                # A cancellation landed while the store release was in
-                # flight (#827). The detached release keeps running:
-                # DEFER the hub wakeup to its completion — pumping first
-                # reads a still-held slot on a latency store (Redis), so
-                # the parked waiter would stay parked until the next
-                # local hub event (swarm-review F-002) — and mark
-                # degraded if it fails.
-                cancelled_during_release = True
-
-                def _finish_detached_release(task: "asyncio.Task") -> None:
-                    if task.cancelled():
-                        return
-                    if task.exception() is not None:
+                await asyncio.wait_for(
+                    asyncio.shield(release_operation), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                if release_operation.done():
+                    # The store may have completed successfully in the same
+                    # turn as the timeout. Only a failed release degrades us.
+                    if release_operation.cancelled():
                         controller._mark_degraded()
+                    else:
+                        try:
+                            release_operation.result()
+                        except Exception:  # noqa: BLE001 — store release failed
+                            controller._mark_degraded()
                     controller.hub.schedule_pump()
-
-                inner.add_done_callback(_finish_detached_release)
-            except Exception:  # noqa: BLE001 — store outage must not leak slots
+                else:
+                    controller._mark_degraded()
+                    self._detached_release_task = release_operation
+                    release_operation.add_done_callback(
+                        self._finish_detached_release
+                    )
+            except asyncio.CancelledError:
+                if release_operation.cancelled():
+                    controller._mark_degraded()
+                    controller.hub.schedule_pump()
+                else:
+                    cancelled_during_cleanup = True
+                    self._detached_release_task = release_operation
+                    release_operation.add_done_callback(
+                        self._finish_detached_release
+                    )
+            except Exception:  # noqa: BLE001 — preserve fail-open cleanup
                 controller._mark_degraded()
                 controller.hub.schedule_pump()
             else:
                 controller.hub.schedule_pump()
         else:
             controller.hub.schedule_pump()
-        if cancelled_during_release:
+
+        if cancelled_during_cleanup:
             raise asyncio.CancelledError()
+
+    def _finish_detached_release(self, task: "asyncio.Task") -> None:
+        if self._detached_release_task is task:
+            self._detached_release_task = None
+        controller = self._controller
+        if task.cancelled():
+            controller._mark_degraded()
+        else:
+            try:
+                task.result()
+            except Exception:  # noqa: BLE001 — TTL remains recovery bound
+                controller._mark_degraded()
+        controller.hub.schedule_pump()
+
+
+_embedding_admission_scope: ContextVar = ContextVar(
+    "embedding_admission_scope", default=None
+)
+
+
+@contextmanager
+def mark_embedding_admission(lease: Optional[_Lease]):
+    """Mark a same-task outer embedding lease for nested memory operations.
+
+    Context variables propagate into child tasks, so the held check also binds
+    the mark to the task that created it before treating it as reentrant.
+    """
+    scope = None
+    if isinstance(lease, _Lease):
+        scope = (
+            asyncio.current_task(),
+            lease,
+            lease._controller.class_budgets.get(AdmissionClass.EMBEDDING),
+        )
+    token = _embedding_admission_scope.set(scope)
+    try:
+        yield
+    finally:
+        _embedding_admission_scope.reset(token)
+
+
+def embedding_admission_held() -> bool:
+    """Return whether this task owns a live embedding lease in this scope."""
+    owner, lease, budget_key = _embedding_admission_scope.get() or (None, None, None)
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        return False
+    if current is None or current is not owner or lease is None:
+        return False
+    controller = lease._controller
+    return (
+        lease.admission_class is AdmissionClass.EMBEDDING
+        and lease._store_bound
+        and not lease._reentrant
+        and not lease._released
+        and not lease.revoked
+        and lease.key == budget_key
+        and budget_key == controller.class_budgets.get(AdmissionClass.EMBEDDING)
+    )
 
 
 def _default_instance_id() -> str:
@@ -649,6 +852,7 @@ class AdmissionController:
     async def shutdown(self) -> None:
         """Release in-flight slots and reject all future admissions."""
         self._shutdown = True
+        self.hub.refresh_retry_timer()
         # Go through the lease objects (not raw store.release) so renewal
         # heartbeats are cancelled too — otherwise a live renewer would
         # resurrect the slot this shutdown just released.
@@ -941,6 +1145,7 @@ class AdmissionController:
                 lane.remove(waiter)
             except ValueError:
                 pass
+        self.hub.refresh_retry_timer()
 
     def _reject_own_waiters(self, reason: str) -> None:
         for admission_class in AdmissionClass:
@@ -951,6 +1156,7 @@ class AdmissionController:
                         lane.remove(waiter)
                         if not waiter.future.done():
                             waiter.future.set_exception(AdmissionRejected(reason))
+        self.hub.refresh_retry_timer()
 
 
 # Route-level chat gate marker (explicit no-nesting contract).

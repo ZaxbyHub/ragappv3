@@ -17,13 +17,15 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Union
 
 import httpx
 
-from app.config import settings
+from app.config import settings, settings_publication_lock
 from app.services.circuit_breaker import (
     BreakerNeutralError,
     CircuitBreakerError,
     create_llm_circuit_breaker,
     is_outage_status,
 )
+from app.services.egress_guard import authorize_request_url
+from app.services.model_provider_policy import ProviderPolicyError
 from app.services.ssrf import URLBlocked, assert_url_safe
 from app.services.telemetry import (
     correlation_headers as _correlation_headers,
@@ -295,6 +297,8 @@ async def auxiliary_chat_completion(
         # The auxiliary SLA cancels the attempt without charging the shared
         # provider breaker. Provider-reported failures still use its policy.
         raise LLMError(f"Auxiliary model call {site} exceeded its time budget") from None
+    except ProviderPolicyError:
+        raise
     except Exception as exc:
         # Keep typed provider diagnostics without forwarding exception text,
         # which may carry URLs, response content, or other provider details.
@@ -1115,6 +1119,7 @@ class LLMClient:
         # Leased for the whole call; released in the finally (issue #1246).
         client = await self._acquire_client()
         try:
+            await authorize_request_url(url)
             # OPS-002 (issue #494): run the POST and the HTTP status check
             # as ONE breaker-wrapped operation so HTTPStatusError trips the
             # breaker (previously raise_for_status() ran outside the wrap,
@@ -1259,6 +1264,16 @@ class LLMClient:
                 metrics_sink.clear()
                 metrics_sink.update(metrics)
             return content
+        except ProviderPolicyError:
+            # Terminal metrics state for the denial, mirroring the sibling
+            # error handlers below, so a denial never leaves this client's
+            # last_metrics reporting an in-flight request (#1443).
+            self.last_metrics = {
+                "provider_url": self.base_url,
+                "model": self.model,
+                "status": "provider_policy_denied",
+            }
+            raise
         except CircuitBreakerError as e:
             self.last_metrics = {"provider_url": self.base_url, "model": self.model, "status": "circuit_open"}
             raise LLMError(
@@ -2202,8 +2217,16 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
     ``editorial_enable_thinking=True`` opts out (provider default governs),
     mirroring the instant lane.
     """
-    base_url = settings.editorial_chat_url or settings.ollama_chat_url
-    model = settings.editorial_chat_model or settings.chat_model
+    with settings_publication_lock:
+        editorial_url = settings.editorial_chat_url
+        base_url = editorial_url or settings.ollama_chat_url
+        model = settings.editorial_chat_model or settings.chat_model
+        api_key = settings.editorial_api_key if editorial_url else settings.chat_api_key
+        no_think = editorial_no_think_template_kwargs()
+        enable_thinking = settings.editorial_enable_thinking
+        default_timeout = settings.editorial_request_timeout_seconds
+        keep_alive = settings.ollama_keep_alive
+        num_ctx = settings.ollama_num_ctx
     if not base_url or not model:
         raise ModelNotConfiguredError(
             "Editorial chat model is not configured. Set "
@@ -2211,23 +2234,16 @@ def create_editorial_client(timeout: Optional[float] = None) -> "LLMClient":
             "(OLLAMA_CHAT_URL + CHAT_MODEL) it falls back to, or configure "
             "them in Settings -> Models."
         )
-    no_think = editorial_no_think_template_kwargs()
     return LLMClient(
-        timeout=(
-            timeout
-            if timeout is not None
-            else settings.editorial_request_timeout_seconds
-        ),
+        timeout=timeout if timeout is not None else default_timeout,
         base_url=base_url,
         model=model,
         cb_name="llm_editorial",
-        chat_template_kwargs=(
-            None if settings.editorial_enable_thinking is True else no_think
-        ),
+        chat_template_kwargs=None if enable_thinking is True else no_think,
         no_think_template_kwargs=no_think,
-        keep_alive=settings.ollama_keep_alive,
-        num_ctx=settings.ollama_num_ctx,
-        api_key=settings.chat_api_key or None,
+        keep_alive=keep_alive,
+        num_ctx=num_ctx,
+        api_key=api_key or None,
     )
 
 

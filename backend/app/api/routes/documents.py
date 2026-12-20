@@ -585,6 +585,11 @@ class DocumentResponse(BaseModel):
     metadata: Optional[dict] = None  # Frontend expects metadata
     tags: List[dict] = Field(default_factory=list)  # Assigned organization tags
     folder_id: Optional[int] = None  # Folder the document is filed in (null = unfiled)
+    # Issue #1343 AC5: the older file this one supersedes (same vault). Once
+    # this file is fully indexed, the older file is hidden from retrieval
+    # unless explicitly selected. Populated by GET /documents, the
+    # single-document read and the supersedes PUT.
+    supersedes_file_id: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -695,6 +700,17 @@ class ReindexJobListResponse(BaseModel):
     """Recent reindex jobs for the Activity tray's reindex family (#784)."""
 
     jobs: List[ReindexJobStatusResponse]
+
+
+class SupersedesRequest(BaseModel):
+    """Body of PUT /documents/{file_id}/supersedes (issue #1343 AC5).
+
+    ``supersedes_file_id``: the older file in the same vault that this file
+    replaces, or null to clear the link.
+    """
+
+    # Bounded to SQLite's INTEGER range: a larger id is a 422, not a 500.
+    supersedes_file_id: Optional[int] = Field(..., ge=1, le=2**63 - 1)
 
 
 class FileEnrichmentToggleRequest(BaseModel):
@@ -1027,6 +1043,9 @@ def _row_to_document_response(
         partial_embeddings=partial_embeddings,
         extraction_diagnostics=extraction_diagnostics,
         folder_id=folder_id,
+        supersedes_file_id=(
+            row["supersedes_file_id"] if "supersedes_file_id" in keys else None
+        ),
         metadata={
             "status": status,
             "chunk_count": chunk_count,
@@ -1209,7 +1228,7 @@ async def list_documents(
                    progress_percent, processed_units, total_units, unit_label,
                    phase_started_at, processing_started_at, enrichment_status,
                    enrichment_error, enrichment_enabled, vault_id, folder_id,
-                   partial_embeddings, extraction_diagnostics,
+                   partial_embeddings, extraction_diagnostics, supersedes_file_id,
                    (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                    (SELECT COALESCE(json_group_array(chunk_index), '[]')
                     FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -1243,7 +1262,7 @@ async def list_documents(
                        progress_percent, processed_units, total_units, unit_label,
                        phase_started_at, processing_started_at, enrichment_status,
                        enrichment_error, enrichment_enabled, vault_id, folder_id,
-                   partial_embeddings, extraction_diagnostics,
+                   partial_embeddings, extraction_diagnostics, supersedes_file_id,
                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                        (SELECT COALESCE(json_group_array(chunk_index), '[]')
                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -1271,7 +1290,7 @@ async def list_documents(
                        progress_percent, processed_units, total_units, unit_label,
                        phase_started_at, processing_started_at, enrichment_status,
                        enrichment_error, enrichment_enabled, vault_id, folder_id,
-                   partial_embeddings, extraction_diagnostics,
+                   partial_embeddings, extraction_diagnostics, supersedes_file_id,
                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                        (SELECT COALESCE(json_group_array(chunk_index), '[]')
                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -2402,7 +2421,7 @@ async def get_document(
                progress_percent, processed_units, total_units, unit_label,
                phase_started_at, processing_started_at, enrichment_status,
                enrichment_error, enrichment_enabled, partial_embeddings,
-               extraction_diagnostics,
+               extraction_diagnostics, supersedes_file_id,
                (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,
                (SELECT COALESCE(json_group_array(chunk_index), '[]')
                 FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids
@@ -2528,7 +2547,7 @@ async def toggle_file_enrichment(
                created_at, processed_at, error_message, phase, phase_message,
                progress_percent, processed_units, total_units, unit_label,
                phase_started_at, processing_started_at, enrichment_status,
-               enrichment_error, enrichment_enabled
+               enrichment_error, enrichment_enabled, supersedes_file_id
         FROM files WHERE id = ?
         """,
         (file_id,),
@@ -2542,6 +2561,133 @@ async def toggle_file_enrichment(
         _near_duplicate_group_for, conn, file_id
     )
 
+    from app.services.tag_store import TagStore
+
+    tags = await to_thread_on_connection(conn, TagStore(conn).get_tags_for_document, file_id)
+    document.tags = [asdict(t) for t in tags]
+    return document
+
+
+def _supersession_cycle(conn: sqlite3.Connection, file_id: int, target_id: int) -> bool:
+    """True when ``target_id`` already (transitively) supersedes ``file_id``."""
+    row = conn.execute(
+        """
+        WITH RECURSIVE chain(id) AS (
+            SELECT supersedes_file_id FROM files WHERE id = ?
+            UNION
+            SELECT f.supersedes_file_id FROM files f JOIN chain c ON f.id = c.id
+        )
+        SELECT 1 FROM chain WHERE id = ? LIMIT 1
+        """,
+        (target_id, file_id),
+    ).fetchone()
+    return row is not None
+
+
+def _write_supersedes_link(
+    conn: sqlite3.Connection, file_id: int, target_id: Optional[int]
+) -> bool:
+    """Check for a cycle and write the link in ONE write transaction.
+
+    Under ``BEGIN IMMEDIATE`` two concurrent PUTs (2->3 and 3->2) serialize,
+    so the second sees the first's link and is refused. Returns False (and
+    writes nothing) when the link would create a cycle.
+    """
+    if conn.in_transaction:
+        conn.rollback()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if target_id is not None and _supersession_cycle(conn, file_id, target_id):
+            conn.rollback()
+            return False
+        conn.execute(
+            "UPDATE files SET supersedes_file_id = ? WHERE id = ?", (target_id, file_id)
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+
+
+@router.put("/{file_id}/supersedes", response_model=DocumentResponse)
+async def set_document_supersedes(
+    file_id: int,
+    body: SupersedesRequest,
+    request: Request,
+    conn: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_current_active_user),
+    evaluate: Callable = Depends(get_evaluate_policy),
+    _csrf_token: str = Depends(csrf_protect),
+):
+    """Record (or clear) which older file this document supersedes (issue #1343).
+
+    Requires admin permission on the document's vault. The target must be a
+    different file in the same vault, and the link must not form a cycle.
+    A missing target and any target outside the document's vault (readable
+    or not) return the same 404; the document itself or a cycle return 400.
+    Once this document is fully indexed, retrieval hides the superseded file
+    (unless a request explicitly selects it).
+    """
+    cursor = await to_thread_on_connection(conn,
+        conn.execute, "SELECT id, vault_id FROM files WHERE id = ?", (file_id,),
+    )
+    row = await to_thread_on_connection(conn, cursor.fetchone)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Document with id {file_id} not found")
+    file_vault_id = row["vault_id"]
+    if not await evaluate(user, "vault", file_vault_id, "admin"):
+        raise HTTPException(status_code=403, detail="Insufficient vault permissions")
+
+    target_id = body.supersedes_file_id
+    if target_id is not None:
+        if target_id == file_id:
+            raise HTTPException(status_code=400, detail="A document cannot supersede itself")
+        target_cursor = await to_thread_on_connection(conn,
+            conn.execute, "SELECT id, vault_id FROM files WHERE id = ?", (target_id,),
+        )
+        target = await to_thread_on_connection(conn, target_cursor.fetchone)
+        if target is None or target["vault_id"] != file_vault_id:
+            # One 404 for every target outside this vault: never confirm that
+            # a file in another vault exists.
+            raise HTTPException(status_code=404, detail="Superseded document not found")
+
+    if not await to_thread_on_connection(
+        conn, _write_supersedes_link, conn, file_id, target_id
+    ):
+        raise HTTPException(
+            status_code=400, detail="This link would create a supersession cycle"
+        )
+    await _safe_record_action(
+        file_id,
+        "supersedes_set" if target_id is not None else "supersedes_clear",
+        "success",
+        user,
+        getattr(request.app.state, "secret_manager", None),
+        conn,
+    )
+
+    cursor = await to_thread_on_connection(conn,
+        conn.execute,
+        """
+        SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size, vault_id,
+               created_at, processed_at, error_message, phase, phase_message,
+               progress_percent, processed_units, total_units, unit_label,
+               phase_started_at, processing_started_at, enrichment_status,
+               enrichment_error, enrichment_enabled, partial_embeddings,
+               extraction_diagnostics, supersedes_file_id
+        FROM files WHERE id = ?
+        """,
+        (file_id,),
+    )
+    updated_row = await to_thread_on_connection(conn, cursor.fetchone)
+    updated_enrichment = await to_thread_on_connection(conn,
+        _resolve_page_enrichment, conn, [updated_row]
+    )
+    document = _row_to_document_response(updated_row, enrichment_map=updated_enrichment)
+    document.near_duplicate_group = await to_thread_on_connection(conn,
+        _near_duplicate_group_for, conn, file_id
+    )
     from app.services.tag_store import TagStore
 
     tags = await to_thread_on_connection(conn, TagStore(conn).get_tags_for_document, file_id)
@@ -4035,7 +4181,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     from fastapi.responses import JSONResponse
 
     error_dicts = []
-    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key"}
+    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key", "editorial_api_key"}
     for error in errors:
         entry = {
             "loc": error.get("loc"),

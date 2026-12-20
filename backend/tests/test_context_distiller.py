@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.services.admission import AdmissionClass, AdmissionController
 from app.services.context_distiller import (
     ContextDistiller,
     DistillResult,
@@ -13,6 +14,18 @@ from app.services.context_distiller import (
     _split_sentences_with_spans,
 )
 from app.services.rag_engine import RAGSource
+
+
+@pytest.fixture(autouse=True)
+def _isolated_admission(monkeypatch):
+    controller = AdmissionController(
+        budgets={"embedding": 1},
+        class_budgets={AdmissionClass.EMBEDDING: "embedding"},
+    )
+    monkeypatch.setattr(
+        "app.services.context_distiller.get_admission_controller",
+        lambda: controller,
+    )
 
 
 class TestCosineSimilarity:
@@ -684,6 +697,7 @@ class TestDistill:
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distillation_enabled = True
             mock_settings.context_distillation_synthesis_enabled = False
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
 
             distiller = ContextDistiller(mock_embedding_service)
@@ -731,6 +745,7 @@ class TestDistill:
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distillation_enabled = True
             mock_settings.context_distillation_synthesis_enabled = True
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
 
             distiller = ContextDistiller(mock_embedding_service, mock_llm_client)
@@ -759,6 +774,7 @@ class TestDistill:
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distillation_enabled = True
             mock_settings.context_distillation_synthesis_enabled = True
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
 
             distiller = ContextDistiller(mock_embedding_service, mock_llm_client)
@@ -797,6 +813,7 @@ class TestDistill:
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distillation_enabled = True
             mock_settings.context_distillation_synthesis_enabled = True
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
 
             distiller = ContextDistiller(mock_embedding_service, mock_llm_client)
@@ -825,6 +842,7 @@ class TestDistill:
             # Flag doesn't matter - distiller always runs when called directly
             mock_settings.context_distillation_enabled = False
             mock_settings.context_distillation_synthesis_enabled = False
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
 
             distiller = ContextDistiller(mock_embedding_service)
@@ -851,6 +869,7 @@ class TestDistill:
         with patch("app.config.settings") as mock_settings:
             mock_settings.context_distillation_enabled = True
             mock_settings.context_distillation_synthesis_enabled = True
+            mock_settings.admission_deadline_seconds = None
             mock_settings.context_distillation_dedup_threshold = 0.92
 
             # No LLM client provided

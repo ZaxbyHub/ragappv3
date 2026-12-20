@@ -44,10 +44,11 @@ from __future__ import annotations
 import json
 import math
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, get_args
 
+from app.services.draft_prompts import ClaimStatus
 from tests.eval.report_contract import (
     MEAN_METRIC_KEYS,
     METRIC_DEFINITIONS,
@@ -70,6 +71,105 @@ class GoldenCase:
     expected_artifact_ids: List[str] = field(default_factory=list)
     expected_modalities: List[str] = field(default_factory=list)
     expected_vision_mode: str = "either"  # "used" | "degraded" | "either"
+    reviewer_judgments: List[Dict[str, str]] = field(default_factory=list)
+    adjudications: List[Dict[str, str]] = field(default_factory=list)
+    agreement_count: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        """Reject reviewer records that are not adjudicated gold-set material."""
+        statuses = set(get_args(ClaimStatus))
+        reviewers: Dict[str, Dict[str, str]] = {"reviewer_a": {}, "reviewer_b": {}}
+        for entry in self.reviewer_judgments:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"reviewer", "item_id", "judgment"}
+            ):
+                raise ValueError(
+                    "reviewer judgment must contain exactly reviewer, item_id, judgment"
+                )
+            reviewer = entry["reviewer"]
+            item_id = entry["item_id"]
+            judgment = entry["judgment"]
+            if reviewer not in reviewers:
+                raise ValueError(f"unknown reviewer {reviewer!r}")
+            if not isinstance(item_id, str) or not item_id:
+                raise ValueError("review item_id must be a non-empty string")
+            if not isinstance(judgment, str) or judgment not in statuses:
+                raise ValueError(f"invalid reviewer judgment {judgment!r}")
+            if item_id in reviewers[reviewer]:
+                raise ValueError(f"duplicate judgment by {reviewer} for {item_id!r}")
+            reviewers[reviewer][item_id] = judgment
+
+        if self.reviewer_judgments:
+            # N-08: the agreement gate below compares only items BOTH
+            # reviewers judged, so one-sided or disjoint judging would pass
+            # vacuously (shared_items empty → no disagreements → promotable).
+            # A record that carries any judgments must be a matched pair over
+            # the same non-empty item set.
+            for reviewer, judged in reviewers.items():
+                if not judged:
+                    raise ValueError(
+                        f"blinded gold-set records require both reviewers; "
+                        f"{reviewer} judged no items"
+                    )
+            if set(reviewers["reviewer_a"]) != set(reviewers["reviewer_b"]):
+                raise ValueError(
+                    "blinded gold-set records require both reviewers to judge "
+                    "the same item set (one-sided or disjoint judging is not "
+                    "adjudicated gold material)"
+                )
+
+        shared_items = reviewers["reviewer_a"].keys() & reviewers["reviewer_b"].keys()
+        disagreements = {
+            item_id
+            for item_id in shared_items
+            if reviewers["reviewer_a"][item_id] != reviewers["reviewer_b"][item_id]
+        }
+        adjudicated: set[str] = set()
+        for entry in self.adjudications:
+            if (
+                not isinstance(entry, dict)
+                or set(entry) != {"item_id", "disagreement", "adjudication"}
+            ):
+                raise ValueError(
+                    "adjudication must contain exactly item_id, disagreement, adjudication"
+                )
+            item_id = entry["item_id"]
+            if item_id not in disagreements:
+                raise ValueError(f"adjudication for non-disagreement {item_id!r}")
+            if item_id in adjudicated:
+                raise ValueError(f"duplicate adjudication for {item_id!r}")
+            if (
+                not isinstance(entry["adjudication"], str)
+                or entry["adjudication"] not in statuses
+            ):
+                raise ValueError(f"invalid adjudicated value {entry['adjudication']!r}")
+            adjudicated.add(item_id)
+        missing = disagreements - adjudicated
+        if missing:
+            raise ValueError(
+                f"reviewer disagreement requires adjudication: {sorted(missing)}"
+            )
+
+        computed_agreements = sum(
+            reviewers["reviewer_a"][item_id] == reviewers["reviewer_b"][item_id]
+            for item_id in shared_items
+        )
+        if self.reviewer_judgments and self.agreement_count is None:
+            # N-08: an absent agreement_count skips the cross-check entirely,
+            # so a stale or fabricated count could reach the gold set.
+            raise ValueError(
+                "blinded gold-set records must carry agreement_count"
+            )
+        if self.agreement_count is not None and (
+            isinstance(self.agreement_count, bool)
+            or not isinstance(self.agreement_count, int)
+            or self.agreement_count != computed_agreements
+        ):
+            raise ValueError(
+                f"agreement_count {self.agreement_count!r} does not match computed "
+                f"count {computed_agreements}"
+            )
 
 
 @dataclass
@@ -152,7 +252,39 @@ def load_jsonl(path: str | Path) -> List[GoldenCase]:
     return cases
 
 
+_GOLDEN_CASE_KEYS = frozenset(f.name for f in fields(GoldenCase))
+
+#: The versioned serializer (golden_schema.write_cases/dump_cases) stamps
+#: schema_version on every record line, and run_eval.py loads golden files
+#: through this loader — so the version key is loader protocol, not an
+#: unknown field (review R7). A supplied version must be one the versioned
+#: schema accepts (review R10): an unknown or future version fails closed
+#: exactly like parse_cases instead of being read as the current shape.
+#: Everything else outside the GoldenCase field set (a misspelled
+#: "reviewer_judgement") still fails loudly.
+_LOADER_PROTOCOL_KEYS = frozenset({"schema_version"})
+_LOADER_ACCEPTED_VERSIONS = frozenset({"1", "2"})
+
+
 def _case_from_dict(obj: Dict[str, Any]) -> GoldenCase:
+    unknown = set(obj) - _GOLDEN_CASE_KEYS - _LOADER_PROTOCOL_KEYS
+    if unknown:
+        # N-08: a misspelled key ("reviewer_judgement") must fail loudly at
+        # load time exactly like parse_cases does, instead of silently
+        # dropping the reviewer record and passing the gate with no
+        # judgments at all.
+        raise ValueError(
+            f"unknown golden case field(s): {sorted(unknown)} "
+            f"(allowed: {sorted(_GOLDEN_CASE_KEYS)})"
+        )
+    if "schema_version" in obj and obj["schema_version"] not in _LOADER_ACCEPTED_VERSIONS:
+        # Parity with parse_cases: the version value is compared AS-IS (a
+        # JSON number 1 is not the string "1" and fails closed here exactly
+        # like the versioned parser; review R10).
+        raise ValueError(
+            f"unsupported schema_version {obj['schema_version']!r} "
+            f"(expected one of {sorted(_LOADER_ACCEPTED_VERSIONS)!r})"
+        )
     return GoldenCase(
         id=str(obj["id"]),
         query=str(obj["query"]),
@@ -166,6 +298,9 @@ def _case_from_dict(obj: Dict[str, Any]) -> GoldenCase:
         expected_artifact_ids=list(obj.get("expected_artifact_ids") or []),
         expected_modalities=list(obj.get("expected_modalities") or []),
         expected_vision_mode=str(obj.get("expected_vision_mode", "either")),
+        reviewer_judgments=list(obj.get("reviewer_judgments") or []),
+        adjudications=list(obj.get("adjudications") or []),
+        agreement_count=obj.get("agreement_count"),
     )
 
 
