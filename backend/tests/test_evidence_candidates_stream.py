@@ -395,3 +395,22 @@ class TestRAGEngineEvidenceCandidatesEmission(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_visibility_filter(monkeypatch):
+    """Isolate fake-store engine tests from the issue #13 visibility filter.
+
+    _get_indexed_file_ids returns an empty set when the files table exists
+    but holds no indexed rows, hiding every injected chunk. These DB-free
+    tests assert evidence_candidates mirror done.sources, so disable the
+    DB visibility layer for determinism.
+    """
+    from app.services.rag_engine import RAGEngine
+
+    monkeypatch.setattr(
+        RAGEngine, "_get_indexed_file_ids", lambda self, vault_id: None
+    )

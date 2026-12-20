@@ -1182,6 +1182,17 @@ class TestAdversarialInviteSecurity:
         org_id = _create_org("Enum Org", 2)
         conn = _get_db_conn()
         _, expired_raw = _make_invite(conn, org_id, "member1@x.com", "member", days_valid=0)
+        # days_valid=0 expires at creation time; a coarse container clock can
+        # make the accept call land in the same tick, so pin the expiry an
+        # hour into the past for an unambiguous 400.
+        conn.execute(
+            "UPDATE org_invites SET expires_at = ? WHERE token_hash = ?",
+            (
+                (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                hashlib.sha256(expired_raw.encode()).hexdigest(),
+            ),
+        )
+        conn.commit()
         conn.close()
         resp_exp = client.post(
             "/api/organizations/invites/accept",

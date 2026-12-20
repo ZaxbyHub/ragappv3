@@ -67,6 +67,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 import anyio
 
@@ -191,6 +192,24 @@ def _destination_filename(title: str, extension: str) -> str:
     return f"{stem}{extension}"
 
 
+def _is_filename_too_long(exc: OSError) -> bool:
+    """True when ``exc`` is a filesystem-imposed name/path length failure.
+
+    Linux raises ENAMETOOLONG; Windows raises ERROR_FILENAME_EXCED_RANGE (206)
+    or ERROR_MORE_DATA (234) with the extended-length prefix, and — without
+    LongPathsEnabled — plain ERROR_FILE_NOT_FOUND (2) from os.open(O_CREAT),
+    where a missing parent is impossible (the caller mkdir'd it first).
+    """
+    if exc.errno == errno.ENAMETOOLONG:
+        return True
+    if os.name == "nt":
+        if getattr(exc, "winerror", None) in (206, 234):
+            return True
+        if exc.errno == 2:
+            return True
+    return False
+
+
 def _reserve_destination_path(upload_dir: Path, file_name: str) -> Path:
     """Atomically reserve a non-colliding path for ``file_name`` in ``upload_dir``.
 
@@ -216,6 +235,16 @@ def _reserve_destination_path(upload_dir: Path, file_name: str) -> Path:
             os.close(fd)
             break
         except OSError as exc:
+            if _is_filename_too_long(exc):
+                # Windows without LongPathsEnabled reports an overlong path
+                # from os.open(O_CREAT) as ERROR_FILE_NOT_FOUND (2) — the
+                # parent dir exists, so this cannot be a missing-file race.
+                # Re-target a short collision-safe stem and retry; the EEXIST
+                # loop below still de-collides it.
+                original_path = upload_dir / f"{uuid4().hex}{original_path.suffix}"
+                file_path = original_path
+                counter = 0
+                continue
             if exc.errno != errno.EEXIST:
                 raise
             counter += 1

@@ -1,0 +1,29 @@
+# CI-image context exclusions only (BuildKit honors <dockerfile>.dockerignore
+# beside the -f Dockerfile). The shared root .dockerignore protects the
+# production image; this sibling exists because the container CI copies the
+# whole tree and its suites read docs/*.md and backend/tests/.
+frontend/node_modules
+frontend/dist
+frontend/.vite
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+.Python
+**/*.egg-info
+data/
+*.db
+*.db-journal
+# .git is NOT excluded: several backend suites shell out to real git
+# (check-ignore, ls-files --eol, release id). Read-only use in CI.
+.gitignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+.swarm/
+.env
+*.env
+!.env.example
+nul
+*.zip

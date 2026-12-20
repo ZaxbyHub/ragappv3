@@ -198,11 +198,10 @@ class TestSecureFilename(unittest.TestCase):
     def test_strips_traversal(self):
         self.assertEqual(secure_filename("../../etc/passwd"), "passwd")
         self.assertEqual(secure_filename("/etc/passwd"), "passwd")
-        # POSIX basename does not split on backslash; dots survive the
-        # allow-list, so only the separators are removed.
-        self.assertEqual(
-            secure_filename("..\\..\\windows\\system32"), "....windowssystem32"
-        )
+        # Backslashes are path separators on Windows, so the strip is
+        # normalized to split on both separators (host-independent result);
+        # traversal prefixes are removed entirely instead of surviving as dots.
+        self.assertEqual(secure_filename("..\\..\\windows\\system32"), "system32")
         self.assertEqual(secure_filename("subdir/report.pdf"), "report.pdf")
 
     def test_spaces_become_underscores(self):

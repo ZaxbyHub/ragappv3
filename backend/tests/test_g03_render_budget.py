@@ -45,6 +45,11 @@ def _engine(monkeypatch, *, parent_windows=()):
     monkeypatch.setattr(settings, "retrieval_evaluation_enabled", False)
     monkeypatch.setattr(settings, "wiki_enabled", False)
     monkeypatch.setattr(settings, "kms_enabled", False)
+    # Distillation dedups near-identical sentences; the fake embedding service
+    # returns ONE vector for every text, so it would collapse the deliberately
+    # repetitive parent windows into a single source and the budget assertions
+    # would measure nothing. This test is about render budgets, not dedup.
+    monkeypatch.setattr(settings, "context_distillation_enabled", False)
 
     results = []
     for index, parent in enumerate(parent_windows):
@@ -159,3 +164,19 @@ async def test_opt_in_budget_reserves_output_tokens_for_actual_request(
     assert kwargs["max_tokens"] <= 6000
     assert _prompt_tokens(messages) + kwargs["max_tokens"] <= settings.model_context_tokens
     assert any(item.get("type") == "content" for item in results)
+
+
+@pytest.fixture(autouse=True)
+def _no_visibility_filter(monkeypatch):
+    """Isolate fake-store unit tests from the issue #13 visibility filter.
+
+    _get_indexed_file_ids returns an empty set when the files table exists
+    but holds no indexed rows — which full-suite runs produce because an
+    earlier test migrates the schema first. An empty set hides every
+    injected chunk, so these DB-free unit tests disable the filter.
+    """
+    from app.services.rag_engine import RAGEngine
+
+    monkeypatch.setattr(
+        RAGEngine, "_get_indexed_file_ids", lambda self, vault_id: None
+    )

@@ -409,3 +409,19 @@ class DocumentRetrievalVaultIsolationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.fixture(autouse=True)
+def _no_visibility_filter(monkeypatch):
+    """Isolate fake-store vault-isolation tests from the issue #13 filter.
+
+    _get_indexed_file_ids returns an empty set when the files table exists
+    but holds no indexed rows, which hides every injected chunk. These
+    DB-free tests rely on FakeVectorStore's vault_id filter, so disable
+    the DB visibility layer for determinism.
+    """
+    from app.services.rag_engine import RAGEngine
+
+    monkeypatch.setattr(
+        RAGEngine, "_get_indexed_file_ids", lambda self, vault_id: None
+    )

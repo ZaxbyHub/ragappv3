@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -258,6 +259,44 @@ def _extract_evaluate_block() -> str:
     return _extract_run_blocks()[0]
 
 
+def _find_bash() -> str:
+    """Locate a real bash, not the WSL stub and not one install layout.
+
+    ``shutil.which("bash")`` returns ``C:\\windows\\system32\\bash.exe`` (WSL)
+    on dev boxes; the CI image ships busybox MinGit under C:\\Tools\\MinGit
+    whose bash/sh may live under cmd or usr\\bin. Walk the known Git roots
+    before falling back to ``sh``.
+    """
+    which = shutil.which("bash")
+    if which is not None and "system32" not in which.replace("\\", "/").lower():
+        return which
+    for p in (r"C:\Tools\MinGit\bin\bash.exe", r"C:\Tools\MinGit\usr\bin\bash.exe",
+              r"C:\Tools\MinGit\cmd\bash.exe", r"C:\Tools\MinGit\ucrt64\bin\ash.exe",
+              r"C:\Program Files\Git\bin\bash.exe",
+              r"C:\Program Files\Git\usr\bin\bash.exe"):
+        if os.path.exists(p):
+            return p
+    for root in (r"C:\Tools\MinGit", r"C:\Program Files\Git"):
+        if os.path.isdir(root):
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for name in ("bash.exe", "ash.exe"):
+                    if name in filenames:
+                        return os.path.join(dirpath, name)
+    sh = shutil.which("sh")
+    if sh is not None:
+        return sh
+    raise RuntimeError("no bash/sh executable found for the closure-evidence workflow tests")
+
+
+def _msys_path(path: Path) -> str:
+    """Windows path -> MSYS path (D:\\x\\y -> /d/x/y) for bash PATH exports."""
+    s = str(path).replace("\\", "/")
+    m = re.match(r"^([A-Za-z]):/(.*)$", s)
+    if m:
+        return f"/{m.group(1).lower()}/{m.group(2)}"
+    return s
+
+
 def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool, dispatch: bool = False):
     """Run the REAL evaluate block under bash -e with controllable shims.
 
@@ -267,26 +306,35 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     the git shim records its argument lines so the tests assert WHICH ref
     and pathspec the restore touched (#1049 review PRR-008).
     """
-    import shutil
     import stat
 
     calls_file = str(tmp_path / "python.calls").replace("\\", "/")
     git_calls_file = str(tmp_path / "git.calls").replace("\\", "/")
     shim = tmp_path / "shims"
     shim.mkdir(exist_ok=True)
+    bash = _find_bash()
+    # The shims' shebang must name the shell that will actually run them:
+    # bash on dev boxes, busybox ash in the MinGit container image.
+    shell = Path(bash).stem
     if gh_succeeds:
         gh_body = (
-            "#!/usr/bin/env bash\n"
+            f"#!/usr/bin/env {shell}\n"
             'echo \'{"base": {"ref": "master"}, '
             '"head": {"sha": "cafe000000000000000000000000000000000000"}}\'\n'
             "exit 0\n"
         )
     else:
-        gh_body = "#!/usr/bin/env bash\necho 'gh: api down' >&2\nexit 3\n"
+        gh_body = f"#!/usr/bin/env {shell}\necho 'gh: api down' >&2\nexit 3\n"
     (shim / "gh").write_text(gh_body, encoding="utf-8")
+    # Windows CreateProcess cannot exec an extensionless shebang script; a
+    # .cmd twin on the same PATH dir lets the bare name resolve via PATHEXT.
+    if os.name == "nt":
+        (shim / "gh.cmd").write_text(
+            "@echo off\r\n" + bash + ' "%~dp0gh" %*\r\n', encoding="utf-8"
+        )
     git_fail = "" if git_succeeds else "echo 'git: failed' >&2\nexit 128\n"
     (shim / "git").write_text(
-        "#!/usr/bin/env bash\n"
+        f"#!/usr/bin/env {shell}\n"
         f'echo "$*" >> "{git_calls_file}"\n'
         + git_fail
         + "exit 0\n",
@@ -296,7 +344,7 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     # workflow JSON fields from stdin (keyed on the -c program's argv, value
     # extracted from the actual payload).
     (shim / "python").write_text(
-        "#!/usr/bin/env bash\n"
+        f"#!/usr/bin/env {shell}\n"
         f'echo "$*" >> "{calls_file}"\n'
         "case \"$*\" in\n"
         "  *evaluate*) exit 0 ;;\n"
@@ -306,12 +354,13 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
         "exit 0\n",
         encoding="utf-8",
     )
+    if os.name == "nt":
+        (shim / "git.cmd").write_text(
+            "@echo off\r\n" + bash + ' "%~dp0git" %*\r\n', encoding="utf-8"
+        )
     for name in ("gh", "git", "python"):
         os.chmod(shim / name, (shim / name).stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    bash = shutil.which("bash")
-    if bash is None or "system32" in bash.replace("\\", "/").lower():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
     out_file = tmp_path / "github_output"
     env = {
         "PATH": str(shim) + os.pathsep + os.environ.get("PATH", ""),
@@ -325,8 +374,12 @@ def _run_preflight_case(tmp_path: Path, *, gh_succeeds: bool, git_succeeds: bool
     for key in ("SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP"):
         if key in os.environ:
             env[key] = os.environ[key]
+    # Git Bash (and MinGit's bash) PREPEND their own bin dirs to the inherited
+    # PATH, so a shim dir passed only via env loses to the real git/gh. Export
+    # the shim dir first inside the shell so the shims win.
+    shim_export = f'export PATH="{_msys_path(shim)}:$PATH"\n'
     proc = subprocess.run(
-        [bash, "-e", "-c", _extract_evaluate_block()],
+        [bash, "-e", "-c", shim_export + _extract_evaluate_block()],
         cwd=str(tmp_path),
         env=env,
         capture_output=True,
@@ -521,12 +574,8 @@ def test_gate_ran_output_is_wired_into_apply_env():
 
 def _run_apply_block(tmp_path: Path, *, gate_ran: str, mode: str):
     """Execute the REAL Apply run block under bash -e with given outputs."""
-    import shutil
-
     apply_block = _extract_run_blocks()[2]
-    bash = shutil.which("bash")
-    if bash is None or "system32" in bash.replace("\\", "/").lower():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
+    bash = _find_bash()
     env = {
         "PATH": os.environ.get("PATH", ""),
         "EVAL_RC": "1",
