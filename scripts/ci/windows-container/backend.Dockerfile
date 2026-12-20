@@ -33,5 +33,5 @@ RUN New-Item -ItemType Directory -Force C:\Tools\watchdog,C:\Tools\watchdog-dump
     icacls C:\npm-cache /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `
     git config --system --add safe.directory C:/src; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 USER ContainerUser
-ENV REDIS_URL="" PYTHONFAULTHANDLER=1 WATCHDOG_DUMP_DIR=C:\Tools\watchdog-dumps
+ENV REDIS_URL="" PYTHONFAULTHANDLER=1 WATCHDOG_DUMP_DIR=C:\Tools\watchdog-dumps RAG_WINDOWS_CONTAINER=1
 CMD ["python", "-m", "pytest", "--tb=short", "-v", "--timeout=300", "--timeout-method=thread", "-rs", "-n", "auto", "--cov", "--cov-report=term-missing", "tests/"]

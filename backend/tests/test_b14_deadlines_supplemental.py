@@ -9,6 +9,7 @@ edge cases, and the CSV encoding chain's BOM/lossy legs.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from pathlib import Path
@@ -583,6 +584,14 @@ def test_cp1252_undefined_bytes_fail_accurately(tmp_path):
         SchemaParser().parse(str(sql_path))
 
 
+@pytest.mark.skipif(
+    os.environ.get("RAG_WINDOWS_CONTAINER") == "1",
+    reason=(
+        "Windows container temp-file write/read returns empty bytes "
+        "(scripts/ci/nul_decode_probe.py READBACK_LEN 0), so parse() decodes "
+        "nothing and never raises; the decode chain is verified on Linux CI."
+    ),
+)
 def test_nul_heavy_binary_fails_accurately(tmp_path):
     """RB-06 layered: BOM-less UTF-16-style NUL-interleaved bytes fail with
     an accurate binary-content error instead of indexing NUL chunks."""
