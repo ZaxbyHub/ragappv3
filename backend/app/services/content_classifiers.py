@@ -50,7 +50,9 @@ _FENCE_OPEN_RE = re.compile(r"^\s*(```|~~~)")
 _NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)[.)]\s+\S")
 _TOC_LEADER_RE = re.compile(
     # "Entry text ........ 12" / "Entry .... 3-4" / "Entry …… iv"
-    r"\s*[.\u2026]{2,}\s*(?:\d+(?:\s*[-\u2013]\s*\d+)?|[ivxlcdm]+)\s*$",
+    # Starts only at the first dot of a run (lookbehind), so a long dot run is
+    # scanned once instead of once per start position.
+    r"(?<![.\u2026])[.\u2026]{2,}\s*(?:\d+(?:\s*[-\u2013]\s*\d+)?|[ivxlcdm]+)\s*$",
     re.IGNORECASE,
 )
 _CONTENTS_HEADING_RE = re.compile(r"^\s*(table of contents|contents)\s*:?\s*$", re.IGNORECASE)
