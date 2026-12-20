@@ -5,6 +5,7 @@ SchemaParser().parse on the same bytes written to a temp file. Used by
 the Windows container CI probe to compare container vs local decode.
 """
 
+import inspect
 import sys
 import tempfile
 import traceback
@@ -21,6 +22,10 @@ DATA = (
 
 
 def main() -> None:
+    print("=== parse source ===")
+    print(inspect.getsource(SchemaParser.parse))
+    print("=== _decode source ===")
+    print(inspect.getsource(SchemaParser._decode.__func__))
     try:
         text = SchemaParser._decode(DATA)
         print("DECODED", repr(text[:40]), "nulcount", text.count("\x00"), "len", len(text))
@@ -30,6 +35,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "nul.sql"
         p.write_bytes(DATA)
+        print("READBACK_LEN", len(p.read_bytes()))
         try:
             chunks = SchemaParser().parse(str(p))
             print("PARSE_OK", len(chunks))
