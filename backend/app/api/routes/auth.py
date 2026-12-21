@@ -753,6 +753,7 @@ async def refresh(
 
 
 @router.post("/logout")
+@router.post("/refresh/logout")
 async def logout(
     request: Request,
     response: Response,
@@ -782,6 +783,7 @@ async def logout(
                     user_id = int(token_payload.get("sub", 0))
                     exp = token_payload.get("exp")
                     if jti and user_id:
+                        revoke_general_grants(user_id)
                         # exp is an int Unix timestamp; store in SQLite-native format
                         if exp:
                             from datetime import datetime, timezone
@@ -790,7 +792,6 @@ async def logout(
                                 "%Y-%m-%d %H:%M:%S"
                             )
                             deny_access_token(db, jti, user_id, expires_at)
-                            revoke_general_grants(user_id)
                             purge_expired_denied_tokens(db)
                 except Exception:
                     # Best-effort: deny only — do not fail logout if token decode fails
@@ -907,7 +908,7 @@ async def update_me(
         logger.error("Failed to update user", exc_info=True)
         raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
 
-    invalidate_active_user_cache(user_id)
+    invalidate_active_user_cache(user_id, revoke_grants=False)
 
     return {
         "id": row[0],

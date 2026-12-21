@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -22,13 +22,14 @@ from .boundary import ChatBoundary
 from .config import settings
 from .engine import make_plan, run_turn
 from .files import save_attachment
-from .store import GeneralStore
+from .store import ChatLimitError, GeneralStore
 
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 50_000
 MAX_ANSWER_CHARS = 200_000
 EXPIRY_SWEEP_SECONDS = 300
+STREAM_BACKPRESSURE_SECONDS = 30
 
 router = APIRouter(prefix="/api/general")
 
@@ -61,11 +62,16 @@ async def _append(store: GeneralStore, owner: str, thread_id: str, *args, **kwar
         writes.discard(done)
         if not writes:
             _pending_writes.pop(key, None)
-        if not done.cancelled() and done.exception() is not None:
+        if not done.cancelled() and done.exception() is not None and not isinstance(
+            done.exception(), ChatLimitError
+        ):
             logger.error("General Chat message persistence failed")
 
     task.add_done_callback(finished)
-    return await asyncio.shield(task)
+    try:
+        return await asyncio.shield(task)
+    except ChatLimitError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @asynccontextmanager
@@ -174,7 +180,10 @@ async def list_threads(
 async def create_thread(
     owner: str = Depends(current_user),
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(_store().create_thread, owner)
+    try:
+        return await asyncio.to_thread(_store().create_thread, owner)
+    except ChatLimitError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/threads/{thread_id}")
@@ -298,8 +307,12 @@ async def _produce_turn(
     kwargs: dict[str, Any],
 ) -> None:
     try:
-        async for event in _turn_events(**kwargs):
-            await queue.put(event)
+        async with aclosing(_turn_events(**kwargs)) as events:
+            async for event in events:
+                # A disconnected ASGI consumer might never start iterating.
+                # Don't leave the producer holding this thread indefinitely.
+                async with asyncio.timeout(STREAM_BACKPRESSURE_SECONDS):
+                    await queue.put(event)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -384,6 +397,9 @@ async def _turn_events(
                 continue
             event_type = raw.get("type")
             text = str(raw.get("text", ""))
+            if event_type == "error":
+                yield _event_line({"type": "error", "text": "The response could not be completed."})
+                return
             if event_type in {"progress", "warning"}:
                 yield _event_line({"type": event_type, "text": text[:2_000]})
             elif event_type == "query":

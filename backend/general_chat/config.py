@@ -5,6 +5,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+def _private_terms_from_env() -> tuple[str, ...]:
+    raw = os.getenv("GENERAL_CHAT_PRIVATE_TERMS", "")[:8_192]
+    terms: list[str] = []
+    for item in raw.split(",")[:64]:
+        term = item.strip()
+        if term:
+            terms.append(term[:120])
+    return tuple(terms)
+
+
 @dataclass
 class Config:
     data_dir: Path = Path(os.getenv("GENERAL_CHAT_DATA", "/var/lib/general-chat"))
@@ -15,6 +25,7 @@ class Config:
     models: tuple[str, ...] = tuple(
         name.strip() for name in os.getenv("GENERAL_CHAT_MODELS", "").split(",") if name.strip()
     )
+    private_terms: tuple[str, ...] = _private_terms_from_env()
     endpoints: tuple[str, ...] = tuple(os.getenv("GENERAL_CHAT_MCP_ENDPOINTS", "").split(","))
     donsetch_url: str = ""
 

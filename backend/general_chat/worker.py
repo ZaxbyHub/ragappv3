@@ -29,9 +29,9 @@ async def _events(job: Job) -> AsyncIterator[bytes]:
             async for event in run_public_research(
                 donsetch_url=job.endpoint, queries=job.queries, deep=job.deep
             ):
-                page = event.pop("_page", None)
-                if page is not None:
-                    event["passage"] = page.text[:8000]
+                passage = event.get("passage")
+                if isinstance(passage, str):
+                    event["passage"] = passage[:8_000]
                 yield (json.dumps(event, ensure_ascii=False) + "\n").encode()
     except TimeoutError:
         yield b'{"type":"warning","text":"Research timed out. Evidence may be incomplete."}\n'

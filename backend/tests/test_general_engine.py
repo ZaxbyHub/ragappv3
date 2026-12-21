@@ -312,3 +312,253 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
     assert requests[1].headers["mcp-session-id"] == "session-test"
     assert requests[1].headers["mcp-protocol-version"] == "2025-11-25"
     assert results[0].url == "https://example.com/widget"
+
+
+def test_history_budget_keeps_newest_messages_in_chronological_order():
+    plan_history = [
+        {"role": "user", "content": f"turn-{index:02d}:" + "x" * 3_992}
+        for index in range(16)
+    ]
+    plan_messages = engine._messages_for_plan("current", plan_history, [])
+    plan_turns = plan_messages[1:-1]
+    assert [item["content"][:7] for item in plan_turns] == [
+        f"turn-{index:02d}" for index in range(10, 16)
+    ]
+
+    answer_history = [
+        {"role": "user", "content": f"turn-{index:02d}:" + "x" * 4_993}
+        for index in range(16)
+    ]
+    answer_messages = engine._messages_for_answer(
+        "current", answer_history, [], [], False
+    )
+    answer_turns = answer_messages[1:-1]
+    assert [item["content"][:7] for item in answer_turns] == [
+        f"turn-{index:02d}" for index in range(11, 16)
+    ]
+
+
+@pytest.mark.parametrize(
+    "private_detail",
+    [
+        "person@example.org",
+        "https://example.org/private?topic=confidential",
+        "+1 (202) 555-0123",
+        "1234567890123",
+        "invoice ID AB1234",
+        "company: Example Company",
+        "123 Example Street",
+        r"\\internal\team\report.txt",
+        "confidential.pdf",
+        "[fd00::1]:9091",
+        "127.0.0.1",
+    ],
+)
+def test_query_scrubbers_keep_public_topic_without_private_detail(private_detail):
+    query = engine._safe_query("battery recycling " + private_detail, ["confidential.pdf"], [])
+    assert query == "battery recycling"
+
+
+def test_query_filter_scrubs_private_hosts_paths_ips_and_operator_terms(monkeypatch):
+    monkeypatch.setattr(engine.settings, "private_terms", ("Acme Falcon",))
+    query = engine._safe_query(
+        "Acme Falcon privacy policy and policy 2024; 10.20.30.40:8080 "
+        "cache.internal C:\\Users\\Brett\\notes.txt",
+        [],
+        [],
+    )
+    assert query == "privacy policy and policy 2024"
+    assert engine._safe_query("read /data/customer/file /app/private/file TCP/IP", [], []) == "read TCP/IP"
+    assert engine._safe_query("policy number AB1234", [], []) == ""
+    assert engine._safe_query("policy #AB1234", [], []) == ""
+    assert engine._safe_query(" " * 20_000, [], []) == ""
+    assert engine._safe_query("q " + "x" * 20_000 + "@private.example", [], []) == "q"
+
+
+@pytest.mark.asyncio
+async def test_planner_label_only_output_triggers_local_replan(monkeypatch):
+    plans = iter(("Research: yes", "Research: yes\n- current Widget Q warranty terms"))
+    planner_calls = []
+    sent_queries = []
+
+    async def fake_plan(**kwargs):
+        planner_calls.append(kwargs)
+        return next(plans)
+
+    async def fake_research(**kwargs):
+        sent_queries.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "No public sources were found."}
+
+    async def fake_answer(**_kwargs):
+        yield "Local answer."
+
+    monkeypatch.setattr(engine, "make_plan", fake_plan)
+    monkeypatch.setattr(engine, "run_public_research", fake_research)
+    monkeypatch.setattr(engine, "_completion_deltas", fake_answer)
+
+    events = [
+        event
+        async for event in engine.run_turn(
+            **_turn_kwargs(message="What are the current Widget Q warranty terms?")
+        )
+    ]
+    assert len(planner_calls) == 2
+    assert planner_calls[1]["retry_short"] is True
+    assert sent_queries == ["current Widget Q warranty terms"]
+    assert all(event["type"] != "error" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_think_and_citation_filters_hold_chunked_private_markers():
+    think = engine._ThinkFilter()
+    output = [think.feed("Visible <thi"), think.feed("nk>private</think> after <think>hidden")]
+    output.append(think.feed("", final=True))
+    visible = "".join(output)
+    assert "Visible" in visible and "after" in visible
+    assert "private" not in visible and "hidden" not in visible
+
+    citations = engine._CitationFilter({1})
+    citation_output = [citations.feed("Supported [1] and unsupported ["), citations.feed("99]", final=True)]
+    visible = "".join(citation_output)
+    assert "[1]" in visible
+    assert "[99]" not in visible
+
+
+@pytest.mark.asyncio
+async def test_read_limited_enforces_response_body_limit():
+    assert await engine._read_limited(httpx.Response(200, content=b"abc"), 3) == b"abc"
+    with pytest.raises(ValueError, match="size limit"):
+        await engine._read_limited(httpx.Response(200, content=b"abcd"), 3)
+
+
+@pytest.mark.asyncio
+async def test_completion_deltas_parses_sse_transport(monkeypatch):
+    requests = []
+    original_client = httpx.AsyncClient
+
+    def handler(request):
+        requests.append(request)
+        body = (
+            b'data: {"choices":[{"delta":{"content":"public text"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body)
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
+    deltas = [
+        delta
+        async for delta in engine._completion_deltas(
+            model="local-test-model",
+            model_url="http://model.example/v1",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+    ]
+    assert deltas == ["public text"]
+    assert json.loads(requests[0].content)["stream"] is True
+
+
+@pytest.mark.asyncio
+async def test_completion_deltas_accepts_finish_reason_without_done(monkeypatch):
+    original_client = httpx.AsyncClient
+
+    def handler(_request):
+        body = b'data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\n'
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body)
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
+    deltas = [
+        delta
+        async for delta in engine._completion_deltas(
+            model="local-test-model",
+            model_url="http://model.example/v1",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+    ]
+    assert deltas == ["complete"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+            "ended before completion",
+        ),
+        (b"data: {invalid json}\n\n", "invalid stream data"),
+        (b'data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', "stopped before"),
+        (b'data: {"choices":[{"finish_reason":"content_filter"}]}\n\n', "stopped before"),
+        (b'data: {"choices":[{"finish_reason":"tool_calls"}]}\n\n', "stopped before"),
+        (b'data: {"error":{"message":"lost"}}\n\ndata: [DONE]\n\n', "reported an error"),
+    ],
+)
+async def test_completion_deltas_rejects_partial_or_invalid_sse(monkeypatch, body, message):
+    original_client = httpx.AsyncClient
+
+    def handler(_request):
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body)
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
+    with pytest.raises(ValueError, match=message):
+        [
+            delta
+            async for delta in engine._completion_deltas(
+                model="local-test-model",
+                model_url="http://model.example/v1",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+        ]
+
+
+@pytest.mark.asyncio
+async def test_json_truncation_is_rejected_for_plans_and_answers(monkeypatch):
+    original_client = httpx.AsyncClient
+
+    def handler(_request):
+        choice = {"message": {"content": "partial"}, "finish_reason": "length"}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    def client_factory(**kwargs):
+        return original_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
+    args = {"model": "local", "model_url": "http://model.example/v1", "messages": []}
+    with pytest.raises(ValueError, match="stopped before"):
+        await engine._complete_once(**args, max_tokens=5)
+    with pytest.raises(ValueError, match="stopped before"):
+        [text async for text in engine._completion_deltas(**args)]
+
+
+@pytest.mark.asyncio
+async def test_answer_stream_failure_propagates_for_terminal_sse_error(monkeypatch):
+    partial = (
+        "This partial completion contains enough ordinary words to pass both "
+        "streaming filters before the transport fails."
+    )
+
+    async def partial_then_fail(**_kwargs):
+        yield partial
+        raise httpx.ReadError("transport closed")
+
+    monkeypatch.setattr(engine, "_completion_deltas", partial_then_fail)
+    observed = []
+
+    with pytest.raises(ValueError, match="could not complete"):
+        async for event in engine.run_turn(**_turn_kwargs(mode="off")):
+            observed.append(event)
+
+    visible = "".join(event["text"] for event in observed if event["type"] == "delta")
+    assert visible.startswith("This partial completion contains enough ordinary words")
+    assert all(event["type"] != "warning" for event in observed)

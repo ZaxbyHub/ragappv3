@@ -306,7 +306,7 @@ describe("public core auth refresh carry contracts for issue #775", () => {
     const outcomes: Promise<unknown>[] = [];
     axiosPostMock.mockImplementation((path: string) => {
       if (path === "/auth/login") return loginBody.promise;
-      if (path === "/auth/logout") return logoutBody.promise;
+      if (path === "/auth/refresh/logout") return logoutBody.promise;
       throw new Error(`unexpected cookie-mutating path: ${path}`);
     });
     fetchMock.mockImplementation((input: unknown) => {
@@ -350,7 +350,7 @@ describe("public core auth refresh carry contracts for issue #775", () => {
       });
       loginReleased = true;
       await expect(login).resolves.toBeUndefined();
-      await vi.waitFor(() => expect(axiosPostMock.mock.calls.some(([path]) => path === "/auth/logout")).toBe(true));
+      await vi.waitFor(() => expect(axiosPostMock.mock.calls.some(([path]) => path === "/auth/refresh/logout")).toBe(true));
       expect(refreshCalls).toBe(0);
 
       logoutBody.resolve({ data: {} });
@@ -365,7 +365,7 @@ describe("public core auth refresh carry contracts for issue #775", () => {
       refreshBody.resolve({ access_token: "refreshed-after-logout" });
       refreshReleased = true;
       await expect(refreshOutcome).resolves.toMatchObject({ status: "fulfilled", value: "refreshed-after-logout" });
-      expect(axiosPostMock.mock.calls.map(([path]) => path)).toEqual(["/auth/login", "/auth/logout"]);
+      expect(axiosPostMock.mock.calls.map(([path]) => path)).toEqual(["/auth/login", "/auth/refresh/logout"]);
     } finally {
       if (!loginReleased) loginBody.resolve({ data: { access_token: "cleanup", user: { id: 1, username: "cleanup", full_name: "Cleanup", role: "member", is_active: true } } });
       if (!logoutReleased) logoutBody.resolve({ data: {} });

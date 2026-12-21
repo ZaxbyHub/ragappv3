@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -13,6 +14,14 @@ from urllib.parse import urlsplit
 _grants: dict[bytes, tuple[str, float, str]] = {}
 _lock = threading.Lock()
 _generation = 0
+_last_global_revoke = 0
+_user_generations: dict[int, int] = {}
+_server: asyncio.AbstractServer | None = None
+logger = logging.getLogger(__name__)
+
+
+def broker_available() -> bool:
+    return _server is not None and _server.is_serving()
 
 
 def generation() -> int:
@@ -56,7 +65,9 @@ def issue(user_id: int, endpoint: str, expected_generation: int) -> str | None:
     token = secrets.token_urlsafe(32)
     now = time.monotonic()
     with _lock:
-        if _generation != expected_generation:
+        # The subject is known only after authentication. Compare its most
+        # recent revocation with the pre-auth snapshot in constant time.
+        if expected_generation < max(_last_global_revoke, _user_generations.get(user_id, 0)):
             return None
         for key, (_, expiry, _) in list(_grants.items()):
             if expiry <= now:
@@ -69,9 +80,14 @@ def issue(user_id: int, endpoint: str, expected_generation: int) -> str | None:
 
 
 def revoke(user_id: int | None = None) -> None:
-    global _generation
+    global _generation, _last_global_revoke
     with _lock:
         _generation += 1
+        if user_id is None:
+            _last_global_revoke = _generation
+            _user_generations.clear()
+        else:
+            _user_generations[user_id] = _generation
         for key, (subject, _, _) in list(_grants.items()):
             if user_id is None or subject == str(user_id):
                 del _grants[key]
@@ -100,16 +116,55 @@ async def _lookup(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
 
 @asynccontextmanager
 async def serve_grants():
-    path = grant_file()
-    if path is None:
+    from app.config import settings
+
+    global _server
+    if not os.getenv("GENERAL_CHAT_GRANTS") or not hasattr(asyncio, "start_unix_server"):
         yield
         return
-    if path.is_socket():
-        path.unlink()
-    server = await asyncio.start_unix_server(_lookup, path=path, limit=128)
+    path = None
+
+    async def sync_broker():
+        nonlocal path
+        global _server
+        enabled = settings.users_enabled and settings.general_chat_enabled
+        if not enabled and _server is not None:
+            _server.close()
+            await _server.wait_closed()
+            _server = None
+            if path is not None:
+                path.unlink(missing_ok=True)
+            path = None
+        if enabled and _server is None:
+            candidate = grant_file()
+            if candidate is not None:
+                try:
+                    if candidate.is_socket():
+                        candidate.unlink()
+                    _server = await asyncio.start_unix_server(_lookup, path=candidate, limit=128)
+                    path = candidate
+                except (OSError, NotImplementedError):
+                    logger.warning("General Chat grant broker unavailable", exc_info=True)
+
+    async def monitor():
+        while True:
+            await asyncio.sleep(1)
+            await sync_broker()
+
+    await sync_broker()
+    task = asyncio.create_task(monitor())
     try:
-        async with server:
-            yield
+        yield
     finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
         revoke()
-        path.unlink(missing_ok=True)
+        if _server is not None:
+            _server.close()
+            await _server.wait_closed()
+            _server = None
+        if path is not None:
+            path.unlink(missing_ok=True)

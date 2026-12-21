@@ -19,6 +19,8 @@ import httpx
 
 _MCP_PROTOCOL_VERSION = "2025-11-25"
 _MAX_MCP_RESPONSE_BYTES = 2 * 1024 * 1024
+_MCP_CALL_TIMEOUT_SECONDS = 20
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _MAX_FETCH_CHARS = 8_000
 _MAX_SEARCH_RESULTS = 7
 _TEXT_URL_RE = re.compile(r"https?://[^\s<>\])}]+", re.IGNORECASE)
@@ -61,10 +63,15 @@ def _mcp_endpoint(value: str) -> str:
 def _public_http_url(value: str) -> str | None:
     """Reject malformed or obviously local source URLs before fetching/citing."""
 
+    if not isinstance(value, str):
+        return None
     try:
-        parsed = urlsplit(value.strip())
+        source = value.strip()
+        parsed = urlsplit(source)
         host = parsed.hostname
         if parsed.scheme not in {"http", "https"} or not host:
+            return None
+        if not host.isascii() or "%" in host:
             return None
         if parsed.port is not None and parsed.port not in {80, 443}:
             return None
@@ -79,9 +86,28 @@ def _public_http_url(value: str) -> str | None:
             address = ipaddress.ip_address(lowered_host)
         except ValueError:
             address = None
-        if address is not None and not address.is_global:
-            return None
-        clean, _fragment = urldefrag(value.strip())
+            numeric_form = re.fullmatch(
+                r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*",
+                lowered_host,
+            )
+            if numeric_form:
+                return None
+        if address is not None:
+            if not address.is_global:
+                return None
+            if isinstance(address, ipaddress.IPv6Address):
+                embedded = address.ipv4_mapped or address.sixtofour
+                if embedded is None and address.teredo is not None:
+                    embedded = address.teredo[1]
+                if embedded is None and address.packed[:12] == b"\0" * 12:
+                    embedded_value = int(address) & 0xFFFF_FFFF
+                    if embedded_value not in {0, 1}:
+                        embedded = ipaddress.IPv4Address(embedded_value)
+                if embedded is None and address in _NAT64_PREFIX:
+                    embedded = ipaddress.IPv4Address(int(address) & 0xFFFF_FFFF)
+                if embedded is not None and not embedded.is_global:
+                    return None
+        clean, _fragment = urldefrag(source)
         return clean
     except (ValueError, TypeError):
         return None
@@ -265,39 +291,58 @@ class DonsetchMCPClient:
         if self._http is None:
             raise DonsetchError("Donsetch client is not connected")
         try:
-            async with self._http.stream(
-                "POST", self.endpoint, headers=self._headers(), json=message
-            ) as response:
-                if notification and response.status_code in {202, 204}:
-                    return None
-                if response.status_code < 200 or response.status_code >= 300:
-                    raise DonsetchError(
-                        f"Donsetch MCP request failed with HTTP {response.status_code}"
-                    )
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in response.aiter_bytes():
-                    size += len(chunk)
-                    if size > _MAX_MCP_RESPONSE_BYTES:
-                        raise DonsetchError("Donsetch MCP response exceeded its size limit")
-                    chunks.append(chunk)
-                body = b"".join(chunks)
-                session_id = response.headers.get("MCP-Session-Id")
-                if session_id:
-                    self._session_id = session_id
-                if not body:
-                    return None
-                if "text/event-stream" in response.headers.get("Content-Type", "").lower():
-                    messages = _event_messages(body)
-                    for item in messages:
-                        if item.get("id") == message.get("id"):
-                            return item
-                    return None
-                try:
-                    decoded = json.loads(body)
-                except json.JSONDecodeError as exc:
-                    raise DonsetchError("Donsetch returned invalid MCP JSON") from exc
-                return decoded if isinstance(decoded, dict) else None
+            async with asyncio.timeout(_MCP_CALL_TIMEOUT_SECONDS):
+                async with self._http.stream(
+                    "POST", self.endpoint, headers=self._headers(), json=message
+                ) as response:
+                    if notification and response.status_code in {202, 204}:
+                        return None
+                    if response.status_code < 200 or response.status_code >= 300:
+                        raise DonsetchError(
+                            f"Donsetch MCP request failed with HTTP {response.status_code}"
+                        )
+                    session_id = response.headers.get("MCP-Session-Id")
+                    if session_id:
+                        self._session_id = session_id
+                    if "text/event-stream" in response.headers.get("Content-Type", "").lower():
+                        buffer = bytearray()
+                        size = 0
+                        async for chunk in response.aiter_bytes():
+                            size += len(chunk)
+                            if size > _MAX_MCP_RESPONSE_BYTES:
+                                raise DonsetchError(
+                                    "Donsetch MCP response exceeded its size limit"
+                                )
+                            buffer.extend(chunk)
+                            pending = bytes(buffer).replace(b"\r\n", b"\n")
+                            while b"\n\n" in pending:
+                                event, _, rest = pending.partition(b"\n\n")
+                                buffer = bytearray(rest)
+                                for item in _event_messages(event + b"\n\n"):
+                                    if item.get("id") == message.get("id"):
+                                        return item
+                                pending = bytes(buffer)
+                        for item in _event_messages(bytes(buffer)):
+                            if item.get("id") == message.get("id"):
+                                return item
+                        return None
+                    chunks: list[bytes] = []
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > _MAX_MCP_RESPONSE_BYTES:
+                            raise DonsetchError("Donsetch MCP response exceeded its size limit")
+                        chunks.append(chunk)
+                    body = b"".join(chunks)
+                    if not body:
+                        return None
+                    try:
+                        decoded = json.loads(body)
+                    except json.JSONDecodeError as exc:
+                        raise DonsetchError("Donsetch returned invalid MCP JSON") from exc
+                    return decoded if isinstance(decoded, dict) else None
+        except TimeoutError as exc:
+            raise DonsetchError("Donsetch MCP request timed out") from exc
         except httpx.HTTPError as exc:
             raise DonsetchError("Donsetch MCP request was unavailable") from exc
 

@@ -125,7 +125,7 @@ export class GeneralChatApi implements GeneralChatClient {
         throw new GeneralChatApiError('The response stream contained an unknown event.', response.status)
       }
       onEvent(event)
-      if (event.type === 'done') complete = true
+      if (event.type === 'done' || event.type === 'error') complete = true
     }
 
     try {

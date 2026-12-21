@@ -69,6 +69,85 @@ def service(monkeypatch, tmp_path):
     app.dependency_overrides.clear()
 
 
+def test_thread_and_message_limits_are_owner_scoped(service, monkeypatch):
+    from general_chat import store
+
+    client, user, main, _, _ = service
+    monkeypatch.setattr(store, "MAX_THREADS_PER_OWNER", 1)
+    monkeypatch.setattr(store, "MAX_MESSAGES_PER_THREAD", 2)
+    thread = client.post("/api/general/threads").json()["id"]
+    assert client.post("/api/general/threads").status_code == 409
+    db = main._store()
+    with db._connection() as conn:
+        assert conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+    assert db.append_message("alice", thread, "user", "one")
+    assert db.append_message("alice", thread, "assistant", "two")
+    response = client.post(
+        f"/api/general/threads/{thread}/turn",
+        json={"message": "three", "model": "test-model", "mode": "off"},
+    )
+    assert response.status_code == 409
+    assert "Message limit" in response.json()["detail"]
+    assert len(db.get_thread("alice", thread)["messages"]) == 2
+    assert ("alice", thread) not in main._active_turns
+    user["id"] = "bob"
+    assert client.post("/api/general/threads").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_unread_response_releases_turn(monkeypatch):
+    from general_chat import main
+
+    closed = asyncio.Event()
+
+    async def events():
+        try:
+            for _ in range(40):
+                yield b"data"
+        finally:
+            closed.set()
+
+    key = ("alice", "unread")
+    session = main._TurnSession()
+    monkeypatch.setitem(main._active_turns, key, session)
+    monkeypatch.setattr(main, "_turn_events", events)
+    monkeypatch.setattr(main, "STREAM_BACKPRESSURE_SECONDS", 0.01)
+    await asyncio.wait_for(main._produce_turn(key, session, asyncio.Queue(32), {}), 2)
+    assert closed.is_set()
+    assert key not in main._active_turns
+
+
+def test_interrupted_answer_is_not_saved_as_complete(service, monkeypatch):
+    client, _, main, _, _ = service
+
+    async def interrupted(**kwargs):
+        yield {"type": "delta", "text": "unfinished"}
+        yield {"type": "error", "text": "private provider details"}
+
+    monkeypatch.setattr(main, "run_turn", interrupted)
+    thread = client.post("/api/general/threads").json()["id"]
+    url = f"/api/general/threads/{thread}"
+    response = client.post(
+        url + "/turn", json={"message": "hello", "model": "test-model", "mode": "off"}
+    )
+    assert [json.loads(line)["type"] for line in response.text.splitlines()] == ["delta", "error"]
+    assert "private provider" not in response.text
+    assert [row["role"] for row in client.get(url).json()["messages"]] == ["user"]
+
+
+@pytest.mark.parametrize("name,content,status", [
+    ("empty.txt", b"", 400), ("unsupported.exe", b"x", 415), ("large.md", b"x" * 128, 413),
+])
+def test_upload_limits_before_parsing(service, monkeypatch, name, content, status):
+    client, _, _, files, _ = service
+    monkeypatch.setattr(files, "MAX_FILE_BYTES", 127)
+    thread = client.post("/api/general/threads").json()["id"]
+    url = f"/api/general/threads/{thread}"
+    response = client.post(url + "/files", files={"file": (name, content)})
+    assert response.status_code == status
+    assert client.get(url).json()["files"] == []
+
+
 def test_config_and_thread_access_are_authenticated_and_owner_scoped(service):
     client, user, _main, _files, _data_dir = service
 

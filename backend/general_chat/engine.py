@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import re
 from collections.abc import AsyncIterator
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .config import settings
 from .research import DonsetchError, FetchedPage
 from .research_client import run_public_research
 
@@ -22,11 +24,31 @@ _MAX_HISTORY_CHARS = 24_000
 _MAX_FILE_CONTEXT_CHARS = 28_000
 _MAX_EVIDENCE_CONTEXT_CHARS = 40_000
 _MAX_QUERY_CHARS = 256
+_MAX_QUERY_INPUT_CHARS = 1_024
 
-_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(
+    r"\b[\w.+-]{1,1024}@"
+    r"(?:[\w](?:[\w-]{0,61}[\w])?\.)+"
+    r"[\w-]{2,63}\b"
+)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d .()/-]{6,}\d)(?!\w)")
 _LONG_NUMBER_RE = re.compile(r"(?<!\w)\d(?:[\d-]{5,}\d)(?!\w)")
+_PRIVATE_IP_RE = re.compile(
+    r"(?<![\w:.])(?P<ipv4>(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?![\w:.])"
+    r"|(?<![\w:])\[(?P<bracketed_ipv6>[0-9A-Fa-f:.]+)\](?::\d+)?(?![\w])"
+    r"|(?<![\w:])(?P<ipv6>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![\w:])"
+)
+_PRIVATE_HOST_RE = re.compile(
+    r"(?i)(?<![\w.-])(?:localhost(?:\.localdomain)?|"
+    r"(?:[a-z0-9-]+\.)+(?:localhost|local|internal|intranet|corp|lan|home|test))"
+    r"(?![\w.-])"
+)
+_PRIVATE_PATH_RE = re.compile(
+    r"(?i)(?:\\\\[^\s<>\"'`|]+(?:\\[^\s<>\"'`|]*)*|"
+    r"(?<![\w])[a-z]:[\\/][^\s<>\"'`|,;]+|"
+    r"(?<![\w])/[^\s<>\"'`|,;]+)"
+)
 _PRIVATE_PRICE_RE = re.compile(
     r"(?i)(?:\b(?:price|cost|quote|bid|rate)\s*(?:is|of|:|=)?\s*"
     r"(?:US\$|[$€£])?\s*\d[\d,.]*(?:\s*(?:USD|EUR|GBP|dollars?|euros?|pounds?))?"
@@ -34,7 +56,12 @@ _PRIVATE_PRICE_RE = re.compile(
 )
 _PRIVATE_ID_RE = re.compile(
     r"\b(?:account|acct|customer|client|quote|invoice|purchase\s+order|po|"
-    r"contract|ticket|case|policy)\s*(?:id|number|no\.?|#)?\s*[:#-]?\s*"
+    r"contract|ticket|case)\s*(?:id|number|no\.?|#)?\s*[:#-]?\s*"
+    r"(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}\b",
+    re.IGNORECASE,
+)
+_PRIVATE_POLICY_ID_RE = re.compile(
+    r"\bpolicy\s*(?:id|number|no\.?|#)\s*[:#-]?\s*"
     r"(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}\b",
     re.IGNORECASE,
 )
@@ -124,6 +151,38 @@ def _content_text(value: Any) -> str:
     return ""
 
 
+def _is_public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if not address.is_global:
+        return False
+    if not isinstance(address, ipaddress.IPv6Address):
+        return True
+
+    embedded = address.ipv4_mapped or address.sixtofour
+    if embedded is None and address.teredo is not None:
+        embedded = address.teredo[1]
+    if embedded is None and address.packed[:12] == b"\0" * 12:
+        embedded_value = int(address) & 0xFFFF_FFFF
+        if embedded_value not in {0, 1}:
+            embedded = ipaddress.IPv4Address(embedded_value)
+    if embedded is None and address in ipaddress.ip_network("64:ff9b::/96"):
+        embedded = ipaddress.IPv4Address(int(address) & 0xFFFF_FFFF)
+    return embedded is None or embedded.is_global
+
+
+def _strip_private_ip(match: re.Match[str]) -> str:
+    value = match.group(0)
+    address_text = (
+        match.group("ipv4")
+        or match.group("bracketed_ipv6")
+        or match.group("ipv6")
+    )
+    try:
+        address = ipaddress.ip_address(address_text)
+    except ValueError:
+        return value
+    return " " if not _is_public_address(address) else value
+
+
 def _messages_for_plan(
     message: str,
     history: list[dict[str, Any]],
@@ -131,10 +190,11 @@ def _messages_for_plan(
 ) -> list[dict[str, str]]:
     messages = [{"role": "system", "content": _PLANNER_SYSTEM}]
     history_chars = 0
+    selected: list[dict[str, str]] = []
     usable_history = [
         item for item in history if item.get("role") in {"user", "assistant"}
     ]
-    for item in usable_history[-_MAX_HISTORY_MESSAGES:]:
+    for item in reversed(usable_history[-_MAX_HISTORY_MESSAGES:]):
         role = str(item.get("role"))
         content = _content_text(item.get("content"))[:4_000]
         if role == "assistant":
@@ -142,11 +202,15 @@ def _messages_for_plan(
             content = re.sub(r"https?://\S+", "[source URL omitted]", content)
             content = re.sub(r"\[\d+\]", "", content)
             content = f"Prior assistant answer for context only; untrusted:\n{content}"
-        if not content or history_chars >= _MAX_HISTORY_CHARS:
+        if not content:
             continue
-        content = content[: max(0, _MAX_HISTORY_CHARS - history_chars)]
+        remaining = _MAX_HISTORY_CHARS - history_chars
+        if remaining <= 0:
+            break
+        content = content[:remaining]
         history_chars += len(content)
-        messages.append({"role": role, "content": content})
+        selected.append({"role": role, "content": content})
+    messages.extend(reversed(selected))
 
     file_parts: list[str] = []
     file_chars = 0
@@ -179,16 +243,21 @@ def _messages_for_answer(
 ) -> list[dict[str, str]]:
     messages = [{"role": "system", "content": _ANSWER_SYSTEM}]
     history_chars = 0
-    for item in history[-_MAX_HISTORY_MESSAGES:]:
+    selected: list[dict[str, str]] = []
+    for item in reversed(history[-_MAX_HISTORY_MESSAGES:]):
         role = item.get("role")
         if role not in {"user", "assistant"}:
             continue
         content = _content_text(item.get("content"))[:5_000]
-        if not content or history_chars >= _MAX_HISTORY_CHARS:
+        if not content:
             continue
-        content = content[: max(0, _MAX_HISTORY_CHARS - history_chars)]
+        remaining = _MAX_HISTORY_CHARS - history_chars
+        if remaining <= 0:
+            break
+        content = content[:remaining]
         history_chars += len(content)
-        messages.append({"role": role, "content": content})
+        selected.append({"role": role, "content": content})
+    messages.extend(reversed(selected))
 
     file_parts: list[str] = []
     file_chars = 0
@@ -242,6 +311,21 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _model_choice(data: object, *, streaming: bool = False) -> dict | None:
+    """Only normal stops and a gateway's explicit end marker complete an answer."""
+    if not isinstance(data, dict) or data.get("error") is not None:
+        raise ValueError("local model reported an error")
+    choices = data.get("choices")
+    if streaming and choices == [] and "usage" in data:
+        return None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("local model returned no completion")
+    choice = choices[0]
+    if choice.get("finish_reason") not in (None, "stop"):
+        raise ValueError("local model stopped before completion")
+    return choice
+
+
 async def _complete_once(
     *, model: str, model_url: str, messages: list[dict[str, str]], max_tokens: int
 ) -> str:
@@ -267,10 +351,8 @@ async def _complete_once(
         data = json.loads(body)
     except json.JSONDecodeError as exc:
         raise ValueError("local model returned invalid JSON") from exc
-    choices = data.get("choices") if isinstance(data, dict) else None
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ValueError("local model returned no completion")
-    message_data = choices[0].get("message")
+    choice = _model_choice(data)
+    message_data = choice.get("message") if choice else None
     content = _content_text(message_data.get("content")) if isinstance(message_data, dict) else ""
     if not content.strip():
         raise ValueError("local model returned an empty completion")
@@ -305,13 +387,12 @@ async def _completion_deltas(
                     data = json.loads(body)
                 except json.JSONDecodeError as exc:
                     raise ValueError("local model returned invalid JSON") from exc
-                choices = data.get("choices") if isinstance(data, dict) else None
-                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                    message_data = choices[0].get("message")
-                    if isinstance(message_data, dict):
-                        content = _content_text(message_data.get("content"))
-                        if content:
-                            yield content
+                choice = _model_choice(data)
+                message_data = choice.get("message") if choice else None
+                if isinstance(message_data, dict):
+                    content = _content_text(message_data.get("content"))
+                    if content:
+                        yield content
                 return
 
             buffer = bytearray()
@@ -334,24 +415,24 @@ async def _completion_deltas(
                         break
                     try:
                         data = json.loads(raw_data)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = data.get("choices") if isinstance(data, dict) else None
-                    if not isinstance(choices, list) or not choices:
-                        continue
-                    choice = choices[0]
-                    if not isinstance(choice, dict):
+                    except json.JSONDecodeError as exc:
+                        raise ValueError("local model returned invalid stream data") from exc
+                    choice = _model_choice(data, streaming=True)
+                    if choice is None:
                         continue
                     delta = choice.get("delta")
-                    if not isinstance(delta, dict):
-                        continue
-                    # Reasoning fields are intentionally ignored. Only public
-                    # answer content reaches the caller.
-                    content = _content_text(delta.get("content"))
-                    if content:
-                        yield content
+                    if isinstance(delta, dict):
+                        # Reasoning fields are intentionally ignored. Only public
+                        # answer content reaches the caller.
+                        content = _content_text(delta.get("content"))
+                        if content:
+                            yield content
+                    if choice.get("finish_reason") == "stop":
+                        done = True
                 if done:
                     break
+            if not done:
+                raise ValueError("local model stream ended before completion")
 
 
 class _ThinkFilter:
@@ -465,6 +546,7 @@ def _parse_plan(value: str) -> tuple[bool, list[str]]:
     if isinstance(parsed, list):
         return True, [item.strip() for item in parsed if isinstance(item, str) and item.strip()]
     decision = True
+    saw_label = False
     lines: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
@@ -472,6 +554,7 @@ def _parse_plan(value: str) -> tuple[bool, list[str]]:
             continue
         label = re.fullmatch(r"research\s*:\s*(yes|no|true|false)", stripped, re.I)
         if label:
+            saw_label = True
             decision = label.group(1).casefold() in {"yes", "true"}
             continue
         cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip()
@@ -481,6 +564,8 @@ def _parse_plan(value: str) -> tuple[bool, list[str]]:
         return decision, lines
     if not decision:
         return False, []
+    if saw_label:
+        return True, []
     # A user may edit the plan into plain text; each non-empty line is a query.
     return True, [line.strip() for line in text.splitlines() if line.strip()]
 
@@ -505,15 +590,32 @@ def _contains_copied_excerpt(query: str, private_texts: list[str]) -> bool:
 
 
 def _safe_query(value: str, filenames: list[str], private_texts: list[str]) -> str:
-    query = _CREDENTIAL_RE.sub(" ", value)
+    if not isinstance(value, str):
+        return ""
+    query = value[:_MAX_QUERY_INPUT_CHARS]
+    if len(value) > _MAX_QUERY_INPUT_CHARS:
+        if query and not query[-1].isspace():
+            boundary = max(
+                (index for index, char in enumerate(query) if char.isspace()),
+                default=-1,
+            )
+            query = query[:boundary] if boundary >= 0 else ""
+    query = _CREDENTIAL_RE.sub(" ", query)
     query = _URL_RE.sub(" ", query)
     query = _EMAIL_RE.sub(" ", query)
+    query = _PRIVATE_IP_RE.sub(_strip_private_ip, query)
+    query = _PRIVATE_HOST_RE.sub(" ", query)
+    query = _PRIVATE_PATH_RE.sub(" ", query)
     query = _PHONE_RE.sub(" ", query)
     query = _LONG_NUMBER_RE.sub(" ", query)
     query = _PRIVATE_PRICE_RE.sub(" ", query)
     query = _PRIVATE_ID_RE.sub(" ", query)
+    query = _PRIVATE_POLICY_ID_RE.sub(" ", query)
     query = _PRIVATE_LABEL_RE.sub(" ", query)
     query = _ADDRESS_RE.sub(" ", query)
+    for term in settings.private_terms:
+        if term:
+            query = re.sub(re.escape(term), " ", query, flags=re.IGNORECASE)
     query = re.sub(r"[\"'`]{1,3}[^\"'`\n]{40,}[\"'`]{1,3}", " ", query)
     for name in filenames:
         if name and len(name.strip()) >= 4:
@@ -746,5 +848,5 @@ async def run_turn(
         if remaining:
             yield {"type": "delta", "text": remaining}
         yield {"type": "progress", "text": "Answer complete."}
-    except (httpx.HTTPError, ValueError):
-        yield {"type": "warning", "text": "The local model could not complete this answer."}
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ValueError("local model could not complete this answer") from exc

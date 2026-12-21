@@ -59,4 +59,27 @@ describe('General Chat API transport', () => {
       headers: expect.objectContaining({ Authorization: 'Bearer thread-token', Accept: 'application/x-ndjson' }),
     }))
   })
+
+  it('treats an error event as terminal without requiring a done event', async () => {
+    const errorEvent: GeneralTurnEvent = { type: 'error', text: 'The provider stopped before finishing this answer.' }
+    const encoded = new TextEncoder().encode(`${JSON.stringify(errorEvent)}\n`)
+    const read = vi.fn().mockResolvedValueOnce({ value: encoded, done: false })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      body: { getReader: () => ({ read, releaseLock: vi.fn() }) },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const events: GeneralTurnEvent[] = []
+
+    await new GeneralChatApi('thread-token').turn(
+      'thread-1',
+      { message: 'Ask a question', model: 'local-llama', mode: 'auto' },
+      new AbortController().signal,
+      (event) => events.push(event),
+    )
+
+    expect(events).toEqual([errorEvent])
+    expect(read).toHaveBeenCalledTimes(1)
+  })
 })

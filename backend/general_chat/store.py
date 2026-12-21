@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any
 
 THREAD_TTL_SECONDS = 24 * 60 * 60
+MAX_THREADS_PER_OWNER = 50
+MAX_MESSAGES_PER_THREAD = 100
+
+
+class ChatLimitError(ValueError):
+    """A user must delete a thread or start a new one to continue."""
 
 
 class GeneralStore:
@@ -26,6 +32,7 @@ class GeneralStore:
         conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA secure_delete = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(
@@ -114,7 +121,13 @@ class GeneralStore:
         now = int(time.time())
         thread_id = uuid.uuid4().hex
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             self._expire_threads(conn, now)
+            count = conn.execute(
+                "SELECT count(*) FROM threads WHERE owner = ?", (owner,)
+            ).fetchone()[0]
+            if count >= MAX_THREADS_PER_OWNER:
+                raise ChatLimitError("Thread limit reached. Delete an older chat to continue.")
             conn.execute(
                 "INSERT INTO threads(id, owner, title, mode, created_at, updated_at) "
                 "VALUES (?, ?, 'New chat', 'auto', ?, ?)",
@@ -208,6 +221,12 @@ class GeneralStore:
             if thread is None:
                 created = False
             else:
+                # Reserve room for the reply before accepting a new question.
+                count = conn.execute(
+                    "SELECT count(*) FROM messages WHERE thread_id = ?", (thread_id,)
+                ).fetchone()[0]
+                if count + (2 if role == "user" else 1) > MAX_MESSAGES_PER_THREAD:
+                    raise ChatLimitError("Message limit reached. Start a new chat to continue.")
                 conn.execute(
                     "INSERT INTO messages(thread_id, role, content, sources_json, queries_json) "
                     "VALUES (?, ?, ?, ?, ?)",

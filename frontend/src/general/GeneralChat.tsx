@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -38,6 +38,7 @@ interface ChatMessage extends GeneralMessage {
   key: string
   status?: 'streaming' | 'complete' | 'stopped' | 'error'
   warnings?: string[]
+  failureMessage?: string
 }
 
 interface PendingPlan {
@@ -172,12 +173,55 @@ export function GeneralChat({ api }: GeneralChatProps) {
   const [progress, setProgress] = useState('')
   const [pendingPlan, setPendingPlan] = useState<PendingPlan | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [mobileViewport, setMobileViewport] = useState(false)
   const [sessionExpired, setSessionExpired] = useState(false)
   const sessionExpiredRef = useRef(false)
   const streamController = useRef<AbortController | null>(null)
   const threadLoadSequence = useRef(0)
   const fileInput = useRef<HTMLInputElement | null>(null)
   const transcript = useRef<HTMLDivElement | null>(null)
+  const sidebar = useRef<HTMLElement | null>(null)
+  const sidebarCloseButton = useRef<HTMLButtonElement | null>(null)
+  const mobileMenuButton = useRef<HTMLButtonElement | null>(null)
+  const newChatButton = useRef<HTMLButtonElement | null>(null)
+  const composer = useRef<HTMLTextAreaElement | null>(null)
+  const stopButton = useRef<HTMLButtonElement | null>(null)
+  const threadButtons = useRef(new Map<string, HTMLButtonElement>())
+  const restoreComposerFocus = useRef(false)
+  const shouldFollowTranscript = useRef(true)
+  const sidebarInert = mobileViewport && !sidebarOpen
+
+  useLayoutEffect(() => {
+    if (typeof window.matchMedia !== 'function') return
+    const query = window.matchMedia('(max-width: 760px)')
+    const update = () => setMobileViewport(query.matches)
+    update()
+    query.addEventListener('change', update)
+    return () => query.removeEventListener('change', update)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (sidebar.current) sidebar.current.inert = sidebarInert
+  }, [sidebarInert])
+
+  useLayoutEffect(() => {
+    if (mobileViewport && sidebarOpen) sidebarCloseButton.current?.focus()
+  }, [mobileViewport, sidebarOpen])
+
+  useLayoutEffect(() => {
+    if (sending) {
+      stopButton.current?.focus()
+      return
+    }
+    if (!restoreComposerFocus.current) return
+    // React can reuse the focused Stop button as the disabled Send button.
+    // Restore focus before paint, unless the user navigated elsewhere.
+    const active = document.activeElement
+    if (active === document.body || active?.classList.contains('gc-send-button')) {
+      composer.current?.focus()
+    }
+    restoreComposerFocus.current = false
+  }, [sending])
 
   const expireSession = useCallback(() => {
     sessionExpiredRef.current = true
@@ -193,6 +237,11 @@ export function GeneralChat({ api }: GeneralChatProps) {
     setSearch('')
     setPendingPlan(null)
     setError('')
+    setProgress('')
+    setSidebarOpen(false)
+    setSending(false)
+    setPlanning(false)
+    setUploading(false)
   }, [])
 
   const reportApiError = useCallback((apiError: unknown, fallback: string) => {
@@ -240,19 +289,44 @@ export function GeneralChat({ api }: GeneralChatProps) {
 
   useEffect(() => {
     if (sessionExpired) return
-    const check = window.setInterval(() => {
+    let active = true
+    let checking = false
+    const checkSession = () => {
+      if (!active || checking || sessionExpiredRef.current) return
+      checking = true
       void api.getConfig().catch((checkError: unknown) => {
-        if (checkError instanceof GeneralChatApiError && checkError.status === 401) expireSession()
+        if (active && checkError instanceof GeneralChatApiError && checkError.status === 401) expireSession()
+      }).finally(() => {
+        checking = false
       })
-    }, 60_000)
-    return () => window.clearInterval(check)
+    }
+    const checkVisibleSession = () => {
+      if (document.visibilityState === 'visible') checkSession()
+    }
+    const check = window.setInterval(checkVisibleSession, 60_000)
+    window.addEventListener('focus', checkSession)
+    document.addEventListener('visibilitychange', checkVisibleSession)
+    return () => {
+      active = false
+      window.clearInterval(check)
+      window.removeEventListener('focus', checkSession)
+      document.removeEventListener('visibilitychange', checkVisibleSession)
+    }
   }, [api, expireSession, sessionExpired])
 
   const lastContent = detail?.messages[detail.messages.length - 1]?.content
-  useEffect(() => {
+  useLayoutEffect(() => {
+    shouldFollowTranscript.current = true
+  }, [selectedId])
+  useLayoutEffect(() => {
     const node = transcript.current
-    if (node) node.scrollTop = node.scrollHeight
-  }, [detail?.messages.length, lastContent, progress])
+    if (node && shouldFollowTranscript.current) node.scrollTop = node.scrollHeight
+  }, [selectedId, detail?.messages.length, lastContent, progress])
+
+  function trackTranscriptScroll() {
+    const node = transcript.current
+    if (node) shouldFollowTranscript.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64
+  }
 
   const filteredThreads = threads.filter((thread) => thread.title.toLowerCase().includes(search.trim().toLowerCase()))
   const messages = (detail?.id === selectedId ? detail.messages : []) as ChatMessage[]
@@ -281,7 +355,10 @@ export function GeneralChat({ api }: GeneralChatProps) {
     } catch (loadError: unknown) {
       if (threadLoadSequence.current === requestId) reportApiError(loadError, 'That conversation could not be opened.')
     } finally {
-      if (threadLoadSequence.current === requestId) setLoadingThread(false)
+      if (threadLoadSequence.current === requestId) {
+        setLoadingThread(false)
+        if (mobileViewport) requestAnimationFrame(() => composer.current?.focus())
+      }
     }
   }
 
@@ -305,7 +382,7 @@ export function GeneralChat({ api }: GeneralChatProps) {
       setPendingPlan(null)
       setDraft('')
       setSidebarOpen(false)
-      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('.gc-composer-textarea')?.focus())
+      requestAnimationFrame(() => composer.current?.focus())
     } catch (createError: unknown) {
       reportApiError(createError, 'A new conversation could not be created.')
     } finally {
@@ -339,14 +416,24 @@ export function GeneralChat({ api }: GeneralChatProps) {
     try {
       await api.deleteThread(thread.id)
       if (sessionExpiredRef.current) return
+      const deletedIndex = threads.findIndex((item) => item.id === thread.id)
       const next = threads.filter((item) => item.id !== thread.id)
+      const nextByRecent = [...next].sort((a, b) => b.updated_at - a.updated_at)
+      const nextFocusThread = selectedId === thread.id
+        ? nextByRecent[0]
+        : next[Math.min(deletedIndex, next.length - 1)] ?? next[deletedIndex - 1]
       setThreads(next)
       if (selectedId === thread.id) {
-        const nextThread = [...next].sort((a, b) => b.updated_at - a.updated_at)[0]
+        const nextThread = nextByRecent[0]
         setSelectedId(nextThread?.id ?? null)
         setDetail(null)
         if (nextThread) await selectThread(nextThread)
       }
+      requestAnimationFrame(() => {
+        if (sessionExpiredRef.current) return
+        const target = (nextFocusThread && threadButtons.current.get(nextFocusThread.id)) || newChatButton.current
+        target?.focus()
+      })
     } catch (deleteError: unknown) {
       reportApiError(deleteError, 'The conversation could not be deleted.')
     }
@@ -395,14 +482,11 @@ export function GeneralChat({ api }: GeneralChatProps) {
     }
     if (mode === 'deep' && pendingPlan) {
       await runTurn(pendingPlan.threadId, pendingPlan.message, 'deep', pendingPlan.plan)
-      setPendingPlan(null)
-      setDraft('')
       return
     }
     const id = await ensureThread()
     if (!id) return
     await runTurn(id, message, mode)
-    setDraft('')
   }
 
   async function createPlan(message: string) {
@@ -419,7 +503,6 @@ export function GeneralChat({ api }: GeneralChatProps) {
       const result = await api.plan(id, message, model)
       if (sessionExpiredRef.current) return
       setPendingPlan({ threadId: id, message, model, plan: result.plan })
-      setDraft('')
     } catch (planError: unknown) {
       reportApiError(planError, 'A research plan could not be created.')
     } finally {
@@ -429,8 +512,11 @@ export function GeneralChat({ api }: GeneralChatProps) {
   }
 
   async function runTurn(id: string, message: string, turnMode: GeneralMode, plan?: string) {
+    setPendingPlan(null)
+    setDraft('')
     const controller = new AbortController()
     streamController.current = controller
+    restoreComposerFocus.current = true
     setSending(true)
     setError('')
     setProgress(turnMode === 'off' ? 'Thinking through your message…' : 'Getting things ready…')
@@ -476,10 +562,22 @@ export function GeneralChat({ api }: GeneralChatProps) {
         expireSession()
         return
       }
+      const failureMessage = errorMessage(turnError, 'The response could not be completed.')
+      if (turnError instanceof GeneralChatApiError && turnError.status >= 400 && turnError.status < 500) {
+        // A rejected request never started streaming. Roll back only this pair.
+        if (sessionExpiredRef.current) return
+        setDetail((previous) => previous?.id === id
+          ? { ...previous, messages: previous.messages.filter((item) => item !== userMessage && item !== answer) }
+          : previous)
+        setDraft(draft || message)
+        setPendingPlan(pendingPlan)
+        setError(failureMessage)
+        return
+      }
       setDetail((previous) => previous?.id === id
-        ? updateAnswer(previous, answer.key, (current) => ({ ...current, status: stopped ? 'stopped' : 'error' }))
+        ? updateAnswer(previous, answer.key, (current) => ({ ...current, status: stopped ? 'stopped' : 'error', ...(!stopped ? { failureMessage } : {}) }))
         : previous)
-      if (!stopped) setError(errorMessage(turnError, 'The response could not be completed.'))
+      if (!stopped) setError(failureMessage)
     } finally {
       if (streamController.current === controller) streamController.current = null
       setSending(false)
@@ -500,14 +598,20 @@ export function GeneralChat({ api }: GeneralChatProps) {
         return { ...current, sources: current.sources.some((item) => item.id === source.id) ? current.sources : [...current.sources, source] }
       }
       if (event.type === 'warning') return { ...current, warnings: [...(current.warnings ?? []), event.text] }
-      if (event.type === 'error') return { ...current, content: current.content || event.text, status: 'error' }
+      if (event.type === 'error') return { ...current, status: 'error', failureMessage: event.text || 'The response could not be completed.' }
       if (event.type === 'done') return { ...current, status: current.status === 'error' ? 'error' : 'complete' }
       return current
     }) : previous)
   }
 
   function stopTurn() {
+    restoreComposerFocus.current = true
     streamController.current?.abort()
+  }
+
+  function closeSidebar() {
+    setSidebarOpen(false)
+    if (mobileViewport) requestAnimationFrame(() => mobileMenuButton.current?.focus())
   }
 
   const files = detail?.id === selectedId ? detail.files : []
@@ -524,20 +628,19 @@ export function GeneralChat({ api }: GeneralChatProps) {
 
   return (
     <div className={`gc-app${sidebarOpen ? ' gc-sidebar-open' : ''}`}>
-      <aside className="gc-sidebar" aria-label="General Chat navigation">
+      <aside ref={sidebar} className="gc-sidebar" aria-label="General Chat navigation" aria-hidden={sidebarInert}>
         <div className="gc-brand-row">
           <div className="gc-brand-mark" aria-hidden="true"><Sparkles size={18} strokeWidth={2.1} /></div>
           <span className="gc-brand-name">Meridian</span>
           <span className="gc-brand-product">GENERAL</span>
-          <button className="gc-icon-button gc-sidebar-collapse" type="button" onClick={() => setSidebarOpen(false)} aria-label="Close conversation list">
+          <button ref={sidebarCloseButton} className="gc-icon-button gc-sidebar-collapse" type="button" onClick={closeSidebar} aria-label="Close conversation list">
             <PanelLeftClose size={17} />
           </button>
         </div>
 
-        <button className="gc-new-chat" type="button" onClick={() => void createConversation()} disabled={sending || planning}>
+        <button ref={newChatButton} className="gc-new-chat" type="button" onClick={() => void createConversation()} disabled={sending || planning}>
           <MessageSquarePlus size={17} />
           <span>New conversation</span>
-          <span className="gc-new-shortcut">⌘ K</span>
         </button>
 
         <label className="gc-search-field">
@@ -555,7 +658,17 @@ export function GeneralChat({ api }: GeneralChatProps) {
           )}
           {filteredThreads.map((thread) => (
             <div className={`gc-thread-row${thread.id === selectedId ? ' is-active' : ''}`} key={thread.id}>
-              <button type="button" className="gc-thread-select" onClick={() => void selectThread(thread)} disabled={sending || planning || uploading} aria-current={thread.id === selectedId ? 'page' : undefined}>
+              <button
+                ref={(node) => {
+                  if (node) threadButtons.current.set(thread.id, node)
+                  else threadButtons.current.delete(thread.id)
+                }}
+                type="button"
+                className="gc-thread-select"
+                onClick={() => void selectThread(thread)}
+                disabled={sending || planning || uploading}
+                aria-current={thread.id === selectedId ? 'page' : undefined}
+              >
                 <span className="gc-thread-icon"><MessageSquarePlus size={15} /></span>
                 <span className="gc-thread-text"><span>{thread.title || 'New conversation'}</span><small>{displayDate(thread.updated_at)}</small></span>
               </button>
@@ -579,7 +692,7 @@ export function GeneralChat({ api }: GeneralChatProps) {
       <main className="gc-main">
         <header className="gc-topbar">
           <div className="gc-topbar-left">
-            <button className="gc-icon-button gc-mobile-menu" type="button" onClick={() => setSidebarOpen((open) => !open)} aria-label="Open conversation list" aria-expanded={sidebarOpen}>
+            <button ref={mobileMenuButton} className="gc-icon-button gc-mobile-menu" type="button" onClick={() => setSidebarOpen((open) => !open)} aria-label="Open conversation list" aria-expanded={sidebarOpen}>
               <Menu size={19} />
             </button>
             <div className="gc-title-block">
@@ -607,7 +720,7 @@ export function GeneralChat({ api }: GeneralChatProps) {
 
         <div className="gc-content-shell">
           {error && <div className="gc-error-banner" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></button></div>}
-          <section className={`gc-transcript${messages.length === 0 ? ' is-empty' : ''}`} ref={transcript} aria-label="Conversation" aria-live="polite">
+          <section className={`gc-transcript${messages.length === 0 ? ' is-empty' : ''}`} ref={transcript} onScroll={trackTranscriptScroll} aria-label="Conversation">
             {loadingThread ? (
               <div className="gc-loading-state"><span className="gc-loader" /> Opening conversation…</div>
             ) : messages.length === 0 ? (
@@ -618,7 +731,10 @@ export function GeneralChat({ api }: GeneralChatProps) {
                 <p>Bring a question, a file, or a half-formed idea. We’ll work it through together.</p>
                 <div className="gc-starter-grid">
                   {STARTERS.map((starter, index) => (
-                    <button key={starter.title} className="gc-starter-card" type="button" onClick={() => setDraft(starter.prompt)}>
+                    <button key={starter.title} className="gc-starter-card" type="button" onClick={() => {
+                      setDraft(starter.prompt)
+                      setPendingPlan(null)
+                    }}>
                       <span className={`gc-starter-icon starter-${index}`} aria-hidden="true">{index === 0 ? <Sparkles size={17} /> : index === 1 ? <ArrowDown size={17} /> : <Globe2 size={17} />}</span>
                       <span>{starter.title}</span>
                       <ArrowUp className="gc-starter-arrow" size={14} />
@@ -639,9 +755,9 @@ export function GeneralChat({ api }: GeneralChatProps) {
                       {message.content ? <ChatContent content={message.content} sources={message.sources} /> : message.status === 'streaming' ? (
                         <div className="gc-thinking"><span /><span /><span /> <span className="gc-thinking-label">Thinking</span></div>
                       ) : null}
-                      {message.status === 'streaming' && progress && <div className="gc-progress-line"><span className="gc-progress-pulse" />{progress}</div>}
-                      {message.status === 'stopped' && <div className="gc-stopped-note">Response stopped</div>}
-                      {message.status === 'error' && !error && <div className="gc-stopped-note">The response ended early.</div>}
+                      {message.status === 'streaming' && progress && <div className="gc-progress-line" role="status" aria-live="polite"><span className="gc-progress-pulse" />{progress}</div>}
+                      {message.status === 'stopped' && <div className="gc-stopped-note" role="status" aria-live="polite">Response stopped.</div>}
+                      {message.status === 'error' && <div className="gc-stopped-note" role="status" aria-live="polite">{message.failureMessage || 'The response ended early. You can try again.'}</div>}
                       {message.warnings?.map((warning, index) => <div className="gc-warning-note" key={`${warning}-${index}`}>{warning}</div>)}
                       {message.queries.length > 0 && <details className="gc-research-activity">
                         <summary><span className="gc-activity-pulse" /> Research activity <span className="gc-activity-count">{message.queries.length} {message.queries.length === 1 ? 'query' : 'queries'}</span><ChevronDown size={14} className="gc-details-chevron" /></summary>
@@ -662,7 +778,6 @@ export function GeneralChat({ api }: GeneralChatProps) {
                 <textarea aria-label="Edit research plan" value={pendingPlan.plan} onChange={(event) => setPendingPlan({ ...pendingPlan, plan: event.target.value })} rows={4} />
                 <div className="gc-plan-actions"><span>Only focused search queries leave this workspace.</span><button type="button" className="gc-plan-start" onClick={() => {
                   void runTurn(pendingPlan.threadId, pendingPlan.message, 'deep', pendingPlan.plan)
-                  setPendingPlan(null)
                 }}><Search size={15} /> Start research</button></div>
               </section>
             )}
@@ -673,13 +788,17 @@ export function GeneralChat({ api }: GeneralChatProps) {
 
             <form className={`gc-composer${sending ? ' is-sending' : ''}`} onSubmit={(event) => void submitMessage(event)}>
               <textarea
+                ref={composer}
                 className="gc-composer-textarea"
                 aria-label="Message General Chat"
                 placeholder={pendingPlan ? 'Ready to start the research…' : 'Ask anything, or attach a file to start…'}
                 value={draft}
-                onChange={(event) => setDraft(event.target.value)}
+                onChange={(event) => {
+                  setDraft(event.target.value)
+                  setPendingPlan(null)
+                }}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                     event.preventDefault()
                     event.currentTarget.form?.requestSubmit()
                   }
@@ -705,7 +824,7 @@ export function GeneralChat({ api }: GeneralChatProps) {
                     </select><ChevronDown size={13} aria-hidden="true" />
                   </label>
                 </div>
-                {sending ? <button className="gc-send-button gc-stop-button" type="button" onClick={stopTurn} aria-label="Stop response"><StopCircle size={17} /><span>Stop</span></button> : (
+                {sending ? <button ref={stopButton} className="gc-send-button gc-stop-button" type="button" onClick={stopTurn} aria-label="Stop response"><StopCircle size={17} /><span>Stop</span></button> : (
                   <button className="gc-send-button" type="submit" disabled={!draft.trim() || loading || planning || uploading || !config || !model} aria-label="Send message">
                     {planning ? <span className="gc-mini-loader" /> : pendingPlan ? <Search size={17} /> : <ArrowUp size={17} />}
                   </button>
@@ -720,7 +839,7 @@ export function GeneralChat({ api }: GeneralChatProps) {
           </div>
         </div>
       </main>
-      {sidebarOpen && <button className="gc-sidebar-backdrop" type="button" aria-label="Close conversation list" onClick={() => setSidebarOpen(false)} />}
+      {sidebarOpen && <button className="gc-sidebar-backdrop" type="button" aria-label="Close conversation list" onClick={closeSidebar} />}
     </div>
   )
 }

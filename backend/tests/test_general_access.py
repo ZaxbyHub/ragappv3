@@ -5,7 +5,8 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 
-from app.api.routes.general_access import capabilities, launch
+from app.api.routes.general_access import capabilities
+from app.api.routes.general_access import launch as launch_route
 from app.api.routes.settings import SettingsUpdate, _redact_infra_for_non_admin
 from app.config import settings
 from app.general_access import (
@@ -43,6 +44,7 @@ def deployment(tmp_path, monkeypatch):
     else:
         # Windows CI exercises the same grant policy without the Linux transport.
         monkeypatch.setattr(auth, "read_grant", resolve_grant)
+        monkeypatch.setattr("app.api.routes.general_access.broker_available", lambda: True)
         try:
             yield
         finally:
@@ -51,6 +53,11 @@ def deployment(tmp_path, monkeypatch):
 
 def bearer(token):
     return Request({"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode())]})
+
+
+def launch(response, epoch, user, csrf):
+    request = Request({"type": "http", "headers": []})
+    return asyncio.run(launch_route(response, request, epoch, user, csrf, None))
 
 
 def test_isolated_grant_scope_and_revocation(deployment):
@@ -107,7 +114,7 @@ def test_gate_and_admin_only_endpoint(deployment, monkeypatch):
 
 
 def test_revocation_during_authentication_prevents_late_issue(deployment):
-    from app.api.deps import get_current_active_user
+    from app.api.deps import get_current_active_user, get_db
     from app.api.routes.general_access import router
     from app.security import csrf_protect
 
@@ -119,6 +126,7 @@ def test_revocation_during_authentication_prevents_late_issue(deployment):
     app.include_router(router)
     app.dependency_overrides[get_current_active_user] = concurrent_logout
     app.dependency_overrides[csrf_protect] = lambda: "csrf"
+    app.dependency_overrides[get_db] = lambda: None
     with TestClient(app) as client:
         result = client.post("/general-chat/launch")
     assert result.status_code == 409
@@ -142,3 +150,106 @@ def test_invalidation_clears_active_state_before_advancing_grant_epoch(monkeypat
     monkeypatch.setattr(general_access, "revoke", observe_at_revocation)
     deps.invalidate_active_user_cache(42)
     assert observed == [(42, False, 1)]
+
+
+def test_user_generation_isolated_and_global_revocation():
+    from app.general_access import issue
+
+    before = generation()
+    revoke(2)
+    assert issue(1, ENDPOINT, before) is not None
+    assert issue(2, ENDPOINT, before) is None
+    before = generation()
+    revoke()
+    assert issue(1, ENDPOINT, before) is None
+
+
+def test_profile_only_invalidation_keeps_grant():
+    import hashlib
+
+    from app.api.deps import invalidate_active_user_cache
+    from app.general_access import issue
+
+    token = issue(42, ENDPOINT, generation())
+    invalidate_active_user_cache(42, revoke_grants=False)
+    assert resolve_grant(hashlib.sha256(token.encode()).digest()) is not None
+    invalidate_active_user_cache(42)
+    assert resolve_grant(hashlib.sha256(token.encode()).digest()) is None
+
+
+def test_settings_change_revokes_existing_grants(deployment, monkeypatch):
+    import hashlib
+
+    from app.api.routes.settings import _apply_validated_settings
+    from app.general_access import issue
+
+    token = issue(42, ENDPOINT, generation())
+    monkeypatch.setattr(settings, "general_chat_enabled", True)
+    _apply_validated_settings({"general_chat_enabled": False})
+    assert resolve_grant(hashlib.sha256(token.encode()).digest()) is None
+
+
+def test_launch_audit_excludes_grant_and_endpoint(deployment, monkeypatch):
+    events = []
+
+    async def record(_db, **event):
+        events.append(event)
+
+    monkeypatch.setattr("app.api.routes.general_access.safe_record_security_event", record)
+    grant = launch(Response(), generation(), {"id": 42}, "csrf")
+    assert len(events) == 1
+    assert events[0]["event_type"] == "general_chat.launch"
+    assert grant["token"] not in repr(events)
+    assert ENDPOINT not in repr(events)
+
+
+def test_broker_bind_failure_does_not_abort_lifespan(monkeypatch, tmp_path):
+    from app.general_access import broker_available
+
+    monkeypatch.setenv("GENERAL_CHAT_GRANTS", str(tmp_path))
+    monkeypatch.setattr(settings, "users_enabled", True)
+    monkeypatch.setattr(settings, "general_chat_enabled", True)
+
+    async def fail_bind(*_args, **_kwargs):
+        raise OSError("bind failed")
+
+    monkeypatch.setattr(asyncio, "start_unix_server", fail_bind, raising=False)
+
+    async def check():
+        async with serve_grants():
+            assert not broker_available()
+
+    asyncio.run(check())
+
+
+def test_broker_starts_after_runtime_enable(monkeypatch, tmp_path):
+    from app.general_access import broker_available
+
+    monkeypatch.setenv("GENERAL_CHAT_GRANTS", str(tmp_path))
+    monkeypatch.setattr(settings, "users_enabled", True)
+    monkeypatch.setattr(settings, "general_chat_enabled", False)
+
+    class Server:
+        def is_serving(self):
+            return True
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def bind(*_args, **_kwargs):
+        return Server()
+
+    monkeypatch.setattr(asyncio, "start_unix_server", bind, raising=False)
+
+    async def check():
+        async with serve_grants():
+            assert not broker_available()
+            settings.general_chat_enabled = True
+            async with asyncio.timeout(3):
+                while not broker_available():
+                    await asyncio.sleep(0.05)
+
+    asyncio.run(check())

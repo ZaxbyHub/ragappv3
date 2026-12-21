@@ -119,7 +119,7 @@ def _get_active_user_cache_ttl() -> int | float:
     return 0
 
 
-def invalidate_active_user_cache(user_id: int) -> None:
+def invalidate_active_user_cache(user_id: int, *, revoke_grants: bool = True) -> None:
     """Remove cached active-user state for ``user_id``.
 
     After successful writes, invalidate the user's account state and chat grants.
@@ -131,7 +131,8 @@ def invalidate_active_user_cache(user_id: int) -> None:
     with _ACTIVE_USER_CACHE_LOCK:
         _ACTIVE_USER_CACHE.pop(cache_key, None)
         _ACTIVE_USER_CACHE_GENERATION += 1
-    revoke(user_id)
+    if revoke_grants:
+        revoke(user_id)
 
 
 # Lazy imports — services are only loaded when their getter is actually called.

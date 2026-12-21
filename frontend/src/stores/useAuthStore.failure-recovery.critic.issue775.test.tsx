@@ -201,7 +201,7 @@ describe("useAuthStore failure recovery", () => {
     const physical = deferred<{ data: unknown }>();
     authenticatedState();
     transport.post.mockImplementation((path: string) => {
-      if (path.endsWith("/auth/logout")) return physical.promise;
+      if (path.endsWith("/auth/refresh/logout")) return physical.promise;
       return Promise.reject(new Error(`unexpected POST ${path}`));
     });
     vi.useFakeTimers();
@@ -239,7 +239,7 @@ describe("useAuthStore failure recovery", () => {
     const physical = deferred<{ data: unknown }>();
     authenticatedState();
     transport.post.mockImplementation((path: string) => {
-      if (path.endsWith("/auth/logout")) return physical.promise;
+      if (path.endsWith("/auth/refresh/logout")) return physical.promise;
       return Promise.reject(new Error(`unexpected POST ${path}`));
     });
 
