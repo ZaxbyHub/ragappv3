@@ -1,7 +1,7 @@
 """Enforce request limits before multipart parsing and recheck long-lived grants."""
 import asyncio
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -46,7 +46,8 @@ class ChatBoundary:
                 if hasattr(request.state, "donsetch_url"):
                     try:
                         await asyncio.to_thread(current_user, request)
-                    except HTTPException:
+                    except Exception:
+                        # A lost recheck must not leave an unmonitored request running.
                         task.cancel()
                         return
 

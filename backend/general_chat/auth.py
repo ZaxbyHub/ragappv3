@@ -27,8 +27,11 @@ def current_user(request: Request) -> str:
         row = read_grant(hashlib.sha256(token.encode()).digest())
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "Sign-in unavailable") from exc
-    if not row:
+    if row is None:
         raise HTTPException(401, "Reopen General Chat from Meridian")
+    if (not isinstance(row, list) or len(row) != 2
+            or not all(isinstance(value, str) for value in row) or not row[0].strip()):
+        raise HTTPException(503, "Sign-in unavailable")
     subject, endpoint = row
     if endpoint and endpoint not in settings.endpoints:
         raise HTTPException(503, "Research endpoint unavailable")

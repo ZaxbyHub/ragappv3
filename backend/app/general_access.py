@@ -54,9 +54,15 @@ def grant_file() -> Path | None:
 
 def launch_origin() -> str:
     origin = os.getenv("GENERAL_CHAT_ORIGIN", "")
-    parts = urlsplit(origin)
-    if (parts.scheme != "https" or not parts.hostname or "@" in origin
-            or origin != f"https://{parts.netloc}" or "\\" in origin):
+    if not origin.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in origin):
+        return ""
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return ""
+    if (parts.scheme != "https" or not parts.hostname or port == 0 or origin.endswith(":")
+            or origin != f"https://{parts.netloc}" or any(c in origin for c in "@%\\")):
         return ""
     return origin
 

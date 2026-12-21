@@ -120,9 +120,8 @@ def _get_active_user_cache_ttl() -> int | float:
 
 
 def invalidate_active_user_cache(user_id: int, *, revoke_grants: bool = True) -> None:
-    """Remove cached active-user state for ``user_id``.
-
-    After successful writes, invalidate the user's account state and chat grants.
+    """Clear the active-user cache and revoke chat grants after security changes.
+    Profile-only edits can preserve grants by passing revoke_grants=False.
     """
     global _ACTIVE_USER_CACHE_GENERATION
     cache_key = _build_active_user_cache_key(user_id)

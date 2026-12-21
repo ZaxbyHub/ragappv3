@@ -765,9 +765,8 @@ async def logout(
     """Logout and revoke refresh token and current access token."""
     audit_user = None
 
-    # Issue #1068: the Bearer denial commits, the _logout_db session-delete
-    # commit, and the auth.logout audit tail form ONE drained unit — a
-    # cancellation delivered exactly at the session-delete commit await
+    # Issue #1068: bearer denial, session deletion and the logout audit form
+    # one drained unit. Cancellation at the session-delete commit await
     # (after the denial mutations are already durable) is absorbed until the
     # audit row is written, then re-raised. The try/except around _logout_db
     # stays verbatim INSIDE the unit, preserving logout's site-specific

@@ -161,7 +161,9 @@ roles, not capacity claims.
   pool-free even while the pool is exhausted (issue #549 C02).
 - Exempt POST routes: the admin toggle (`/api/admin/maintenance`) and the
   auth routes (`/api/auth/login`, `/api/auth/refresh`, `/api/auth/logout`,
-  `/api/auth/change-password`) — a window longer than the access-token
+  `/api/auth/refresh/logout`, `/api/auth/change-password`). Browsers use
+  the refresh-scoped logout route to revoke their session during maintenance.
+  A window longer than the access-token
   lifetime no longer locks every user out (issue #549 C01), and a user
   flagged for a forced password change can complete that change during a
   window (issue #731). Registration stays blocked: a window is a data freeze

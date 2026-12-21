@@ -116,7 +116,7 @@ def test_maintenance_full_exemption_matrix() -> None:
     mw_open = _middleware(True)
     mw_closed = _middleware(False)
 
-    # The five mounted POST exemptions of today's _EXEMPT_POST_PATHS, under
+    # The mounted POST exemptions, including both logout routes, under
     # BOTH open and closed windows: open -> allowed; closed (no window) is
     # not this middleware's concern beyond pass-through of blocked methods.
     exempt_post = [
@@ -124,6 +124,7 @@ def test_maintenance_full_exemption_matrix() -> None:
         "/api/auth/login",
         "/api/auth/refresh",
         "/api/auth/logout",
+        "/api/auth/refresh/logout",
         "/api/auth/change-password",
     ]
     for path in exempt_post:
@@ -146,6 +147,9 @@ def test_maintenance_full_exemption_matrix() -> None:
     # is NOT ops-exempt (exactly like today's _EXEMPT_POST_PATHS, which held
     # only mounted spellings).
     assert asyncio.run(_dispatch(mw_open, "POST", "/auth/refresh")) != "allowed"
+    assert asyncio.run(_dispatch(mw_open, "POST", "/auth/refresh/logout")) != "allowed"
+    assert asyncio.run(_dispatch(mw_open, "DELETE", "/api/auth/refresh/logout")) != "allowed"
+    assert asyncio.run(_dispatch(mw_open, "POST", "/api/auth/refresh/sessions")) != "allowed"
     # A blocked method on a recovery path is NOT exempt (method-aware)
     assert asyncio.run(_dispatch(mw_open, "PATCH", "/api/auth/change-password")) != "allowed"
     # With no window everything passes

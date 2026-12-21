@@ -21,7 +21,8 @@ def test_boundary_rejects_oversize_body_before_processing():
 
 
 @pytest.mark.asyncio
-async def test_boundary_stops_running_turn_on_revocation(monkeypatch):
+@pytest.mark.parametrize("path,unexpected", [("/turn", False), ("/turn", True), ("/plan", True)])
+async def test_boundary_stops_running_turn_on_revocation(monkeypatch, path, unexpected):
     from fastapi import HTTPException
 
     from general_chat import boundary
@@ -36,10 +37,12 @@ async def test_boundary_stops_running_turn_on_revocation(monkeypatch):
             stopped.set()
 
     def revoked(request):
+        if unexpected:
+            raise RuntimeError("broker recheck unavailable")
         raise HTTPException(401)
 
     monkeypatch.setattr(boundary, "current_user", revoked)
-    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+    scope = {"type": "http", "method": "POST", "path": path, "state": {},
              "headers": [(b"content-length", b"1")]}
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, None), 5)

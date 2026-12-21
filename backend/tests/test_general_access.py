@@ -1,5 +1,6 @@
 """Exercise live grant checks over the deployment socket where supported."""
 import asyncio
+import json
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -43,7 +44,10 @@ def deployment(tmp_path, monkeypatch):
             yield
     else:
         # Windows CI exercises the same grant policy without the Linux transport.
-        monkeypatch.setattr(auth, "read_grant", resolve_grant)
+        def read_wire_grant(digest):
+            return json.loads(json.dumps(resolve_grant(digest)))
+
+        monkeypatch.setattr(auth, "read_grant", read_wire_grant)
         monkeypatch.setattr("app.api.routes.general_access.broker_available", lambda: True)
         try:
             yield
@@ -99,6 +103,29 @@ def test_broker_outage_fails_closed(deployment, monkeypatch, tmp_path):
     with pytest.raises(HTTPException) as unavailable:
         current_user(request)
     assert unavailable.value.status_code == 503
+
+
+@pytest.mark.parametrize("row", [[], {}, 1, "42", ["42"], ["42", 7], [42, ""], ["", ""], ["42", "", ""]])
+def test_malformed_broker_rows_deny_access(deployment, monkeypatch, row):
+    monkeypatch.setattr(auth, "read_grant", lambda _digest: row)
+    request = bearer("x" * 43)
+    with pytest.raises(HTTPException) as denied:
+        current_user(request)
+    assert denied.value.status_code == 503
+    assert not hasattr(request.state, "donsetch_url")
+
+
+@pytest.mark.parametrize("host", [
+    "[::1", "chat.example.org:bad", "chat.example.org:65536", "chat.example.org:0",
+    "chat.example.org:", "chat\t.example.org", "chat example.org", "chât.example.org",
+    "%65xample.org", "user@chat.example.org", "chat.example.org/path",
+])
+def test_invalid_chat_origin_disables_capabilities_and_launch(deployment, monkeypatch, host):
+    monkeypatch.setenv("GENERAL_CHAT_ORIGIN", "https://" + host)
+    assert capabilities({"id": 42}) == {"enabled": False}
+    with pytest.raises(HTTPException) as unavailable:
+        launch(Response(), generation(), {"id": 42}, "csrf")
+    assert unavailable.value.status_code == 404
 
 
 def test_gate_and_admin_only_endpoint(deployment, monkeypatch):
