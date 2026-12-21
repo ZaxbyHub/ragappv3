@@ -947,6 +947,8 @@ class Settings(BaseSettings):
     # PR 1 subset. Compile/model-routing limits below this block (issue #436)
     # complete the SPEC.md §15 settings table.
     draft_room_enabled: bool = False
+    general_chat_enabled: bool = False
+    donsetch_url: str = ""
     """Master switch for Draft Room. Default False: every mutating route (create, edit, upload, compile, Ready, promote, single-input delete) returns 503 draft_room_disabled, while capability discovery, owner list/read/export, job cancel, revision export, and whole-draft delete stay available for cleanup."""
     draft_max_inputs: int = 10
     """Maximum number of uploaded inputs per Draft Room project."""

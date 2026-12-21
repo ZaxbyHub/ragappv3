@@ -1,0 +1,367 @@
+"""Behavioral tests for the isolated General Chat service API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+
+def test_boundary_rejects_oversize_body_before_processing():
+    from general_chat.boundary import ChatBoundary
+
+    with TestClient(ChatBoundary(FastAPI())) as client:
+        response = client.post("/api/general/threads", content=b"x" * (512 * 1024 + 1))
+        assert response.status_code == 413
+        assert response.json() == {"detail": "Invalid request size"}
+        assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_boundary_stops_running_turn_on_revocation(monkeypatch):
+    from fastapi import HTTPException
+
+    from general_chat import boundary
+
+    stopped = asyncio.Event()
+
+    async def stream(scope, receive, send):
+        scope["state"]["donsetch_url"] = ""
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    def revoked(request):
+        raise HTTPException(401)
+
+    monkeypatch.setattr(boundary, "current_user", revoked)
+    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+             "headers": [(b"content-length", b"1")]}
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, None), 5)
+    assert stopped.is_set()
+
+
+@pytest.fixture
+def service(monkeypatch, tmp_path):
+    from general_chat import files as general_files
+    from general_chat import main as general_main
+    from general_chat.auth import current_user
+    from general_chat.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "models", ("test-model",))
+    monkeypatch.setattr(settings, "model_url", "http://model.test")
+    monkeypatch.setattr(settings, "donsetch_url", "http://donsetch.test")
+    if hasattr(settings, "parser_url"):
+        monkeypatch.setattr(settings, "parser_url", "http://parser.test")
+
+    user = {"id": "alice"}
+    app = FastAPI()
+    app.include_router(general_main.router)
+    app.dependency_overrides[current_user] = lambda: user["id"]
+    with TestClient(app) as client:
+        yield client, user, general_main, general_files, tmp_path
+    app.dependency_overrides.clear()
+
+
+def test_config_and_thread_access_are_authenticated_and_owner_scoped(service):
+    client, user, _main, _files, _data_dir = service
+
+    config = client.get("/api/general/config")
+    assert config.status_code == 200
+    assert config.json() == {"models": ["test-model"], "web_available": True}
+
+    created = client.post("/api/general/threads", json={})
+    assert created.status_code == 200
+    thread = created.json()
+    assert set(thread) == {"id", "title", "mode", "updated_at"}
+    assert thread["mode"] == "auto"
+    assert isinstance(thread["updated_at"], int)
+
+    user["id"] = "bob"
+    assert client.get(f"/api/general/threads/{thread['id']}").status_code == 404
+    assert client.delete(f"/api/general/threads/{thread['id']}").status_code == 404
+
+
+def test_file_upload_stores_only_extracted_text(service, monkeypatch):
+    client, _user, _main, general_files, data_dir = service
+
+    async def extract(_parser_url, name, content):
+        assert name == "notes.txt"
+        assert content == b"private source text"
+        return "private source text"
+
+    monkeypatch.setattr(general_files, "_extract_with_parser", extract)
+    thread_id = client.post("/api/general/threads", json={}).json()["id"]
+    uploaded = client.post(
+        f"/api/general/threads/{thread_id}/files",
+        files={"file": ("notes.txt", b"private source text", "text/plain")},
+    )
+    assert uploaded.status_code == 200
+    file_record = uploaded.json()
+    assert file_record["name"] == "notes.txt"
+    assert isinstance(file_record["id"], int)
+
+    detail = client.get(f"/api/general/threads/{thread_id}").json()
+    assert detail["files"] == [file_record]
+    assert "private source text" not in json.dumps(detail)
+    assert not list(data_dir.rglob("notes.txt"))
+
+    deleted = client.delete(
+        f"/api/general/threads/{thread_id}/files/{file_record['id']}"
+    )
+    assert deleted.status_code == 200
+    assert client.get(f"/api/general/threads/{thread_id}").json()["files"] == []
+
+
+def test_plan_and_turn_persist_ndjson_events(service, monkeypatch):
+    client, _user, general_main, _files, _data_dir = service
+    thread_id = client.post("/api/general/threads", json={}).json()["id"]
+    plan_args = {}
+
+    async def make_plan(**kwargs):
+        plan_args.update(kwargs)
+        return "Compare the two suppliers and cite current prices."
+
+    async def run_turn(**kwargs):
+        assert kwargs["history"] == []
+        assert kwargs["message"] == "Compare these suppliers"
+        yield {"type": "progress", "text": "Searching"}
+        yield {"type": "query", "text": "supplier prices"}
+        yield {
+            "type": "source",
+            "id": 7,
+            "title": "Supplier price list",
+            "url": "https://example.test/prices",
+        }
+        yield {"type": "delta", "text": "Supplier A is less expensive."}
+
+    monkeypatch.setattr(general_main, "make_plan", make_plan)
+    monkeypatch.setattr(general_main, "run_turn", run_turn)
+    planned = client.post(
+        f"/api/general/threads/{thread_id}/plan",
+        json={"message": "Compare suppliers", "model": "test-model", "mode": "deep"},
+    )
+    assert planned.status_code == 200
+    assert planned.json() == {"plan": "Compare the two suppliers and cite current prices."}
+    assert plan_args["files"] == []
+
+    response = client.post(
+        f"/api/general/threads/{thread_id}/turn",
+        json={
+            "message": "Compare these suppliers",
+            "model": "test-model",
+            "mode": "auto",
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert [event["type"] for event in events] == [
+        "progress",
+        "query",
+        "source",
+        "delta",
+        "done",
+    ]
+    detail = client.get(f"/api/general/threads/{thread_id}").json()
+    assert [message["role"] for message in detail["messages"]] == ["user", "assistant"]
+    assert detail["messages"][1]["content"] == "Supplier A is less expensive."
+    assert detail["messages"][1]["sources"] == [
+        {
+            "id": 7,
+            "title": "Supplier price list",
+            "url": "https://example.test/prices",
+        }
+    ]
+    assert detail["messages"][1]["queries"] == ["supplier prices"]
+
+
+def test_stream_error_is_bounded_and_does_not_log_provider_exception(
+    service, monkeypatch, caplog
+):
+    client, _user, general_main, _files, _data_dir = service
+    thread_id = client.post("/api/general/threads", json={}).json()["id"]
+
+    async def broken_turn(**_kwargs):
+        raise RuntimeError("provider returned private response payload")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(general_main, "run_turn", broken_turn)
+    response = client.post(
+        f"/api/general/threads/{thread_id}/turn",
+        json={"message": "Hello", "model": "test-model", "mode": "off"},
+    )
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert events == [{"type": "error", "text": "The response could not be completed."}]
+    assert "private response payload" not in response.text
+    assert "private response payload" not in caplog.text
+
+
+def test_expired_threads_are_purged_without_a_user_request(tmp_path):
+    import sqlite3
+    import time
+
+    from general_chat.store import THREAD_TTL_SECONDS, GeneralStore
+
+    store = GeneralStore(tmp_path)
+    thread = store.create_thread("alice")
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "UPDATE threads SET updated_at = ? WHERE id = ?",
+            (int(time.time()) - THREAD_TTL_SECONDS - 1, thread["id"]),
+        )
+
+    assert store.purge_expired() == 1
+    assert store.get_thread("alice", thread["id"]) is None
+
+
+@pytest.mark.asyncio
+async def test_deletion_cancels_planner_and_blocks_new_generation(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    from general_chat import main
+
+    monkeypatch.setattr(main.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(main.settings, "models", ("local",))
+    thread_id = main._store().create_thread("alice")["id"]
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def plan(**kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(main, "make_plan", plan)
+    body = main.PlanRequest(message="Compare", model="local", mode="deep")
+    task = asyncio.create_task(main.plan_thread(thread_id, body, "alice"))
+    await asyncio.wait_for(started.wait(), 3)
+    async with main._deletion("alice", thread_id):
+        assert stopped.is_set()
+        with pytest.raises(HTTPException) as busy:
+            await main.plan_thread(thread_id, body, "alice")
+        assert busy.value.status_code == 409
+    with pytest.raises(HTTPException) as cancelled:
+        await task
+    assert cancelled.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["user", "assistant"])
+async def test_delete_drains_sqlite_after_waiter_cancellation(role):
+    import threading
+
+    from general_chat import main
+
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    events = []
+
+    class Store:
+        def append_message(self, owner, thread_id, message_role, content):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            events.append(message_role)
+
+    async def delete():
+        async with main._deletion("alice", "thread"):
+            events.append("deleted")
+
+    writer = asyncio.create_task(main._append(Store(), "alice", "thread", role, "text"))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        writer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        deletion = asyncio.create_task(delete())
+        await asyncio.sleep(0)
+        assert not deletion.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(deletion, 3)
+    assert events == [role, "deleted"]
+    assert ("alice", "thread") not in main._pending_writes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["turn", "write"])
+async def test_cancelled_delete_keeps_exclusion_during_cleanup(monkeypatch, phase):
+    from general_chat import main
+
+    key = ("alice", "thread")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    events = []
+
+    async def cleanup(owner, thread_id):
+        entered.set()
+        if phase == "turn":
+            await release.wait()
+
+    monkeypatch.setattr(main, "_cancel_thread_turn", cleanup)
+    if phase == "write":
+        writer = asyncio.create_task(release.wait())
+        monkeypatch.setitem(main._pending_writes, key, {writer})
+
+    def remove(owner, thread_id):
+        events.append((owner, thread_id))
+
+    deletion = asyncio.create_task(main._delete_record(remove, *key))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        for _ in range(2):
+            deletion.cancel()
+            await asyncio.sleep(0)
+            assert key in main._deleting
+            assert not deletion.done()
+            assert not events
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(deletion, 3)
+    assert events == [key]
+    assert key not in main._deleting
+
+
+@pytest.mark.asyncio
+async def test_cancelled_delete_blocks_planning_until_commit(monkeypatch):
+    import threading
+
+    from fastapi import HTTPException
+
+    from general_chat import main
+
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(main.settings, "models", ("local",))
+
+    def remove(owner, thread_id, file_id):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return True
+
+    deletion = asyncio.create_task(main._delete_record(remove, "alice", "thread", 1))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        deletion.cancel()
+        await asyncio.sleep(0)
+        assert not deletion.done()
+        body = main.PlanRequest(message="Compare", model="local", mode="deep")
+        with pytest.raises(HTTPException) as busy:
+            await main.plan_thread("thread", body, "alice")
+        assert busy.value.status_code == 409
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await deletion
+    assert ("alice", "thread") not in main._deleting

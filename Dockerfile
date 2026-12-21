@@ -53,6 +53,15 @@ RUN npm run build
 # CI run proves the shipped image builds and runs (B6-2, #289). Parity is
 # enforced by scripts/check_runtime_contract.py (Quality contracts job).
 # Digest pin (issue #404 / #391); dependabot (docker, "/") maintains updates.
+FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534 AS general-chat
+WORKDIR /app
+COPY backend/requirements-lock.txt .
+RUN pip install --no-cache-dir --require-hashes -r requirements-lock.txt
+COPY backend/general_chat ./general_chat
+COPY --from=frontend-builder /app/frontend/dist ./static
+RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser && chown -R appuser:appuser /app
+USER appuser
+
 FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534 AS backend
 
 # Install system dependencies for Unstructured
@@ -118,7 +127,7 @@ COPY --from=frontend-builder /app/frontend/dist ./static
 
 # Create the data directory the compose stack pins (DATA_DIR=/app/data; the
 # host bind ${HOST_DATA_DIR:-./data} mounts here)
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data /app/grants
 
 # Create non-root runtime user
 RUN adduser --disabled-password --gecos '' appuser

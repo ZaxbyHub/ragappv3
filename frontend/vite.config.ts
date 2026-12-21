@@ -27,6 +27,10 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       rollupOptions: {
+        input: {
+          app: path.resolve(import.meta.dirname, './index.html'),
+          general: path.resolve(import.meta.dirname, './general.html'),
+        },
         output: {
           manualChunks: (id) => {
             const chunks: Record<string, string[]> = {

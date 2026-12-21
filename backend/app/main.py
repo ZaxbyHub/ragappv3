@@ -30,6 +30,7 @@ from app.api.routes.email import router as email_router
 from app.api.routes.errors import router as errors_router
 from app.api.routes.eval import router as eval_router
 from app.api.routes.folders import router as folders_router
+from app.api.routes.general_access import router as general_access_router
 from app.api.routes.groups import router as groups_router
 from app.api.routes.health import router as health_router
 from app.api.routes.kms import router as kms_router
@@ -79,8 +80,7 @@ logger.info(
     app.root_path,
 )
 
-# Security check: the well-known bootstrap admin token (#799 AC8, matrix-
-# aware). Reachability matrix per Settings.reject_insecure_defaults: in
+# Bootstrap token reachability per Settings.reject_insecure_defaults (#799 AC8): in
 # single-admin mode (USERS_ENABLED=False) an empty token and the published
 # literal both REFUSE TO START, so nothing can be warned about at runtime
 # there. Under USERS_ENABLED=True the published literal is deliberately
@@ -234,6 +234,7 @@ app.include_router(admin_router, prefix="/api")
 app.include_router(email_router, prefix="/api")
 app.include_router(eval_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
+app.include_router(general_access_router, prefix="/api")
 app.include_router(users_router, prefix="/api")
 app.include_router(vault_members_router, prefix="/api")
 app.include_router(vault_group_access_router, prefix="/api")

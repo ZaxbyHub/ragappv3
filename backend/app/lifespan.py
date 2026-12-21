@@ -502,6 +502,8 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             "wiki_llm_curator_run_on_query",
             "wiki_llm_curator_run_on_manual",
             "draft_room_enabled",
+            "general_chat_enabled",
+            "donsetch_url",
             # Multimodal artifact enrichment (issue #461)
             "multimodal_enrichment_enabled",
             "multimodal_allowed_model_origins",
@@ -1429,7 +1431,10 @@ async def lifespan(app: FastAPI):
 
         residency_tasks.append(asyncio.create_task(_prime_editorial()))
 
-    yield
+    from app.general_access import serve_grants
+
+    async with serve_grants():
+        yield
 
     # Shutdown: stop services, cancel background tasks — under ONE aggregate
     # process-shutdown budget (#799/#854). Every stage below runs through

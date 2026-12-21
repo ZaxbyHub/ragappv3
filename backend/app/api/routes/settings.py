@@ -204,6 +204,17 @@ class SettingsUpdate(BaseModel):
 
     # Draft Room (feature gate — spec: admin opt-in, specs/draft-room/SPEC.md §15)
     draft_room_enabled: Optional[bool] = None
+    general_chat_enabled: Optional[bool] = None
+    donsetch_url: Optional[str] = None
+
+    @field_validator("donsetch_url")
+    @classmethod
+    def validate_donsetch(cls, value):
+        from app.general_access import approved_endpoint
+
+        if value and not approved_endpoint(value):
+            raise ValueError("Use a Donsetch MCP URL approved by the deployment operator")
+        return value
 
     # Multimodal artifact enrichment (issue #461) — global admin contract.
     multimodal_enrichment_enabled: Optional[bool] = None
@@ -978,6 +989,8 @@ ALLOWED_FIELDS = [
     "kms_compile_on_ingest",
     # Draft Room
     "draft_room_enabled",
+    "general_chat_enabled",
+    "donsetch_url",
     # Multimodal artifact enrichment (issue #461)
     "multimodal_enrichment_enabled",
     "multimodal_allowed_model_origins",
@@ -1351,6 +1364,8 @@ class SettingsResponse(BaseModel):
 
     # Draft Room
     draft_room_enabled: bool = False
+    general_chat_enabled: bool = False
+    donsetch_url: str = ""
 
     # Multimodal artifact enrichment (issue #461)
     multimodal_enrichment_enabled: bool = False
@@ -1529,6 +1544,8 @@ def _build_settings_dict() -> dict:
         "kms_compile_on_ingest": settings.kms_compile_on_ingest,
         # Draft Room
         "draft_room_enabled": settings.draft_room_enabled,
+        "general_chat_enabled": settings.general_chat_enabled,
+        "donsetch_url": settings.donsetch_url,
         # Multimodal artifact enrichment (issue #461)
         "multimodal_enrichment_enabled": settings.multimodal_enrichment_enabled,
         "multimodal_allowed_model_origins": list(settings.multimodal_allowed_model_origins),
@@ -1563,6 +1580,7 @@ def _build_settings_dict() -> dict:
 # service-account callers, which are hardcoded to the superadmin role) still
 # see the real values so the Settings form is populated for them.
 INFRA_REDACTED_FIELDS: tuple[str, ...] = (
+    "donsetch_url",
     "data_dir",
     "port",
     "backend_cors_origins",
@@ -1990,6 +2008,11 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
 def _apply_validated_settings(values: dict[str, object]) -> SettingsResponse:
     """Apply already-validated settings to the live singleton."""
     with settings_publication_lock:
+        if any(key in values and values[key] != getattr(settings, key)
+               for key in ("general_chat_enabled", "donsetch_url")):
+            from app.general_access import revoke
+
+            revoke()
         for field, value in values.items():
             setattr(settings, field, value)
     return SettingsResponse.model_validate(_build_settings_dict())

@@ -114,6 +114,8 @@ export interface SettingsResponse {
 
   // Draft Room — admin opt-in; gates the sidebar nav entry & workspace
   draft_room_enabled?: boolean;
+  general_chat_enabled?: boolean;
+  donsetch_url?: string;
 
   // Multimodal artifact enrichment (issue #461) — default off, fail-closed
   multimodal_enrichment_enabled?: boolean;
@@ -232,6 +234,8 @@ export interface UpdateSettingsRequest {
   kms_compile_on_ingest?: boolean;
   // Draft Room — admin opt-in; gates the sidebar nav entry & workspace
   draft_room_enabled?: boolean;
+  general_chat_enabled?: boolean;
+  donsetch_url?: string;
   // Multimodal artifact enrichment (issue #461)
   multimodal_enrichment_enabled?: boolean;
   multimodal_query_vision_enabled?: boolean;
