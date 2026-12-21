@@ -31,9 +31,11 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "general_chat_enabled", True)
     monkeypatch.setattr(settings, "donsetch_url", ENDPOINT)
     monkeypatch.setattr(isolated, "grant_dir", tmp_path)
+    monkeypatch.setattr(isolated, "data_dir", tmp_path / "chat-data")
     monkeypatch.setattr(isolated, "models", ("local",))
     monkeypatch.setattr(isolated, "model_url", "http://inference:8080/v1")
     monkeypatch.setattr(isolated, "endpoints", (ENDPOINT,))
+    assert isolated.configured()
     if hasattr(asyncio, "start_unix_server"):
         with TestClient(FastAPI(lifespan=lambda app: serve_grants())):
             assert grant_file().is_socket()

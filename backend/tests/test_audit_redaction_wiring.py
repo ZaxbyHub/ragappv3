@@ -353,7 +353,9 @@ def test_begin_failure_journals_only_failed_row_and_leaves_data_untouched():
         # The fail-soft wrapper turns the same failure into a flag + log.
         fake_sm = SimpleNamespace(get_hmac_key=lambda: (TEST_KEY, TEST_KEY_VERSION))
         app = SimpleNamespace(state=SimpleNamespace(secret_manager=fake_sm))
-        with _configured_admin():
+        # The startup probe must see the pending rows in this test's database.
+        stub = SimpleNamespace(sqlite_path=db_path, admin_secret_token=CURRENT_TOKEN)
+        with _configured_admin(), patch.object(audit_redaction, "settings", stub):
             with patch.object(sqlite3, "connect", _connect_failing_on_begin):
                 with caplog_at_error() as records:
                     run_startup_audit_redaction(app)
@@ -417,18 +419,21 @@ def test_wiring_helper_success_and_flag():
 
 def test_wiring_helper_fail_soft_flag_and_no_escape():
     """A failing redaction must not propagate; it flags False instead."""
-    with _configured_admin():
+    with _temp_db() as db_path, _configured_admin():
+        _seed(db_path)
+        stub = SimpleNamespace(sqlite_path=db_path, admin_secret_token=CURRENT_TOKEN)
         with patch.object(
             audit_redaction,
             "redact_historical_audit_rows",
             side_effect=sqlite3.OperationalError("disk locked"),
-        ):
+        ) as redact, patch.object(audit_redaction, "settings", stub):
             fake_sm = SimpleNamespace(
                 get_hmac_key=lambda: (TEST_KEY, TEST_KEY_VERSION)
             )
             app = SimpleNamespace(state=SimpleNamespace(secret_manager=fake_sm))
             # Must not raise: fail-soft contract.
             run_startup_audit_redaction(app)
+            redact.assert_called_once_with(db_path, TEST_KEY, TEST_KEY_VERSION)
     assert app.state.audit_redaction_ok is False
 
 
