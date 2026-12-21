@@ -94,15 +94,17 @@ function manifestFilename(artifactName: string, versionNo: number): string {
   return `${slug || "canvas"}-v${versionNo}-manifest.json`;
 }
 
-/** 1-based inclusive line range covered by a textarea selection (LF-split). */
+/** Convert a half-open textarea selection to an inclusive, 1-based line range. */
 function selectionToLineRange(
   text: string,
   selectionStart: number,
   selectionEnd: number
 ): { startLine: number; endLine: number } | null {
   if (selectionEnd <= selectionStart) return null;
-  const startLine = text.slice(0, selectionStart).split("\n").length;
-  const endLine = text.slice(0, selectionEnd).split("\n").length;
+  // Match textarea offsets while preserving the server's LF-only line boundaries.
+  const selectionText = text.replace(/\r\n/g, "\n");
+  const startLine = selectionText.slice(0, selectionStart).split("\n").length;
+  const endLine = selectionText.slice(0, selectionEnd - 1).split("\n").length;
   return { startLine, endLine };
 }
 
