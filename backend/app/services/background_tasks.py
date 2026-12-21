@@ -126,6 +126,35 @@ class ReindexOperatorGuidance(VectorStoreError):
 
 
 _REINDEX_DETAIL_SHAPE = re.compile(r"^(file_id=\d+: )(.*)$", re.DOTALL)
+_OWNERSHIP_LOST = "ownership_lost"
+
+
+class _IngestLeaseHolder:
+    """Hold one process-local file lease across an ingestion generation."""
+
+    def __init__(self, processor: "BackgroundProcessor") -> None:
+        self.processor = processor
+        self.file_id: Optional[int] = None
+        self._registered = False
+
+    async def register(self, file_id: int) -> None:
+        """Acquire this holder's file lease once, after its row exists."""
+        async with self.processor._active_file_ids_lock:
+            if self._registered:
+                if self.file_id != int(file_id):
+                    raise RuntimeError("Ingest lease holder cannot change file ids")
+                return
+            self.file_id = int(file_id)
+            self.processor._acquire_file_lease(self.file_id)
+            self._registered = True
+
+    async def release_if_settled(self) -> None:
+        """Release the held row once its task generation is terminal."""
+        async with self.processor._active_file_ids_lock:
+            if not self._registered:
+                return
+            self.processor._release_file_lease(self.file_id)
+            self._registered = False
 
 
 class _ReindexBatchProgressCallback:
@@ -243,6 +272,37 @@ def _load_job_payload(raw: str) -> dict[str, Any] | None:
     except (TypeError, ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+_FILE_ID_IN_PAYLOAD_RE = re.compile(r'"file_id"\s*:\s*(\d+)')
+
+
+def _recover_file_id_from_raw_payload(raw: Any) -> Optional[int]:
+    """Best-effort file_id for a corrupt payload that still holds a reservation.
+
+    The malformed-payload settle arm cannot trust ``_load_job_payload`` (it
+    returned ``None``), but the recovery reservation is keyed by file_id, so
+    pull the id straight from the raw text instead of re-parsing the JSON.
+    Returns ``None`` when no integer file_id is present.
+    """
+    if not isinstance(raw, str):
+        return None
+    match = _FILE_ID_IN_PAYLOAD_RE.search(raw)
+    return int(match.group(1)) if match else None
+
+
+def _job_lease_generation(job) -> int:
+    """Read ``lease_generation`` from a claimed job, defaulting to 0.
+
+    A claimed job is normally a ``sqlite3.Row`` (indexable, raises IndexError
+    on a missing column); some tests hand ``_process_ingest_job_row`` a plain
+    dict that may omit the key (KeyError). Indexing covers both; the fallback
+    keeps a malformed or partial row from crashing the settle path.
+    """
+    try:
+        return int(job["lease_generation"] or 0)
+    except (KeyError, IndexError, TypeError):
+        return 0
 
 
 # Timeout for processing rows during the PERIODIC stranded-row rescan.
@@ -458,6 +518,10 @@ class TaskItem:
     # Worker identity that claimed the backed row (fencing half; the row's
     # current worker_id is the other half).
     worker_id: Optional[str] = None
+    # In-memory holder for a file row created by a path-only task. It survives
+    # retry handoff and is never included in the durable payload.
+    lease: Optional[_IngestLeaseHolder] = None
+    retry_scheduled: bool = False
 
 
 @dataclass
@@ -712,7 +776,9 @@ class BackgroundProcessor:
         # periodic rescan never steals these rows, so a legitimately long parse
         # is not recovered by age alone while it is still running.
         self._active_file_ids: set = set()
+        self._active_file_ids_refs: dict[int, int] = {}
         self._active_file_ids_lock = asyncio.Lock()
+        self._durable_scan_holders: dict[tuple[int, int], _IngestLeaseHolder] = {}
         # Recovery reservations close the SELECT -> action window: a route
         # enqueue either wins before recovery claims a row, or is suppressed
         # while the recovery-owned task is queued/running.
@@ -1860,24 +1926,76 @@ class BackgroundProcessor:
         outcome: str,
         error: Optional[str] = None,
         delay: Optional[float] = None,
-    ) -> bool:
+        lease_generation: Optional[int] = None,
+    ) -> bool | str:
         """Settle a claimed ingestion job (complete/requeue/fail/release)."""
 
-        def _settle() -> bool:
+        def _settle() -> bool | str:
             with self.processor.pool.connection() as conn:
-                lease = self._make_ingest_lease(conn)
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    generation_row = conn.execute(
+                        "SELECT lease_generation FROM jobs WHERE id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    if generation_row is None:
+                        conn.rollback()
+                        return False
+                    current_generation = int(generation_row[0])
+                    if (
+                        lease_generation is not None
+                        and current_generation != lease_generation
+                    ):
+                        conn.rollback()
+                        return _OWNERSHIP_LOST
+                    lease = self._make_ingest_lease(conn)
                     if outcome == "complete":
-                        settled = bool(lease.complete(job_id, worker_id))
+                        settled = bool(
+                            lease.complete(
+                                job_id,
+                                worker_id,
+                                lease_generation=lease_generation,
+                            )
+                        )
                     elif outcome == "cancel":
-                        settled = bool(lease.cancel(job_id, worker_id, (error or "cancelled")[:500]))
+                        settled = bool(
+                            lease.cancel(
+                                job_id,
+                                worker_id,
+                                (error or "cancelled")[:500],
+                                lease_generation=lease_generation,
+                            )
+                        )
                     elif outcome == "fail":
-                        settled = bool(lease.fail(job_id, worker_id, (error or "failed")[:500]))
+                        settled = bool(
+                            lease.fail(
+                                job_id,
+                                worker_id,
+                                (error or "failed")[:500],
+                                lease_generation=lease_generation,
+                            )
+                        )
                     elif outcome == "release":
-                        settled = bool(lease.release(job_id, worker_id))
+                        settled = bool(
+                            lease.release(
+                                job_id,
+                                worker_id,
+                                lease_generation=lease_generation,
+                            )
+                        )
                     else:
-                        settled = bool(lease.requeue(job_id, worker_id, delay_seconds=delay, error=error))
+                        settled = bool(
+                            lease.requeue(
+                                job_id,
+                                worker_id,
+                                delay_seconds=delay,
+                                error=error,
+                                lease_generation=lease_generation,
+                            )
+                        )
+                    if settled is False and lease_generation is not None:
+                        conn.rollback()
+                        return _OWNERSHIP_LOST
                     if settled and outcome in ("complete", "cancel", "fail"):
                         has_attempts = conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
@@ -1905,7 +2023,14 @@ class BackgroundProcessor:
                 "Failed to settle ingestion job id=%s (%s)", job_id, outcome
             )
             return False
-        if not settled:
+        if settled is _OWNERSHIP_LOST:
+            logger.debug(
+                "Ingestion job id=%s settlement (%s) lost ownership; "
+                "successor owns the row",
+                job_id,
+                outcome,
+            )
+        elif not settled:
             # Fenced off: the lease was reclaimed mid-run. The new claimant (or
             # the janitor) owns the row now; this worker's result is void.
             logger.warning(
@@ -1955,9 +2080,24 @@ class BackgroundProcessor:
         job_id = int(job["id"])
         payload = _load_job_payload(job["payload_json"])
         if payload is None:
-            await self._settle_ingest_job(job_id, worker_id, "fail", _MALFORMED_JOB_PAYLOAD)
+            await self._settle_ingest_job(
+                job_id,
+                worker_id,
+                "fail",
+                _MALFORMED_JOB_PAYLOAD,
+                lease_generation=_job_lease_generation(job),
+            )
+            # A corrupt recovery payload still holds its reservation; release
+            # it without trusting the payload (the unowned test protects a
+            # successor's reservation).
+            corrupt_file_id = _recover_file_id_from_raw_payload(
+                job["payload_json"]
+            )
+            if corrupt_file_id is not None:
+                await self._release_recovery_file_if_unowned(corrupt_file_id)
             return
         attempt = int(job["attempts"] or 1)
+        lease_generation = _job_lease_generation(job)
         task = TaskItem(
             file_path=payload.get("file_path") or "",
             vault_id=int(payload.get("vault_id") or 0),
@@ -1967,15 +2107,24 @@ class BackgroundProcessor:
             email_sender=payload.get("email_sender"),
             file_id=payload.get("file_id"),
             file_hash=payload.get("file_hash"),
+            recovery_claim=payload.get("recovery_claim") is True,
             job_id=job_id,
             worker_id=worker_id,
         )
+        lease_holder_key = (job_id, lease_generation)
+        task.retry_scheduled = False
+        if task.file_id is None:
+            task.lease = self._durable_scan_holders.get(lease_holder_key)
+            if task.lease is None:
+                task.lease = _IngestLeaseHolder(self)
+                self._durable_scan_holders[lease_holder_key] = task.lease
         heartbeat_task = asyncio.create_task(
             self._heartbeat_loop(job_id, worker_id),
             name=f"ingest-heartbeat-{job_id}",
         )
         outcome_error: Optional[str] = None
         outcome_exc: Optional[BaseException] = None
+        keep_holder_for_retry = False
         try:
             try:
                 async with get_admission_controller().admit(
@@ -1990,20 +2139,38 @@ class BackgroundProcessor:
                 # issue #783: terminal cancellation — unwind the generation,
                 # settle the durable row as cancelled, never requeue. The
                 # exception carries the scan-path row id (task.file_id is
-                # None there).
+                # None there). If the fenced settle loses the job generation,
+                # re-arm cancel so a janitor-reclaimed successor cannot
+                # resurrect a cancellation already returned as HTTP 200
+                # (PRR-017).
                 cancel_file_id = task.file_id
                 if cancel_file_id is None:
                     cancel_file_id = exc.file_id
                 if cancel_file_id is not None:
                     await self.processor.rollback_cancelled_ingest(cancel_file_id)
-                settled = await self._settle_ingest_job(job_id, worker_id, "cancel")
-                if not settled and cancel_file_id is not None:
-                    # Fenced off (janitor reclaimed the row mid-unwind): the
-                    # pending row is re-claimable, so re-arm the registry —
-                    # the reclaimed attempt hits gate A / the guarded
-                    # 'processing' flip and re-cancels instead of silently
-                    # resurrecting a 200-cancelled ingest (PRR-017).
-                    self.processor.request_cancel(cancel_file_id)
+                settled = await self._settle_ingest_job(
+                    job_id,
+                    worker_id,
+                    "cancel",
+                    lease_generation=lease_generation,
+                )
+                if settled is _OWNERSHIP_LOST:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    if cancel_file_id is not None:
+                        self.processor.request_cancel(cancel_file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
+                if not settled:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    if cancel_file_id is not None:
+                        self.processor.request_cancel(cancel_file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
+                if task.recovery_claim and task.file_id is not None:
+                    await self._release_recovery_file_if_unowned(task.file_id)
+                await self._release_durable_scan_holder(lease_holder_key, task)
                 outcome_error = None
                 outcome_exc = None
                 return
@@ -2021,7 +2188,25 @@ class BackgroundProcessor:
                 outcome_exc = exc
 
             if outcome_error is None:
-                await self._settle_ingest_job(job_id, worker_id, "complete")
+                settled = await self._settle_ingest_job(
+                    job_id,
+                    worker_id,
+                    "complete",
+                    lease_generation=lease_generation,
+                )
+                if settled is _OWNERSHIP_LOST:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
+                if not settled:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
+                if task.recovery_claim and task.file_id is not None:
+                    await self._release_recovery_file_if_unowned(task.file_id)
+                await self._release_durable_scan_holder(lease_holder_key, task)
                 return
             max_attempts = int(
                 getattr(settings, "jobs_max_attempts", 0) or self.max_retries
@@ -2081,10 +2266,22 @@ class BackgroundProcessor:
                     worker_id,
                     "fail",
                     error=outcome_error,
+                    lease_generation=lease_generation,
                 )
+                if settled is _OWNERSHIP_LOST:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
                 if settled:
                     self._mark_task_permanently_failed(task, outcome_exc)
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
                 else:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
                     logger.warning(
                         "Lease ingest job %d %s settle fenced off — lease "
                         "lost; not marking the files row (successor owns "
@@ -2096,13 +2293,35 @@ class BackgroundProcessor:
                     )
                 return
             if task.attempt < max_attempts or contention_retryable:
-                await self._settle_ingest_job(
+                requeued = await self._settle_ingest_job(
                     job_id,
                     worker_id,
                     "requeue",
                     error=outcome_error,
                     delay=delay,
+                    lease_generation=lease_generation,
                 )
+                if requeued is _OWNERSHIP_LOST:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
+                if requeued is True:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    keep_holder_for_retry = True
+                    await self._release_durable_scan_holder(
+                        lease_holder_key, task, keep_for_retry=True
+                    )
+                else:
+                    # Fenced off (or the janitor capped the row first): the
+                    # row is no longer ours. Release the recovery reservation
+                    # only when no pending/running owner remains — the same
+                    # ownership test the other settle arms use.
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
             else:
                 # Terminal at the durable attempt cap: carry the plan's
                 # operator-visible literal (issue #559 R2-2), preserving the
@@ -2114,12 +2333,24 @@ class BackgroundProcessor:
                     worker_id,
                     "fail",
                     error=f"attempt_cap_exceeded: {outcome_error}"[:500],
+                    lease_generation=lease_generation,
                 )
+                if settled is _OWNERSHIP_LOST:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
                 if settled:
                     self._mark_task_permanently_failed(
                         task, outcome_exc if outcome_exc is not None else outcome_error
                     )
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
                 else:
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
                     logger.warning(
                         "Lease ingest job %d cap-failure settle fenced "
                         "off — lease lost; not marking the files row "
@@ -2129,6 +2360,10 @@ class BackgroundProcessor:
         finally:
             heartbeat_task.cancel()
             await asyncio.gather(heartbeat_task, return_exceptions=True)
+            if not keep_holder_for_retry:
+                await self._release_durable_scan_holder(lease_holder_key, task)
+            else:
+                await self._release_terminal_durable_scan_holders()
 
     async def _wait_ingest_jobs_settled(self) -> None:
         """Poll until no ingestion job is pending or running (graceful stop)."""
@@ -2241,39 +2476,53 @@ class BackgroundProcessor:
         enrichment-scoped contract and are left untouched.
         """
         item = getattr(ticket, "item", None)
-        if (
-            getattr(ticket, "queue", None) is self.queue
-            and isinstance(item, TaskItem)
-            and item.file_id is not None
-        ):
-            return [item.file_id]
+        if getattr(ticket, "queue", None) is self.queue and isinstance(item, TaskItem):
+            if item.lease is not None and item.lease.file_id is not None:
+                return [item.lease.file_id]
+            if item.file_id is not None:
+                return [item.file_id]
         return []
 
-    async def _reset_parked_retry_files(self, file_ids: list[int]) -> None:
+    async def _reset_parked_retry_files(self, file_ids: list[int]) -> bool:
         """Reset abandoned-retry files rows to the recoverable state.
 
         The guarded UPDATE (``WHERE status = 'processing'``) can never
         clobber a row that already settled through another path; the next
         startup recovery re-enqueues reset rows.
         """
-        if not file_ids or self.processor is None or self.processor.pool is None:
-            return
+        if self.processor is None or self.processor.pool is None:
+            return False
 
-        def _reset() -> None:
-            with self.processor.pool.connection() as conn:
-                conn.executemany(
-                    "UPDATE files SET status = 'pending', phase = 'queued', "
-                    "error_message = NULL WHERE id = ? AND status = 'processing'",
-                    [(fid,) for fid in file_ids],
-                )
-                conn.commit()
+        if file_ids:
+            def _reset() -> None:
+                with self.processor.pool.connection() as conn:
+                    conn.executemany(
+                        "UPDATE files SET status = 'pending', phase = 'queued', "
+                        "error_message = NULL WHERE id = ? AND status = 'processing'",
+                        [(fid,) for fid in file_ids],
+                    )
+                    conn.commit()
 
-        await asyncio.to_thread(_reset)
+            await asyncio.to_thread(_reset)
+        return True
 
-    async def _reset_parked_retry_ticket(self, ticket: "_RetryTicket") -> int:
+    async def _reset_parked_retry_ticket(
+        self, ticket: "_RetryTicket", *, reset_files: bool = True
+    ) -> int:
         """Best-effort recoverable-state reset for one abandoned ticket."""
         file_ids = self._parked_retry_file_ids(ticket)
-        if file_ids:
+        item = getattr(ticket, "item", None)
+        if (
+            getattr(ticket, "queue", None) is self.queue
+            and isinstance(item, TaskItem)
+            and item.lease is not None
+        ):
+            holder = item.lease
+            await holder.release_if_settled()
+            for holder_key, stored in tuple(self._durable_scan_holders.items()):
+                if stored is holder:
+                    self._durable_scan_holders.pop(holder_key, None)
+        if reset_files and file_ids:
             try:
                 await self._reset_parked_retry_files(file_ids)
             except Exception:  # noqa: BLE001 — abandonment must still proceed
@@ -2425,6 +2674,23 @@ class BackgroundProcessor:
             except Exception:  # noqa: BLE001 — sweep must never kill the loop
                 logger.exception("Periodic artifact-delete sweep failed")
 
+    def _acquire_file_lease(self, file_id: int) -> None:
+        """Register one holder while ``_active_file_ids_lock`` is held."""
+        count = self._active_file_ids_refs.get(file_id, 0) + 1
+        self._active_file_ids_refs[file_id] = count
+        self._active_file_ids.add(file_id)
+
+    def _release_file_lease(self, file_id: Optional[int]) -> None:
+        """Release one holder while ``_active_file_ids_lock`` is held."""
+        if file_id is None:
+            return
+        count = self._active_file_ids_refs.get(file_id, 0)
+        if count <= 1:
+            self._active_file_ids_refs.pop(file_id, None)
+            self._active_file_ids.discard(file_id)
+        else:
+            self._active_file_ids_refs[file_id] = count - 1
+
     async def _claim_recovery_file(self, file_id: int) -> bool:
         """Reserve a row for recovery across the SELECT -> action window."""
         async with self._active_file_ids_lock:
@@ -2438,8 +2704,118 @@ class BackgroundProcessor:
             return True
 
     async def _release_recovery_file(self, file_id: int) -> None:
+        """Release a recovery reservation unconditionally (base behaviour).
+
+        Used by the recovery sweep and the other pre-existing callers that
+        hold the claim themselves and simply drop it. The durable worker uses
+        ``_release_recovery_file_if_unowned`` so it never drops a successor's
+        reservation.
+        """
         async with self._active_file_ids_lock:
             self._recovery_file_ids.discard(file_id)
+
+    async def _release_recovery_file_if_unowned(self, file_id: int) -> None:
+        """Release a reservation only when no queued or durable owner remains.
+
+        The ``status IN ('pending', 'running')`` filter is the ownership test:
+        a job this worker already settled to a terminal status is not an owner,
+        while a pending or running row for the same file is — including the row
+        being settled when a janitor reclaim flipped it back to pending on the
+        same id. Excluding the settling row by id would hide that live owner.
+        """
+        durable_owner = False
+        if self.processor is not None and self.processor.pool is not None:
+            def has_durable_owner() -> bool:
+                with self.processor.pool.connection() as conn:
+                    rows = conn.execute(
+                        "SELECT payload_json FROM jobs WHERE queue = ? "
+                        "AND status IN ('pending', 'running') AND json_valid(payload_json) "
+                        "AND CAST(json_extract(CASE WHEN json_valid(payload_json) "
+                        "THEN payload_json END, '$.file_id') AS INTEGER) = ?",
+                        (INGESTION_QUEUE, file_id),
+                    ).fetchall()
+                    return any(
+                        (_load_job_payload(row["payload_json"]) or {}).get(
+                            "recovery_claim"
+                        ) is True
+                        for row in rows
+                    )
+
+            durable_owner = await asyncio.to_thread(has_durable_owner)
+        async with self._active_file_ids_lock:
+            if (
+                durable_owner
+                or file_id in self._active_file_ids
+                or file_id in self._queued_file_ids
+            ):
+                return
+            self._recovery_file_ids.discard(file_id)
+
+    async def _release_durable_scan_holder(
+        self,
+        holder_key: tuple[int, int],
+        task: TaskItem,
+        *,
+        keep_for_retry: bool = False,
+    ) -> None:
+        """Release a scan lease unless this durable attempt requeued it."""
+        holder = task.lease
+        if holder is None:
+            return
+        if keep_for_retry:
+            next_key = (holder_key[0], holder_key[1] + 1)
+            self._durable_scan_holders.pop(holder_key, None)
+            if holder.file_id is not None:
+                self._durable_scan_holders[next_key] = holder
+            return
+        if self._durable_scan_holders.get(holder_key) is holder:
+            self._durable_scan_holders.pop(holder_key, None)
+        await holder.release_if_settled()
+
+    async def _release_terminal_durable_scan_holders(self) -> None:
+        """Drop parked scan holders when their durable jobs are terminal."""
+        if self.processor is None or self.processor.pool is None:
+            return
+        for holder_key, holder in tuple(self._durable_scan_holders.items()):
+            def job_status() -> Optional[str]:
+                with self.processor.pool.connection() as conn:
+                    row = conn.execute(
+                        "SELECT status FROM jobs WHERE id = ?", (holder_key[0],)
+                    ).fetchone()
+                    return None if row is None else str(row[0])
+
+            status = await asyncio.to_thread(job_status)
+            if status in ("pending", "running"):
+                continue
+            if self._durable_scan_holders.get(holder_key) is holder:
+                self._durable_scan_holders.pop(holder_key, None)
+            await holder.release_if_settled()
+
+    async def _recovery_owner_is_pending(self, file_id: int) -> bool:
+        """Fence a recovery enqueue on its pending/queued file state."""
+        if self.processor is None or self.processor.pool is None:
+            return False
+        try:
+            async with self.processor.pool.connection_async() as conn:
+                affected = _affected_rows(
+                    conn.execute(
+                        "UPDATE files SET phase='queued' WHERE id=? "
+                        "AND status='pending' AND phase='queued'",
+                        (file_id,),
+                    )
+                )
+                conn.commit()
+        except (AttributeError, TypeError):
+            # A driver or stub that cannot run the fence at all: fall back to
+            # the pre-fence behaviour (proceed). A real database failure still
+            # propagates from the execute itself, so the fence never silently
+            # passes a broken database off as "unknown".
+            return True
+        if affected is None:
+            # The driver cannot report a rowcount: treat as unknown and keep
+            # the pre-fence behaviour (proceed), matching the base fence.
+            return True
+        return affected > 0
 
     def _mark_file_queued_locked(self, file_id: int) -> None:
         """Record one queued task while ``_active_file_ids_lock`` is held."""
@@ -2634,45 +3010,8 @@ class BackgroundProcessor:
                 source = (row["source"] if hasattr(row, "keys") else row[3]) or "upload"
                 if not await self._claim_recovery_file(int(row_id)):
                     continue
-                # issue #1295: the sweep's row set is a snapshot. A scan worker
-                # that starts this row between SELECT and here flips it to
-                # 'processing' (scan tasks hold no live-job lease), so acting on
-                # the stale snapshot would enqueue a second ingest or settle a
-                # live row to 'error'. Fence the action on the still-pending
-                # state, in the same statement that re-asserts it.
-                # Startup-only fence: the detached startup sweep deliberately
-                # ignores age, so a row that a scan worker starts between the
-                # SELECT and here must be re-checked. The periodic rescan is
-                # already age-gated and scoped to genuinely stale rows, so it
-                # keeps its existing single-statement path.
-                if startup_cutoff is not None:
-                    still_pending: Optional[int] = None
-                    try:
-                        async with self.processor.pool.connection_async() as conn:
-                            still_pending = _affected_rows(
-                                conn.execute(
-                                    "UPDATE files SET phase='queued' WHERE id = ? "
-                                    "AND status = 'pending' AND phase = 'queued'",
-                                    (row_id,),
-                                )
-                            )
-                            conn.commit()
-                    except (AttributeError, TypeError):
-                        # A driver or stub that cannot run the fence at all.
-                        # Only then does the row fall back to the pre-fence
-                        # behaviour; a real database failure still propagates,
-                        # so the fence cannot silently pass a broken database off
-                        # as "unknown". Scripted test doubles must model the real
-                        # call sequence instead of relying on this arm.
-                        still_pending = None
-                    if still_pending == 0:
-                        logger.debug(
-                            "Stranded pending row id=%s changed hands after selection; "
-                            "leaving it to its worker",
-                            row_id,
-                        )
-                        await self._release_recovery_file(int(row_id))
-                        continue
+                # The transaction-level enqueue assert validates ownership
+                # again after the claim and before durable publication.
                 # If the saved file no longer exists on disk, mark error
                 # rather than re-enqueueing — the worker would just fail.
                 from pathlib import Path as _Path
@@ -2706,7 +3045,15 @@ class BackgroundProcessor:
                     await self._release_recovery_file(int(row_id))
                     continue
                 try:
-                    await asyncio.wait_for(
+                    async with self._active_file_ids_lock:
+                        acquired_during_sweep = int(row_id) in self._active_file_ids
+                    if acquired_during_sweep:
+                        await self._release_recovery_file(int(row_id))
+                        continue
+                    if not await self._recovery_owner_is_pending(int(row_id)):
+                        await self._release_recovery_file(int(row_id))
+                        continue
+                    queued = await asyncio.wait_for(
                         self._enqueue_recovery(
                             file_path=file_path,
                             source=source,
@@ -2715,6 +3062,9 @@ class BackgroundProcessor:
                         ),
                         timeout=STRANDED_REENQUEUE_TIMEOUT_SECONDS,
                     )
+                    if not queued:
+                        await self._release_recovery_file(int(row_id))
+                        continue
                 except asyncio.TimeoutError:
                     # Queue saturated: leave the row for the next recovery sweep
                     # rather than blocking startup on a stranded backlog (PRR-011).
@@ -2770,6 +3120,12 @@ class BackgroundProcessor:
                     await self._release_recovery_file(int(row_id))
                     continue
 
+                async with self._active_file_ids_lock:
+                    acquired_during_sweep = int(row_id) in self._active_file_ids
+                if acquired_during_sweep:
+                    await self._release_recovery_file(int(row_id))
+                    continue
+
                 async with self.processor.pool.connection_async() as conn:
                     # issue #704 review (PRR-011): guarded like the sibling
                     # reset — the sweep's row set is a snapshot, so a row that
@@ -2809,7 +3165,15 @@ class BackgroundProcessor:
                 # Re-enqueue for processing, bounded like the pending loop so a
                 # saturated queue cannot stall startup (PRR-011).
                 try:
-                    await asyncio.wait_for(
+                    async with self._active_file_ids_lock:
+                        acquired_during_sweep = int(row_id) in self._active_file_ids
+                    if acquired_during_sweep:
+                        await self._release_recovery_file(int(row_id))
+                        continue
+                    if not await self._recovery_owner_is_pending(int(row_id)):
+                        await self._release_recovery_file(int(row_id))
+                        continue
+                    queued = await asyncio.wait_for(
                         self._enqueue_recovery(
                             file_path=file_path,
                             source=source,
@@ -2818,6 +3182,9 @@ class BackgroundProcessor:
                         ),
                         timeout=STRANDED_REENQUEUE_TIMEOUT_SECONDS,
                     )
+                    if not queued:
+                        await self._release_recovery_file(int(row_id))
+                        continue
                 except asyncio.TimeoutError:
                     # The row was already flipped to pending/queued above, so the
                     # first recovery loop naturally re-queues it on the next start.
@@ -3710,7 +4077,14 @@ class BackgroundProcessor:
         Args:
             timeout: Aggregate shutdown budget (default: 60 seconds)
         """
-        if not self._running:
+        retry_scheduler = getattr(self, "_retry_scheduler_task", None)
+        retry_backlog = getattr(self, "_retry_backlog", None)
+        has_parked_retries = retry_backlog is not None and not retry_backlog.empty()
+        if (
+            not self._running
+            and not has_parked_retries
+            and (retry_scheduler is None or retry_scheduler.done())
+        ):
             logger.warning("Background processor is not running")
             return
         await self._stop_guarded(self._stop_sequence(timeout))
@@ -4016,34 +4390,58 @@ class BackgroundProcessor:
                 # legacy retry path is exactly the surface that parks
                 # tickets. A ticket the scheduler already took off the
                 # backlog is reset by its cancellation path instead.
-                parked_file_ids: list[int] = []
+                parked_tickets: list[_RetryTicket] = []
                 while True:
                     try:
                         ticket = retry_backlog.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    parked_file_ids.extend(self._parked_retry_file_ids(ticket))
-                logger.warning(
-                    "Discarding %d pending deferred retry ticket(s) at "
-                    "shutdown; resetting %d parked file(s) to 'pending' for "
-                    "startup recovery",
-                    pending_retries,
-                    len(parked_file_ids),
-                )
+                    parked_tickets.append(ticket)
+                    retry_backlog.task_done()
+                parked_file_ids = [
+                    file_id
+                    for ticket in parked_tickets
+                    for file_id in self._parked_retry_file_ids(ticket)
+                ]
+                async def reset_parked_retries() -> bool:
+                    try:
+                        await self._reset_parked_retry_files(parked_file_ids)
+                    finally:
+                        for ticket in parked_tickets:
+                            await self._reset_parked_retry_ticket(
+                                ticket, reset_files=False
+                            )
+                    return True
+
+                reset_confirmed = False
                 try:
-                    # _reset_parked_retry_files is a coroutine: await it
-                    # DIRECTLY under the bounded wrapper (to_thread would
-                    # merely CREATE the coroutine in a worker and drop it —
-                    # the never-awaited warning the b13 gate catches).
-                    await _bounded_call(
-                        self._reset_parked_retry_files(parked_file_ids),
-                        "parked-retry file reset",
+                    reset_confirmed = bool(
+                        await _bounded_call(
+                            reset_parked_retries(),
+                            "parked-retry file reset",
+                        )
                     )
                 except Exception:  # noqa: BLE001 — best-effort recovery hint
                     logger.warning(
                         "Could not reset parked-retry files at shutdown; "
                         "startup recovery remains the backstop",
                         exc_info=True,
+                    )
+                if reset_confirmed:
+                    logger.warning(
+                        "Discarding %d pending deferred retry ticket(s) at "
+                        "shutdown; reset %d parked file(s) to 'pending' for "
+                        "startup recovery",
+                        pending_retries,
+                        len(parked_file_ids),
+                    )
+                else:
+                    logger.warning(
+                        "Discarding %d pending deferred retry ticket(s) at "
+                        "shutdown; attempted to reset %d parked file(s) to "
+                        "'pending' for startup recovery",
+                        pending_retries,
+                        len(parked_file_ids),
                     )
 
         # Phase 3: Flush optimize on VectorStore if available. The optimize
@@ -4286,6 +4684,8 @@ class BackgroundProcessor:
                 "file_id": file_id,
                 "file_hash": file_hash,
             }
+            if _recovery_claim:
+                payload["recovery_claim"] = True
             if file_id is None:
                 # Path-based item (scan / email attachment): carry a
                 # normalized dedupe key (issue #693 / T1-27-S-05). The
@@ -4303,9 +4703,9 @@ class BackgroundProcessor:
                 # suppressed the insert (issue #693); or the marker
                 # "in_progress" when the file-scoped dedupe (issue #702 /
                 # P02-SK2-14) found a non-terminal job covering this file.
-                # The dedupe check and the insert share ONE BEGIN IMMEDIATE
-                # so two concurrent duplicate retries cannot both observe
-                # no-open-job and both insert (review round 1 finding 2).
+                # The dedupe check, recovery ownership assert, and insert share
+                # ONE BEGIN IMMEDIATE so concurrent callers cannot publish work
+                # after the file row changed hands (issue #1309).
                 with (
                     nullcontext(caller_conn)
                     if caller_conn is not None
@@ -4317,6 +4717,23 @@ class BackgroundProcessor:
                     else:
                         conn.execute("SAVEPOINT ingest_attempt_enqueue")
                     try:
+                        if _recovery_claim and file_id is not None:
+                            owned_row = conn.execute(
+                                "UPDATE files SET phase='queued' WHERE id=? "
+                                "AND status='pending' AND phase='queued'",
+                                (file_id,),
+                            )
+                            if _affected_rows(owned_row) == 0:
+                                if owned:
+                                    conn.rollback()
+                                else:
+                                    conn.execute(
+                                        "ROLLBACK TO SAVEPOINT ingest_attempt_enqueue"
+                                    )
+                                    conn.execute(
+                                        "RELEASE SAVEPOINT ingest_attempt_enqueue"
+                                    )
+                                return _OWNERSHIP_LOST
                         if _dedupe_existing_job and file_id is not None:
                             row = conn.execute(
                                 "SELECT 1 FROM jobs WHERE queue = ? "
@@ -4381,6 +4798,10 @@ class BackgroundProcessor:
                 # collapsing the two None causes silently dropped the work
                 # behind a True return).
                 insert_failed = True
+            if outcome == _OWNERSHIP_LOST:
+                if reservation_added:
+                    await self._release_recovery_file(file_id)
+                return False
             if outcome == "in_progress":
                 # A non-terminal job already covers this file (issue #702):
                 # the work is queued — report that instead of inserting a
@@ -4436,6 +4857,11 @@ class BackgroundProcessor:
                 task.user_attempt_id = await asyncio.to_thread(restore_attempt)
             except Exception:
                 logger.warning("Could not restore ingestion attempt for file %s", file_id, exc_info=True)
+        if _recovery_claim and file_id is not None:
+            if not await self._recovery_owner_is_pending(file_id):
+                if reservation_added:
+                    await self._release_recovery_file(file_id)
+                return False
         if file_id is not None:
             async with self._active_file_ids_lock:
                 self._mark_file_queued_locked(file_id)
@@ -4800,6 +5226,7 @@ class BackgroundProcessor:
                 await barrier.wait()
             job = await self._claim_next_ingest_job(worker_id)
             if job is None:
+                await self._release_terminal_durable_scan_holders()
                 continue
             await self._process_ingest_job_row(job, worker_id)
 
@@ -6864,6 +7291,8 @@ class BackgroundProcessor:
         """
         leased_id = task.file_id
         lease_registered = False
+        if leased_id is None and task.lease is None:
+            task.lease = _IngestLeaseHolder(self)
         try:
             if leased_id is not None:
                 async with self._active_file_ids_lock:
@@ -6875,18 +7304,24 @@ class BackgroundProcessor:
                     # is the sole processor for the row.
                     if not task.recovery_claim and leased_id in self._recovery_file_ids:
                         return
-                    self._active_file_ids.add(leased_id)
+                    self._acquire_file_lease(leased_id)
                     lease_registered = True
             if task.attempt_recorded is not None:
                 await task.attempt_recorded.wait()
             await self._process_task(task)
         finally:
-            self.queue.task_done()
-            if leased_id is not None and lease_registered:
-                async with self._active_file_ids_lock:
-                    self._active_file_ids.discard(leased_id)
-                    if task.recovery_claim:
-                        self._recovery_file_ids.discard(leased_id)
+            try:
+                if leased_id is not None and lease_registered:
+                    async with self._active_file_ids_lock:
+                        self._release_file_lease(leased_id)
+                        if task.recovery_claim and not task.retry_scheduled:
+                            self._recovery_file_ids.discard(leased_id)
+                elif task.lease is not None and not task.retry_scheduled:
+                    await task.lease.release_if_settled()
+                    if task.recovery_claim and task.lease.file_id is not None:
+                        await self._release_recovery_file(task.lease.file_id)
+            finally:
+                self.queue.task_done()
 
     async def _run_task_processing(self, task: TaskItem) -> None:
         """Processing core shared by both transports (issue #559).
@@ -6904,6 +7339,8 @@ class BackgroundProcessor:
             kwargs = {}
             if task.file_hash is not None:
                 kwargs["file_hash"] = task.file_hash
+            if task.recovery_claim and task.attempt <= 1:
+                kwargs["require_pending_claim"] = True
             result = await self.processor.process_existing_file(
                 file_id=task.file_id,
                 file_path=task.file_path,
@@ -6918,31 +7355,38 @@ class BackgroundProcessor:
                 email_subject=task.email_subject,
                 email_sender=task.email_sender,
                 vault_id=task.vault_id,
+                lease=task.lease.register if task.lease is not None else None,
             )
-        if result is not None:
-            if self.processor.should_enqueue_enrichment(
-                result.chunks, result.vault_id, result.file_id
-            ):
-                await self.processor.set_enrichment_status(result.file_id, "pending")
-                await self.enqueue_enrichment(
-                    EnrichmentTaskItem(
-                        file_id=result.file_id,
-                        file_path=result.file_path,
-                        vault_id=result.vault_id,
-                        file_hash=result.file_hash,
-                        chunks=result.chunks,
-                        document_text=result.document_text,
-                        attempt=0,
-                    )
-                )
-            if self.multimodal_service is not None:
-                await asyncio.to_thread(
-                    self.enqueue_atom_enrichment,
+        if result is None:
+            logger.debug(
+                "Ingest processing claim or generation lost (file_id=%s); "
+                "skipping success handling",
+                task.file_id,
+            )
+            return
+        if self.processor.should_enqueue_enrichment(
+            result.chunks, result.vault_id, result.file_id
+        ):
+            await self.processor.set_enrichment_status(result.file_id, "pending")
+            await self.enqueue_enrichment(
+                EnrichmentTaskItem(
                     file_id=result.file_id,
+                    file_path=result.file_path,
                     vault_id=result.vault_id,
                     file_hash=result.file_hash,
-                    document_title=os.path.basename(result.file_path or ""),
+                    chunks=result.chunks,
+                    document_text=result.document_text,
+                    attempt=0,
                 )
+            )
+        if self.multimodal_service is not None:
+            await asyncio.to_thread(
+                self.enqueue_atom_enrichment,
+                file_id=result.file_id,
+                vault_id=result.vault_id,
+                file_hash=result.file_hash,
+                document_title=os.path.basename(result.file_path or ""),
+            )
         logger.info(
             f"Successfully processed (file_id={task.file_id},"
             f" path_len={len(task.file_path)})"
@@ -7146,11 +7590,15 @@ class BackgroundProcessor:
                 file_hash=task.file_hash,
                 recovery_claim=task.recovery_claim,
                 user_attempt_id=task.user_attempt_id,
+                lease=task.lease,
+                retry_scheduled=False,
             )
+            task.retry_scheduled = True
             retry_scheduled = self._schedule_retry(
                 queue=self.queue, item=new_task, delay=delay
             )
             if not retry_scheduled:
+                task.retry_scheduled = False
                 if (
                     isinstance(error, BaseException)
                     and classify_ingest_error(error)
