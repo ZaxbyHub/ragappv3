@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 52,
       "SEVERITY.MEDIUM": 63,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 119897,
+      "loc": 122015,
       "nosec": 0,
       "skipped_tests": 77
     },
@@ -231,7 +231,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 641,
+      "loc": 731,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -842,7 +842,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 5639,
+      "loc": 6068,
       "nosec": 0,
       "skipped_tests": 6
     },
@@ -907,7 +907,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 624,
+      "loc": 626,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -998,7 +998,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 2,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 5025,
+      "loc": 5056,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1102,7 +1102,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3993,
+      "loc": 4070,
       "nosec": 0,
       "skipped_tests": 3
     },
@@ -1115,7 +1115,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 826,
+      "loc": 847,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1128,7 +1128,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 638,
+      "loc": 659,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1154,7 +1154,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1222,
+      "loc": 1258,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1167,7 +1167,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 509,
+      "loc": 513,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1184,6 +1184,19 @@
       "nosec": 0,
       "skipped_tests": 25
     },
+    "backend/app/services/egress_guard.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 19,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
     "backend/app/services/email_service.py": {
       "CONFIDENCE.HIGH": 0,
       "CONFIDENCE.LOW": 0,
@@ -1193,7 +1206,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 661,
+      "loc": 675,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1219,7 +1232,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1672,
+      "loc": 1699,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1285,6 +1298,19 @@
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
       "loc": 72,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "backend/app/services/eval_support.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 1068,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1388,7 +1414,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 725,
+      "loc": 782,
       "nosec": 0,
       "skipped_tests": 9
     },
@@ -1440,7 +1466,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1690,
+      "loc": 1702,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1609,7 +1635,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1373,
+      "loc": 1442,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1622,7 +1648,7 @@
       "SEVERITY.LOW": 19,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4281,
+      "loc": 4301,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -1661,7 +1687,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 320,
+      "loc": 327,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1674,7 +1700,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 116,
+      "loc": 173,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1752,7 +1778,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 131,
+      "loc": 140,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1817,7 +1843,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1042,
+      "loc": 1049,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1934,7 +1960,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1572,
+      "loc": 1583,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1960,7 +1986,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 307,
+      "loc": 336,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2012,7 +2038,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 13,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 2544,
+      "loc": 2545,
       "nosec": 0,
       "skipped_tests": 3
     },
@@ -3623,7 +3649,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "3426                 cursor = conn.execute(\n3427                     \"UPDATE files SET enrichment_status = (\"\n3428                     + est.aggregate_status_case_sql()\n3429                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
+      "code": "3793                 cursor = conn.execute(\n3794                     \"UPDATE files SET enrichment_status = (\"\n3795                     + est.aggregate_status_case_sql()\n3796                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
       "col_offset": 20,
       "end_col_offset": 60,
       "filename": "backend/app/services/background_tasks.py",
@@ -3634,17 +3660,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 3427,
+      "line_number": 3794,
       "line_range": [
-        3427,
-        3428
+        3794,
+        3795
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1864                 cursor = conn.execute(\n1865                     f\"\"\"\n1866                     UPDATE files\n1867                     SET enrichment_status = {status_sql},\n1868                         enrichment_error = ?,\n1869                         enrichment_updated_at = ?\n1870                     {where}\n1871                     \"\"\",\n1872                     params,\n",
+      "code": "1874                 cursor = conn.execute(\n1875                     f\"\"\"\n1876                     UPDATE files\n1877                     SET enrichment_status = {status_sql},\n1878                         enrichment_error = ?,\n1879                         enrichment_updated_at = ?\n1880                     {where}\n1881                     \"\"\",\n1882                     params,\n",
       "col_offset": 20,
       "end_col_offset": 23,
       "filename": "backend/app/services/document_processor.py",
@@ -3655,22 +3681,22 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1865,
+      "line_number": 1875,
       "line_range": [
-        1865,
-        1866,
-        1867,
-        1868,
-        1869,
-        1870,
-        1871
+        1875,
+        1876,
+        1877,
+        1878,
+        1879,
+        1880,
+        1881
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2701                     conn.execute(\n2702                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2703                         clear_ids,\n",
+      "code": "2711                     conn.execute(\n2712                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2713                         clear_ids,\n",
       "col_offset": 24,
       "end_col_offset": 81,
       "filename": "backend/app/services/document_processor.py",
@@ -3681,9 +3707,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2702,
+      "line_number": 2712,
       "line_range": [
-        2702
+        2712
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -3710,7 +3736,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "806         # frozen snapshot so the key describes the issuing configuration).\n807         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n808         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n",
+      "code": "822         # frozen snapshot so the key describes the issuing configuration).\n823         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n824         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n",
       "col_offset": 28,
       "end_col_offset": 69,
       "filename": "backend/app/services/embeddings.py",
@@ -3723,14 +3749,14 @@
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
       "line_number": 823,
       "line_range": [
-        807
+        823
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
       "test_id": "B324",
       "test_name": "hashlib"
     },
     {
-      "code": "807         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n808         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n809         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n",
+      "code": "823         model_fingerprint = hashlib.md5(config.model.encode(\"utf-8\")).hexdigest()[:8]\n824         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n825         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n",
       "col_offset": 26,
       "end_col_offset": 65,
       "filename": "backend/app/services/embeddings.py",
@@ -3743,14 +3769,14 @@
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
       "line_number": 824,
       "line_range": [
-        808
+        824
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
       "test_id": "B324",
       "test_name": "hashlib"
     },
     {
-      "code": "808         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n809         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n810         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n",
+      "code": "824         url_fingerprint = hashlib.md5(config.url.encode(\"utf-8\")).hexdigest()[:8]\n825         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n826         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n",
       "col_offset": 29,
       "end_col_offset": 72,
       "filename": "backend/app/services/embeddings.py",
@@ -3763,14 +3789,14 @@
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
       "line_number": 825,
       "line_range": [
-        809
+        825
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
       "test_id": "B324",
       "test_name": "hashlib"
     },
     {
-      "code": "809         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n810         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n811 \n",
+      "code": "825         prefix_fingerprint = hashlib.md5((prefix or \"\").encode(\"utf-8\")).hexdigest()[:8]\n826         cache_key = f\"{model_fingerprint}_{url_fingerprint}_{prefix_fingerprint}_{hashlib.md5(text_to_embed.encode('utf-8')).hexdigest()}\"\n827 \n",
       "col_offset": 82,
       "end_col_offset": 124,
       "filename": "backend/app/services/embeddings.py",
@@ -3783,14 +3809,14 @@
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
       "line_number": 826,
       "line_range": [
-        810
+        826
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
       "test_id": "B324",
       "test_name": "hashlib"
     },
     {
-      "code": "1659                 )\n1660         except Exception:\n1661             pass  # Silently ignore any errors accessing internal pool state\n1662 \n",
+      "code": "1693                 )\n1694         except Exception:\n1695             pass  # Silently ignore any errors accessing internal pool state\n1696 \n",
       "col_offset": 8,
       "end_col_offset": 16,
       "filename": "backend/app/services/embeddings.py",
@@ -4046,7 +4072,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2170             token_pack_stats: Dict[str, int] = {\n2171                 \"token_pack_included\": 0,\n2172                 \"token_pack_skipped\": 0,\n2173                 \"token_pack_truncated\": 0,\n2174             }\n2175             # ------------------------------------------------------------------\n2176             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
+      "code": "2177             token_pack_stats: Dict[str, int] = {\n2178                 \"token_pack_included\": 0,\n2179                 \"token_pack_skipped\": 0,\n2180                 \"token_pack_truncated\": 0,\n2181             }\n2182             # ------------------------------------------------------------------\n2183             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
       "col_offset": 16,
       "end_col_offset": 37,
       "filename": "backend/app/services/rag_engine.py",
@@ -4059,18 +4085,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2178,
       "line_range": [
-        2170,
-        2171,
-        2172,
-        2173,
-        2174
+        2177,
+        2178,
+        2179,
+        2180,
+        2181
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2171                 \"token_pack_included\": 0,\n2172                 \"token_pack_skipped\": 0,\n2173                 \"token_pack_truncated\": 0,\n2174             }\n2175             # ------------------------------------------------------------------\n2176             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2177             # retrievals for each sub-query and RRF-fuse the results before\n",
+      "code": "2178                 \"token_pack_included\": 0,\n2179                 \"token_pack_skipped\": 0,\n2180                 \"token_pack_truncated\": 0,\n2181             }\n2182             # ------------------------------------------------------------------\n2183             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2184             # retrievals for each sub-query and RRF-fuse the results before\n",
       "col_offset": 16,
       "end_col_offset": 36,
       "filename": "backend/app/services/rag_engine.py",
@@ -4083,18 +4109,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2179,
       "line_range": [
-        2170,
-        2171,
-        2172,
-        2173,
-        2174
+        2177,
+        2178,
+        2179,
+        2180,
+        2181
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2172                 \"token_pack_skipped\": 0,\n2173                 \"token_pack_truncated\": 0,\n2174             }\n2175             # ------------------------------------------------------------------\n2176             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2177             # retrievals for each sub-query and RRF-fuse the results before\n2178             # feeding the fused, deduplicated set into distillation.\n",
+      "code": "2179                 \"token_pack_skipped\": 0,\n2180                 \"token_pack_truncated\": 0,\n2181             }\n2182             # ------------------------------------------------------------------\n2183             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2184             # retrievals for each sub-query and RRF-fuse the results before\n2185             # feeding the fused, deduplicated set into distillation.\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4107,18 +4133,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2180,
       "line_range": [
-        2170,
-        2171,
-        2172,
-        2173,
-        2174
+        2177,
+        2178,
+        2179,
+        2180,
+        2181
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2324                 token_pack_stats = {\n2325                     \"token_pack_included\": 0,\n2326                     \"token_pack_skipped\": 0,\n2327                     \"token_pack_truncated\": 0,\n2328                 }\n2329             elif not _skip_standard_retrieval:\n2330                 # Standard single-query (or fallback) retrieval path.\n",
+      "code": "2331                 token_pack_stats = {\n2332                     \"token_pack_included\": 0,\n2333                     \"token_pack_skipped\": 0,\n2334                     \"token_pack_truncated\": 0,\n2335                 }\n2336             elif not _skip_standard_retrieval:\n2337                 # Standard single-query (or fallback) retrieval path.\n",
       "col_offset": 20,
       "end_col_offset": 41,
       "filename": "backend/app/services/rag_engine.py",
@@ -4131,18 +4157,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2332,
       "line_range": [
-        2324,
-        2325,
-        2326,
-        2327,
-        2328
+        2331,
+        2332,
+        2333,
+        2334,
+        2335
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2325                     \"token_pack_included\": 0,\n2326                     \"token_pack_skipped\": 0,\n2327                     \"token_pack_truncated\": 0,\n2328                 }\n2329             elif not _skip_standard_retrieval:\n2330                 # Standard single-query (or fallback) retrieval path.\n2331                 if self.maintenance_mode:\n",
+      "code": "2332                     \"token_pack_included\": 0,\n2333                     \"token_pack_skipped\": 0,\n2334                     \"token_pack_truncated\": 0,\n2335                 }\n2336             elif not _skip_standard_retrieval:\n2337                 # Standard single-query (or fallback) retrieval path.\n2338                 if self.maintenance_mode:\n",
       "col_offset": 20,
       "end_col_offset": 40,
       "filename": "backend/app/services/rag_engine.py",
@@ -4155,18 +4181,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2333,
       "line_range": [
-        2324,
-        2325,
-        2326,
-        2327,
-        2328
+        2331,
+        2332,
+        2333,
+        2334,
+        2335
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2326                     \"token_pack_skipped\": 0,\n2327                     \"token_pack_truncated\": 0,\n2328                 }\n2329             elif not _skip_standard_retrieval:\n2330                 # Standard single-query (or fallback) retrieval path.\n2331                 if self.maintenance_mode:\n2332                     fallback_reason = \"RAG index is under maintenance\"\n",
+      "code": "2333                     \"token_pack_skipped\": 0,\n2334                     \"token_pack_truncated\": 0,\n2335                 }\n2336             elif not _skip_standard_retrieval:\n2337                 # Standard single-query (or fallback) retrieval path.\n2338                 if self.maintenance_mode:\n2339                     fallback_reason = \"RAG index is under maintenance\"\n",
       "col_offset": 20,
       "end_col_offset": 42,
       "filename": "backend/app/services/rag_engine.py",
@@ -4179,18 +4205,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2334,
       "line_range": [
-        2324,
-        2325,
-        2326,
-        2327,
-        2328
+        2331,
+        2332,
+        2333,
+        2334,
+        2335
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2375                         token_pack_stats = {\n2376                             \"token_pack_included\": 0,\n2377                             \"token_pack_skipped\": 0,\n2378                             \"token_pack_truncated\": 0,\n2379                         }\n2380 \n2381             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n",
+      "code": "2382                         token_pack_stats = {\n2383                             \"token_pack_included\": 0,\n2384                             \"token_pack_skipped\": 0,\n2385                             \"token_pack_truncated\": 0,\n2386                         }\n2387 \n2388             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n",
       "col_offset": 28,
       "end_col_offset": 49,
       "filename": "backend/app/services/rag_engine.py",
@@ -4203,18 +4229,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2383,
       "line_range": [
-        2375,
-        2376,
-        2377,
-        2378,
-        2379
+        2382,
+        2383,
+        2384,
+        2385,
+        2386
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2376                             \"token_pack_included\": 0,\n2377                             \"token_pack_skipped\": 0,\n2378                             \"token_pack_truncated\": 0,\n2379                         }\n2380 \n2381             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2382             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
+      "code": "2383                             \"token_pack_included\": 0,\n2384                             \"token_pack_skipped\": 0,\n2385                             \"token_pack_truncated\": 0,\n2386                         }\n2387 \n2388             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2389             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
       "col_offset": 28,
       "end_col_offset": 48,
       "filename": "backend/app/services/rag_engine.py",
@@ -4227,18 +4253,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2384,
       "line_range": [
-        2375,
-        2376,
-        2377,
-        2378,
-        2379
+        2382,
+        2383,
+        2384,
+        2385,
+        2386
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2377                             \"token_pack_skipped\": 0,\n2378                             \"token_pack_truncated\": 0,\n2379                         }\n2380 \n2381             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2382             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2383             indexed_file_ids: Optional[Set[str]] = None\n",
+      "code": "2384                             \"token_pack_skipped\": 0,\n2385                             \"token_pack_truncated\": 0,\n2386                         }\n2387 \n2388             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2389             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2390             indexed_file_ids: Optional[Set[str]] = None\n",
       "col_offset": 28,
       "end_col_offset": 50,
       "filename": "backend/app/services/rag_engine.py",
@@ -4251,18 +4277,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 2385,
       "line_range": [
-        2375,
-        2376,
-        2377,
-        2378,
-        2379
+        2382,
+        2383,
+        2384,
+        2385,
+        2386
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4071         token_pack_stats: Dict[str, int] = {\n4072             \"token_pack_included\": 0,\n4073             \"token_pack_skipped\": 0,\n4074             \"token_pack_truncated\": 0,\n4075         }\n4076         if vector_results:\n4077             try:\n",
+      "code": "4086         token_pack_stats: Dict[str, int] = {\n4087             \"token_pack_included\": 0,\n4088             \"token_pack_skipped\": 0,\n4089             \"token_pack_truncated\": 0,\n4090         }\n4091         if vector_results:\n4092             try:\n",
       "col_offset": 12,
       "end_col_offset": 33,
       "filename": "backend/app/services/rag_engine.py",
@@ -4275,18 +4301,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4087,
       "line_range": [
-        4071,
-        4072,
-        4073,
-        4074,
-        4075
+        4086,
+        4087,
+        4088,
+        4089,
+        4090
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4072             \"token_pack_included\": 0,\n4073             \"token_pack_skipped\": 0,\n4074             \"token_pack_truncated\": 0,\n4075         }\n4076         if vector_results:\n4077             try:\n4078                 # Token packing (only if we have results)\n",
+      "code": "4087             \"token_pack_included\": 0,\n4088             \"token_pack_skipped\": 0,\n4089             \"token_pack_truncated\": 0,\n4090         }\n4091         if vector_results:\n4092             try:\n4093                 # Token packing (only if we have results)\n",
       "col_offset": 12,
       "end_col_offset": 32,
       "filename": "backend/app/services/rag_engine.py",
@@ -4299,18 +4325,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4088,
       "line_range": [
-        4071,
-        4072,
-        4073,
-        4074,
-        4075
+        4086,
+        4087,
+        4088,
+        4089,
+        4090
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4073             \"token_pack_skipped\": 0,\n4074             \"token_pack_truncated\": 0,\n4075         }\n4076         if vector_results:\n4077             try:\n4078                 # Token packing (only if we have results)\n4079                 if settings.context_max_tokens > 0:\n",
+      "code": "4088             \"token_pack_skipped\": 0,\n4089             \"token_pack_truncated\": 0,\n4090         }\n4091         if vector_results:\n4092             try:\n4093                 # Token packing (only if we have results)\n4094                 if settings.context_max_tokens > 0:\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/services/rag_engine.py",
@@ -4323,18 +4349,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4089,
       "line_range": [
-        4071,
-        4072,
-        4073,
-        4074,
-        4075
+        4086,
+        4087,
+        4088,
+        4089,
+        4090
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4647         _pack_stats = token_pack_stats or {\n4648             \"token_pack_included\": 0,\n4649             \"token_pack_skipped\": 0,\n4650             \"token_pack_truncated\": 0,\n4651         }\n4652         retrieval_debug: Dict[str, Any] = {\n4653             \"max_distance_threshold\": self.max_distance_threshold,\n",
+      "code": "4662         _pack_stats = token_pack_stats or {\n4663             \"token_pack_included\": 0,\n4664             \"token_pack_skipped\": 0,\n4665             \"token_pack_truncated\": 0,\n4666         }\n4667         retrieval_debug: Dict[str, Any] = {\n4668             \"max_distance_threshold\": self.max_distance_threshold,\n",
       "col_offset": 12,
       "end_col_offset": 33,
       "filename": "backend/app/services/rag_engine.py",
@@ -4347,18 +4373,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4663,
       "line_range": [
-        4647,
-        4648,
-        4649,
-        4650,
-        4651
+        4662,
+        4663,
+        4664,
+        4665,
+        4666
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4648             \"token_pack_included\": 0,\n4649             \"token_pack_skipped\": 0,\n4650             \"token_pack_truncated\": 0,\n4651         }\n4652         retrieval_debug: Dict[str, Any] = {\n4653             \"max_distance_threshold\": self.max_distance_threshold,\n4654             \"vector_metric\": self.vector_metric,\n",
+      "code": "4663             \"token_pack_included\": 0,\n4664             \"token_pack_skipped\": 0,\n4665             \"token_pack_truncated\": 0,\n4666         }\n4667         retrieval_debug: Dict[str, Any] = {\n4668             \"max_distance_threshold\": self.max_distance_threshold,\n4669             \"vector_metric\": self.vector_metric,\n",
       "col_offset": 12,
       "end_col_offset": 32,
       "filename": "backend/app/services/rag_engine.py",
@@ -4371,18 +4397,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4664,
       "line_range": [
-        4647,
-        4648,
-        4649,
-        4650,
-        4651
+        4662,
+        4663,
+        4664,
+        4665,
+        4666
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4649             \"token_pack_skipped\": 0,\n4650             \"token_pack_truncated\": 0,\n4651         }\n4652         retrieval_debug: Dict[str, Any] = {\n4653             \"max_distance_threshold\": self.max_distance_threshold,\n4654             \"vector_metric\": self.vector_metric,\n4655             \"retrieval_top_k\": self.retrieval_top_k,\n",
+      "code": "4664             \"token_pack_skipped\": 0,\n4665             \"token_pack_truncated\": 0,\n4666         }\n4667         retrieval_debug: Dict[str, Any] = {\n4668             \"max_distance_threshold\": self.max_distance_threshold,\n4669             \"vector_metric\": self.vector_metric,\n4670             \"retrieval_top_k\": self.retrieval_top_k,\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/services/rag_engine.py",
@@ -4395,18 +4421,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4665,
       "line_range": [
-        4647,
-        4648,
-        4649,
-        4650,
-        4651
+        4662,
+        4663,
+        4664,
+        4665,
+        4666
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4824         _empty_stats: Dict[str, int] = {\n4825             \"token_pack_included\": 0,\n4826             \"token_pack_skipped\": 0,\n4827             \"token_pack_truncated\": 0,\n4828         }\n4829         if not chunks:\n4830             return [], _empty_stats\n",
+      "code": "4839         _empty_stats: Dict[str, int] = {\n4840             \"token_pack_included\": 0,\n4841             \"token_pack_skipped\": 0,\n4842             \"token_pack_truncated\": 0,\n4843         }\n4844         if not chunks:\n4845             return [], _empty_stats\n",
       "col_offset": 12,
       "end_col_offset": 33,
       "filename": "backend/app/services/rag_engine.py",
@@ -4419,18 +4445,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4840,
       "line_range": [
-        4824,
-        4825,
-        4826,
-        4827,
-        4828
+        4839,
+        4840,
+        4841,
+        4842,
+        4843
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4825             \"token_pack_included\": 0,\n4826             \"token_pack_skipped\": 0,\n4827             \"token_pack_truncated\": 0,\n4828         }\n4829         if not chunks:\n4830             return [], _empty_stats\n4831 \n",
+      "code": "4840             \"token_pack_included\": 0,\n4841             \"token_pack_skipped\": 0,\n4842             \"token_pack_truncated\": 0,\n4843         }\n4844         if not chunks:\n4845             return [], _empty_stats\n4846 \n",
       "col_offset": 12,
       "end_col_offset": 32,
       "filename": "backend/app/services/rag_engine.py",
@@ -4443,18 +4469,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4841,
       "line_range": [
-        4824,
-        4825,
-        4826,
-        4827,
-        4828
+        4839,
+        4840,
+        4841,
+        4842,
+        4843
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4826             \"token_pack_skipped\": 0,\n4827             \"token_pack_truncated\": 0,\n4828         }\n4829         if not chunks:\n4830             return [], _empty_stats\n4831 \n4832         strategy = settings.token_pack_strategy\n",
+      "code": "4841             \"token_pack_skipped\": 0,\n4842             \"token_pack_truncated\": 0,\n4843         }\n4844         if not chunks:\n4845             return [], _empty_stats\n4846 \n4847         strategy = settings.token_pack_strategy\n",
       "col_offset": 12,
       "end_col_offset": 34,
       "filename": "backend/app/services/rag_engine.py",
@@ -4467,18 +4493,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4842,
       "line_range": [
-        4824,
-        4825,
-        4826,
-        4827,
-        4828
+        4839,
+        4840,
+        4841,
+        4842,
+        4843
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4845                 \"token_pack_skipped\": max(0, len(chunks) - len(packed)),\n4846                 \"token_pack_truncated\": 0,\n4847             }\n4848             return packed, stats\n4849 \n4850         # reserved_best_fit (default)\n4851         n_reserved = min(3, len(chunks))\n",
+      "code": "4860                 \"token_pack_skipped\": max(0, len(chunks) - len(packed)),\n4861                 \"token_pack_truncated\": 0,\n4862             }\n4863             return packed, stats\n4864 \n4865         # reserved_best_fit (default)\n4866         n_reserved = min(3, len(chunks))\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4491,18 +4517,18 @@
       "issue_text": "Possible hardcoded password: '0'",
       "line_number": 4861,
       "line_range": [
-        4843,
-        4844,
-        4845,
-        4846,
-        4847
+        4858,
+        4859,
+        4860,
+        4861,
+        4862
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "4939                     sql = (\n4940                         f\"SELECT id FROM files \"\n4941                         f\"WHERE supersedes_file_id IN ({placeholders}) \"\n4942                         f\"AND status IN ('indexed', 'partial')\"\n4943                     )\n",
+      "code": "4954                     sql = (\n4955                         f\"SELECT id FROM files \"\n4956                         f\"WHERE supersedes_file_id IN ({placeholders}) \"\n4957                         f\"AND status IN ('indexed', 'partial')\"\n4958                     )\n",
       "col_offset": 24,
       "end_col_offset": 63,
       "filename": "backend/app/services/rag_engine.py",
@@ -4515,9 +4541,9 @@
       "issue_text": "Possible SQL injection vector through string-based query construction.",
       "line_number": 4955,
       "line_range": [
-        4940,
-        4941,
-        4942
+        4955,
+        4956,
+        4957
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

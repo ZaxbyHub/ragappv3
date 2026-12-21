@@ -715,16 +715,28 @@ class JobLease:
         job_id: int,
         worker_id: str,
         result: Optional[dict[str, Any]] = None,
+        *,
+        lease_generation: Optional[int] = None,
     ) -> bool:
         """Fenced terminal success; ``False`` (and no mutation) when the
-        lease was lost or already settled."""
+        lease was lost or already settled.
+
+        When ``lease_generation`` is set, the UPDATE also checks the claim
+        generation so a stale same-worker claim cannot settle a successor.
+        """
         payload = json.dumps(result if result is not None else {})
         with self._write_txn():
+            generation_clause = (
+                " AND lease_generation = ?" if lease_generation is not None else ""
+            )
             cur = self._conn.execute(
                 f"UPDATE {self._table} SET status = 'completed', result_json = ?, "  # nosec B608 - table is an allowlist value
                 "completed_at = CURRENT_TIMESTAMP, heartbeat_at = CURRENT_TIMESTAMP "
-                "WHERE id = ? AND worker_id = ? AND status = 'running'",
-                (payload, job_id, worker_id),
+                "WHERE id = ? AND worker_id = ? AND status = 'running'"
+                + generation_clause,
+                (payload, job_id, worker_id)
+                if lease_generation is None
+                else (payload, job_id, worker_id, lease_generation),
             )
             done = cur.rowcount > 0
         return done
@@ -736,6 +748,7 @@ class JobLease:
         error: str,
         *,
         result: Optional[dict] = None,
+        lease_generation: Optional[int] = None,
     ) -> bool:
         """Fenced terminal failure; ``False`` (and no mutation) when the
         lease was lost or already settled.
@@ -749,35 +762,57 @@ class JobLease:
         default.
         """
         with self._write_txn():
+            generation_clause = (
+                " AND lease_generation = ?" if lease_generation is not None else ""
+            )
             if result is not None:
                 cur = self._conn.execute(
                     f"UPDATE {self._table} SET status = 'failed', "  # nosec B608 - allowlist fragments only
                     f"{self._shape.error_set} result_json = ?, "
                     "completed_at = CURRENT_TIMESTAMP, heartbeat_at = CURRENT_TIMESTAMP "
-                    "WHERE id = ? AND worker_id = ? AND status = 'running'",
-                    (error, json.dumps(result), job_id, worker_id),
+                    "WHERE id = ? AND worker_id = ? AND status = 'running'"
+                    + generation_clause,
+                    (error, json.dumps(result), job_id, worker_id)
+                    if lease_generation is None
+                    else (error, json.dumps(result), job_id, worker_id, lease_generation),
                 )
             else:
                 cur = self._conn.execute(
                     f"UPDATE {self._table} SET status = 'failed', {self._shape.error_set} "  # nosec B608 - allowlist fragments only
                     "completed_at = CURRENT_TIMESTAMP, heartbeat_at = CURRENT_TIMESTAMP "
-                    "WHERE id = ? AND worker_id = ? AND status = 'running'",
-                    (error, job_id, worker_id),
+                    "WHERE id = ? AND worker_id = ? AND status = 'running'"
+                    + generation_clause,
+                    (error, job_id, worker_id)
+                    if lease_generation is None
+                    else (error, job_id, worker_id, lease_generation),
                 )
             done = cur.rowcount > 0
         return done
 
-    def cancel(self, job_id: int, worker_id: str, reason: str = "cancelled") -> bool:
+    def cancel(
+        self,
+        job_id: int,
+        worker_id: str,
+        reason: str = "cancelled",
+        *,
+        lease_generation: Optional[int] = None,
+    ) -> bool:
         """Fenced terminal cancellation (issue #783); ``False`` (and no
         mutation) when the lease was lost or already settled. Mirrors
         ``fail`` but lands ``status='cancelled'`` — a cancelled ingest must
         never be requeued by the retry scheduler."""
         with self._write_txn():
+            generation_clause = (
+                " AND lease_generation = ?" if lease_generation is not None else ""
+            )
             cur = self._conn.execute(
                 f"UPDATE {self._table} SET status = 'cancelled', {self._shape.error_set} "  # nosec B608 - allowlist fragments only
                 "completed_at = CURRENT_TIMESTAMP, heartbeat_at = CURRENT_TIMESTAMP "
-                "WHERE id = ? AND worker_id = ? AND status = 'running'",
-                (reason, job_id, worker_id),
+                "WHERE id = ? AND worker_id = ? AND status = 'running'"
+                + generation_clause,
+                (reason, job_id, worker_id)
+                if lease_generation is None
+                else (reason, job_id, worker_id, lease_generation),
             )
             done = cur.rowcount > 0
         return done
@@ -788,6 +823,8 @@ class JobLease:
         worker_id: str,
         delay_seconds: Optional[float] = None,
         error: Optional[str] = None,
+        *,
+        lease_generation: Optional[int] = None,
     ) -> bool:
         """Fenced retryable-failure requeue: back to ``pending`` with the
         attempts ledger intact. ``delay_seconds`` gates the next claim via
@@ -813,20 +850,35 @@ class JobLease:
             else ""
         )
         with self._write_txn():
+            generation_clause = (
+                " AND lease_generation = ?" if lease_generation is not None else ""
+            )
+            base_params = (
+                (error, offset, offset, job_id, worker_id)
+                if self._shape.has_run_after
+                else (error, job_id, worker_id)
+            )
             cur = self._conn.execute(
                 f"UPDATE {self._table} SET status = 'pending', worker_id = NULL, "  # nosec B608 - allowlist fragments only
                 f"{self._shape.error_set} "
                 f"{run_after_set}"
                 "heartbeat_at = NULL "
-                "WHERE id = ? AND worker_id = ? AND status = 'running'",
-                (error, offset, offset, job_id, worker_id)
-                if self._shape.has_run_after
-                else (error, job_id, worker_id),
+                "WHERE id = ? AND worker_id = ? AND status = 'running'"
+                + generation_clause,
+                base_params
+                if lease_generation is None
+                else base_params + (lease_generation,),
             )
             requeued = cur.rowcount > 0
         return requeued
 
-    def release(self, job_id: int, worker_id: str) -> bool:
+    def release(
+        self,
+        job_id: int,
+        worker_id: str,
+        *,
+        lease_generation: Optional[int] = None,
+    ) -> bool:
         """Fenced graceful-shutdown release: give the job up immediately
         (back to ``pending``) instead of waiting out the reclaim timeout.
 
@@ -836,12 +888,18 @@ class JobLease:
         which keep ``attempts`` by design.
         """
         with self._write_txn():
+            generation_clause = (
+                " AND lease_generation = ?" if lease_generation is not None else ""
+            )
             cur = self._conn.execute(
                 f"UPDATE {self._table} SET status = 'pending', worker_id = NULL, "  # nosec B608 - table is an allowlist value
                 "lease_generation = lease_generation + 1, "
                 "attempts = MAX(attempts - 1, 0), heartbeat_at = NULL "
-                "WHERE id = ? AND worker_id = ? AND status = 'running'",
-                (job_id, worker_id),
+                "WHERE id = ? AND worker_id = ? AND status = 'running'"
+                + generation_clause,
+                (job_id, worker_id)
+                if lease_generation is None
+                else (job_id, worker_id, lease_generation),
             )
             released = cur.rowcount > 0
         return released
