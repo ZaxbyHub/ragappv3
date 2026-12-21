@@ -693,6 +693,113 @@ describe("CanvasPage edit-range cancel (issue #509)", () => {
 });
 
 describe("CanvasPage edit selection with model", () => {
+  async function submitSelection(start: number, end: number) {
+    const editor = (await screen.findByLabelText("Canvas content editor")) as HTMLTextAreaElement;
+    editor.setSelectionRange(start, end);
+    fireEvent.select(editor);
+    fireEvent.click(screen.getByTestId("canvas-edit-selection-button"));
+    fireEvent.change(await screen.findByLabelText("Model edit instruction"), {
+      target: { value: "Replace selected lines" },
+    });
+    fireEvent.click(screen.getByTestId("canvas-edit-range-apply"));
+  }
+
+  it("preserves the line after a selected newline when reopening, downloading, and restoring (#1405)", async () => {
+    const originalContent = "replace me\nkeep this 🦊\n";
+    const expectedContent = "replacement\nkeep this 🦊\n";
+    const original = makeVersion(2, originalContent, "user_edit");
+    const versions = [original];
+    const current = () => versions[versions.length - 1];
+    getCanvasArtifactMock.mockImplementation(async () => ({
+      artifact: { ...ARTIFACT_V2, current_version_no: current().version_no },
+      version: current(),
+    }));
+    listCanvasVersionsMock.mockImplementation(async () => ({ versions }));
+    getCanvasVersionMock.mockImplementation(async (_uid: string, versionNo: number) =>
+      versions.find((version) => version.version_no === versionNo)
+    );
+    editCanvasRangeMock.mockImplementation(async (_uid, { start_line, end_line }) => {
+      const lines = current().content.split("\n");
+      lines.splice(start_line - 1, end_line - start_line + 1, "replacement");
+      const updated = makeVersion(3, lines.join("\n"), "model_edit");
+      versions.push(updated);
+      return updated;
+    });
+    downloadCanvasVersionMock.mockImplementation(async (_uid: string, versionNo: number) => ({
+      blob: new Blob([versions.find((version) => version.version_no === versionNo)?.content ?? ""]),
+      filename: "demo.py",
+    }));
+    restoreCanvasVersionMock.mockImplementation(async () => {
+      const restored = makeVersion(4, original.content, "restore");
+      versions.push(restored);
+      return restored;
+    });
+
+    const firstMount = renderCanvasPage();
+    await submitSelection(0, originalContent.indexOf("\n") + 1);
+    await waitFor(() => expect(editCanvasRangeMock).toHaveBeenCalledWith(
+      "cav_test1",
+      { start_line: 1, end_line: 1, instruction: "Replace selected lines", base_version_no: 2 },
+      expect.any(AbortSignal),
+    ));
+    await waitFor(() => expect(screen.getByLabelText("Canvas content editor")).toHaveValue(expectedContent));
+    firstMount.unmount();
+
+    const createObjectURL = vi.fn((_blob: Blob) => "blob:canvas-version");
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = vi.fn();
+    });
+    const clickDownload = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      renderCanvasPage();
+      expect(await screen.findByLabelText("Canvas content editor")).toHaveValue(expectedContent);
+      fireEvent.click(screen.getByTestId("canvas-download-button"));
+      await waitFor(() => expect(createObjectURL).toHaveBeenCalledOnce());
+      expect(downloadCanvasVersionMock).toHaveBeenCalledWith("cav_test1", 3);
+      const downloaded = await createObjectURL.mock.calls[0][0].arrayBuffer();
+      expect(Array.from(new Uint8Array(downloaded))).toEqual(Array.from(new TextEncoder().encode(expectedContent)));
+
+      fireEvent.click(screen.getAllByTestId("canvas-version-button")[0]);
+      await waitFor(() => expect(screen.getByTestId("canvas-readonly-notice")).toHaveTextContent("Viewing version 2"));
+      await waitFor(() => expect(screen.getByLabelText("Canvas content editor")).toHaveValue(originalContent));
+      expect(getCanvasVersionMock).toHaveBeenCalledWith("cav_test1", 2);
+      expect(versions[0]).toMatchObject({ version_no: 2, content_sha256: "sha-2", content: originalContent });
+
+      fireEvent.click(screen.getByTestId("canvas-restore-button"));
+      fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+      await waitFor(() => expect(restoreCanvasVersionMock).toHaveBeenCalledWith("cav_test1", {
+        version_no: 2, base_version_no: 3,
+      }));
+      await waitFor(() => expect(screen.getByLabelText("Canvas content editor")).toHaveValue(originalContent));
+      expect(versions.map(({ version_no }) => version_no)).toEqual([2, 3, 4]);
+    } finally {
+      clickDownload.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ["Unicode before a newline", "🦊 first\nsecond", 0, "🦊 first\n".length, 1, 1],
+    ["newline only", "first\nsecond", 5, 6, 1, 1],
+    ["past a newline", "first\nsecond", 0, 7, 1, 2],
+    ["inside a line", "first\nsecond", 7, 9, 2, 2],
+    ["terminal newline at EOF", "first\nsecond\n", 6, 13, 2, 2],
+    ["EOF without a newline", "first\nsecond", 6, 12, 2, 2],
+  ])("reports inclusive lines for %s (#1405)", async (_label, content, start, end, startLine, endLine) => {
+    mockHappyPath();
+    getCanvasArtifactMock.mockResolvedValue({ artifact: ARTIFACT_V2, version: makeVersion(2, content, "user_edit") });
+    editCanvasRangeMock.mockResolvedValue(makeVersion(3, content, "model_edit"));
+    renderCanvasPage();
+
+    await submitSelection(start, end);
+    await waitFor(() => expect(editCanvasRangeMock).toHaveBeenCalledWith(
+      "cav_test1",
+      { start_line: startLine, end_line: endLine, instruction: "Replace selected lines", base_version_no: 2 },
+      expect.any(AbortSignal),
+    ));
+  });
+
   it("sends the selection's 1-based line range and instruction to edit-range", async () => {
     const editedContent = "def hello():\n    print('edited')\n";
     const artifactV3 = { ...ARTIFACT_V2, current_version_no: 3 };
