@@ -16,14 +16,13 @@ Key design decisions:
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from app.services.store_utils import DualPoolMixin
+from app.services.store_utils import DualPoolMixin, decode_json_string_list
 
 logger = logging.getLogger(__name__)
 
@@ -265,7 +264,7 @@ class WikiRetrievalService(DualPoolMixin):
         for ent in matched_entities:
             _expanded_entity_texts.add(ent.canonical_name.lower())
             for alias in ent.aliases:
-                if isinstance(alias, str) and alias:
+                if alias:
                     _expanded_entity_texts.add(alias.lower())
 
         # 2. Relation lookup from matched entities
@@ -387,7 +386,7 @@ class WikiRetrievalService(DualPoolMixin):
             ).fetchall()
             for row in alias_rows:
                 entity = _row_to_entity(row)
-                if entity not in matched:
+                if entity.aliases and entity not in matched:
                     matched.append(entity)
 
         return matched
@@ -657,11 +656,7 @@ def _row_to_entity(row: sqlite3.Row) -> Any:
     class _Entity:
         def __init__(self, data: dict) -> None:
             self.__dict__.update(data)
-            self.aliases: list = []
-            try:
-                self.aliases = json.loads(data.get("aliases_json") or "[]")
-            except (json.JSONDecodeError, TypeError):
-                pass
+            self.aliases = decode_json_string_list(data.get("aliases_json"))
 
         def __eq__(self, other: Any) -> bool:
             return isinstance(other, _Entity) and self.id == other.id

@@ -22,6 +22,7 @@ from app.services.job_lease import (
     redact_legacy_error_text,
     redact_legacy_result_json,
 )
+from app.services.store_utils import decode_json_string_list
 
 WIKI_QUEUE = "wiki"
 
@@ -123,11 +124,8 @@ class WikiEntity:
     updated_at: str
 
     @property
-    def aliases(self) -> list:
-        try:
-            return json.loads(self.aliases_json)
-        except (json.JSONDecodeError, TypeError):
-            return []
+    def aliases(self) -> list[str]:
+        return decode_json_string_list(self.aliases_json)
 
 
 @dataclass
