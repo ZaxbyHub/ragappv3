@@ -86,8 +86,7 @@ logger.info(
 # literal both REFUSE TO START, so nothing can be warned about at runtime
 # there. Under USERS_ENABLED=True the published literal is deliberately
 # permitted as the required bootstrap/first-admin credential (config.py
-# decision record, issue #1001 Item A) — that is the one reachable corner,
-# and the warning below targets exactly it.
+# decision record, issue #1001 Item A). Only that case warrants a warning.
 if settings.users_enabled and settings.admin_secret_token == "admin-secret-token":
     logger.warning(
         "SECURITY WARNING: admin_secret_token is still the published "

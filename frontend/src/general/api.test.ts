@@ -9,8 +9,8 @@ describe('General Chat API transport', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ mode: 'off' }) })
     vi.stubGlobal('fetch', fetchMock)
     await createGeneralChatClient('scoped-grant', '/meridian/api/general/').setMode?.('thread/1', 'off')
-    expect(fetchMock).toHaveBeenCalledWith('/meridian/api/general/threads/thread%2F1', expect.objectContaining({
-      method: 'PATCH', credentials: 'omit', body: JSON.stringify({ mode: 'off' }),
+    expect(fetchMock).toHaveBeenCalledWith('/meridian/api/general/threads/thread%2F1/mode', expect.objectContaining({
+      method: 'POST', credentials: 'omit', body: JSON.stringify({ mode: 'off' }),
       headers: expect.objectContaining({ Authorization: 'Bearer scoped-grant' }),
     }))
   })

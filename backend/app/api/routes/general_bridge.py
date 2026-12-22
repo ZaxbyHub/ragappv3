@@ -23,8 +23,7 @@ _SAFE = {
 _THREAD = r"threads/[0-9a-f]{32}"
 _OPERATIONS = {
     "GET": re.compile(rf"config|threads|{_THREAD}"),
-    "POST": re.compile(rf"threads|{_THREAD}/(?:files|plan|turn)"),
-    "PATCH": re.compile(_THREAD),
+    "POST": re.compile(rf"threads|{_THREAD}/(?:files|mode|plan|turn)"),
     "DELETE": re.compile(rf"{_THREAD}(?:/files/[1-9][0-9]{{0,18}})?"),
 }
 
@@ -106,7 +105,7 @@ class _Relay(Response):
             )(scope, receive, send)
 
 
-@router.api_route("/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
+@router.api_route("/{path:path}", methods=["GET", "POST", "DELETE"])
 async def relay(path: str, request: Request):
     if (not embedded() or not settings.users_enabled or not settings.general_chat_enabled
             or len(path) > 96 or not _OPERATIONS[request.method].fullmatch(path)
@@ -121,7 +120,7 @@ async def relay(path: str, request: Request):
         raise HTTPException(401, "Reopen General Chat")
     headers = {"authorization": auth, "accept-encoding": "identity"}
     body = bytearray()
-    if request.method in {"POST", "PATCH"}:
+    if request.method == "POST":
         upload = path.endswith("/files")
         limit = 6 * 1024 * 1024 if upload else 512 * 1024
         length = request.headers.get("content-length", "")

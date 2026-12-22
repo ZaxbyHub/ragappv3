@@ -71,7 +71,7 @@ export class GeneralChatApi implements GeneralChatClient {
   }
 
   setMode(id: string, mode: GeneralMode): Promise<{ mode: GeneralMode }> {
-    return this.request(`/threads/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ mode }) })
+    return this.request(`/threads/${encodeURIComponent(id)}/mode`, { method: 'POST', body: JSON.stringify({ mode }) })
   }
 
   async uploadFile(id: string, file: File): Promise<GeneralFile> {

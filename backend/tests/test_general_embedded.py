@@ -64,8 +64,8 @@ def test_scoped_transport_ownership_mode_and_revocation(embedded, monkeypatch):
     thread = result.json()
     path = url + "/" + thread["id"]
     assert client.get(url, headers=bob).json() == []
-    assert client.patch(path, headers=alice, json={"mode": "off"}).json() == {"mode": "off"}
-    assert client.patch(path, headers=bob, json={"mode": "auto"}).status_code == 404
+    assert client.post(path + "/mode", headers=alice, json={"mode": "off"}).json() == {"mode": "off"}
+    assert client.post(path + "/mode", headers=bob, json={"mode": "auto"}).status_code == 404
     assert client.get(path, headers=alice).json()["mode"] == "off"
     assert client.get(path, headers=bob).status_code == 404
     assert client.get("/api/general/ready", headers=alice).status_code == 404

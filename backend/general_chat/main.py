@@ -207,7 +207,7 @@ async def get_thread(
     return thread
 
 
-@router.patch("/threads/{thread_id}")
+@router.post("/threads/{thread_id}/mode")
 async def update_mode(
     thread_id: str, body: ModeRequest, owner: str = Depends(current_user),
 ) -> dict[str, str]:
