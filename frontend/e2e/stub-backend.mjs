@@ -1652,6 +1652,11 @@ const server = http.createServer(async (req, res) => {
 });
 
 // PRR-012: bind loopback only — the stub never needs LAN exposure.
+server.on("error", (error) => {
+  if (error.code !== "EADDRINUSE") throw error;
+  console.error(`[stub-backend] Port ${PORT} is already in use. Set E2E_STUB_PORT to a free port.`);
+  process.exitCode = 1;
+});
 server.listen(PORT, "127.0.0.1", () => {
   console.log(`[stub-backend] listening on http://localhost:${PORT}`);
 });
