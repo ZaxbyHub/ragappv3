@@ -24,8 +24,11 @@ is reset in cleanup — this file must not change what other test files see.
 
 import asyncio
 import sqlite3
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from unittest.mock import patch
 
 import app.api.routes.wiki as wiki_route
@@ -158,41 +161,58 @@ class TestAdmissionLifecycle(unittest.TestCase):
     def test_worker_completing_after_loop_close_releases(self):
         self._stub_scan(_slow_run_lint)
         self._reset_counter()
-        loop = asyncio.new_event_loop()
 
         async def scenario():
             return await self._invoke()
 
-        result = loop.run_until_complete(scenario())
+        with closing(asyncio.new_event_loop()) as loop:
+            result = loop.run_until_complete(scenario())
         self.assertIn("findings", result)
-        # Handler finished; the slot released on completion.
         self.assertEqual(wiki_route._wiki_lint_in_flight, 0)
 
-        # Now the raw outlived-loop leg: dispatch a future on a loop, close
-        # the loop BEFORE the worker finishes, and confirm the counter still
-        # returns to 0 — the release runs on the WORKER thread under the
-        # admission lock, so it does not depend on the loop at all (a
-        # call_soon_threadsafe marshalling would drop the release when the
-        # loop is stopped-but-not-closed at completion time).
-        loop2 = asyncio.new_event_loop()
+        # Hold a real scan across loop closure. Settling the handler must
+        # leave the slot occupied until the worker's done callback runs.
+        finish_scan = threading.Event()
+        released_by_test = False
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                with closing(asyncio.new_event_loop()) as loop:
+                    started = asyncio.Event()
 
-        async def dispatch_and_close():
-            task2 = asyncio.ensure_future(self._invoke())
-            await asyncio.sleep(0.05)  # scan started
-            return task2
+                    def gated_scan(_linter, _vault_id):
+                        nonlocal released_by_test
+                        loop.call_soon_threadsafe(started.set)
+                        released_by_test = finish_scan.wait(timeout=30)
+                        return []
 
-        loop2.run_until_complete(dispatch_and_close())
-        # Cancel nothing: just close the loop while the scan runs.
-        loop2.close()
-        time.sleep(SCAN_SECONDS + 0.3)  # worker finishes after the close
+                    with (
+                        patch.object(
+                            wiki_route, "_wiki_lint_executor", return_value=executor
+                        ),
+                        patch.object(WikiLinter, "run_lint", gated_scan),
+                    ):
+                        handler = loop.create_task(self._invoke())
+                        try:
+                            loop.run_until_complete(
+                                asyncio.wait_for(started.wait(), timeout=30)
+                            )
+                        finally:
+                            handler.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                loop.run_until_complete(handler)
+                self.assertEqual(wiki_route._wiki_lint_in_flight, 1)
+            finally:
+                finish_scan.set()
+
+        # Executor shutdown joins the worker, including its done callback.
+        self.assertTrue(released_by_test, "worker timed out before test release")
         self.assertEqual(
             wiki_route._wiki_lint_in_flight, 0,
             "closed-loop completion must still release the slot",
         )
         # A fresh loop admits again (embedded/multi-cycle server).
-        loop3 = asyncio.new_event_loop()
-        loop3.run_until_complete(scenario())
-        loop3.close()
+        with closing(asyncio.new_event_loop()) as loop:
+            loop.run_until_complete(scenario())
         self.assertEqual(wiki_route._wiki_lint_in_flight, 0)
 
     def test_default_bound_is_two(self):
