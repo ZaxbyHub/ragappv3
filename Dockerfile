@@ -81,7 +81,7 @@ PY
 RUN pip install --no-cache-dir --require-hashes -r general.lock && pip check
 COPY backend/general_chat ./general_chat
 COPY --from=frontend-builder /app/frontend/dist ./static
-RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser && chown -R appuser:appuser /app
+RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser /app/general-api && chown -R appuser:appuser /app
 USER appuser
 
 # Stage 3: Backend with Unstructured dependencies
@@ -150,7 +150,7 @@ COPY --from=frontend-builder /app/frontend/dist ./static
 
 # Create the data directory the compose stack pins (DATA_DIR=/app/data; the
 # host bind ${HOST_DATA_DIR:-./data} mounts here)
-RUN mkdir -p /app/data /app/grants
+RUN mkdir -p /app/data /app/grants /app/general-api
 
 # Create non-root runtime user
 RUN adduser --disabled-password --gecos '' appuser

@@ -15,8 +15,9 @@ export function GeneralChatSettings({ formData, onChange }: Props) {
       <CardHeader>
         <CardTitle>General Chat</CardTitle>
         <CardDescription>
-          Open a separate research workspace from Chat. Requires the isolated General Chat service.
-          Changing these settings signs users out of that workspace.
+          Make General Chat available to signed-in users. The existing-site deployment adds it to
+          Meridian navigation. The standalone deployment opens it from Chat. Changing these
+          settings ends active General Chat sessions.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -31,7 +32,8 @@ export function GeneralChatSettings({ formData, onChange }: Props) {
             value={formData.donsetch_url ?? ""} aria-describedby="donsetch-help"
             onChange={(event) => onChange("donsetch_url", event.target.value.trim())} />
           <p id="donsetch-help" className="text-sm text-muted-foreground">
-            Enter an approved Streamable HTTP URL without credentials. Leave blank for offline chat.
+            Enter an approved Streamable HTTP URL without credentials. Leave blank for local chat.
+            On the existing site, web research also requires a healthy, policy-approved worker.
           </p>
         </div>
       </CardContent>

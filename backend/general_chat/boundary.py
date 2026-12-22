@@ -31,7 +31,7 @@ class ChatBoundary:
             await send(message)
 
         request = Request(scope)
-        if request.method == "POST":
+        if request.method in {"POST", "PATCH"}:
             limit = 6 * 1024 * 1024 if request.url.path.endswith("/files") else 512 * 1024
             length = request.headers.get("content-length", "")
             if not length.isdecimal() or len(length) > 9 or int(length) > limit:

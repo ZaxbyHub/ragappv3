@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -22,6 +23,7 @@ from .boundary import ChatBoundary
 from .config import settings
 from .engine import make_plan, run_turn
 from .files import save_attachment
+from .readiness import chat_ready, embedded, web_ready
 from .store import ChatLimitError, GeneralStore
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,11 @@ class PlanRequest(BaseModel):
     mode: Literal["deep"]
 
 
+class ModeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["auto", "off", "deep"]
+
+
 class TurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -163,9 +170,11 @@ async def get_config(
     request: Request,
     _owner: str = Depends(current_user),
 ) -> dict[str, Any]:
+    endpoint = _donsetch_url(request)
     return {
         "models": list(settings.models),
-        "web_available": bool(_donsetch_url(request)),
+        "web_available": bool(endpoint) and (not embedded() or await web_ready(endpoint)),
+        "preference_key": hashlib.sha256(f"general-mode:{_owner}".encode()).hexdigest(),
     }
 
 
@@ -196,6 +205,15 @@ async def get_thread(
         raise HTTPException(status_code=404, detail="thread not found")
     thread.pop("_file_context", None)
     return thread
+
+
+@router.patch("/threads/{thread_id}")
+async def update_mode(
+    thread_id: str, body: ModeRequest, owner: str = Depends(current_user),
+) -> dict[str, str]:
+    if not await asyncio.to_thread(_store().set_mode, owner, thread_id, body.mode):
+        raise HTTPException(404, "thread not found")
+    return {"mode": body.mode}
 
 
 @router.delete("/threads/{thread_id}")
@@ -565,6 +583,15 @@ app.mount(
     StaticFiles(directory=Path(settings.static_dir) / "assets", check_dir=False),
     name="general-assets",
 )
+
+
+@app.get("/ready", include_in_schema=False)
+async def readiness():
+    from fastapi.responses import PlainTextResponse
+
+    if not embedded() or not await chat_ready():
+        raise HTTPException(503, "Chat unavailable")
+    return PlainTextResponse("1" if await web_ready() else "0")
 
 
 @app.get("/", include_in_schema=False)

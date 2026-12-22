@@ -1,10 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { GeneralChatApi } from './api'
+import { createGeneralChatClient, GeneralChatApi } from './api'
 import type { GeneralTurnEvent } from './types'
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('General Chat API transport', () => {
+  it('uses the embedded prefix and persists the selected mode without cookies', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ mode: 'off' }) })
+    vi.stubGlobal('fetch', fetchMock)
+    await createGeneralChatClient('scoped-grant', '/meridian/api/general/').setMode?.('thread/1', 'off')
+    expect(fetchMock).toHaveBeenCalledWith('/meridian/api/general/threads/thread%2F1', expect.objectContaining({
+      method: 'PATCH', credentials: 'omit', body: JSON.stringify({ mode: 'off' }),
+      headers: expect.objectContaining({ Authorization: 'Bearer scoped-grant' }),
+    }))
+  })
   it('uses the bearer token without sending cookies', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

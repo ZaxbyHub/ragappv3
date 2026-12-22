@@ -337,6 +337,12 @@ async def _complete_once(
         "temperature": 0.2,
         "max_tokens": max_tokens,
     }
+    if settings.planner_reasoning_effort is not None:
+        payload["reasoning_effort"] = settings.planner_reasoning_effort
+    if settings.planner_enable_thinking is not None:
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": settings.planner_enable_thinking == "true"
+        }
     async with httpx.AsyncClient(
         trust_env=False,
         timeout=httpx.Timeout(90.0, connect=5.0),
@@ -555,7 +561,7 @@ def _parse_plan(value: str) -> tuple[bool, list[str]]:
         label = re.fullmatch(r"research\s*:\s*(yes|no|true|false)", stripped, re.I)
         if label:
             saw_label = True
-            decision = label.group(1).casefold() in {"yes", "true"}
+            decision = decision and label.group(1).casefold() in {"yes", "true"}
             continue
         cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip()
         if cleaned:
@@ -723,6 +729,8 @@ async def run_turn(
 
     if normalized_mode == "off" or _LOCAL_ONLY_RE.search(message):
         should_research = False
+    elif normalized_mode == "deep" and not plan.strip():
+        yield {"type": "warning", "text": "A confirmed research plan is required; answering without web research."}
     else:
         try:
             if plan.strip():
@@ -737,7 +745,7 @@ async def run_turn(
                     model_url=model_url,
                 )
             planned_research, raw_queries = _parse_plan(plan_text)
-            should_research = normalized_mode == "deep" or planned_research
+            should_research = planned_research
             if should_research:
                 query_limit = 8 if normalized_mode == "deep" else 1
                 safe_queries = _deduplicate_queries(

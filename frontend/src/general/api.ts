@@ -19,12 +19,14 @@ export class GeneralChatApiError extends Error {
 }
 
 export class GeneralChatApi implements GeneralChatClient {
-  constructor(private readonly token: string) {}
+  constructor(private readonly token: string, private readonly baseUrl = '/api/general') {}
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await fetch(`/api/general${path}`, {
+    const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
       headers: {
         Authorization: `Bearer ${this.token}`,
         ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
@@ -68,6 +70,10 @@ export class GeneralChatApi implements GeneralChatClient {
     return this.request(`/threads/${encodeURIComponent(id)}`, { method: 'DELETE', signal })
   }
 
+  setMode(id: string, mode: GeneralMode): Promise<{ mode: GeneralMode }> {
+    return this.request(`/threads/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ mode }) })
+  }
+
   async uploadFile(id: string, file: File): Promise<GeneralFile> {
     const body = new FormData()
     body.append('file', file)
@@ -94,9 +100,11 @@ export class GeneralChatApi implements GeneralChatClient {
     signal: AbortSignal,
     onEvent: (event: GeneralTurnEvent) => void,
   ): Promise<void> {
-    const response = await fetch(`/api/general/threads/${encodeURIComponent(id)}/turn`, {
+    const response = await fetch(`${this.baseUrl}/threads/${encodeURIComponent(id)}/turn`, {
       method: 'POST',
       credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
       headers: {
         Authorization: `Bearer ${this.token}`,
         'Content-Type': 'application/json',
@@ -147,4 +155,8 @@ export class GeneralChatApi implements GeneralChatClient {
       reader.releaseLock()
     }
   }
+}
+
+export function createGeneralChatClient(token: string, baseUrl = '/api/general'): GeneralChatClient {
+  return new GeneralChatApi(token, baseUrl.replace(/\/$/, ''))
 }

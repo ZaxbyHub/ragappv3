@@ -1,8 +1,37 @@
 # General Chat operator guide
 
-General Chat runs outside Meridian's knowledge service. It has its own web origin, local model gateway, SQLite store and offline file parser. Users launch it from the Chat header. **Web on** is the default when a Donsetch endpoint is configured. Turn the web off to keep a conversation out of search. Use Deep Research for editable, multi-query research.
+General Chat uses a separate service, local model gateway, temporary SQLite store and offline file parser. It has no vault selector and does not import conversations or files into Meridian knowledge stores.
 
-## Provision the optional service
+## Use General Chat inside Meridian
+
+Sign in normally and choose **General Chat** in the left sidebar or **More → General Chat** on mobile. The page stays on the current site. Bookmark `/meridian/general-chat` when deployed under `/meridian`. Refreshing opens the workspace with a new scoped grant. Any signed-in active user can open it when the feature is enabled.
+
+**Auto** researches substantive questions by default when web access is ready. **Deep Research** lets you edit a local plan before running it. A plan marked `Research: no` skips search even if it still contains queries. **Web off** keeps the turn local. The browser remembers that choice for your account and the service saves changes to an existing thread before the next message. The local model can use this thread and its temporary files. Only filtered search terms go to the dedicated research worker. Derived terms can still disclose sensitive details.
+
+If web research is unavailable, local chat remains usable. If chat itself is unavailable, retry after the service is restored. Sign out to revoke access. After expiry or revocation, reopen the workspace from Meridian.
+
+## Deploy on the existing site
+
+Use one overlay at a time. Keep the existing host, TLS, public listener, reverse proxy and deployment prefix. The existing-site overlay needs no `GENERAL_CHAT_ORIGIN`. Set the frontend base to the existing Meridian prefix as usual. Run the app and isolated services as Linux containers, one worker per service. Use disposable data and a separate Compose project for staging.
+
+1. Set `GENERAL_CHAT_MODEL_URL` to a dedicated local gateway ending in `/v1` and `GENERAL_CHAT_MODELS` to a comma-separated list of served IDs. The gateway must expose those IDs at `GET /v1/models`. Disable external tools, prompt logging and provider memory. Attach it only to the private `general_inference` network for chat. For a reasoning model that exhausts the planner budget, use the gateway-supported planner-only option `GENERAL_CHAT_PLANNER_ENABLE_THINKING=false` or `GENERAL_CHAT_PLANNER_REASONING_EFFORT=none`. Verify a usable visible Auto query on the actual model. Answer streaming uses its usual settings.
+2. Layer `docker-compose.general-chat-embedded.yml` over `docker-compose.yml` and your site-specific internal service definitions. Verify with `docker compose -f docker-compose.yml -f docker-compose.general-chat-embedded.yml -f site.yml config --quiet`. Start only in the approved environment. Verify socket ownership after volume initialization. No chat service publishes a port. Meridian can open the chat socket but cannot mount the chat store. The data route accepts only defined chat operations and a live scoped bearer. It strips cookies and parent headers, forbids redirects, and serves JSON or streamed NDJSON with caching and sniffing disabled. The UI renders Markdown without raw HTML, omits remote images and only activates external HTTP(S) links from cited sources.
+3. Leave research settings empty for local-only use. On R640 keep the shared Donsetch instance unchanged. Attach only the dedicated, reviewed Streamable HTTP lane to `general_research`. Set `GENERAL_CHAT_MCP_ENDPOINTS` and `GENERAL_CHAT_APPROVED_MCP_ENDPOINT` to its exact internal endpoint. No credentials in URLs. In **Settings → Maintenance → General Chat**, enter the same endpoint, enable the feature and save.
+4. Require the site's independently enforced public-only network policy before binding a client. The dedicated lane must block private, reserved, metadata and internal destinations at DNS resolution, connection and every redirect, including IPv6. Leave browser rendering disabled on the staged R640 lane. Rendering requires separate verification of all subrequests. The application cannot establish these guarantees by inspecting URL strings.
+
+### Research readiness
+
+Mount an absolute directory controlled by the trusted site monitor as `GENERAL_CHAT_POLICY_DIRECTORY`. The worker reads `ready.json` read-only. The monitor must publish the actual results atomically after checking the approved lane. It must remove the file on failure and refresh successful checks within five minutes. Do not generate an approval from configuration or copy a sample receipt into production.
+
+The JSON object contains the exact `endpoint`, integer Unix time `checked_at`, and boolean results `dns_public_only`, `connections_public_only`, `redirects_public_only`, `search_ready` and `fetch_ready`. All must be true. Set `renderer` to `disabled` or, only after verifying subrequests, `enabled` with `subrequests_public_only` true. Missing, stale, mismatched or failed evidence disables research. The worker checks again on every job. Reading status, editing a plan and Web off make no Donsetch calls. Check network enforcement independently of these readiness results.
+
+### Acceptance and rollback
+
+Use two disposable non-admin accounts on the production-style prefixed build. Verify sidebar and mobile keyboard navigation, refresh, back/forward, anonymous denial, thread and file separation, and transcript removal after logout, account changes and broker loss. With synthetic public content, correlate a streamed cited answer with actual search and fetch calls. Compare worker counts before and after Web off, plan review, and an explicit no-search plan. Disconnect the worker and verify local chat. Record exact image revisions and check the merged revision separately from PR CI.
+
+Treat healthy startup, network-policy approval, and rollback after accepted writes as separate gates. Before rollout rehearse disabling the feature, draining turns and reverting the app and service images against disposable data. Preserve the previous image digests. After live writes, quiesce writes and establish data compatibility before reverting. Do not drop volumes or restore an old identity database over new user data. Keep the feature disabled if the rollback rehearsal fails.
+
+## Provision the standalone service
 
 1. Use individual Meridian accounts. Choose a separate HTTPS hostname such as `research.example.net`. Do not share parent-domain cookies, a service worker, storage or analytics with Meridian. Use a host-only cookie policy. The isolated site occupies the root of its hostname, even when Meridian runs under a path prefix.
 2. Provide a dedicated local OpenAI-compatible chat completions server. Disable tools, logging of prompts and provider-side conversation memory. Give it no access to the internet, user accounts, knowledge stores or Meridian APIs. Set the model list to IDs served there. Both planning and answers use this gateway.

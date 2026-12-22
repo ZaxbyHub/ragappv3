@@ -15,12 +15,27 @@ def _private_terms_from_env() -> tuple[str, ...]:
     return tuple(terms)
 
 
+def _optional_choice(name: str, choices: set[str]) -> str | None:
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return None
+    if value not in choices:
+        raise ValueError(f"Invalid {name}")
+    return value
+
+
 @dataclass
 class Config:
     data_dir: Path = Path(os.getenv("GENERAL_CHAT_DATA", "/var/lib/general-chat"))
     static_dir: Path = Path(os.getenv("GENERAL_CHAT_STATIC", "/app/static"))
     grant_dir: Path = Path(os.getenv("GENERAL_CHAT_GRANTS", "/run/grants"))
     model_url: str = os.getenv("GENERAL_CHAT_MODEL_URL", "")
+    planner_reasoning_effort: str | None = _optional_choice(
+        "GENERAL_CHAT_PLANNER_REASONING_EFFORT", {"none", "minimal", "low", "medium", "high"}
+    )
+    planner_enable_thinking: str | None = _optional_choice(
+        "GENERAL_CHAT_PLANNER_ENABLE_THINKING", {"true", "false"}
+    )
     parser_url: str = os.getenv("GENERAL_CHAT_PARSER_URL", "")
     models: tuple[str, ...] = tuple(
         name.strip() for name in os.getenv("GENERAL_CHAT_MODELS", "").split(",") if name.strip()

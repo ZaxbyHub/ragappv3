@@ -3,6 +3,7 @@ export type GeneralMode = 'auto' | 'off' | 'deep'
 export interface GeneralConfig {
   models: string[]
   web_available: boolean
+  preference_key?: string
 }
 
 export interface GeneralThread {
@@ -50,6 +51,7 @@ export interface GeneralChatClient {
   createThread(signal?: AbortSignal): Promise<GeneralThread>
   getThread(id: string, signal?: AbortSignal): Promise<GeneralThreadDetails>
   deleteThread(id: string, signal?: AbortSignal): Promise<void>
+  setMode?(id: string, mode: GeneralMode): Promise<{ mode: GeneralMode }>
   uploadFile(id: string, file: File): Promise<GeneralFile>
   deleteFile(id: string, fileId: number): Promise<void>
   plan(id: string, message: string, model: string, signal?: AbortSignal): Promise<{ plan: string }>

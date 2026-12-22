@@ -31,6 +31,7 @@ from app.api.routes.errors import router as errors_router
 from app.api.routes.eval import router as eval_router
 from app.api.routes.folders import router as folders_router
 from app.api.routes.general_access import router as general_access_router
+from app.api.routes.general_bridge import router as general_bridge_router
 from app.api.routes.groups import router as groups_router
 from app.api.routes.health import router as health_router
 from app.api.routes.kms import router as kms_router
@@ -235,6 +236,7 @@ app.include_router(email_router, prefix="/api")
 app.include_router(eval_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(general_access_router, prefix="/api")
+app.include_router(general_bridge_router, prefix="/api")
 app.include_router(users_router, prefix="/api")
 app.include_router(vault_members_router, prefix="/api")
 app.include_router(vault_group_access_router, prefix="/api")

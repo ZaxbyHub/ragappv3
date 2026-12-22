@@ -156,7 +156,11 @@ def test_config_and_thread_access_are_authenticated_and_owner_scoped(service):
 
     config = client.get("/api/general/config")
     assert config.status_code == 200
-    assert config.json() == {"models": ["test-model"], "web_available": True}
+    assert config.json() == {
+        "models": ["test-model"], "web_available": True,
+        "preference_key": config.json()["preference_key"],
+    }
+    assert len(config.json()["preference_key"]) == 64
 
     created = client.post("/api/general/threads", json={})
     assert created.status_code == 200

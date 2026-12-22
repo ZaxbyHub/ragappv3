@@ -24,6 +24,87 @@ function makeClient(overrides: Partial<GeneralChatClient> = {}): GeneralChatClie
 }
 
 describe('General Chat isolated workspace', () => {
+  it('remembers Web off before a first turn across revisits', async ({ onTestFinished }) => {
+    const key = 'gc-web-off:test-owner'
+    // The shared setup intentionally provides a non-persisting storage mock.
+    const values = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (name: string) => values.get(name) ?? null,
+      setItem: (name: string, value: string) => values.set(name, value),
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const api = makeClient({ getConfig: vi.fn().mockResolvedValue({ models: ['local-llama'], web_available: true, preference_key: 'test-owner' }) })
+    const view = render(<GeneralChat api={api} embedded />)
+    await waitFor(() => expect(screen.getByLabelText('Web research mode')).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'off' } })
+    expect(localStorage.getItem(key)).toBe('1')
+    view.unmount()
+    render(<GeneralChat api={api} embedded />)
+    await waitFor(() => expect(screen.getByLabelText('Web research mode')).toBeEnabled())
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('off')
+    expect(api.turn).not.toHaveBeenCalled()
+  })
+
+  it('clears a transcript when a session check becomes unavailable', async () => {
+    const reopen = vi.fn()
+    const thread = makeThread()
+    const getConfig = vi.fn().mockResolvedValueOnce({ models: ['local-llama'], web_available: true }).mockRejectedValue(new GeneralChatApiError('Unavailable', 503))
+    const api = makeClient({ getConfig, listThreads: vi.fn().mockResolvedValue([thread]), getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [{ role: 'assistant', content: 'Private transcript', sources: [], queries: [] }] }) })
+    render(<GeneralChat api={api} embedded onReopen={reopen} />)
+    expect(await screen.findByText('Private transcript')).toBeVisible()
+    fireEvent.focus(window)
+    await waitFor(() => expect(screen.queryByText('Private transcript')).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Reopen General Chat' }))
+    expect(reopen).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a standalone grant through a missing thread and a transient poll failure', async () => {
+    const thread = makeThread()
+    const getConfig = vi.fn().mockResolvedValueOnce({ models: ['local-llama'], web_available: true }).mockRejectedValue(new TypeError('offline'))
+    const api = makeClient({ getConfig, listThreads: vi.fn().mockResolvedValue([thread]), getThread: vi.fn().mockRejectedValue(new GeneralChatApiError('Missing conversation', 404)) })
+    render(<GeneralChat api={api} />)
+    await screen.findByRole('alert')
+    fireEvent.focus(window)
+    await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2))
+    expect(screen.getByLabelText('Message General Chat')).toBeVisible()
+    fireEvent.focus(window)
+    await screen.findByText('Your General Chat session ended')
+  })
+
+  it('clears prior user content on a grant-key remount', async () => {
+    const thread = makeThread()
+    const first = makeClient({ listThreads: vi.fn().mockResolvedValue([thread]), getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [{ role: 'assistant', content: 'First user secret', sources: [], queries: [] }] }) })
+    const view = render(<GeneralChat key="first" api={first} embedded />)
+    expect(await screen.findByText('First user secret')).toBeVisible()
+    view.rerender(<GeneralChat key="second" api={makeClient()} embedded />)
+    expect(screen.queryByText('First user secret')).not.toBeInTheDocument()
+    await screen.findByRole('heading', { name: 'A space to think out loud' })
+  })
+
+  it('renders untrusted markdown without active images, HTML, or unapproved links', async () => {
+    const thread = makeThread()
+    const content = '![tracking](https://example.test/tracker) <form action="/api/vaults"><input /></form> [local](http://localhost/api/vaults) [other](https://unverified.test/)'
+    const client = makeClient({ listThreads: vi.fn().mockResolvedValue([thread]), getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [{ role: 'assistant', content, sources: [], queries: [] }] }) })
+    const view = render(<GeneralChat api={client} embedded />)
+    await screen.findByText(/Image omitted: tracking/)
+    const transcript = screen.getByRole('region', { name: 'Conversation' })
+    expect(within(transcript).queryByRole('img')).not.toBeInTheDocument()
+    expect(within(transcript).queryByRole('link')).not.toBeInTheDocument()
+    expect(transcript.querySelector('form, input, img')).toBeNull()
+    view.unmount()
+  })
+
+  it('persists mode changes for an existing thread before sending', async () => {
+    const thread = makeThread()
+    const setMode = vi.fn().mockResolvedValue({ mode: 'off' })
+    const api = makeClient({ listThreads: vi.fn().mockResolvedValue([thread]), setMode })
+    render(<GeneralChat api={api} embedded />)
+    await waitFor(() => expect(api.getThread).toHaveBeenCalledWith(thread.id, expect.any(AbortSignal)))
+    await waitFor(() => expect(screen.getByLabelText('Web research mode')).toHaveValue('auto'))
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'off' } })
+    await waitFor(() => expect(setMode).toHaveBeenCalledWith(thread.id, 'off'))
+    expect(api.turn).not.toHaveBeenCalled()
+  })
   it('shows its isolation and local model state with web research on by default', async () => {
     render(<GeneralChat api={makeClient()} />)
 
@@ -102,6 +183,7 @@ describe('General Chat isolated workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     const planEditor = await screen.findByLabelText('Edit research plan')
+    expect(screen.getByLabelText('Send message')).toBeDisabled()
     expect(planEditor).toHaveValue('Check two independent sources.')
     fireEvent.change(planEditor, { target: { value: 'Compare two primary sources.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Start research' }))

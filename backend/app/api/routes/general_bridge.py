@@ -1,0 +1,142 @@
+"""Same-site data plane. Forward a fixed chat protocol, never a browser session."""
+import asyncio
+import hashlib
+import os
+import re
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+
+from app.config import settings
+from app.general_access import broker_available, resolve_grant
+
+router = APIRouter(prefix="/general", include_in_schema=False)
+_SOCKET = "/app/general-api/chat.sock"
+_SAFE = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+    "Referrer-Policy": "no-referrer",
+    "X-Accel-Buffering": "no",
+}
+_THREAD = r"threads/[0-9a-f]{32}"
+_OPERATIONS = {
+    "GET": re.compile(rf"config|threads|{_THREAD}"),
+    "POST": re.compile(rf"threads|{_THREAD}/(?:files|plan|turn)"),
+    "PATCH": re.compile(_THREAD),
+    "DELETE": re.compile(rf"{_THREAD}(?:/files/[1-9][0-9]{{0,18}})?"),
+}
+
+
+def embedded() -> bool:
+    return os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
+
+
+def _client():
+    return httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=_SOCKET, trust_env=False),
+        base_url="http://chat", trust_env=False, follow_redirects=False,
+        timeout=httpx.Timeout(360, connect=2, write=15),
+    )
+
+
+def readiness() -> tuple[bool, bool]:
+    """Called in the sync capabilities dependency's worker thread."""
+    if not broker_available():
+        return False, False
+    try:
+        with httpx.Client(
+            transport=httpx.HTTPTransport(uds=_SOCKET, trust_env=False),
+            timeout=4, trust_env=False, follow_redirects=False,
+        ) as client:
+            with client.stream("GET", "http://chat/ready") as result:
+                if result.status_code != 200 or result.headers.get("content-length") != "1":
+                    return False, False
+                value = result.read()
+                return value in {b"0", b"1"}, value == b"1"
+    except httpx.HTTPError:
+        return False, False
+
+
+class _Relay(Response):
+    """Own upstream resources through the last byte, including on disconnect."""
+
+    def __init__(self, path: str, headers: dict[str, str], body: bytes):
+        super().__init__()
+        self.path = path
+        self.upstream_headers = headers
+        self.body = body
+
+    async def __call__(self, scope, receive, send):
+        started = False
+        try:
+            async with asyncio.timeout(660), _client() as client:
+                async with client.stream(
+                    scope["method"], "/api/general/" + self.path,
+                    headers=self.upstream_headers, content=self.body,
+                ) as result:
+                    # No upstream cookies, redirects, HTML, or response header passthrough.
+                    kind = "application/x-ndjson" if (
+                        self.path.endswith("/turn") and result.status_code == 200
+                    ) else "application/json"
+                    if (result.status_code not in {200, 400, 401, 403, 404, 409, 413, 415, 422, 429, 503}
+                            or result.headers.get("content-type", "").split(";")[0] != kind
+                            or result.headers.get("content-encoding", "identity") != "identity"):
+                        raise ValueError("Unexpected chat response")
+
+                    async def bounded():
+                        remaining = 64 * 1024 * 1024
+                        async for chunk in result.aiter_bytes():
+                            remaining -= len(chunk)
+                            if remaining < 0:
+                                raise ValueError("Chat response too large")
+                            yield chunk
+
+                    response = StreamingResponse(
+                        bounded(), status_code=result.status_code, headers=_SAFE, media_type=kind,
+                    )
+                    started = True
+                    await response(scope, receive, send)
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            if started:
+                raise
+            await JSONResponse(
+                {"detail": "General Chat unavailable"}, 503, headers=_SAFE,
+            )(scope, receive, send)
+
+
+@router.api_route("/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
+async def relay(path: str, request: Request):
+    if (not embedded() or not settings.users_enabled or not settings.general_chat_enabled
+            or len(path) > 96 or not _OPERATIONS[request.method].fullmatch(path)
+            or request.url.query):
+        raise HTTPException(404, "Unknown chat operation")
+    if not broker_available():
+        raise HTTPException(503, "General Chat authorization unavailable")
+    auth = request.headers.get("authorization", "")
+    if not re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", auth) or resolve_grant(
+        hashlib.sha256(auth[7:].encode()).digest()
+    ) is None:
+        raise HTTPException(401, "Reopen General Chat")
+    headers = {"authorization": auth, "accept-encoding": "identity"}
+    body = bytearray()
+    if request.method in {"POST", "PATCH"}:
+        upload = path.endswith("/files")
+        limit = 6 * 1024 * 1024 if upload else 512 * 1024
+        length = request.headers.get("content-length", "")
+        if not re.fullmatch(r"[0-9]{1,9}", length) or int(length) > limit:
+            raise HTTPException(413, "Invalid request size")
+        content_type = request.headers.get("content-type", "")
+        expected = "multipart/form-data" if upload else "application/json"
+        if len(content_type) > 256 or content_type.split(";")[0].lower() != expected:
+            raise HTTPException(415, "Invalid chat payload")
+        headers["content-type"] = content_type
+        async with asyncio.timeout(30):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > int(length):
+                    raise HTTPException(413, "Invalid request size")
+                body.extend(chunk)
+        if len(body) != int(length):
+            raise HTTPException(400, "Incomplete chat payload")
+    return _Relay(path, headers, bytes(body))
