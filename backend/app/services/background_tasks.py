@@ -2483,33 +2483,34 @@ class BackgroundProcessor:
                 return [item.file_id]
         return []
 
-    async def _reset_parked_retry_files(self, file_ids: list[int]) -> bool:
-        """Reset abandoned-retry files rows to the recoverable state.
+    async def _reset_parked_retry_files(self, file_ids: list[int]) -> int | None:
+        """Return the number of committed resets, or None without a pool.
 
-        The guarded UPDATE (``WHERE status = 'processing'``) can never
-        clobber a row that already settled through another path; the next
-        startup recovery re-enqueues reset rows.
+        The guarded update leaves already settled rows alone. Startup
+        recovery re-enqueues the rows reset here.
         """
-        if self.processor is None or self.processor.pool is None:
-            return False
+        pool = self.processor.pool if self.processor is not None else None
+        if pool is None:
+            return None
+        if not file_ids:
+            return 0
 
-        if file_ids:
-            def _reset() -> None:
-                with self.processor.pool.connection() as conn:
-                    conn.executemany(
-                        "UPDATE files SET status = 'pending', phase = 'queued', "
-                        "error_message = NULL WHERE id = ? AND status = 'processing'",
-                        [(fid,) for fid in file_ids],
-                    )
-                    conn.commit()
+        def _reset() -> int:
+            with pool.connection() as conn:
+                cursor = conn.executemany(
+                    "UPDATE files SET status = 'pending', phase = 'queued', "
+                    "error_message = NULL WHERE id = ? AND status = 'processing'",
+                    [(file_id,) for file_id in file_ids],
+                )
+                conn.commit()
+                return cursor.rowcount
 
-            await asyncio.to_thread(_reset)
-        return True
+        return await asyncio.to_thread(_reset)
 
     async def _reset_parked_retry_ticket(
         self, ticket: "_RetryTicket", *, reset_files: bool = True
-    ) -> int:
-        """Best-effort recoverable-state reset for one abandoned ticket."""
+    ) -> int | None:
+        """Release one abandoned ticket and report its confirmed file resets."""
         file_ids = self._parked_retry_file_ids(ticket)
         item = getattr(ticket, "item", None)
         if (
@@ -2522,17 +2523,18 @@ class BackgroundProcessor:
             for holder_key, stored in tuple(self._durable_scan_holders.items()):
                 if stored is holder:
                     self._durable_scan_holders.pop(holder_key, None)
-        if reset_files and file_ids:
-            try:
-                await self._reset_parked_retry_files(file_ids)
-            except Exception:  # noqa: BLE001 — abandonment must still proceed
-                logger.warning(
-                    "Could not reset parked-retry file(s) %s; startup "
-                    "recovery remains the backstop",
-                    file_ids,
-                    exc_info=True,
-                )
-        return len(file_ids)
+        if not reset_files or not file_ids:
+            return 0
+        try:
+            return await self._reset_parked_retry_files(file_ids)
+        except Exception:  # noqa: BLE001 — abandonment must still proceed
+            logger.warning(
+                "Could not reset parked-retry file(s) %s; startup "
+                "recovery remains the backstop",
+                file_ids,
+                exc_info=True,
+            )
+            return None
 
     async def _retry_scheduler_loop(self) -> None:
         """Deliver deferred retry tickets into their work queues at due time.
@@ -2559,12 +2561,19 @@ class BackgroundProcessor:
                     await asyncio.sleep(delay)
                 if self.shutdown_event.is_set():
                     reset = await self._reset_parked_retry_ticket(ticket)
-                    logger.warning(
-                        "Discarding pending retry during shutdown (queue=%s, "
-                        "%d file(s) reset to 'pending')",
-                        type(ticket.queue).__name__,
-                        reset,
-                    )
+                    if reset is None:
+                        logger.warning(
+                            "Discarding pending retry during shutdown (queue=%s, "
+                            "parked file reset unconfirmed)",
+                            type(ticket.queue).__name__,
+                        )
+                    else:
+                        logger.warning(
+                            "Discarding pending retry during shutdown (queue=%s, "
+                            "%d file(s) reset to 'pending')",
+                            type(ticket.queue).__name__,
+                            reset,
+                        )
                     continue
                 # Producer-side blocking put is safe here (see docstring).
                 await ticket.queue.put(ticket.item)
@@ -4403,23 +4412,20 @@ class BackgroundProcessor:
                     for ticket in parked_tickets
                     for file_id in self._parked_retry_file_ids(ticket)
                 ]
-                async def reset_parked_retries() -> bool:
+                async def reset_parked_retries() -> int | None:
                     try:
-                        await self._reset_parked_retry_files(parked_file_ids)
+                        return await self._reset_parked_retry_files(parked_file_ids)
                     finally:
                         for ticket in parked_tickets:
                             await self._reset_parked_retry_ticket(
                                 ticket, reset_files=False
                             )
-                    return True
 
-                reset_confirmed = False
+                files_reset = None
                 try:
-                    reset_confirmed = bool(
-                        await _bounded_call(
-                            reset_parked_retries(),
-                            "parked-retry file reset",
-                        )
+                    files_reset = await _bounded_call(
+                        reset_parked_retries(),
+                        "parked-retry file reset",
                     )
                 except Exception:  # noqa: BLE001 — best-effort recovery hint
                     logger.warning(
@@ -4427,13 +4433,13 @@ class BackgroundProcessor:
                         "startup recovery remains the backstop",
                         exc_info=True,
                     )
-                if reset_confirmed:
+                if files_reset is not None:
                     logger.warning(
                         "Discarding %d pending deferred retry ticket(s) at "
                         "shutdown; reset %d parked file(s) to 'pending' for "
                         "startup recovery",
                         pending_retries,
-                        len(parked_file_ids),
+                        files_reset,
                     )
                 else:
                     logger.warning(
