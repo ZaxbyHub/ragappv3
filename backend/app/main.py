@@ -8,7 +8,6 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from slowapi.middleware import SlowAPIMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import FileResponse
@@ -55,6 +54,7 @@ from app.api.routes.vault_members import (
 from app.api.routes.vaults import router as vaults_router
 from app.api.routes.wiki import router as wiki_router
 from app.config import settings
+from app.frontend_assets import FrontendStaticFiles
 from app.lifespan import lifespan
 from app.limiter import limiter
 from app.middleware.logging import LoggingMiddleware
@@ -304,7 +304,7 @@ if static_dir.exists():
         # Mount assets only (without html=True to avoid catch-all behavior)
         app.mount(
             "/assets",
-            StaticFiles(directory=str(static_dir / "assets"), html=False),
+            FrontendStaticFiles(directory=str(static_dir / "assets"), html=False),
             name="assets",
         )
         logger.info(f"Static files mounted successfully from {static_dir}")
