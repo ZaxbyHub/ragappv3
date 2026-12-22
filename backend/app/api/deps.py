@@ -119,19 +119,19 @@ def _get_active_user_cache_ttl() -> int | float:
     return 0
 
 
-def invalidate_active_user_cache(user_id: int) -> None:
-    """Remove cached active-user state for ``user_id``.
-
-    Mutation endpoints should call this after successful writes so
-    subsequent requests see the updated row. Multiple IDs can be
-    invalidated by calling this function in a loop.
+def invalidate_active_user_cache(user_id: int, *, revoke_grants: bool = True) -> None:
+    """Clear the active-user cache and revoke chat grants after security changes.
+    Profile-only edits can preserve grants by passing revoke_grants=False.
     """
     global _ACTIVE_USER_CACHE_GENERATION
     cache_key = _build_active_user_cache_key(user_id)
+    from app.general_access import revoke
+
     with _ACTIVE_USER_CACHE_LOCK:
         _ACTIVE_USER_CACHE.pop(cache_key, None)
         _ACTIVE_USER_CACHE_GENERATION += 1
-
+    if revoke_grants:
+        revoke(user_id)
 
 
 # Lazy imports — services are only loaded when their getter is actually called.

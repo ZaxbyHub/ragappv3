@@ -115,6 +115,8 @@ export interface SettingsFormData {
   kms_compile_on_ingest: boolean;
   // Draft Room
   draft_room_enabled: boolean;
+  general_chat_enabled: boolean;
+  donsetch_url: string;
   // Multimodal artifact enrichment (issue #461)
   multimodal_enrichment_enabled: boolean;
   multimodal_query_vision_enabled: boolean;
@@ -223,6 +225,8 @@ export const FIELD_TAB: Record<keyof SettingsFormData, SettingsTab> = {
   kms_enabled: "maintenance",
   kms_compile_on_ingest: "maintenance",
   draft_room_enabled: "maintenance",
+  general_chat_enabled: "maintenance",
+  donsetch_url: "maintenance",
   multimodal_enrichment_enabled: "models",
   multimodal_query_vision_enabled: "models",
   multimodal_allowed_model_origins: "models",
@@ -406,6 +410,8 @@ const defaultFormData: SettingsFormData = {
   kms_enabled: true,
   kms_compile_on_ingest: true,
   draft_room_enabled: false,
+  general_chat_enabled: false,
+  donsetch_url: "",
   multimodal_enrichment_enabled: false,
   multimodal_query_vision_enabled: false,
   multimodal_allowed_model_origins: [],
@@ -589,6 +595,8 @@ function fromSettings(settings: SettingsResponse): SettingsFormData {
     kms_enabled: settings.kms_enabled ?? true,
     kms_compile_on_ingest: settings.kms_compile_on_ingest ?? true,
     draft_room_enabled: settings.draft_room_enabled ?? false,
+    general_chat_enabled: settings.general_chat_enabled ?? false,
+    donsetch_url: settings.donsetch_url ?? "",
     multimodal_enrichment_enabled: settings.multimodal_enrichment_enabled ?? false,
     multimodal_query_vision_enabled:
       settings.multimodal_query_vision_enabled ?? false,

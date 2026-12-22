@@ -20,7 +20,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+)
 
 import pandas as pd
 
@@ -4676,6 +4686,8 @@ class DocumentProcessor:
         source: str = "upload",
         email_subject: Optional[str] = None,
         email_sender: Optional[str] = None,
+        *,
+        lease: Optional[Callable[[int], Awaitable[None]]] = None,
     ) -> ProcessedDocument:
         """
         Process a file with status tracking and deduplication.
@@ -4752,6 +4764,8 @@ class DocumentProcessor:
                 email_subject,
                 email_sender,
             )
+            if lease is not None:
+                await lease(file_id)
 
             # Update status to processing. Guarded (issue #783 review
             # PRR-013): same cancel-reversion guard as the upload path.
@@ -5455,7 +5469,8 @@ class DocumentProcessor:
         vector_target: object | None = None,
         retry_context: str = "upload",
         progress_cb: Optional[object] = None,
-    ) -> ProcessedDocument:
+        require_pending_claim: bool = False,
+    ) -> Optional[ProcessedDocument]:
         """Process a file whose `files` row already exists.
 
         ``retry_context`` distinguishes the two callers for issue #1011's
@@ -5464,6 +5479,11 @@ class DocumentProcessor:
         retryable and never write status='error') vs "reindex" (the reindex
         job path, where a disturbed attempt may truthfully settle to a
         selectable 'error' the next reindex pass re-selects).
+
+        ``require_pending_claim`` (issue #1309, recovery jobs only) fuses
+        the pending/queued ownership check with the processing flip. For an
+        existing file, a zero-row processing flip returns ``None`` without
+        changing the row.
 
         ``progress_cb`` (issue #1020, reindex callers only) is a non-raising
         per-embedding-batch progress callback object exposing a ``lost``
@@ -5585,14 +5605,26 @@ class DocumentProcessor:
             if status_row is not None:
                 pre_ingest_status = status_row["status"]
                 pre_ingest_file_hash = status_row["file_hash"]
-            flipped = (
-                conn.execute(
-                    "UPDATE files SET status = 'processing', modified_at = ? "
-                    "WHERE id = ? AND status != 'cancelled'",
-                    (datetime.now(UTC).isoformat(), file_id),
-                ).rowcount
-                > 0
-            )
+            if require_pending_claim:
+                flipped = (
+                    conn.execute(
+                        "UPDATE files SET status = 'processing', modified_at = ? "
+                        "WHERE id = ? AND status = 'pending' AND phase = 'queued'",
+                        (datetime.now(UTC).isoformat(), file_id),
+                    ).rowcount
+                    > 0
+                )
+            else:
+                flipped = (
+                    conn.execute(
+                        "UPDATE files SET status = 'processing', modified_at = ? "
+                        "WHERE id = ? AND status != 'cancelled'",
+                        (datetime.now(UTC).isoformat(), file_id),
+                    ).rowcount
+                    > 0
+                )
+            if not flipped and require_pending_claim:
+                return None
             if not flipped:
                 raise IngestCancelledError(
                     f"Ingest cancelled before processing started (file_id={file_id})",

@@ -354,12 +354,18 @@ class TestStrandedRowRecovery:
             ]
 
             mock_update = MagicMock()
+            # The processing arm now re-validates ownership with a fenced
+            # pre-push UPDATE (issue #1309) before re-enqueueing, so the mock
+            # connection needs a fourth cursor for that fence statement.
+            mock_cursor_fence = MagicMock()
+            mock_cursor_fence.rowcount = 1
 
             mock_conn = MagicMock()
             mock_conn.execute.side_effect = [
                 mock_cursor_pending,    # SELECT pending rows
                 mock_cursor_processing,  # SELECT processing rows
-                mock_update,             # UPDATE status=pending
+                mock_update,             # UPDATE status=pending (demote)
+                mock_cursor_fence,       # _recovery_owner_is_pending fence UPDATE
             ]
 
             mock_pool = MagicMock()
@@ -622,6 +628,7 @@ class TestGracefulShutdownUnderLoad:
                 email_subject=None,
                 email_sender=None,
                 vault_id=None,
+                lease=None,
             ):
                 return MagicMock(
                     chunks=[],

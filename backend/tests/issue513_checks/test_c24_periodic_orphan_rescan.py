@@ -142,7 +142,7 @@ async def _scenario_part_b(db_path: str, tmp: Path) -> str:
     processed: list[int] = []
     enqueued: list[int] = []
 
-    async def fake_process_existing_file(file_id, file_path, vault_id):  # noqa: ANN202
+    async def fake_process_existing_file(file_id, file_path, vault_id, **kw):  # noqa: ANN202
         processed.append(file_id)
         with contextlib.closing(sqlite3.connect(db_path)) as c:
             c.execute("UPDATE files SET status='indexed' WHERE id = ?", (file_id,))

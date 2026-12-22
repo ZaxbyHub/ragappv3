@@ -28,6 +28,7 @@ _OPS_EXEMPT_POST_PATHS = frozenset(
         "/api/admin/maintenance",
         "/api/auth/refresh",
         "/api/auth/logout",
+        "/api/auth/refresh/logout",
     }
 )
 

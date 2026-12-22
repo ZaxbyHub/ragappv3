@@ -70,6 +70,29 @@ async def test_claimed_ingest_rejects_corrupt_payload_before_processing():
 
 
 @pytest.mark.asyncio
+async def test_corrupt_recovery_payload_releases_its_reservation():
+    # issue #1309 closeout R2: a recovery job whose stored payload is corrupt
+    # still holds its _recovery_file_ids reservation; settling it malformed
+    # must release the reservation so the file is not stranded until restart.
+    processor = BackgroundProcessor.__new__(BackgroundProcessor)
+    processor._run_task_processing = AsyncMock()
+    processor._settle_ingest_job = AsyncMock(return_value=True)
+    processor._heartbeat_loop = Mock()
+    processor._release_recovery_file_if_unowned = AsyncMock()
+    row = {
+        "id": 7,
+        "attempts": 1,
+        "payload_json": '{"file_id": 42, "recovery_claim": true',
+    }
+    await processor._process_ingest_job_row(row, "owner")
+    processor._settle_ingest_job.assert_awaited_once()
+    assert processor._settle_ingest_job.await_args.args[:3] == (7, "owner", "fail")
+    processor._release_recovery_file_if_unowned.assert_awaited_once_with(42)
+    processor._run_task_processing.assert_not_awaited()
+    processor._heartbeat_loop.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_reindex_list_skips_corrupt_rows_before_limit(jobs_db, monkeypatch):
     monkeypatch.setattr(documents.settings, "reindex_job_lease_enabled", True)
     good = add_job(jobs_db, "reindex", '{"trigger_type":"api","input_json":"{}"}')

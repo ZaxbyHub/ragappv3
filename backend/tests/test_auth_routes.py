@@ -148,6 +148,10 @@ class TestAuthRoutes(unittest.TestCase):
             pass
 
     def test_browser_can_revoke_other_sessions_and_keep_current(self):
+        import hashlib
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
         credentials = {"username": "sessionmember", "password": "Password123"}
         registered = self.client.post("/api/auth/register", json=credentials)
         self.assertEqual(registered.status_code, 200, registered.text)
@@ -167,8 +171,12 @@ class TestAuthRoutes(unittest.TestCase):
         self.assertEqual(len(sessions), 2)
         current, = [session for session in sessions if session["is_current"]]
 
+        grant = issue(1, "", generation())
+        digest = hashlib.sha256(grant.encode()).digest()
+        self.addCleanup(revoke)
         revoked = self.client.delete(path, headers=headers)
         self.assertEqual(revoked.status_code, 200, revoked.text)
+        self.assertIsNone(resolve_grant(digest))
         headers = {"Authorization": f"Bearer {revoked.json()['access_token']}"}
         remaining = self.client.get(path, headers=headers)
         self.assertEqual(remaining.status_code, 200, remaining.text)
@@ -414,6 +422,115 @@ class TestAuthRoutes(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 401)
+
+    def test_browser_logout_revokes_grant_and_refresh_session_with_expired_bearer(self):
+        import hashlib
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+        from app.security import CSRF_COOKIE_NAME, csrf_protect
+
+        credentials = {"username": "browserlogout", "password": "Password123"}
+        response = self.client.post("/api/auth/register", json=credentials)
+        self.assertEqual(response.status_code, 200, response.text)
+        token = issue(1, "", generation())
+        digest = hashlib.sha256(token.encode()).digest()
+        self.addCleanup(revoke)
+        self.assertIsNotNone(resolve_grant(digest))
+
+        # Let the cookie jar apply the refresh cookie's actual path.
+        import jwt
+
+        expired = jwt.encode(
+            {"sub": "1", "jti": "expired", "type": "access", "exp": 1},
+            settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+        )
+        override = self.app.dependency_overrides.pop(csrf_protect)
+        try:
+            response = self.client.post(
+                "/api/auth/refresh/logout",
+                json={},
+                headers={
+                    "Authorization": f"Bearer {expired}",
+                    "X-CSRF-Token": self.client.cookies[CSRF_COOKIE_NAME],
+                },
+            )
+        finally:
+            self.app.dependency_overrides[csrf_protect] = override
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(resolve_grant(digest))
+        self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
+        conn = self.test_pool.get_connection()
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM user_sessions").fetchone()[0], 0)
+        finally:
+            self.test_pool.release_connection(conn)
+
+    def test_admin_disabling_general_chat_revokes_grants_after_save(self):
+        import hashlib
+        from unittest.mock import patch
+
+        from app.api.deps import get_current_active_user
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.app.dependency_overrides[get_current_active_user] = lambda: {"id": 1, "role": "admin"}
+        self.addCleanup(revoke)
+        with patch.object(settings, "general_chat_enabled", True):
+            token = issue(1, "", generation())
+            digest = hashlib.sha256(token.encode()).digest()
+            self.assertIsNotNone(resolve_grant(digest))
+            result = self.client.put("/api/settings", json={"general_chat_enabled": False})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertFalse(result.json()["general_chat_enabled"])
+            self.assertIsNone(resolve_grant(digest))
+
+    def test_refresh_logout_requires_csrf(self):
+        from app.security import csrf_protect
+
+        self.app.dependency_overrides.pop(csrf_protect)
+        response = self.client.post("/api/auth/refresh/logout")
+        self.assertEqual(response.status_code, 403)
+
+    def test_prefixed_browser_logout_uses_scoped_cookie(self):
+        import hashlib
+
+        from fastapi import FastAPI
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        settings.app_root_path = "/knowledgevault"
+        wrapper = FastAPI()
+        wrapper.mount("/knowledgevault", self.app)
+        self.addCleanup(revoke)
+        with TestClient(wrapper) as browser:
+            response = browser.post(
+                "/knowledgevault/api/auth/register",
+                json={"username": "prefixlogout", "password": "Password123"},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            token = issue(1, "", generation())
+            digest = hashlib.sha256(token.encode()).digest()
+            response = browser.post("/knowledgevault/api/auth/refresh/logout")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIsNone(resolve_grant(digest))
+            self.assertEqual(browser.post("/knowledgevault/api/auth/refresh").status_code, 401)
+
+    def test_logout_revokes_grant_with_signed_token_without_expiry(self):
+        import hashlib
+
+        import jwt
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        token = issue(1, "", generation())
+        digest = hashlib.sha256(token.encode()).digest()
+        self.addCleanup(revoke)
+        bearer = jwt.encode(
+            {"sub": "1", "jti": "no-exp", "type": "access"},
+            settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+        )
+        response = self.client.post("/api/auth/logout", headers={"Authorization": f"Bearer {bearer}"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(resolve_grant(digest))
 
     def test_logout_denies_access_token(self):
         """Login, logout with access token in Authorization header, verify token is denied."""

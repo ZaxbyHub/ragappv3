@@ -13,6 +13,8 @@ KnowledgeVault enables you to:
 
 ## Features
 
+**[General Chat](docs/general-chat.md)** is an optional, isolated workspace for web research with Donsetch MCP, local models and temporary attachments. It is disabled by default.
+
 | Feature | Description |
 |---------|-------------|
 | **Multi-Format Support** | Process Word, Excel, PowerPoint, PDF, CSV, SQL, and text documents |

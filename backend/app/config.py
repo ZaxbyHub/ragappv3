@@ -943,6 +943,11 @@ class Settings(BaseSettings):
     kms_compile_on_ingest: bool = True
     """Create/refresh a KMS document entry when a document finishes indexing."""
 
+    general_chat_enabled: bool = False
+    """Permit authenticated launches of the separate General Chat service."""
+    donsetch_url: str = ""
+    """Allowlisted Streamable HTTP MCP endpoint, or empty for offline chat."""
+
     # ── Draft Room configuration (issue #435, SPEC.md section 15) ────────
     # PR 1 subset. Compile/model-routing limits below this block (issue #436)
     # complete the SPEC.md §15 settings table.

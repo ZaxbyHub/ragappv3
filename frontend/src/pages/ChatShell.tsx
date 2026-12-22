@@ -10,6 +10,7 @@ import { useChatModeStore } from "@/stores/useChatModeStore";
 import { useTestMode } from "@/fixtures/TestModeContext";
 import { mockChatMessages } from "@/fixtures/chat";
 import { SessionRail } from "@/components/chat/SessionRail";
+import { GeneralChatLaunch } from "@/components/chat/GeneralChatLaunch";
 import { TranscriptPane } from "@/components/chat/TranscriptPane";
 import { RightPane } from "@/components/chat/RightPane";
 import { ShareAction } from "@/components/chat/ShareAction";
@@ -793,6 +794,7 @@ export default function ChatShell() {
             </span>
           )}
           {!activeSessionTitle && <div className="flex-1" />}
+          <GeneralChatLaunch />
           <VaultSelector />
           <ShareAction sessionId={activeSessionId ?? ""} />
           <Button variant="ghost" size="icon" onClick={handleExportChat}

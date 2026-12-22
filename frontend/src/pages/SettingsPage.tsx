@@ -55,6 +55,7 @@ import { OverviewTab } from "@/components/settings/OverviewTab";
 import { WikiCuratorSettings } from "@/components/settings/WikiCuratorSettings";
 import { MaintenanceSettings } from "@/components/settings/MaintenanceSettings";
 import { DraftRoomSettings } from "@/components/settings/DraftRoomSettings";
+import { GeneralChatSettings } from "@/components/settings/GeneralChatSettings";
 import { payloadTogglesDraftRoom } from "@/components/settings/draftRoomCapabilitiesInvalidation";
 import { draftRoomKeys } from "@/lib/api/draftRoom";
 import { SaveDiscardFooter } from "@/components/settings/SaveDiscardFooter";
@@ -593,6 +594,7 @@ function SettingsPageContent({
         </TabsContent>
 
         <TabsContent value="maintenance" className="space-y-4">
+          <GeneralChatSettings formData={formData} onChange={updateFormField} />
           <DraftRoomSettings
             formData={formData}
             onChange={(f, v) =>
