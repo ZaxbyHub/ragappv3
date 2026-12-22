@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { describe, expect, it, vi } from 'vitest'
 import { GeneralChat } from './GeneralChat'
 import { GeneralChatApiError } from './api'
-import type { GeneralChatClient, GeneralThread, GeneralTurnEvent } from './types'
+import type { GeneralChatClient, GeneralConfig, GeneralThread, GeneralTurnEvent } from './types'
 
 function makeThread(id = 'thread-1'): GeneralThread {
   return { id, title: 'New conversation', mode: 'auto', updated_at: 1_800_000_000 }
@@ -45,10 +45,51 @@ describe('General Chat isolated workspace', () => {
     expect(api.turn).not.toHaveBeenCalled()
   })
 
-  it('clears a transcript when a session check becomes unavailable', async () => {
+  it('keeps Web research off when browser storage denies the preference read', async ({ onTestFinished }) => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => { throw new DOMException('Storage is disabled', 'SecurityError') },
+      setItem: () => { throw new DOMException('Storage is disabled', 'SecurityError') },
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const api = makeClient({ getConfig: vi.fn().mockResolvedValue({ models: ['local-llama'], web_available: true, preference_key: 'test-owner' }) })
+    render(<GeneralChat api={api} embedded />)
+
+    const mode = screen.getByLabelText('Web research mode')
+    await waitFor(() => expect(mode).toHaveValue('off'))
+    fireEvent.change(mode, { target: { value: 'deep' } })
+    expect(mode).toHaveValue('off')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Browser storage is unavailable. Web research remains off.')
+  })
+
+  it('applies a Web-off preference from another tab and discards a pending plan', async ({ onTestFinished }) => {
+    const values = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (name: string) => values.get(name) ?? null,
+      setItem: (name: string, value: string) => values.set(name, value),
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const api = makeClient({
+      getConfig: vi.fn().mockResolvedValue({ models: ['local-llama'], web_available: true, preference_key: 'test-owner' }),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'A space to think out loud' })
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'Research this topic' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByLabelText('Edit research plan')
+
+    fireEvent(window, new StorageEvent('storage', { key: 'gc-web-off:test-owner', newValue: '1' }))
+
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('off')
+    expect(screen.queryByLabelText('Edit research plan')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Message General Chat')).toHaveValue('Research this topic')
+  })
+
+  it('clears a transcript when the relay reports authorization unavailable', async () => {
     const reopen = vi.fn()
     const thread = makeThread()
-    const getConfig = vi.fn().mockResolvedValueOnce({ models: ['local-llama'], web_available: true }).mockRejectedValue(new GeneralChatApiError('Unavailable', 503))
+    const getConfig = vi.fn().mockResolvedValueOnce({ models: ['local-llama'], web_available: true }).mockRejectedValue(new GeneralChatApiError('Unavailable', 503, 'authorization_unavailable'))
     const api = makeClient({ getConfig, listThreads: vi.fn().mockResolvedValue([thread]), getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [{ role: 'assistant', content: 'Private transcript', sources: [], queries: [] }] }) })
     render(<GeneralChat api={api} embedded onReopen={reopen} />)
     expect(await screen.findByText('Private transcript')).toBeVisible()
@@ -58,17 +99,211 @@ describe('General Chat isolated workspace', () => {
     expect(reopen).toHaveBeenCalledOnce()
   })
 
-  it('keeps a standalone grant through a missing thread and a transient poll failure', async () => {
+  it('keeps the selection, draft, and edited plan through repeated network failures', async () => {
     const thread = makeThread()
     const getConfig = vi.fn().mockResolvedValueOnce({ models: ['local-llama'], web_available: true }).mockRejectedValue(new TypeError('offline'))
-    const api = makeClient({ getConfig, listThreads: vi.fn().mockResolvedValue([thread]), getThread: vi.fn().mockRejectedValue(new GeneralChatApiError('Missing conversation', 404)) })
+    const api = makeClient({
+      getConfig,
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [{ role: 'assistant', content: 'Saved conversation', sources: [], queries: [] }] }),
+      plan: vi.fn().mockResolvedValue({ plan: 'Initial plan.' }),
+    })
     render(<GeneralChat api={api} />)
-    await screen.findByRole('alert')
+    expect(await screen.findByText('Saved conversation')).toBeVisible()
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    fireEvent.change(composer, { target: { value: 'Research this carefully' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    const planEditor = await screen.findByLabelText('Edit research plan')
+    fireEvent.change(planEditor, { target: { value: 'Keep this edited plan.' } })
+
     fireEvent.focus(window)
     await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2))
-    expect(screen.getByLabelText('Message General Chat')).toBeVisible()
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Connection interrupted. Reconnecting'))
     fireEvent.focus(window)
-    await screen.findByText('Your General Chat session ended')
+    await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(3))
+
+    expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
+    expect(composer).toHaveValue('Research this carefully')
+    expect(planEditor).toHaveValue('Keep this edited plan.')
+    expect(screen.getByText('Saved conversation')).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('Connection interrupted. Reconnecting')
+  })
+
+  it('expires when the config endpoint is missing', async () => {
+    const api = makeClient({ getConfig: vi.fn().mockRejectedValue(new GeneralChatApiError('Missing config', 404, undefined, '/config')) })
+    render(<GeneralChat api={api} embedded />)
+
+    const heading = await screen.findByRole('heading', { name: 'Your General Chat session ended' })
+    expect(heading).toHaveFocus()
+  })
+
+  it('does not expire when only a conversation endpoint reports 404', async () => {
+    const thread = makeThread()
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockRejectedValue(new GeneralChatApiError('Missing conversation', 404, undefined, '/threads/thread-1')),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Missing conversation')
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
+    expect(screen.getByLabelText('Message General Chat')).toBeVisible()
+    expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
+  })
+
+  it('keeps new conversation unavailable until initial config and history finish loading', async () => {
+    let resolveConfig!: (config: GeneralConfig) => void
+    const configRequest = new Promise<GeneralConfig>((resolve) => { resolveConfig = resolve })
+    const createThread = vi.fn().mockResolvedValue(makeThread())
+    const api = makeClient({ getConfig: vi.fn(() => configRequest), createThread })
+    render(<GeneralChat api={api} embedded />)
+
+    const newConversation = screen.getByRole('button', { name: 'New conversation' })
+    expect(newConversation).toBeDisabled()
+
+    await act(async () => {
+      resolveConfig({ models: ['local-llama'], web_available: true })
+      await configRequest
+    })
+    await waitFor(() => expect(newConversation).toBeEnabled())
+    fireEvent.click(newConversation)
+
+    await waitFor(() => expect(createThread).toHaveBeenCalledOnce())
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
+  })
+
+  it('keeps the selected thread and draft after a research plan fails upstream', async () => {
+    const thread = makeThread()
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      plan: vi.fn().mockRejectedValue(new GeneralChatApiError('Planner unavailable', 500)),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Keep my plan request' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Planner unavailable')
+    expect(composer).toHaveValue('Keep my plan request')
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
+    expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
+  })
+
+  it.each([502, 503])('keeps the selected thread and draft after upload status %s', async (status) => {
+    const thread = makeThread()
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      uploadFile: vi.fn().mockRejectedValue(new GeneralChatApiError('Attachment service unavailable', status)),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Keep this draft during upload' } })
+    fireEvent.change(screen.getByLabelText('Choose files to attach'), {
+      target: { files: [new File(['attachment'], 'notes.txt', { type: 'text/plain' })] },
+    })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Attachment service unavailable')
+    expect(composer).toHaveValue('Keep this draft during upload')
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
+    expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
+  })
+
+  it.each([500, 502, 503])('restores the draft after turn status %s', async (status) => {
+    const thread = makeThread()
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      turn: vi.fn().mockRejectedValue(new GeneralChatApiError('Turn service unavailable', status)),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Keep this question' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Turn service unavailable')
+    expect(composer).toHaveValue('Keep this question')
+    expect(within(screen.getByRole('region', { name: 'Conversation' })).queryAllByRole('article')).toHaveLength(0)
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
+    expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
+  })
+
+  it('restores the draft and edited plan after a planned turn fails upstream', async () => {
+    const thread = makeThread()
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      turn: vi.fn().mockRejectedValue(new GeneralChatApiError('Turn service unavailable', 502)),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Keep this research question' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    const planEditor = await screen.findByLabelText('Edit research plan')
+    fireEvent.change(planEditor, { target: { value: 'Keep this edited scope.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start research' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Turn service unavailable')
+    expect(composer).toHaveValue('Keep this research question')
+    expect(planEditor).toHaveValue('Keep this edited scope.')
+    expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
+  })
+
+  it.each([false, true])('keeps an expired session clear on late rejection (partial stream %s)', async (partial) => {
+    const thread = makeThread()
+    let rejectTurn!: (reason: unknown) => void
+    const getConfig = vi.fn()
+      .mockResolvedValueOnce({ models: ['local-llama'], web_available: true })
+      .mockRejectedValueOnce(new GeneralChatApiError('Grant unavailable', 503, 'authorization_unavailable'))
+    const api = makeClient({
+      getConfig,
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      turn: vi.fn<GeneralChatClient['turn']>((_id, _payload, _signal, emit) => new Promise<void>((_resolve, reject) => {
+        rejectTurn = reject
+        if (partial) emit({ type: 'delta', text: 'Private partial answer' })
+      })),
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'Keep this question private' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    const planEditor = await screen.findByLabelText('Edit research plan')
+    fireEvent.change(planEditor, { target: { value: 'Keep this plan private.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start research' }))
+    await waitFor(() => expect(api.turn).toHaveBeenCalledOnce())
+
+    fireEvent.focus(window)
+    await screen.findByRole('heading', { name: 'Your General Chat session ended' })
+    // The expired view hides the composer even if stale state is restored.
+    // Verify the rejected response is discarded before preparing retry state.
+    const lateError = new GeneralChatApiError('Late upstream failure', 502)
+    const readDetail = vi.fn(() => 'Late upstream failure')
+    Object.defineProperty(lateError, 'message', { get: readDetail })
+    await act(async () => {
+      rejectTurn(lateError)
+      await Promise.resolve()
+    })
+
+    expect(readDetail).not.toHaveBeenCalled()
+    expect(screen.queryByLabelText('Message General Chat')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Edit research plan')).not.toBeInTheDocument()
+    expect(screen.queryByText('Private partial answer')).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Your General Chat session ended' })).toBeVisible()
   })
 
   it('clears prior user content on a grant-key remount', async () => {
@@ -183,6 +418,7 @@ describe('General Chat isolated workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     const planEditor = await screen.findByLabelText('Edit research plan')
+    expect(screen.getByRole('region', { name: 'Research plan' })).toHaveFocus()
     expect(screen.getByLabelText('Send message')).toBeDisabled()
     expect(planEditor).toHaveValue('Check two independent sources.')
     fireEvent.change(planEditor, { target: { value: 'Compare two primary sources.' } })
@@ -365,12 +601,12 @@ describe('General Chat isolated workspace', () => {
     confirm.mockRestore()
   })
 
-  it('clears the workspace when an API request reports a revoked session', async () => {
+  it.each([401, 403])('clears the workspace when an API request reports authorization status %s', async (status) => {
     const thread = makeThread()
     const client = makeClient({
       listThreads: vi.fn().mockResolvedValue([thread]),
       getThread: vi.fn().mockResolvedValue({ ...thread, messages: [], files: [] }),
-      uploadFile: vi.fn().mockRejectedValue(new GeneralChatApiError('Session expired', 401)),
+      uploadFile: vi.fn().mockRejectedValue(new GeneralChatApiError('Session expired', status)),
     })
     render(<GeneralChat api={client} />)
 
@@ -379,7 +615,8 @@ describe('General Chat isolated workspace', () => {
       target: { files: [new File(['private draft'], 'notes.txt', { type: 'text/plain' })] },
     })
 
-    expect(await screen.findByRole('heading', { name: 'Your General Chat session ended' })).toBeInTheDocument()
+    const heading = await screen.findByRole('heading', { name: 'Your General Chat session ended' })
+    expect(heading).toHaveFocus()
     expect(screen.queryByLabelText('Message General Chat')).not.toBeInTheDocument()
     expect(screen.queryByText('New conversation')).not.toBeInTheDocument()
   })

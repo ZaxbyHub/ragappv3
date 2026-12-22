@@ -13,12 +13,13 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .auth import current_user
+from .auth import AuthorizationUnavailable, current_user
 from .boundary import ChatBoundary
 from .config import settings
 from .engine import make_plan, run_turn
@@ -290,12 +291,15 @@ async def plan_thread(
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled")
         return {"plan": str(plan)}
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(502, "The local planner could not complete the plan") from exc
     except asyncio.CancelledError:
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled") from None
         raise
     finally:
-        _active_turns.pop(key, None)
+        if _active_turns.get(key) is session:
+            _active_turns.pop(key, None)
 
 
 def _event_line(event: dict[str, Any]) -> bytes:
@@ -577,6 +581,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(ChatBoundary)
+
+
+@app.exception_handler(AuthorizationUnavailable)
+async def authorization_unavailable(_request: Request, _exc: AuthorizationUnavailable):
+    return JSONResponse({"detail": "Sign-in unavailable", "code": "authorization_unavailable"}, 503)
+
+
 app.include_router(router)
 app.mount(
     "/assets",

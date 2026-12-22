@@ -1,18 +1,22 @@
 """Same-site data plane. Forward a fixed chat protocol, never a browser session."""
 import asyncio
 import hashlib
+import logging
 import os
 import re
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from app.config import settings
 from app.general_access import broker_available, resolve_grant
 
 router = APIRouter(prefix="/general", include_in_schema=False)
+logger = logging.getLogger(__name__)
 _SOCKET = "/app/general-api/chat.sock"
+_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _SAFE = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -51,10 +55,19 @@ def readiness() -> tuple[bool, bool]:
         ) as client:
             with client.stream("GET", "http://chat/ready") as result:
                 if result.status_code != 200 or result.headers.get("content-length") != "1":
+                    logger.warning("General Chat readiness probe returned an invalid response")
                     return False, False
-                value = result.read()
+                value = b""
+                for chunk in result.iter_raw():
+                    if len(value) + len(chunk) > 1:
+                        logger.warning("General Chat readiness probe returned an invalid response")
+                        return False, False
+                    value += chunk
+                if value not in {b"0", b"1"}:
+                    logger.warning("General Chat readiness probe returned an invalid response")
                 return value in {b"0", b"1"}, value == b"1"
     except httpx.HTTPError:
+        logger.warning("General Chat readiness probe failed")
         return False, False
 
 
@@ -85,12 +98,16 @@ class _Relay(Response):
                         raise ValueError("Unexpected chat response")
 
                     async def bounded():
-                        remaining = 64 * 1024 * 1024
-                        async for chunk in result.aiter_bytes():
-                            remaining -= len(chunk)
-                            if remaining < 0:
-                                raise ValueError("Chat response too large")
-                            yield chunk
+                        remaining = _MAX_RESPONSE_BYTES
+                        try:
+                            async for chunk in result.aiter_bytes():
+                                remaining -= len(chunk)
+                                if remaining < 0:
+                                    raise ValueError("Chat response too large")
+                                yield chunk
+                        except (httpx.HTTPError, TimeoutError, ValueError):
+                            logger.warning("General Chat relay stream failed")
+                            raise RuntimeError("General Chat relay stream failed") from None
 
                     response = StreamingResponse(
                         bounded(), status_code=result.status_code, headers=_SAFE, media_type=kind,
@@ -98,8 +115,9 @@ class _Relay(Response):
                     started = True
                     await response(scope, receive, send)
         except (httpx.HTTPError, TimeoutError, ValueError):
+            logger.warning("General Chat relay failed%s", " after response started" if started else "")
             if started:
-                raise
+                raise RuntimeError("General Chat relay failed") from None
             await JSONResponse(
                 {"detail": "General Chat unavailable"}, 503, headers=_SAFE,
             )(scope, receive, send)
@@ -112,7 +130,10 @@ async def relay(path: str, request: Request):
             or request.url.query):
         raise HTTPException(404, "Unknown chat operation")
     if not broker_available():
-        raise HTTPException(503, "General Chat authorization unavailable")
+        return JSONResponse(
+            {"detail": "General Chat authorization unavailable", "code": "authorization_unavailable"},
+            503, headers=_SAFE,
+        )
     auth = request.headers.get("authorization", "")
     if not re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", auth) or resolve_grant(
         hashlib.sha256(auth[7:].encode()).digest()
@@ -131,11 +152,16 @@ async def relay(path: str, request: Request):
         if len(content_type) > 256 or content_type.split(";")[0].lower() != expected:
             raise HTTPException(415, "Invalid chat payload")
         headers["content-type"] = content_type
-        async with asyncio.timeout(30):
-            async for chunk in request.stream():
-                if len(body) + len(chunk) > int(length):
-                    raise HTTPException(413, "Invalid request size")
-                body.extend(chunk)
+        try:
+            async with asyncio.timeout(30):
+                async for chunk in request.stream():
+                    if len(body) + len(chunk) > int(length):
+                        raise HTTPException(413, "Invalid request size")
+                    body.extend(chunk)
+        except TimeoutError as exc:
+            raise HTTPException(408, "Chat payload timed out") from exc
+        except ClientDisconnect as exc:
+            raise HTTPException(400, "Incomplete chat payload") from exc
         if len(body) != int(length):
             raise HTTPException(400, "Incomplete chat payload")
     return _Relay(path, headers, bytes(body))

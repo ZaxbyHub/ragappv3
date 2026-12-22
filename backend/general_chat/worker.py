@@ -84,6 +84,6 @@ def ready(target: Destination):
 
 @app.post("/research")
 async def research(job: Job):
-    if not _permitted(job.endpoint):
+    if not await asyncio.to_thread(_permitted, job.endpoint):
         raise HTTPException(403, "Unapproved research destination")
     return StreamingResponse(_events(job), media_type="application/x-ndjson")

@@ -12,6 +12,8 @@ from general_chat import engine
 @pytest.mark.parametrize("mode,plan", [
     ("deep", "Research: no\n- residual query"),
     ("deep", '{"research": false, "queries": ["residual query"]}'),
+    ("deep", '{"research": "no", "queries": ["residual query"]}'),
+    ("deep", '{"research": "false", "queries": ["residual query"]}'),
     ("deep", "Research: no\nResearch: yes\n- residual query"),
     ("deep", ""),
     ("off", "Research: yes\n- residual query"),

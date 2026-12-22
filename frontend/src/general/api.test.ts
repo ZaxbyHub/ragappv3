@@ -31,6 +31,62 @@ describe('General Chat API transport', () => {
     }))
   })
 
+  it('keeps authorization codes from JSON errors with their request path', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'content-type': 'application/json; charset=utf-8' }),
+      json: async () => ({ code: 'authorization_unavailable', detail: 'Grant unavailable.' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(new GeneralChatApi('expired-grant').getConfig()).rejects.toMatchObject({
+      status: 503,
+      code: 'authorization_unavailable',
+      path: '/config',
+      message: 'Grant unavailable.',
+    })
+  })
+
+  it('keeps the encoded turn path on authorization errors', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => ({ code: 'authorization_unavailable', detail: 'Grant unavailable.' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(new GeneralChatApi('expired-grant').turn(
+      'thread/one',
+      { message: 'Ask', model: 'local-llama', mode: 'auto' },
+      new AbortController().signal,
+      vi.fn(),
+    )).rejects.toMatchObject({
+      status: 503,
+      code: 'authorization_unavailable',
+      path: '/threads/thread%2Fone/turn',
+    })
+  })
+
+  it('does not treat a code on a non-JSON error as machine-readable', async () => {
+    const json = vi.fn().mockResolvedValue({ code: 'authorization_unavailable' })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'content-type': 'text/plain' }),
+      json,
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(new GeneralChatApi('scoped-grant').getConfig()).rejects.toMatchObject({
+      status: 503,
+      code: undefined,
+      path: '/config',
+    })
+    expect(json).not.toHaveBeenCalled()
+  })
+
   it('parses split NDJSON events and sends the selected turn mode', async () => {
     const payload = [
       JSON.stringify({ type: 'progress', text: 'Searching' }),

@@ -10,6 +10,10 @@ Sign in normally and choose **General Chat** in the left sidebar or **More → G
 
 If web research is unavailable, local chat remains usable. If chat itself is unavailable, retry after the service is restored. Sign out to revoke access. After expiry or revocation, reopen the workspace from Meridian.
 
+In the embedded deployment, use the sidebar or mobile menu. General Chat is omitted from the command palette because its availability depends on separate capability discovery. Deploy matching frontend, Meridian and chat service builds together. Refresh cached clients after switching modes.
+
+Both standalone and embedded clients respect explicit no-search decisions. A blank Deep Research plan yields a local answer and a warning. A failed upload, plan or temporary network interruption leaves the session open for retry. Sign-out, revocation and confirmed authorization outages clear the view. A grant lasts up to 30 minutes and can outlive passive expiry of a Meridian session. Sign out explicitly on shared devices.
+
 ## Deploy on the existing site
 
 Use one overlay at a time. Keep the existing host, TLS, public listener, reverse proxy and deployment prefix. The existing-site overlay needs no `GENERAL_CHAT_ORIGIN`. Set the frontend base to the existing Meridian prefix as usual. Run the app and isolated services as Linux containers, one worker per service. Use disposable data and a separate Compose project for staging.
@@ -24,6 +28,8 @@ Use one overlay at a time. Keep the existing host, TLS, public listener, reverse
 Mount an absolute directory controlled by the trusted site monitor as `GENERAL_CHAT_POLICY_DIRECTORY`. The worker reads `ready.json` read-only. The monitor must publish the actual results atomically after checking the approved lane. It must remove the file on failure and refresh successful checks within five minutes. Do not generate an approval from configuration or copy a sample receipt into production.
 
 The JSON object contains the exact `endpoint`, integer Unix time `checked_at`, and boolean results `dns_public_only`, `connections_public_only`, `redirects_public_only`, `search_ready` and `fetch_ready`. All must be true. Set `renderer` to `disabled` or, only after verifying subrequests, `enabled` with `subrequests_public_only` true. Missing, stale, mismatched or failed evidence disables research. The worker checks again on every job. Reading status, editing a plan and Web off make no Donsetch calls. Check network enforcement independently of these readiness results.
+
+Synchronize the monitor and worker clocks. At job admission the allowed evidence age is 0 through 300 seconds inclusive. Future timestamps fail closed. Refresh well before the limit, for example every minute. A job already admitted can continue for its remaining time budget after the evidence expires. Enforce the network policy continuously, including during each fetch and redirect.
 
 ### Acceptance and rollback
 

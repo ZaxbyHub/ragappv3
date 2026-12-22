@@ -8,6 +8,11 @@ from fastapi import HTTPException, Request
 from .config import settings
 
 
+class AuthorizationUnavailable(HTTPException):
+    def __init__(self):
+        super().__init__(503, "Sign-in unavailable")
+
+
 def read_grant(digest: bytes):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(2)
@@ -26,12 +31,12 @@ def current_user(request: Request) -> str:
     try:
         row = read_grant(hashlib.sha256(token.encode()).digest())
     except (OSError, ValueError) as exc:
-        raise HTTPException(503, "Sign-in unavailable") from exc
+        raise AuthorizationUnavailable() from exc
     if row is None:
         raise HTTPException(401, "Reopen General Chat from Meridian")
     if (not isinstance(row, list) or len(row) != 2
             or not all(isinstance(value, str) for value in row) or not row[0].strip()):
-        raise HTTPException(503, "Sign-in unavailable")
+        raise AuthorizationUnavailable()
     subject, endpoint = row
     if endpoint and endpoint not in settings.endpoints:
         raise HTTPException(503, "Research endpoint unavailable")

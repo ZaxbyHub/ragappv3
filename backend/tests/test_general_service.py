@@ -205,6 +205,26 @@ def test_file_upload_stores_only_extracted_text(service, monkeypatch):
     assert client.get(f"/api/general/threads/{thread_id}").json()["files"] == []
 
 
+def test_plan_failure_is_safe_and_retryable(service, monkeypatch):
+    client, _user, general_main, _files, _data_dir = service
+    thread_id = client.post("/api/general/threads", json={}).json()["id"]
+    path = f"/api/general/threads/{thread_id}/plan"
+    body = {"message": "Compare suppliers", "model": "test-model", "mode": "deep"}
+
+    async def unavailable(**kwargs):
+        raise ValueError("private model response")
+
+    async def recovered(**kwargs):
+        return "Research: no"
+
+    monkeypatch.setattr(general_main, "make_plan", unavailable)
+    failed = client.post(path, json=body)
+    assert failed.status_code == 502
+    assert "private model response" not in failed.text
+    monkeypatch.setattr(general_main, "make_plan", recovered)
+    assert client.post(path, json=body).json() == {"plan": "Research: no"}
+
+
 def test_plan_and_turn_persist_ndjson_events(service, monkeypatch):
     client, _user, general_main, _files, _data_dir = service
     thread_id = client.post("/api/general/threads", json={}).json()["id"]

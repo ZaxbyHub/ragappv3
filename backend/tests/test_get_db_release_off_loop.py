@@ -10,8 +10,10 @@ an on-loop rollback blocks the whole event loop until the worker gives up.
 Both specs drive the REAL ``get_db`` through a real FastAPI app as a raw ASGI
 call that the test cancels, so FastAPI's own dependency teardown runs:
 
-1. a dirty release blocked behind a busy worker must not stall the loop, and
-   the connection must still return to the pool;
+1. a dirty release explicitly waiting for a real busy INSERT must not stall
+   the loop, and the connection must still return to the pool. The test
+   sequences rollback after the worker retrieves the SQLite error, so it
+   measures release scheduling without racing rollback against sqlite3_step;
 2. a second cancellation that lands while teardown is in progress must not
    leak the connection (the release is shielded and already scheduled).
 """

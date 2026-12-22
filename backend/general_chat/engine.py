@@ -545,7 +545,12 @@ def _parse_plan(value: str) -> tuple[bool, list[str]]:
     except json.JSONDecodeError:
         parsed = None
     if isinstance(parsed, dict):
-        research = parsed.get("research") is not False
+        # Older clients also serialized the editable decision as a string.
+        # An explicit but unrecognized value must never enable research.
+        decision_value = parsed.get("research", True)
+        research = decision_value is True or (
+            isinstance(decision_value, str) and decision_value.strip().casefold() in {"yes", "true"}
+        )
         raw_queries = parsed.get("queries")
         queries = [item.strip() for item in raw_queries if isinstance(item, str) and item.strip()] if isinstance(raw_queries, list) else []
         return research, queries

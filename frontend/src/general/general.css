@@ -262,6 +262,8 @@
 .gc-file-chip button:disabled { opacity: .5; cursor: not-allowed; }
 .gc-error-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: min(100% - 64px, 820px); margin: 12px auto 0; padding: 9px 11px; color: #6e443e; background: #fff7f5; border: 1px solid #f1dfdb; border-radius: 8px; font-size: 12px; line-height: 1.45; }
 .gc-error-banner button { display: grid; place-items: center; padding: 2px; color: #9b716a; background: transparent; border: 0; cursor: pointer; }
+.gc-reconnect-status { width: min(100% - 64px, 820px); margin: 12px auto 0; padding: 9px 11px; color: #42574c; background: #f2f7f4; border: 1px solid #dfe9e4; border-radius: 8px; font-size: 12px; line-height: 1.45; }
+.gc-plan-panel:focus, .gc-auth-expired h1:focus { outline: 2px solid currentColor; outline-offset: 3px; }
 .gc-sidebar-backdrop { display: none; }
 .gc-auth-expired { display: flex; flex-direction: column; align-items: center; justify-content: center; width: min(100%, 490px); height: 100%; margin: auto; padding: 24px; text-align: center; }
 .gc-auth-expired .gc-brand-mark { width: 42px; height: 42px; margin-bottom: 18px; font-size: 20px; }

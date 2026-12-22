@@ -98,6 +98,13 @@ function prefersLocal(config: GeneralConfig | null): boolean {
   }
 }
 
+function isAuthorizationFailure(error: unknown): error is GeneralChatApiError {
+  if (!(error instanceof GeneralChatApiError)) return false
+  return error.status === 401 || error.status === 403 ||
+    (error.status === 404 && error.path === '/config') ||
+    (error.status === 503 && error.code === 'authorization_unavailable')
+}
+
 function sourceTitle(source: GeneralSource): string {
   return source.title.trim() || 'Source'
 }
@@ -190,6 +197,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [mobileViewport, setMobileViewport] = useState(false)
   const [sessionExpired, setSessionExpired] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const sessionExpiredRef = useRef(false)
   const streamController = useRef<AbortController | null>(null)
   const threadLoadSequence = useRef(0)
@@ -201,10 +209,13 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const newChatButton = useRef<HTMLButtonElement | null>(null)
   const composer = useRef<HTMLTextAreaElement | null>(null)
   const stopButton = useRef<HTMLButtonElement | null>(null)
+  const planPanel = useRef<HTMLElement | null>(null)
+  const sessionExpiredHeading = useRef<HTMLHeadingElement | null>(null)
   const threadButtons = useRef(new Map<string, HTMLButtonElement>())
   const restoreComposerFocus = useRef(false)
   const shouldFollowTranscript = useRef(true)
   const sidebarInert = mobileViewport && !sidebarOpen
+  const planFocusKey = pendingPlan ? `${pendingPlan.threadId}\u0000${pendingPlan.message}` : ''
 
   useLayoutEffect(() => {
     if (typeof window.matchMedia !== 'function') return
@@ -238,6 +249,14 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     restoreComposerFocus.current = false
   }, [sending])
 
+  useLayoutEffect(() => {
+    if (planFocusKey) planPanel.current?.focus()
+  }, [planFocusKey])
+
+  useLayoutEffect(() => {
+    if (sessionExpired) sessionExpiredHeading.current?.focus()
+  }, [sessionExpired])
+
   const expireSession = useCallback(() => {
     sessionExpiredRef.current = true
     threadLoadSequence.current++
@@ -245,6 +264,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     streamController.current?.abort()
     streamController.current = null
     setSessionExpired(true)
+    setReconnecting(false)
     setConfig(null)
     setThreads([])
     setSelectedId(null)
@@ -261,7 +281,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   }, [embedded])
 
   const reportApiError = useCallback((apiError: unknown, fallback: string) => {
-    if (apiError instanceof GeneralChatApiError && [401, 403, 503].includes(apiError.status)) {
+    if (isAuthorizationFailure(apiError)) {
       expireSession()
       return
     }
@@ -328,13 +348,12 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     if (sessionExpired) return
     let active = true
     let checking = false
-    let retrying = false
     const checkSession = () => {
       if (!active || checking || sessionExpiredRef.current) return
       checking = true
       void api.getConfig().then((next) => {
         if (!active) return
-        retrying = false
+        setReconnecting(false)
         setConfig(next)
         if (!next.web_available) {
           setMode('off')
@@ -342,9 +361,8 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         }
       }).catch((error: unknown) => {
         if (!active) return
-        // A missing config endpoint means the feature was disabled, unlike a missing thread.
-        if (retrying || (error instanceof GeneralChatApiError && [401, 403, 404, 503].includes(error.status))) expireSession()
-        else retrying = true
+        if (isAuthorizationFailure(error)) expireSession()
+        else setReconnecting(true)
       }).finally(() => {
         checking = false
       })
@@ -578,6 +596,8 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     setSending(true)
     setError('')
     setProgress(turnMode === 'off' ? 'Thinking through your message…' : 'Getting things ready…')
+    let receivedTurnEvent = false
+    let streamReportedError = false
     const userMessage: ChatMessage = {
       key: `user-${Date.now()}`,
       role: 'user',
@@ -601,29 +621,36 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     try {
       await api.turn(id, { message, model: pendingPlan?.model ?? model, mode: turnMode, ...(plan ? { plan } : {}) }, controller.signal, (event) => {
         if (sessionExpiredRef.current) return
+        receivedTurnEvent = true
+        if (event.type === 'error') streamReportedError = true
         handleTurnEvent(id, answer.key, event)
       })
       if (sessionExpiredRef.current) return
       setDetail((previous) => previous?.id === id
         ? updateAnswer(previous, answer.key, (current) => current.status === 'streaming' ? { ...current, status: 'complete' } : current)
         : previous)
+      if (streamReportedError) {
+        setDraft(draft || message)
+        setPendingPlan(pendingPlan)
+        return
+      }
       try {
         const updatedThreads = await api.listThreads()
         if (!sessionExpiredRef.current) setThreads([...updatedThreads].sort((a, b) => b.updated_at - a.updated_at))
       } catch (refreshError: unknown) {
-        if (refreshError instanceof GeneralChatApiError && [401, 403, 503].includes(refreshError.status)) expireSession()
+        if (isAuthorizationFailure(refreshError)) expireSession()
         // The completed answer remains available even if history refresh fails.
       }
     } catch (turnError: unknown) {
+      if (sessionExpiredRef.current) return
       const stopped = errorName(turnError) === 'AbortError'
-      if (turnError instanceof GeneralChatApiError && [401, 403, 503].includes(turnError.status)) {
+      if (isAuthorizationFailure(turnError)) {
         expireSession()
         return
       }
       const failureMessage = errorMessage(turnError, 'The response could not be completed.')
-      if (turnError instanceof GeneralChatApiError && turnError.status >= 400 && turnError.status < 500) {
+      if (!stopped && !receivedTurnEvent) {
         // A rejected request never started streaming. Roll back only this pair.
-        if (sessionExpiredRef.current) return
         setDetail((previous) => previous?.id === id
           ? { ...previous, messages: previous.messages.filter((item) => item !== userMessage && item !== answer) }
           : previous)
@@ -631,6 +658,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         setPendingPlan(pendingPlan)
         setError(failureMessage)
         return
+      }
+      if (!stopped) {
+        setDraft(draft || message)
+        setPendingPlan(pendingPlan)
       }
       setDetail((previous) => previous?.id === id
         ? updateAnswer(previous, answer.key, (current) => ({ ...current, status: stopped ? 'stopped' : 'error', ...(!stopped ? { failureMessage } : {}) }))
@@ -679,7 +710,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     return (
       <Main className="gc-auth-expired">
         <div className="gc-brand-mark" aria-hidden="true"><Sparkles size={20} /></div>
-        <h1>Your General Chat session ended</h1>
+        <h1 ref={sessionExpiredHeading} tabIndex={-1}>Your General Chat session ended</h1>
         <p>Your conversation data was cleared from this page.{!onReopen && ' Return to your workspace and open General Chat again.'}</p>
         {onReopen && <button type="button" className="gc-new-chat" onClick={onReopen}>Reopen General Chat</button>}
       </Main>
@@ -698,7 +729,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
           </button>
         </div>
 
-        <button ref={newChatButton} className="gc-new-chat" type="button" onClick={() => void createConversation()} disabled={sending || planning}>
+        <button ref={newChatButton} className="gc-new-chat" type="button" onClick={() => void createConversation()} disabled={!config || loading || loadingThread || sending || planning || uploading}>
           <MessageSquarePlus size={17} />
           <span>New conversation</span>
         </button>
@@ -779,6 +810,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         </header>
 
         <div className="gc-content-shell">
+          {reconnecting && <div className="gc-reconnect-status" role="status" aria-live="polite">Connection interrupted. Reconnecting…</div>}
           {error && <div className="gc-error-banner" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></button></div>}
           <section className={`gc-transcript${messages.length === 0 ? ' is-empty' : ''}`} ref={transcript} onScroll={trackTranscriptScroll} aria-label="Conversation">
             {loadingThread ? (
@@ -833,7 +865,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
 
           <div className="gc-composer-zone">
             {pendingPlan && (
-              <section className="gc-plan-panel" aria-label="Research plan">
+              <section ref={planPanel} className="gc-plan-panel" aria-label="Research plan" tabIndex={-1}>
                 <div className="gc-plan-heading"><div className="gc-plan-icon"><Search size={16} /></div><div><strong>Review the research plan</strong><span>Edit the scope before the search begins.</span></div><button className="gc-icon-button" type="button" aria-label="Discard plan" onClick={() => setPendingPlan(null)}><X size={17} /></button></div>
                 <textarea aria-label="Edit research plan" value={pendingPlan.plan} onChange={(event) => setPendingPlan({ ...pendingPlan, plan: event.target.value })} rows={4} />
                 <div className="gc-plan-actions"><span>Only focused search queries leave this workspace.</span><button type="button" className="gc-plan-start" onClick={() => {
