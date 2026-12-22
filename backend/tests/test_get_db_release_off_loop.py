@@ -110,6 +110,23 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
     loop = asyncio.get_running_loop()
     insert_stepping = asyncio.Event()
     insert_outcome: list[BaseException | None] = []
+    insert_finished = threading.Event()
+    release_waited = threading.Event()
+    release_finished = threading.Event()
+    release = pool.release_connection
+
+    def release_after_insert(conn):
+        # Keep the real rollback from racing sqlite3_step's error retrieval
+        # on Windows. Block the release itself for the real busy wait so an
+        # on-loop teardown still stalls the ticker and fails this test.
+        try:
+            if not insert_finished.is_set() and insert_finished.wait(timeout=5):
+                release_waited.set()
+            release(conn)
+        finally:
+            release_finished.set()
+
+    monkeypatch.setattr(pool, "release_connection", release_after_insert)
 
     def _trace(statement: str) -> None:
         # Called by sqlite3_step on the worker thread with the connection
@@ -124,6 +141,8 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
             insert_outcome.append(exc)
         else:
             insert_outcome.append(None)
+        finally:
+            insert_finished.set()
 
     app = FastAPI()
 
@@ -162,8 +181,11 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
         await asyncio.sleep(0.05)
     finally:
         tick.cancel()
+        await asyncio.gather(tick, return_exceptions=True)
         other.rollback()
         other.close()
+        if insert_stepping.is_set():
+            await asyncio.to_thread(release_finished.wait, 6)
         pool.close_all()
 
     assert gaps, "loop ticker never ran"
@@ -171,6 +193,7 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
         f"event loop stalled {max(gaps):.2f}s during the dirty release"
     )
     assert released, "cancelled request leaked its get_db connection"
+    assert release_waited.is_set(), "release did not overlap the blocked INSERT"
     # The dirty release really raced a blocked write: the INSERT had not
     # returned at the cancel and then gave up in the busy wait ("database is
     # locked"), because ``other`` held the write lock throughout.
