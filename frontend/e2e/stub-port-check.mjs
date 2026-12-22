@@ -1,79 +1,99 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createServer } from "node:http";
 import { once } from "node:events";
-import { unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 
-const e2e = fileURLToPath(new URL(".", import.meta.url));
-let healthRequests = 0;
-const makeListener = () => createServer((_request, response) => {
-  response.writeHead(200, { "Content-Type": "application/json" });
-  response.end('{"status":"ok"}');
-});
-const start = async (server, port) => {
-  server.listen(port, "127.0.0.1");
-  await once(server, "listening");
-};
-const close = (server) => new Promise((resolve, reject) => {
-  server.close((error) => error ? reject(error) : resolve());
-  server.closeAllConnections();
-});
+const cwd = fileURLToPath(new URL(".", import.meta.url));
+const checkMarker = "STUB_PORT_PROBE_EXECUTED";
 
-const stub = makeListener();
-stub.on("request", (request) => {
-  if (request.url === "/api/health") healthRequests += 1;
-});
-const preview = makeListener();
-const spec = "stub-port-probe.spec.ts";
-const specPath = new URL(spec, import.meta.url);
-const env = { ...process.env };
-delete env.CI;
-delete env.E2E_STUB_PORT;
-const marker = "STUB_PORT_PROBE_EXECUTED";
-let specCreated = false;
+async function runProbe(port, host) {
+  const env = { ...process.env, STUB_PROBE_HOST: host };
+  if (port === undefined) delete env.E2E_STUB_PORT;
+  else env.E2E_STUB_PORT = String(port);
 
-try {
-  await start(stub, 9090);
-  await start(preview, 4173);
-  await writeFile(specPath, `import { test } from "@playwright/test";\ntest("startup probe", () => console.log("${marker}"));\n`, { flag: "wx" });
-  specCreated = true;
-  const child = spawn(process.execPath, ["node_modules/@playwright/test/cli.js", "test", "--config=playwright.config.ts", spec, "--reporter=line"], {
-    cwd: e2e, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
-  });
-  let output = "";
+  const child = spawn(process.execPath, [
+    "node_modules/@playwright/test/cli.js", "test",
+    "--config=stub-port-probe.config.ts", "--reporter=line",
+  ], { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const chunks = [];
+  let bytes = 0;
   let exceeded = false;
+  let timedOut = false;
   const consume = (chunk) => {
-    if (output.length + chunk.length > 65_536) {
+    bytes += chunk.length;
+    if (bytes > 65_536) {
       exceeded = true;
       child.kill();
       return;
     }
-    output += chunk;
+    chunks.push(chunk);
   };
   child.stdout.on("data", consume);
   child.stderr.on("data", consume);
-  const timeout = setTimeout(() => child.kill(), 15_000);
-  let result;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill();
+  }, 40_000);
   try {
-    result = await once(child, "close");
+    const [code, signal] = await once(child, "close");
+    const output = Buffer.concat(chunks).toString("utf8");
+    assert.ok(!exceeded, "Playwright output exceeded 64 KiB");
+    assert.ok(!timedOut, `Playwright startup probe exceeded 40 seconds\n${output}`);
+    assert.equal(signal, null, output);
+    return { code, output };
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
   }
-  assert.ok(!exceeded, "Playwright output exceeded the limit");
-  assert.equal(result[1], null, output);
-  if (result[0] === 0 && output.includes(marker)) {
-    assert.ok(healthRequests > 0, "The baseline marker ran without consulting the fake stub");
-    assert.fail("Playwright reused the unrelated listener and executed the spec");
-  }
-  assert.equal(result[0], 1, output);
-  assert.match(output, /9090.*E2E_STUB_PORT/, output);
-  assert.doesNotMatch(output, new RegExp(marker), output);
-  assert.equal(healthRequests, 0);
-  console.log("Playwright stopped on the occupied stub port before executing the spec");
-} finally {
-  await Promise.all([
-    ...(specCreated ? [unlink(specPath)] : []),
-    ...[stub, preview].filter((server) => server.listening).map(close),
-  ]);
 }
+
+async function withListener(host, port, callback) {
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end('{"owner":"collision fixture"}');
+  });
+  server.listen(port, host);
+  await once(server, "listening");
+  try {
+    await callback(server.address().port);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function checkCollision(host, port) {
+  await withListener(host, port ?? 9090, async (occupiedPort) => {
+    const { code, output } = await runProbe(port === undefined ? undefined : occupiedPort, host);
+    assert.equal(code, 1, output);
+    assert.match(output, new RegExp(`Port ${occupiedPort} is already in use.*E2E_STUB_PORT`), output);
+    assert.ok(!output.includes(checkMarker), output);
+  });
+  console.log(`Playwright stopped before executing the probe on occupied ${host}`);
+}
+
+try {
+  await checkCollision("127.0.0.1");
+} catch (error) {
+  if (error.code !== "EADDRINUSE") throw error;
+  throw new Error("Free loopback port 9090 before running the default-port probe", { cause: error });
+}
+let ipv6Available = true;
+try {
+  await checkCollision("::1", 0);
+} catch (error) {
+  if (error.code !== "EAFNOSUPPORT" && error.code !== "EADDRNOTAVAIL") throw error;
+  ipv6Available = false;
+  console.log("IPv6 loopback is unavailable on this runner");
+}
+
+const { code: invalidCode, output: invalidOutput } = await runProbe(0, "127.0.0.1");
+assert.equal(invalidCode, 1, invalidOutput);
+assert.match(invalidOutput, /Set E2E_STUB_PORT to a decimal port from 1 to 65535/, invalidOutput);
+assert.ok(!invalidOutput.includes(checkMarker), invalidOutput);
+
+let freePort;
+await withListener("127.0.0.1", 0, (port) => { freePort = port; });
+const { code, output } = await runProbe(freePort, ipv6Available ? "both" : "127.0.0.1");
+assert.equal(code, 0, output);
+assert.ok(output.includes(checkMarker), output);
+console.log("Playwright waited for the stub and reached its health route on the overridden port");

@@ -81,6 +81,12 @@ npx playwright test chat-smoke.spec.ts first-run-baseline.m01.spec.ts activity-t
 npx playwright test a11y-matrix.spec.ts a11y-rearm-865-868.spec.ts
 ```
 
+The browser suite starts its own stub and waits for it to bind loopback.
+If port 9090 is occupied, set `E2E_STUB_PORT` to a free port before
+launching Playwright. The stub and preview proxy use the same override.
+The smoke job runs `node stub-port-check.mjs` from `frontend/e2e` before
+browser installation to check startup and port conflicts.
+
 Write specs with resilient selectors (roles/aria-labels) and remember two
 strict-mode facts that bit the first run: the inline citation chip and the
 source-card list item share the accessible name `Source S1: <file>` (use

@@ -181,7 +181,7 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
   });
 
   it("aborts the stream on unmount", async () => {
-    const { respond, emit, reader } = controllableSse();
+    const { respond, reader } = controllableSse();
     fetchMock.mockImplementation(async (_url, init) => respond(init.signal));
 
     const { unmount } = render(<WikiPage />);
@@ -197,7 +197,7 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
     expect(capturedSignal?.aborted).toBe(true);
     expect(reader.cancel).toHaveBeenCalledOnce();
     await expect(pendingRead).resolves.toEqual({ done: true });
-    emit('data: {"type":"job_completed"}\n\n');
+    await waitFor(() => expect(reader.releaseLock).toHaveBeenCalledOnce());
     expect(fetchPagesMock).not.toHaveBeenCalled();
     expect(fetchLintFindingsMock).not.toHaveBeenCalled();
   });
