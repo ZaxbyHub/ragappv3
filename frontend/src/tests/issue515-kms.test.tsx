@@ -48,7 +48,7 @@ vi.mock("sonner", () => ({
 
 import KMSPage from "@/pages/KMSPage";
 import KMSDetailPage from "@/pages/KMSDetailPage";
-import { listKMSEntries, getKMSEntry } from "@/lib/api";
+import { listKMSEntries, getKMSEntry, updateKMSEntry } from "@/lib/api";
 
 const listMock = vi.mocked(listKMSEntries);
 const getMock = vi.mocked(getKMSEntry);
@@ -201,6 +201,26 @@ function renderKmsDetail(entry: Record<string, unknown>) {
     </MemoryRouter>
   );
 }
+
+describe("KMS detail saves", () => {
+  it("preserves an untouched document title when saving tags", async () => {
+    const title = "  Source title  ";
+    const entry = makeEntry(5, title, { source_type: "document", file_id: 42 });
+    const updateMock = vi.mocked(updateKMSEntry);
+    updateMock.mockResolvedValue({ ...entry, tags: ["reviewed"] } as Awaited<ReturnType<typeof updateKMSEntry>>);
+    renderKmsDetail(entry);
+
+    fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
+    fireEvent.change(screen.getByRole("textbox", { name: /tags/i }), {
+      target: { value: "reviewed" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith(5,
+      expect.objectContaining({ title, tags: ["reviewed"] }),
+    ));
+  });
+});
 
 // ---------------------------------------------------------------------------
 // AC38 — accessible names

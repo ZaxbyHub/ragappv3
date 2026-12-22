@@ -1467,6 +1467,7 @@ CREATE TABLE IF NOT EXISTS kms_entries (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_compiled_at TIMESTAMP,
+    content_edited_by_user INTEGER NOT NULL DEFAULT 0,
     UNIQUE(vault_id, slug)
 );
 
@@ -2064,6 +2065,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_wiki_jobs_retry_count(sqlite_path)
     migrate_add_draft_jobs_lease_columns(sqlite_path)
     migrate_add_kms_tables(sqlite_path)
+    migrate_add_kms_content_edit_marker(sqlite_path)
     migrate_add_kms_refs(sqlite_path)
     migrate_add_chat_turn_columns(sqlite_path)
     migrate_add_quality_reports(sqlite_path)
@@ -3786,6 +3788,39 @@ def migrate_add_draft_jobs_lease_columns(sqlite_path: str) -> None:
         conn.close()
 
 
+def migrate_add_kms_content_edit_marker(sqlite_path: str) -> None:
+    """Protect legacy document entries that may contain a manual text edit."""
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        # Keep the existence check, DDL and backfill under the same write lock.
+        # On later boots a status-only save must never trigger this backfill.
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(kms_entries)")}
+        if "content_edited_by_user" not in columns:
+            conn.execute(
+                "ALTER TABLE kms_entries ADD COLUMN content_edited_by_user "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+            # Legacy updates did not distinguish text edits from status and
+            # tag changes. Prefer retaining text when the history is ambiguous.
+            protected = conn.execute(
+                """UPDATE kms_entries
+                   SET content_edited_by_user = 1
+                   WHERE source_type = 'document'
+                     AND (last_compiled_at IS NULL OR updated_at > last_compiled_at)"""
+            ).rowcount
+            record_migration_outcome(
+                conn,
+                migration_name="migrate_add_kms_content_edit_marker",
+                phase="succeeded",
+                outcome="ok",
+                detail=f"protected legacy document entries: {protected}",
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def migrate_add_kms_tables(sqlite_path: str) -> None:
     """
     Migration: Add KMS / Knowledge Management tables for existing databases.
@@ -3817,6 +3852,7 @@ def migrate_add_kms_tables(sqlite_path: str) -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 last_compiled_at TIMESTAMP,
+                content_edited_by_user INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(vault_id, slug)
             );
 

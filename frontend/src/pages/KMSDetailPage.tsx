@@ -91,7 +91,7 @@ export default function KMSDetailPage() {
     setSaving(true);
     try {
       const updated = await updateKMSEntry(entry.id, {
-        title: title.trim(),
+        title: title === entry.title ? entry.title : title.trim(),
         body,
         summary,
         status,
