@@ -9,9 +9,21 @@ truncation bug in the unguarded copies (F3-3, F3-5).
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from typing import Any, List
+
+
+def decode_json_string_list(value: str | bytes | None) -> list[str]:
+    """Decode stored JSON only when the entire value is a list of strings."""
+    try:
+        decoded = json.loads(value) if value is not None else None
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if not isinstance(decoded, list) or any(not isinstance(item, str) for item in decoded):
+        return []
+    return decoded
 
 
 def vault_file_ids(db: sqlite3.Connection, vault_id: int, file_ids: list[int]) -> list[int]:
@@ -52,7 +64,7 @@ def cosine_similarity(a: List[float], b: List[float]) -> float:
     return dot / (math.sqrt(na) * math.sqrt(nb))
 
 
-__all__ = ["vault_file_ids", "cosine_similarity", "DualPoolMixin"]
+__all__ = ["vault_file_ids", "cosine_similarity", "decode_json_string_list", "DualPoolMixin"]
 
 
 class DualPoolMixin:

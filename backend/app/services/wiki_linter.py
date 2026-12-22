@@ -11,11 +11,11 @@ findings the linter did not create (invalidation stale/weak_provenance,
 compiler and curator rows) are never force-resolved.
 """
 
-import json
 import logging
 import sqlite3
 from typing import Optional
 
+from app.services.store_utils import decode_json_string_list
 from app.services.wiki_store import WikiStore
 
 logger = logging.getLogger(__name__)
@@ -132,11 +132,7 @@ class WikiLinter:
         alias_to_entities: dict[str, list[int]] = {}
         for row in rows:
             entity_id = row[0]
-            try:
-                aliases = json.loads(row[2] or "[]")
-            except (json.JSONDecodeError, TypeError):
-                aliases = []
-            for alias in aliases:
+            for alias in decode_json_string_list(row[2]):
                 key = alias.strip().lower()
                 if key:
                     alias_to_entities.setdefault(key, []).append(entity_id)
