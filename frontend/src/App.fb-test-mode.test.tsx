@@ -248,7 +248,7 @@ describe("App test-mode feedback coverage (#779)", { timeout: 30_000 }, () => {
     });
 
     expect(authClientPost).toHaveBeenCalledWith(
-      "/auth/logout",
+      "/auth/refresh/logout",
       {},
       expect.objectContaining({ withCredentials: true, signal: expect.any(AbortSignal) }),
     );

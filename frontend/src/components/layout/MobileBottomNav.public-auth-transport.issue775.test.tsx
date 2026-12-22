@@ -128,7 +128,7 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
     const outcomes: Promise<unknown>[] = [];
     const originalLogout = useAuthStore.getState().logout;
     axiosPostMock.mockImplementation((path: string) => {
-      expect(path).toBe("/auth/logout");
+      expect(path).toBe("/auth/refresh/logout");
       logoutCalls += 1;
       return logoutCalls === 1 ? firstLogout.promise : secondLogout.promise;
     });
@@ -165,6 +165,14 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
       }
 
       await waitFor(() => expect(logoutCalls).toBe(1));
+      expect(axiosPostMock).toHaveBeenCalledWith(
+        "/auth/refresh/logout",
+        {},
+        expect.objectContaining({
+          withCredentials: true,
+          headers: { Authorization: "Bearer current-token" },
+        }),
+      );
       const queuedPreLogoutRefresh = useAuthStore.getState().refreshToken();
       const queuedPreLogoutOutcome = queuedPreLogoutRefresh.then(
         (value) => ({ status: "fulfilled" as const, value }),

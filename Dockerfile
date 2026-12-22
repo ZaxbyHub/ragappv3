@@ -48,11 +48,43 @@ try {
 NODEJS
 RUN npm run build
 
-# Stage 2: Backend with Unstructured dependencies
+# Stage 2: General Chat and the isolated parser and research workers
 # Pinned to python 3.11 to match CI (ci.yml python-version "3.11") so a green
 # CI run proves the shipped image builds and runs (B6-2, #289). Parity is
 # enforced by scripts/check_runtime_contract.py (Quality contracts job).
 # Digest pin (issue #404 / #391); dependabot (docker, "/") maintains updates.
+FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534 AS general-chat
+WORKDIR /app
+COPY backend/requirements-lock.txt .
+# Select complete hashed entries from the production lock. pip still resolves
+# dependencies and fails if any transitive requirement is absent or unpinned.
+RUN python - <<'PY'
+import pathlib
+packages = set("""
+annotated-doc annotated-types anyio certifi click fastapi h11 httpcore httptools
+httpx idna opentelemetry-api pydantic pydantic-core pypdf python-dotenv
+python-multipart pyyaml starlette typing-extensions typing-inspection uvicorn
+uvloop watchfiles websockets
+""".split())
+with open("general.lock", "w") as selected:
+    keep = False
+    for line in pathlib.Path("requirements-lock.txt").read_text().splitlines():
+        if not line.startswith(" "):
+            name = line.split("==")[0].split("[")[0]
+            keep = name in packages
+            packages.discard(name)
+        if keep:
+            print(line, file=selected)
+if packages:
+    raise SystemExit(f"Missing locked dependencies: {sorted(packages)}")
+PY
+RUN pip install --no-cache-dir --require-hashes -r general.lock && pip check
+COPY backend/general_chat ./general_chat
+COPY --from=frontend-builder /app/frontend/dist ./static
+RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser && chown -R appuser:appuser /app
+USER appuser
+
+# Stage 3: Backend with Unstructured dependencies
 FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534 AS backend
 
 # Install system dependencies for Unstructured
@@ -118,7 +150,7 @@ COPY --from=frontend-builder /app/frontend/dist ./static
 
 # Create the data directory the compose stack pins (DATA_DIR=/app/data; the
 # host bind ${HOST_DATA_DIR:-./data} mounts here)
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data /app/grants
 
 # Create non-root runtime user
 RUN adduser --disabled-password --gecos '' appuser

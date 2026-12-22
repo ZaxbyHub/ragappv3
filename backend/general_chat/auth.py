@@ -1,0 +1,39 @@
+"""Read only General Chat grants. No Meridian cookies, secrets or database access."""
+import hashlib
+import json
+import socket
+
+from fastapi import HTTPException, Request
+
+from .config import settings
+
+
+def read_grant(digest: bytes):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(2)
+        client.connect(str(settings.grant_dir / "grants.sock"))
+        client.sendall(digest)
+        with client.makefile("rb") as reader:
+            return json.loads(reader.readline(1024))
+
+
+def current_user(request: Request) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or len(token) != 43 or not token.isascii():
+        raise HTTPException(401, "Open General Chat from Meridian")
+    if not settings.configured():
+        raise HTTPException(503, "General Chat is not configured")
+    try:
+        row = read_grant(hashlib.sha256(token.encode()).digest())
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "Sign-in unavailable") from exc
+    if row is None:
+        raise HTTPException(401, "Reopen General Chat from Meridian")
+    if (not isinstance(row, list) or len(row) != 2
+            or not all(isinstance(value, str) for value in row) or not row[0].strip()):
+        raise HTTPException(503, "Sign-in unavailable")
+    subject, endpoint = row
+    if endpoint and endpoint not in settings.endpoints:
+        raise HTTPException(503, "Research endpoint unavailable")
+    request.state.donsetch_url = endpoint
+    return subject

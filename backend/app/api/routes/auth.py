@@ -16,6 +16,7 @@ from app.api.deps import (
     invalidate_active_user_cache,
 )
 from app.config import settings
+from app.general_access import revoke as revoke_general_grants
 from app.limiter import limiter
 from app.models.db_lease import (
     to_thread_on_connection,
@@ -46,7 +47,6 @@ from app.services.task_drain import drain_audit, drained_unit
 from app.utils.paths import csrf_cookie_path, refresh_cookie_path
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 REFRESH_TOKEN_COOKIE_NAME = "refresh_token"
@@ -753,6 +753,7 @@ async def refresh(
 
 
 @router.post("/logout")
+@router.post("/refresh/logout")
 async def logout(
     request: Request,
     response: Response,
@@ -764,16 +765,14 @@ async def logout(
     """Logout and revoke refresh token and current access token."""
     audit_user = None
 
-    # Issue #1068: the Bearer denial commits, the _logout_db session-delete
-    # commit, and the auth.logout audit tail form ONE drained unit — a
-    # cancellation delivered exactly at the session-delete commit await
+    # Issue #1068: bearer denial, session deletion and the logout audit form
+    # one drained unit. Cancellation at the session-delete commit await
     # (after the denial mutations are already durable) is absorbed until the
     # audit row is written, then re-raised. The try/except around _logout_db
     # stays verbatim INSIDE the unit, preserving logout's site-specific
     # commit-failure-still-audits behavior.
     async def _unit() -> None:
         nonlocal audit_user
-        # Deny the current access token if present (extract from Bearer token)
         if authorization and authorization.lower().startswith("bearer "):
             access_token_str = authorization.split(" ", 1)[1].strip()
             if access_token_str:
@@ -783,6 +782,7 @@ async def logout(
                     user_id = int(token_payload.get("sub", 0))
                     exp = token_payload.get("exp")
                     if jti and user_id:
+                        revoke_general_grants(user_id)
                         # exp is an int Unix timestamp; store in SQLite-native format
                         if exp:
                             from datetime import datetime, timezone
@@ -807,12 +807,12 @@ async def logout(
             )
             if row:
                 audit_user = {"id": row[0], "username": row[1]}
+                revoke_general_grants(row[0])
             try:
                 def _logout_db(db_ref, token):
                     try:
                         db_ref.execute(
-                            "DELETE FROM user_sessions WHERE refresh_token_hash = ?", (token,)
-                        )
+                            "DELETE FROM user_sessions WHERE refresh_token_hash = ?", (token,))
                         db_ref.commit()
                     except Exception:
                         try:
@@ -907,7 +907,7 @@ async def update_me(
         logger.error("Failed to update user", exc_info=True)
         raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
 
-    invalidate_active_user_cache(user_id)
+    invalidate_active_user_cache(user_id, revoke_grants=False)
 
     return {
         "id": row[0],
@@ -1160,6 +1160,7 @@ async def revoke_session(
                     raise
 
             await to_thread_on_connection(db, _revoke_session_db)
+            revoke_general_grants(user["id"])
         except Exception:
             logger.error("Failed to revoke session", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
@@ -1229,8 +1230,7 @@ async def revoke_all_sessions(
         days=REFRESH_TOKEN_MAX_AGE_DAYS
     )
 
-    # Bound by the drained unit below; pre-initialized purely so the unit's
-    # `nonlocal` target exists (the unit either assigns it or raises).
+    # Bind the drained unit's nonlocal target before it assigns the access token.
     access_token = None
 
     # Issue #1068: the _revoke_all_sessions_db worker's commit, the
@@ -1262,11 +1262,11 @@ async def revoke_all_sessions(
                     raise
 
             await to_thread_on_connection(db, _revoke_all_sessions_db)
+            revoke_general_grants(user["id"])
         except Exception:
             logger.error("Failed to revoke all sessions", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
 
-        # Generate new access token
         user_agent = request.headers.get("user-agent", "")
         access_token = create_access_token(
             user["id"], user["username"], user["role"],

@@ -93,6 +93,7 @@ BLOCKED_AUTH_ROUTES: dict[str, str] = {
     "/auth/register": "flagged users must use change-password, not create accounts",
     "/auth/refresh": "token refresh is not a recovery path",
     "/auth/logout": "logout is reachable via change-password flow; kept blocked",
+    "/auth/refresh/logout": "same logout handler, not a password recovery surface",
     "/auth/setup-status": "read-only setup probe; not a recovery surface",
     "/auth/sessions": "session enumeration is not a recovery surface",
     "/auth/refresh/sessions": "session enumeration and revocation are not recovery surfaces",

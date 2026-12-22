@@ -1,0 +1,118 @@
+# Opt-in overlay. The application has no route to the chat network.
+# Attach only a dedicated local inference gateway and Donsetch ingress to
+# general_inference and general_research respectively. See the operator guide.
+services:
+  knowledgevault:
+    environment:
+      GENERAL_CHAT_GRANTS: /app/grants
+      GENERAL_CHAT_ORIGIN: ${GENERAL_CHAT_ORIGIN:?Set an isolated HTTPS origin}
+      GENERAL_CHAT_MCP_ENDPOINTS: ${GENERAL_CHAT_MCP_ENDPOINTS:-}
+    volumes:
+      - general_grants:/app/grants
+
+  general-chat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: general-chat
+    command: ["uvicorn", "general_chat.main:app", "--host", "0.0.0.0", "--port", "9091", "--workers", "1", "--no-access-log", "--limit-concurrency", "48", "--timeout-graceful-shutdown", "20"]
+    stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9091),2); s.close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    depends_on:
+      general-research:
+        condition: service_healthy
+      general-parser:
+        condition: service_healthy
+    environment:
+      GENERAL_CHAT_PRIVATE_TERMS: ${GENERAL_CHAT_PRIVATE_TERMS:-}
+      GENERAL_CHAT_GRANTS: /app/grants
+      GENERAL_CHAT_DATA: /app/general-data
+      GENERAL_CHAT_PARSER_URL: unix:///app/parser/worker.sock
+      GENERAL_CHAT_MODEL_URL: ${GENERAL_CHAT_MODEL_URL:?Set a dedicated local model gateway}
+      GENERAL_CHAT_MODELS: ${GENERAL_CHAT_MODELS:?Set the allowed model names}
+      GENERAL_CHAT_MCP_ENDPOINTS: ${GENERAL_CHAT_MCP_ENDPOINTS:-}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - general_grants:/app/grants:ro
+      - general_data:/app/general-data
+      - research_socket:/app/research:ro
+      - parser_socket:/app/parser:ro
+    ports:
+      - "127.0.0.1:9091:9091"
+    networks: [general_inference]
+    read_only: true
+    tmpfs: ["/tmp:size=96m,mode=1777,noexec,nosuid"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 96
+    restart: unless-stopped
+
+  general-research:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: general-chat
+    command: ["uvicorn", "general_chat.worker:app", "--uds", "/app/research/worker.sock", "--workers", "1", "--no-access-log", "--limit-concurrency", "12", "--timeout-graceful-shutdown", "20"]
+    stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/app/research/worker.sock'); s.close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    environment:
+      GENERAL_CHAT_MCP_ENDPOINTS: ${GENERAL_CHAT_MCP_ENDPOINTS:-}
+    volumes:
+      - research_socket:/app/research
+    networks: [general_research]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    cpus: 1
+    pids_limit: 32
+    restart: unless-stopped
+
+  general-parser:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: general-chat
+    command: ["uvicorn", "general_chat.parser:app", "--uds", "/app/parser/worker.sock", "--workers", "1", "--no-access-log", "--limit-concurrency", "4", "--timeout-graceful-shutdown", "20"]
+    stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/app/parser/worker.sock'); s.close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    volumes:
+      - parser_socket:/app/parser
+    network_mode: none
+    read_only: true
+    tmpfs: ["/tmp:size=32m,mode=1777,noexec,nosuid"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    cpus: 1
+    pids_limit: 32
+    restart: unless-stopped
+
+networks:
+  general_inference:
+    internal: true
+  general_research:
+    internal: true
+
+volumes:
+  general_grants:
+  general_data:
+  parser_socket:
+  research_socket:

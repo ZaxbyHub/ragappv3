@@ -1,0 +1,176 @@
+"""Live, single-worker grant directory for the isolated chat frontend."""
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+_grants: dict[bytes, tuple[str, float, str]] = {}
+_lock = threading.Lock()
+_generation = 0
+_last_global_revoke = 0
+_user_generations: dict[int, int] = {}
+_server: asyncio.AbstractServer | None = None
+logger = logging.getLogger(__name__)
+
+
+def broker_available() -> bool:
+    return _server is not None and _server.is_serving()
+
+
+def generation() -> int:
+    with _lock:
+        return _generation
+
+
+def approved_endpoint(url: str) -> bool:
+    if not url or len(url) > 512 or not url.isascii() or any(
+        ch in url for ch in ("@", "?", "#", "\\", "%")
+    ) or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return bool(
+        parts.scheme in {"https", "http"} and parts.hostname and port != 0
+        and url in os.getenv("GENERAL_CHAT_MCP_ENDPOINTS", "").split(",")
+    )
+
+
+def grant_file() -> Path | None:
+    folder = Path(os.getenv("GENERAL_CHAT_GRANTS", ""))
+    if folder.is_absolute() and folder.is_dir():
+        return folder / "grants.sock"
+    return None
+
+
+def launch_origin() -> str:
+    origin = os.getenv("GENERAL_CHAT_ORIGIN", "")
+    if not origin.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in origin):
+        return ""
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return ""
+    if (parts.scheme != "https" or not parts.hostname or port == 0 or origin.endswith(":")
+            or origin != f"https://{parts.netloc}" or any(c in origin for c in "@%\\")):
+        return ""
+    return origin
+
+
+def issue(user_id: int, endpoint: str, expected_generation: int) -> str | None:
+    token = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    with _lock:
+        # The subject is known only after authentication. Compare its most
+        # recent revocation with the pre-auth snapshot in constant time.
+        if expected_generation < max(_last_global_revoke, _user_generations.get(user_id, 0)):
+            return None
+        for key, (_, expiry, _) in list(_grants.items()):
+            if expiry <= now:
+                del _grants[key]
+        owned = [k for k, v in _grants.items() if v[0] == str(user_id)]
+        for key in owned[:-7]:
+            del _grants[key]
+        _grants[hashlib.sha256(token.encode()).digest()] = (str(user_id), now + 1800, endpoint)
+    return token
+
+
+def revoke(user_id: int | None = None) -> None:
+    global _generation, _last_global_revoke
+    with _lock:
+        _generation += 1
+        if user_id is None:
+            _last_global_revoke = _generation
+            _user_generations.clear()
+        else:
+            _user_generations[user_id] = _generation
+        for key, (subject, _, _) in list(_grants.items()):
+            if user_id is None or subject == str(user_id):
+                del _grants[key]
+
+
+def resolve_grant(digest: bytes) -> tuple[str, str] | None:
+    with _lock:
+        grant = _grants.get(digest)
+        if grant and grant[1] > time.monotonic():
+            return grant[0], grant[2]
+        return None
+
+
+async def _lookup(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    """One fixed-size challenge. Never accept paths, methods, user IDs or content."""
+    try:
+        async with asyncio.timeout(2):
+            digest = await reader.readexactly(32)
+            writer.write(json.dumps(resolve_grant(digest)).encode() + b"\n")
+            await writer.drain()
+    except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+        return
+    finally:
+        writer.close()
+
+
+@asynccontextmanager
+async def serve_grants():
+    from app.config import settings
+
+    global _server
+    if not os.getenv("GENERAL_CHAT_GRANTS") or not hasattr(asyncio, "start_unix_server"):
+        yield
+        return
+    path = None
+
+    async def sync_broker():
+        nonlocal path
+        global _server
+        enabled = settings.users_enabled and settings.general_chat_enabled
+        if not enabled and _server is not None:
+            _server.close()
+            await _server.wait_closed()
+            _server = None
+            if path is not None:
+                path.unlink(missing_ok=True)
+            path = None
+        if enabled and _server is None:
+            candidate = grant_file()
+            if candidate is not None:
+                try:
+                    if candidate.is_socket():
+                        candidate.unlink()
+                    _server = await asyncio.start_unix_server(_lookup, path=candidate, limit=128)
+                    path = candidate
+                except (OSError, NotImplementedError):
+                    logger.warning("General Chat grant broker unavailable", exc_info=True)
+
+    async def monitor():
+        while True:
+            await asyncio.sleep(1)
+            await sync_broker()
+
+    await sync_broker()
+    task = asyncio.create_task(monitor())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        revoke()
+        if _server is not None:
+            _server.close()
+            await _server.wait_closed()
+            _server = None
+        if path is not None:
+            path.unlink(missing_ok=True)

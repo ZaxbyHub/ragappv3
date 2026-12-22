@@ -672,6 +672,7 @@ export const useAuthStore = create<AuthState>()(
         // would 401 and the intent would be lost with a spurious toast on
         // the login screen.
         window.dispatchEvent(new Event("ragapp:before-logout"));
+        const logoutAccessToken = get().accessToken;
         const owner = reserveReplacementAuthOwner();
         if (isCurrentAuthOwner(owner)) set({ isLoading: true });
         const operation = (async () => {
@@ -679,7 +680,11 @@ export const useAuthStore = create<AuthState>()(
           let timeoutFailure: AuthTransportTimeoutError | null = null;
           try {
             await enqueueAuthTransport(owner, (context) =>
-              authClient.post("/auth/logout", {}, { withCredentials: true, signal: context.signal }),
+              authClient.post("/auth/refresh/logout", {}, {
+                withCredentials: true,
+                signal: context.signal,
+                ...(logoutAccessToken ? { headers: { Authorization: `Bearer ${logoutAccessToken}` } } : {}),
+              }),
             );
           } catch (error) {
             // A stale/deadline logout must remain observable to its caller.
