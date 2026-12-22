@@ -4,7 +4,7 @@ import asyncio
 import gc
 import unittest
 
-from test_wiki_lint_admission_lifecycle import TestAdmissionLifecycle as _Lifecycle
+import test_wiki_lint_admission_lifecycle as lifecycle
 
 
 def test_lint_lifecycle_does_not_leak_pending_task(monkeypatch):
@@ -23,7 +23,7 @@ def test_lint_lifecycle_does_not_leak_pending_task(monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(asyncio, "new_event_loop", observed_event_loop)
-        case = _Lifecycle("test_worker_completing_after_loop_close_releases")
+        case = lifecycle.TestAdmissionLifecycle("test_worker_completing_after_loop_close_releases")
         result = case.run(unittest.TestResult())
         # Collect while these loops still have their own diagnostic handler.
         gc.collect()
