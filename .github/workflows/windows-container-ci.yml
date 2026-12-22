@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - if: github.run_attempt == '1'
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
@@ -37,13 +39,19 @@ jobs:
       - name: Run documented backend suite and watchdog
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 13800 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 2 --max-worker-restart=4 --dist loadscope --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/
+          docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 13800 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 2 --max-worker-restart=4 --dist loadscope --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/ | Tee-Object -FilePath "$env:RUNNER_TEMP\rag-backend.log"
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-backend:C:\src\backend\pytest-junit.xml backend-pytest-junit.xml
+          $junitExit = $LASTEXITCODE
           docker cp ragapp-backend:C:\src\backend\.coverage backend-coverage.dat
+          $coverageExit = $LASTEXITCODE
           docker rm ragapp-backend | Out-Null
           if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($junitExit -ne 0) { exit $junitExit }
+          if ($coverageExit -ne 0) { exit $coverageExit }
           if (-not (Test-Path backend-pytest-junit.xml)) { throw 'junit receipt missing' }
+          python -I scripts/ci/windows-container/check_backend.py backend-pytest-junit.xml "$env:RUNNER_TEMP\rag-backend.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$j = Get-Content backend-pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
@@ -76,6 +84,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - if: github.run_attempt == '1'
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:SERVERCORE_IMAGE
@@ -95,19 +105,37 @@ jobs:
       - name: Run frontend coverage suite
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-frontend ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run test:coverage
+          docker run --isolation process --name ragapp-frontend ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run test:coverage -- --maxWorkers=4 --coverage.reporter=text --coverage.reporter=json-summary
           $nativeExit = $LASTEXITCODE
-          docker cp ragapp-frontend:C:\src\coverage frontend-coverage
-          docker rm ragapp-frontend | Out-Null
-          exit $nativeExit
+          docker cp ragapp-frontend:C:\src\frontend\coverage frontend-coverage
+          $copyExit = $LASTEXITCODE
+          docker rm -f ragapp-frontend | Out-Null
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($copyExit -ne 0) { exit $copyExit }
+          if (-not (Test-Path frontend-coverage/coverage-summary.json -PathType Leaf)) { throw 'Coverage summary missing' }
       - name: Build frontend
         shell: pwsh
         run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run build
+      - name: Run complete frontend suite with isolated workers
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          docker run --isolation process --name ragapp-vitest -e CI=true ragapp-frontend-windows C:\Tools\node\npm.cmd test -- --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=vitest.json
+          $nativeExit = $LASTEXITCODE
+          docker cp ragapp-vitest:C:\src\frontend\vitest.json frontend-vitest.json
+          $copyExit = $LASTEXITCODE
+          docker rm -f ragapp-vitest | Out-Null
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($copyExit -ne 0) { exit $copyExit }
+          python -I scripts/ci/windows-container/check_frontend.py frontend-vitest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ragapp-frontend-windows-receipt
-          path: frontend-coverage/
+          path: |
+            frontend-coverage/
+            frontend-vitest.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -117,6 +145,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - if: github.run_attempt == '1'
         shell: pwsh
@@ -134,8 +163,11 @@ jobs:
           docker run --isolation process --name ragapp-quality -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src ragapp-quality-windows python scripts/ci/windows-container/run_quality.py
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-quality:C:\src\quality-receipt.json quality-receipt.json
-          docker rm ragapp-quality | Out-Null
-          exit $nativeExit
+          $copyExit = $LASTEXITCODE
+          docker rm -f ragapp-quality | Out-Null
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($copyExit -ne 0) { exit $copyExit }
+          if (-not (Test-Path quality-receipt.json -PathType Leaf)) { throw 'Quality receipt missing' }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
