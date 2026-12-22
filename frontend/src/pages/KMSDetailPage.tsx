@@ -91,13 +91,17 @@ export default function KMSDetailPage() {
     setSaving(true);
     try {
       const updated = await updateKMSEntry(entry.id, {
-        title: title === entry.title ? entry.title : title.trim(),
-        body,
-        summary,
+        // A refresh may have changed the entry while the edit form was open.
+        ...(title !== entry.title ? { title: title.trim() } : {}),
+        ...(body !== entry.body ? { body } : {}),
+        ...(summary !== entry.summary ? { summary } : {}),
         status,
         tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
       });
       setEntry(updated);
+      setTitle(updated.title);
+      setBody(updated.body);
+      setSummary(updated.summary);
       setEditing(false);
       toast.success("Entry saved");
     } catch (err) {

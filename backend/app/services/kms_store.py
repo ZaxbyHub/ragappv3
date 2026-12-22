@@ -371,8 +371,10 @@ class KMSStore:
             )
         set_clause = ", ".join(assignments)
         values.extend((entry_id, vault_id))
+        # The assignments use allowlisted columns and fixed SQL; all values are bound.
         cur = self._db.execute(
-            f"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?", values
+            f"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?",  # nosec B608
+            values,
         )
         if cur.rowcount == 0:
             # The 0-row UPDATE opened an implicit transaction on a

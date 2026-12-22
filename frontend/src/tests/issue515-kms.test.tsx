@@ -203,11 +203,12 @@ function renderKmsDetail(entry: Record<string, unknown>) {
 }
 
 describe("KMS detail saves", () => {
-  it("preserves an untouched document title when saving tags", async () => {
+  it("omits untouched text when saving tags after a document refresh", async () => {
     const title = "  Source title  ";
     const entry = makeEntry(5, title, { source_type: "document", file_id: 42 });
     const updateMock = vi.mocked(updateKMSEntry);
-    updateMock.mockResolvedValue({ ...entry, tags: ["reviewed"] } as Awaited<ReturnType<typeof updateKMSEntry>>);
+    const refreshed = { ...entry, title: "New generated title", body: "New generated body", tags: ["reviewed"] };
+    updateMock.mockResolvedValue(refreshed as Awaited<ReturnType<typeof updateKMSEntry>>);
     renderKmsDetail(entry);
 
     fireEvent.click(await screen.findByRole("button", { name: /edit/i }));
@@ -216,9 +217,14 @@ describe("KMS detail saves", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith(5,
-      expect.objectContaining({ title, tags: ["reviewed"] }),
-    ));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith(5, {
+      status: "draft",
+      tags: ["reviewed"],
+    }));
+    expect(await screen.findByRole("heading", { name: "New generated title" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /edit/i }));
+    expect(screen.getByRole("textbox", { name: /title/i })).toHaveValue("New generated title");
+    expect(screen.getByRole("textbox", { name: /content|body/i })).toHaveValue("New generated body");
   });
 });
 
