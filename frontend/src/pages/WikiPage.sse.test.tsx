@@ -1,6 +1,10 @@
 import { render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// All module mocks are hoisted; load the page once before the timed tests.
+// Each render still opens its own stream against the per-test fetch stub.
+import WikiPage from "./WikiPage";
+
 // WikiPage subscribes to the wiki compile-job stream via an authenticated
 // `fetch` (Bearer header), NOT EventSource — EventSource cannot send an
 // Authorization header and the app sets no access-token cookie, so an
@@ -114,7 +118,6 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
-    vi.resetModules();
     fetchPagesMock.mockReset();
     fetchLintFindingsMock.mockReset();
     fetchMock = vi.fn().mockResolvedValue(controllableSse().response);
@@ -126,8 +129,6 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
   });
 
   it("opens the stream through the shared API base with a Bearer header", async () => {
-    const { default: WikiPage } = await import("./WikiPage");
-
     render(<WikiPage />);
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
@@ -141,7 +142,6 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
   it("refetches pages and lint findings on a job_completed event", async () => {
     const { response, emit } = controllableSse();
     fetchMock.mockResolvedValue(response);
-    const { default: WikiPage } = await import("./WikiPage");
 
     render(<WikiPage />);
 
@@ -166,7 +166,6 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
       capturedSignal = init.signal as AbortSignal;
       return Promise.resolve(controllableSse().response);
     });
-    const { default: WikiPage } = await import("./WikiPage");
 
     const { unmount } = render(<WikiPage />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));

@@ -44,10 +44,8 @@ class MockResizeObserver {
   disconnect = vi.fn();
 }
 
-// jsdom has no layout: the real virtualizer would render 0 rows. Mocking
-// react-virtual to virtualize ALL items (same contract as the existing
-// adversarial suite) keeps the row-count assertion meaningful and
-// deterministic.
+// jsdom has no layout. The virtualizer fixture below renders all desktop
+// rows for the count assertion and follows the newest card on mobile.
 // #767 AC5: DocumentsPage now reads the user's global role (the scan route
 // requires GLOBAL admin); mock the auth store so the real module (with its
 // module-level attachCsrfInterceptor side effects and wide import graph)
@@ -65,16 +63,31 @@ vi.mock("@/stores/useAuthStore", () => ({
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: vi.fn(({ count }: { count: number }) => ({
-    getVirtualItems: () =>
-      Array.from({ length: count }, (_, i) => ({ index: i, start: i * 72, size: 72, key: `v-${i}` })),
-    getTotalSize: () => count * 72,
-    measureElement: vi.fn(() => ({ getBoundingClientRect: () => ({ height: 72, width: 1200 }) })),
-    scrollToIndex: vi.fn(),
-    measure: vi.fn(),
-    scrollOffset: 0,
-    totalSize: count * 72,
-  })),
+  useVirtualizer: ({ count, estimateSize, overscan }: {
+    count: number;
+    estimateSize: () => number;
+    overscan: number;
+  }) => {
+    const size = estimateSize();
+    // DocumentCardsList estimates 200px cards. Simulate a phone scrolled
+    // to the end (one visible card plus overscan), not a 50-card viewport.
+    // Each addition still mounts its real mobile card and Radix checkbox.
+    const visibleStart = size === 200 ? Math.max(0, count - 1) : 0;
+    const first = Math.max(0, visibleStart - overscan);
+    return {
+      getVirtualItems: () =>
+        Array.from({ length: count - first }, (_, offset) => {
+          const index = first + offset;
+          return { index, start: index * size, size, key: `v-${index}` };
+        }),
+      getTotalSize: () => count * size,
+      measureElement: () => {},
+      scrollToIndex: vi.fn(),
+      measure: vi.fn(),
+      scrollOffset: visibleStart * size,
+      totalSize: count * size,
+    };
+  },
 }));
 
 // The ONLY mutable data source: listDocuments returns whatever the current
@@ -165,6 +178,12 @@ function tableRowCount(container: HTMLElement): number {
   return container.querySelectorAll("table tbody tr[role='row']").length;
 }
 
+function expectNewestCheckboxes(container: HTMLElement, step: number) {
+  const selector = `[role="checkbox"][aria-label="Select doc_${step}.pdf"]`;
+  expect(container.querySelector(`tbody ${selector}`)).not.toBeNull();
+  expect(container.querySelector(`div[data-index="${step - 1}"] ${selector}`)).not.toBeNull();
+}
+
 describe("AC24 — DocumentsPage rapid additions via the rerender design (FU-009)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -203,6 +222,7 @@ describe("AC24 — DocumentsPage rapid additions via the rerender design (FU-009
         });
 
         await waitFor(() => expect(tableRowCount(container!)).toBe(1));
+        expectNewestCheckboxes(container!, 1);
         // Initial load only: exactly one list fetch per mount.
         expect(mockedListDocuments).toHaveBeenCalledTimes(1);
 
@@ -215,6 +235,7 @@ describe("AC24 — DocumentsPage rapid additions via the rerender design (FU-009
             fireEvent.change(search, { target: { value: `growth-${step}` } });
           });
           await waitFor(() => expect(tableRowCount(container!)).toBe(step), { timeout: 5_000 });
+          expectNewestCheckboxes(container!, step);
         }
 
         // Exactly the initial fetch plus 49 query-driven refetches — proves
