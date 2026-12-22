@@ -29,8 +29,11 @@ def embedded(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "broker_available", lambda: True)
     monkeypatch.setattr(access, "broker_available", lambda: True)
     monkeypatch.setattr(main.settings, "data_dir", tmp_path / "isolated")
+    monkeypatch.setattr(main.settings, "grant_dir", tmp_path / "grants")
     monkeypatch.setattr(main.settings, "models", ("local",))
     monkeypatch.setattr(main.settings, "model_url", "http://model/v1")
+    assert main.settings.configured()
+
     def read_wire_grant(digest):
         return json.loads(json.dumps(general_access.resolve_grant(digest)))
 
