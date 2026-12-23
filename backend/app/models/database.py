@@ -3802,21 +3802,120 @@ def migrate_add_kms_content_edit_marker(sqlite_path: str) -> None:
                 "INTEGER NOT NULL DEFAULT 0"
             )
             # Legacy updates did not distinguish text edits from status and
-            # tag changes. Prefer retaining text when the history is ambiguous.
+            # tag changes. A matching, demonstrably current source can identify
+            # metadata-only saves; preserve every row without that evidence.
+            unchanged_count = 0
+            conn.execute(
+                "CREATE TEMP TABLE kms_legacy_unchanged_entry_ids (id INTEGER PRIMARY KEY)"
+            )
+            required_entry_columns = {
+                "vault_id", "file_id", "title", "body", "summary", "source_type",
+                "updated_at", "last_compiled_at",
+            }
+            required_file_columns = {
+                "id", "vault_id", "file_name", "parsed_text", "processed_at", "modified_at",
+            }
+            file_columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if required_entry_columns <= columns and required_file_columns <= file_columns:
+                try:
+                    source_rows = conn.execute(
+                        """SELECT k.id, k.file_id, k.title, k.body, k.summary,
+                                  f.file_name, f.parsed_text
+                           FROM kms_entries AS k
+                           JOIN files AS f
+                             ON f.id = k.file_id AND f.vault_id = k.vault_id
+                           WHERE k.source_type = 'document'
+                             AND k.last_compiled_at IS NOT NULL
+                             AND k.updated_at > k.last_compiled_at
+                             AND julianday(k.updated_at) > julianday(k.last_compiled_at)
+                             AND julianday(f.processed_at) <= julianday(k.last_compiled_at)
+                             AND julianday(f.modified_at) <= julianday(k.last_compiled_at)"""
+                    )
+                except sqlite3.Error as source_error:
+                    # Missing or unreadable legacy source evidence cannot prove
+                    # that an entry is unchanged, so leave it protected below.
+                    logger.warning(
+                        "KMS legacy edit backfill could not read source evidence (%s)",
+                        type(source_error).__name__,
+                    )
+                else:
+                    entry_summary_fn = None
+                    source_read_error = None
+                    while True:
+                        try:
+                            source_row = source_rows.fetchone()
+                        except sqlite3.Error as source_error:
+                            source_read_error = source_error
+                            break
+                        if source_row is None:
+                            break
+                        (
+                            entry_id,
+                            file_id,
+                            title,
+                            body,
+                            summary,
+                            file_name,
+                            parsed_text,
+                        ) = source_row
+                        if not isinstance(parsed_text, str) or not parsed_text.strip():
+                            continue
+                        if title != (file_name or f"Document {file_id}") or body != parsed_text:
+                            continue
+                        if entry_summary_fn is None:
+                            from app.services.content_classifiers import entry_summary
+
+                            entry_summary_fn = entry_summary
+                        if summary == entry_summary_fn(parsed_text):
+                            conn.execute(
+                                "INSERT INTO kms_legacy_unchanged_entry_ids (id) VALUES (?)",
+                                (entry_id,),
+                            )
+                            unchanged_count += 1
+                    if source_read_error is not None:
+                        logger.warning(
+                            "KMS legacy edit backfill could not read source evidence (%s)",
+                            type(source_read_error).__name__,
+                        )
+                        conn.execute("DELETE FROM kms_legacy_unchanged_entry_ids")
+                        unchanged_count = 0
             protected = conn.execute(
                 """UPDATE kms_entries
                    SET content_edited_by_user = 1
                    WHERE source_type = 'document'
-                     AND (last_compiled_at IS NULL OR updated_at > last_compiled_at)"""
+                     AND (
+                         last_compiled_at IS NULL
+                         OR updated_at IS NULL
+                         OR updated_at > last_compiled_at
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM kms_legacy_unchanged_entry_ids AS unchanged
+                         WHERE unchanged.id = kms_entries.id
+                     )"""
             ).rowcount
             record_migration_outcome(
                 conn,
                 migration_name="migrate_add_kms_content_edit_marker",
                 phase="succeeded",
                 outcome="ok",
-                detail=f"protected legacy document entries: {protected}",
+                detail=(
+                    f"protected legacy document entries: {protected}; "
+                    f"confirmed unchanged: {unchanged_count}"
+                ),
             )
         conn.commit()
+    except Exception as exc:
+        # Roll back the schema and data changes before committing a failure row.
+        conn.rollback()
+        record_migration_outcome(
+            conn,
+            migration_name="migrate_add_kms_content_edit_marker",
+            phase="failed",
+            outcome="error",
+            detail=type(exc).__name__,
+        )
+        conn.commit()
+        raise
     finally:
         conn.close()
 
