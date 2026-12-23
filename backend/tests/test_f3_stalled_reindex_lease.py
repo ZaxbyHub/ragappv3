@@ -44,6 +44,7 @@ from app.config import settings
 from app.models.database import SQLiteConnectionPool, run_migrations
 from app.services import background_tasks
 from app.services.background_tasks import BackgroundProcessor
+from app.services.document_processor import ProcessedDocument
 from app.services.job_lease import JobLease, ensure_jobs_schema
 
 REINDEX_QUEUE = "reindex"
@@ -310,7 +311,7 @@ async def _assert_progressing_job_never_reclaimed(tmp_path, monkeypatch):
             await asyncio.wait_for(probe_completed.wait(), timeout=10.0)
             assert observed_age == pytest.approx(0.3)
             completed_files.append(int(existing_id))
-            return None
+            return ProcessedDocument(file_id=int(existing_id), chunks=[])
 
         monkeypatch.setattr(
             processor.processor, "process_existing_file", progressing_double
