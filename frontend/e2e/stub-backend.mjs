@@ -50,12 +50,15 @@
 // All state is in memory; the stub resets when the process restarts.
 
 import http from "node:http";
+import { once } from "node:events";
 
-// E2E_STUB_PORT (issue #781): local runs can move the stub off the default
-// :9090 (e.g. when a foreign service squats it) — playwright.config.ts and
-// the vite preview proxy read the same variable, so the whole e2e tier moves
-// together. CI never sets it, so the default keeps CI byte-identical.
-const PORT = Number(process.env.E2E_STUB_PORT || 9090);
+// The Vite proxy reads the same port override as the stub.
+const portSetting = process.env.E2E_STUB_PORT || "9090";
+const PORT = Number(portSetting);
+if (!/^\d+$/.test(portSetting) || PORT < 1 || PORT > 65535) {
+  console.error("[stub-backend] Set E2E_STUB_PORT to a decimal port from 1 to 65535.");
+  process.exit(1);
+}
 
 const nowIso = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -736,7 +739,7 @@ function sseFrame(res, obj) {
 
 // ---- the stub ----------------------------------------------------------------
 
-const server = http.createServer(async (req, res) => {
+const handleRequest = async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = req.method || "GET";
@@ -1649,9 +1652,33 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     sendJson(req, res, 500, { detail: `stub error: ${String(err)}` });
   }
-});
+};
 
-// PRR-012: bind loopback only — the stub never needs LAN exposure.
-server.listen(PORT, "127.0.0.1", () => {
+const ipv4 = http.createServer(handleRequest);
+const ipv6 = http.createServer(handleRequest);
+const listen = async (server, host) => {
+  server.listen(PORT, host);
+  await once(server, "listening");
+};
+
+// Both localhost addresses must reach the same fixture. Announce readiness
+// only once every supported loopback address is bound.
+try {
+  await listen(ipv4, "127.0.0.1");
+  try {
+    await listen(ipv6, "::1");
+  } catch (error) {
+    if (error.code !== "EAFNOSUPPORT" && error.code !== "EADDRNOTAVAIL") throw error;
+  }
   console.log(`[stub-backend] listening on http://localhost:${PORT}`);
-});
+} catch (error) {
+  for (const server of [ipv4, ipv6]) {
+    if (server.listening) {
+      server.close();
+      server.closeAllConnections();
+    }
+  }
+  if (error.code !== "EADDRINUSE") throw error;
+  console.error(`[stub-backend] Port ${PORT} is already in use. Set E2E_STUB_PORT to a free port.`);
+  process.exitCode = 1;
+}
