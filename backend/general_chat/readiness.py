@@ -53,10 +53,7 @@ async def chat_ready() -> bool:
 
 
 async def web_ready(endpoint: str | None = None) -> bool:
-    approved = os.getenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", "")
-    if not approved or approved not in settings.endpoints or (
-        endpoint is not None and endpoint != approved
-    ):
+    if not embedded() or endpoint == "":
         return False
     socket = os.getenv("GENERAL_CHAT_RESEARCH_SOCKET", "/app/research/worker.sock")
     try:
@@ -64,7 +61,7 @@ async def web_ready(endpoint: str | None = None) -> bool:
             transport=httpx.AsyncHTTPTransport(uds=socket, trust_env=False),
             trust_env=False, follow_redirects=False, timeout=1,
         ) as client:
-            async with client.stream("POST", "http://worker/ready", json={"endpoint": approved}) as result:
+            async with client.stream("POST", "http://worker/ready", json={"endpoint": endpoint or ""}) as result:
                 return result.status_code == 204
     except (TimeoutError, httpx.HTTPError):
         return False

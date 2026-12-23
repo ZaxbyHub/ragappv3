@@ -1,9 +1,10 @@
 """Authenticated discovery and scoped grants for both General Chat modes."""
-import os
+import asyncio
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from app.api.deps import get_current_active_user, get_db
+from app.api.deps import get_current_active_user, get_db, require_admin_role
 from app.api.routes.general_bridge import embedded, readiness
 from app.config import settings, settings_publication_lock
 from app.general_access import (
@@ -13,7 +14,9 @@ from app.general_access import (
     grant_file,
     issue,
     launch_origin,
+    research_revision,
 )
+from app.limiter import limiter
 from app.security import csrf_protect
 from app.services.security_audit import safe_record_security_event
 from app.services.task_drain import drain_audit, drained_unit
@@ -29,12 +32,35 @@ def _available() -> bool:
                 and (not settings.donsetch_url or approved_endpoint(settings.donsetch_url)))
 
 
-def _endpoint() -> str:
+def _research_target() -> str:
     endpoint = settings.donsetch_url
-    if embedded() and (not approved_endpoint(endpoint)
-                       or endpoint != os.getenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT")):
-        return ""
+    if embedded():
+        return research_revision() if approved_endpoint(endpoint) else ""
     return endpoint
+
+
+@router.post("/test-donsetch")
+@limiter.limit(settings.admin_rate_limit)
+async def check_donsetch(
+    request: Request,
+    _admin: dict = Depends(require_admin_role),
+    _csrf_token: str = Depends(csrf_protect),
+):
+    """Probe only the saved endpoint, from the isolated research worker."""
+    with settings_publication_lock:
+        if not embedded() or not _available() or not (revision := _research_target()):
+            raise HTTPException(409, "Enable General Chat and save a Donsetch endpoint first.")
+    try:
+        async with asyncio.timeout(25), httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds="/app/research/worker.sock", trust_env=False),
+            trust_env=False, follow_redirects=False, timeout=24,
+        ) as client:
+            async with client.stream("POST", "http://worker/test", json={"endpoint": revision}) as result:
+                if result.status_code == 204 and research_revision() == revision:
+                    return {"ok": True}
+    except (httpx.HTTPError, TimeoutError, OSError):
+        pass
+    raise HTTPException(503, "Could not verify Donsetch. Check the saved settings and research worker.")
 
 
 @router.get("/capabilities")
@@ -45,7 +71,7 @@ def capabilities(user: dict = Depends(get_current_active_user), discovery: bool 
             return {"enabled": enabled, "embedded": True}
         ready, web = readiness() if enabled else (False, False)
         return {"enabled": enabled, "embedded": True, "ready": ready,
-                "web_ready": ready and web and bool(_endpoint())}
+                "web_ready": ready and web and bool(_research_target())}
     return {"enabled": _available()}
 
 
@@ -67,7 +93,7 @@ async def launch(
         if not broker_available():
             raise HTTPException(503, "General Chat grant broker unavailable")
         response.headers["Cache-Control"] = "no-store"
-        token = issue(user["id"], _endpoint(), epoch)
+        token = issue(user["id"], _research_target(), epoch)
         if token is None:
             raise HTTPException(409, "Sign-in state changed. Reopen General Chat.")
         origin = "" if embedded() else launch_origin()

@@ -116,6 +116,9 @@ export interface SettingsResponse {
   draft_room_enabled?: boolean;
   general_chat_enabled?: boolean;
   donsetch_url?: string;
+  // The Donsetch key is write-only. Expose only whether one is configured.
+  donsetch_api_key_set?: boolean;
+  general_chat_embedded?: boolean;
 
   // Multimodal artifact enrichment (issue #461) — default off, fail-closed
   multimodal_enrichment_enabled?: boolean;
@@ -236,6 +239,9 @@ export interface UpdateSettingsRequest {
   draft_room_enabled?: boolean;
   general_chat_enabled?: boolean;
   donsetch_url?: string;
+  // Write-only Bearer token; an empty string explicitly clears the saved key.
+  // Keep it out of the settings response and browser form store.
+  donsetch_api_key?: string;
   // Multimodal artifact enrichment (issue #461)
   multimodal_enrichment_enabled?: boolean;
   multimodal_query_vision_enabled?: boolean;
@@ -277,6 +283,10 @@ export interface CuratorTestResult {
   error: string | null;
 }
 
+export interface DonsetchTestResult {
+  ok: boolean;
+}
+
 export async function getSettings(): Promise<SettingsResponse> {
   const response = await apiClient.get<SettingsResponse>("/settings");
   return response.data;
@@ -315,6 +325,14 @@ export async function testCuratorConnection(
   const response = await apiClient.post<CuratorTestResult>(
     "/settings/curator/test",
     body,
+  );
+  return response.data;
+}
+
+/** Test the saved Donsetch endpoint and key without sending form values. */
+export async function testDonsetchConnection(): Promise<DonsetchTestResult> {
+  const response = await apiClient.post<DonsetchTestResult>(
+    "/general-chat/test-donsetch",
   );
   return response.data;
 }

@@ -211,8 +211,9 @@ async def test_deep_public_worker_runs_primary_and_conflict_followups(monkeypatc
     fetches = []
 
     class FakeDonsetch:
-        def __init__(self, endpoint):
+        def __init__(self, endpoint, *, api_key, config_guard):
             assert endpoint == "http://donsetch:8765/mcp"
+            assert not api_key and config_guard is None
 
         async def __aenter__(self):
             return self
@@ -260,6 +261,10 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
 
     def handler(request):
         requests.append(request)
+        if request.method == "DELETE":
+            assert request.headers["mcp-session-id"] == "session-test"
+            assert not request.content
+            return httpx.Response(204)
         payload = json.loads(request.content)
         if payload["method"] == "initialize":
             return httpx.Response(
@@ -307,7 +312,7 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
         with pytest.raises(research.DonsetchError, match="not enabled"):
             await client._call("web_screenshot", {"url": "https://example.com"})
 
-    assert requests
+    assert [request.method for request in requests] == ["POST", "POST", "POST", "DELETE"]
     assert all(str(request.url) == endpoint for request in requests)
     assert requests[1].headers["mcp-session-id"] == "session-test"
     assert requests[1].headers["mcp-protocol-version"] == "2025-11-25"

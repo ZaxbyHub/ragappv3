@@ -1,6 +1,8 @@
 """Deployment isolation contracts for the embedded General Chat overlay."""
 
+import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +13,11 @@ import yaml
 from general_chat import main, readiness, worker
 
 ENDPOINT = "http://donsetch:8081/mcp"
+REVISION = "0123456789abcdef0123456789abcdef"
+OTHER_REVISION = "fedcba9876543210fedcba9876543210"
 
 
-def test_embedded_overlay_keeps_api_private_and_policy_fail_closed():
+def test_embedded_overlay_keeps_api_private_and_uses_live_donsetch_config():
     root = Path(__file__).resolve().parents[2]
     overlay = yaml.safe_load((root / "docker-compose.general-chat-embedded.yml").read_text(encoding="utf-8"))
     services = overlay["services"]
@@ -26,18 +30,20 @@ def test_embedded_overlay_keeps_api_private_and_policy_fail_closed():
     assert "general_api:/app/general-api" in chat["volumes"]
     assert "general_api:/app/general-api:ro" in app["volumes"]
     assert "general_grants:/app/grants:ro" in chat["volumes"]
+    assert "general_donsetch:/app/general-donsetch" in app["volumes"]
+    assert "general_donsetch:/app/general-donsetch:ro" in worker["volumes"]
+    assert "research_socket:/app/research:ro" in app["volumes"]
     assert "research_socket:/app/research:ro" in chat["volumes"]
     assert "parser_socket:/app/parser:ro" in chat["volumes"]
     assert "research_socket:/app/research" in worker["volumes"]
     assert "parser_socket:/app/parser" in services["general-parser"]["volumes"]
     assert "networks" not in app
     assert "general-research" not in chat.get("depends_on", {})
-    assert "${GENERAL_CHAT_POLICY_DIRECTORY:-general_policy}:/app/general-policy:ro" in worker["volumes"]
     for name in ("knowledgevault", "general-chat", "general-research"):
         env = services[name]["environment"]
         assert env["GENERAL_CHAT_EMBEDDED"] == "1"
-        assert env["GENERAL_CHAT_MCP_ENDPOINTS"] == "${GENERAL_CHAT_MCP_ENDPOINTS:-}"
-        assert env["GENERAL_CHAT_APPROVED_MCP_ENDPOINT"] == "${GENERAL_CHAT_APPROVED_MCP_ENDPOINT:-}"
+        assert "GENERAL_CHAT_MCP_ENDPOINTS" not in env
+        assert "GENERAL_CHAT_APPROVED_MCP_ENDPOINT" not in env
     assert services["general-parser"]["network_mode"] == "none"
     assert chat["network_mode"] == "none"
     assert not {"networks", "expose", "env_file"} & chat.keys()
@@ -53,6 +59,7 @@ def test_embedded_overlay_keeps_api_private_and_policy_fail_closed():
         assert control in app["environment"]
         assert control not in chat["environment"]
     assert worker["networks"] == ["general_research"]
+    assert "general_donsetch:/app/general-donsetch:ro" not in chat["volumes"]
     assert all(network["internal"] for network in overlay["networks"].values())
 
 
@@ -60,7 +67,6 @@ def test_embedded_overlay_keeps_api_private_and_policy_fail_closed():
 @pytest.mark.parametrize("models, status", [(["Thinking"], 200), ([], 503)])
 async def test_chat_readiness_requires_inherited_mode_without_research(monkeypatch, models, status):
     monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
-    monkeypatch.delenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", raising=False)
     monkeypatch.setattr(readiness, "settings", SimpleNamespace(
         configured=lambda: True,
     ))
@@ -81,42 +87,44 @@ async def test_chat_readiness_requires_inherited_mode_without_research(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("policy_age", "search_ready", "expected"),
+    ("requested_revision", "expected"),
     [
-        pytest.param(300, True, True, id="fresh-at-300-seconds"),
-        pytest.param(301, True, False, id="stale-at-301-seconds"),
-        pytest.param(-1, True, False, id="future-policy-timestamp"),
-        pytest.param(300, False, False, id="search-not-ready"),
+        pytest.param(REVISION, True, id="matching-revision"),
+        pytest.param(OTHER_REVISION, False, id="stale-revision"),
+        pytest.param(None, True, id="empty-endpoint-discovers-config"),
     ],
 )
-async def test_web_ready_uses_worker_socket_and_current_policy(
-    monkeypatch, tmp_path, policy_age, search_ready, expected
+@pytest.mark.skipif(
+    os.name == "nt" or not hasattr(asyncio, "start_unix_server"),
+    reason="Private config socket requires Unix-domain socket support",
+)
+async def test_web_ready_uses_worker_socket_and_live_config_revision(
+    monkeypatch, tmp_path, requested_revision, expected
 ):
-    now = 1_800_000_000
-    socket_path = "/run/general-research/worker.sock"
-    policy_path = tmp_path / "ready.json"
-    policy_path.write_text(
-        json.dumps(
-            {
-                "endpoint": ENDPOINT,
-                "checked_at": now - policy_age,
-                "dns_public_only": True,
-                "connections_public_only": True,
-                "redirects_public_only": True,
-                "search_ready": search_ready,
-                "fetch_ready": True,
-                "renderer": "disabled",
-            }
-        ),
-        encoding="utf-8",
+    config_socket_path = tmp_path / "donsetch-config.sock"
+    worker_socket_path = "/run/general-research/worker.sock"
+    config = {"endpoint": ENDPOINT, "api_key": "private-token", "revision": REVISION}
+    config_reads = []
+
+    async def serve_config(_reader, writer):
+        config_reads.append(None)
+        writer.write(json.dumps(config).encode("utf-8") + b"\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    config_server = await asyncio.start_unix_server(
+        serve_config, path=str(config_socket_path)
     )
+    monkeypatch.setattr(worker, "PRIVATE_CONFIG_SOCKET", config_socket_path)
     monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
-    monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", ENDPOINT)
-    monkeypatch.setenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", ENDPOINT)
-    monkeypatch.setenv("GENERAL_CHAT_RESEARCH_SOCKET", socket_path)
-    monkeypatch.setattr(worker, "_POLICY", policy_path)
-    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: now))
-    monkeypatch.setattr(readiness, "settings", SimpleNamespace(endpoints=(ENDPOINT,)))
+    monkeypatch.setenv("GENERAL_CHAT_RESEARCH_SOCKET", worker_socket_path)
+    monkeypatch.setattr(readiness, "settings", SimpleNamespace(endpoints=()))
+    monkeypatch.setattr(
+        worker,
+        "_probe_tools",
+        lambda *_args, **_kwargs: pytest.fail("readiness must not contact Donsetch"),
+    )
 
     socket_transports = []
     client_options = []
@@ -147,9 +155,15 @@ async def test_web_ready_uses_worker_socket_and_current_policy(
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", socket_transport)
     monkeypatch.setattr(httpx, "AsyncClient", client_factory)
 
-    assert await readiness.web_ready(ENDPOINT) is expected
+    try:
+        assert await readiness.web_ready(requested_revision) is expected
+    finally:
+        config_server.close()
+        await config_server.wait_closed()
+        config_socket_path.unlink(missing_ok=True)
     assert ready_statuses == [204 if expected else 503]
-    assert socket_transports == [{"uds": socket_path, "trust_env": False}]
+    assert len(config_reads) == 1
+    assert socket_transports == [{"uds": worker_socket_path, "trust_env": False}]
     assert {
         key: client_options[0][key]
         for key in ("trust_env", "follow_redirects", "timeout")

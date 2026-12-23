@@ -1,7 +1,6 @@
 """Meridian's fixed, grant-only socket transport and embedded readiness gates."""
 import asyncio
 import json
-import time
 from types import SimpleNamespace
 
 import httpx
@@ -22,10 +21,9 @@ ENDPOINT = "http://dedicated:8080/mcp"
 @pytest.fixture
 def embedded(tmp_path, monkeypatch):
     monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
-    monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", ENDPOINT)
+    monkeypatch.delenv("GENERAL_CHAT_MCP_ENDPOINTS", raising=False)
     monkeypatch.setenv("GENERAL_CHAT_GRANTS", str(tmp_path))
     monkeypatch.delenv("GENERAL_CHAT_ORIGIN", raising=False)
-    monkeypatch.delenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", raising=False)
     monkeypatch.setattr(settings, "users_enabled", True)
     monkeypatch.setattr(settings, "general_chat_enabled", True)
     monkeypatch.setattr(settings, "donsetch_url", ENDPOINT)
@@ -47,7 +45,6 @@ def embedded(tmp_path, monkeypatch):
         return json.loads(json.dumps(general_access.resolve_grant(digest)))
 
     monkeypatch.setattr(auth, "read_grant", read_wire_grant)
-    monkeypatch.setattr(worker, "_POLICY", tmp_path / "policy.json")
     monkeypatch.setattr(bridge, "_client", lambda: httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app), base_url="http://chat",
     ))
@@ -318,7 +315,7 @@ def test_grant_resolution_failure_ends_active_access(embedded, monkeypatch):
     assert embedded.post("/api/general/threads", headers=headers, json={}).status_code == 503
 
 
-def test_embedded_capability_and_policy_are_independent(embedded, monkeypatch):
+def test_embedded_capability_uses_saved_endpoint(embedded, monkeypatch):
     monkeypatch.setattr(access, "readiness", lambda: (False, False))
     assert access.capabilities({"id": 1}, discovery=True) == {"enabled": True, "embedded": True}
     assert access.capabilities({"id": 1}) == {
@@ -326,24 +323,128 @@ def test_embedded_capability_and_policy_are_independent(embedded, monkeypatch):
     }
     monkeypatch.setattr(access, "readiness", lambda: (True, True))
     assert access.capabilities({"id": 1})["ready"]
-    assert not access.capabilities({"id": 1})["web_ready"]
-    assert access._endpoint() == ""
-    monkeypatch.setenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", ENDPOINT)
-    assert access._endpoint() == ENDPOINT
+    assert access._research_target() == general_access.research_revision()
     assert access.capabilities({"id": 1})["web_ready"]
-    assert not worker._permitted(ENDPOINT)
-    proof = dict(endpoint=ENDPOINT, checked_at=int(time.time()), dns_public_only=True,
-                 connections_public_only=True, redirects_public_only=True,
-                 renderer="disabled", search_ready=True, fetch_ready=True)
-    worker._POLICY.write_text(json.dumps(proof), encoding="utf8")
-    assert worker._permitted(ENDPOINT)
-    for key, value in (("checked_at", 1), ("dns_public_only", False), ("renderer", "enabled"),
-                       ("connections_public_only", False), ("redirects_public_only", False),
-                       ("endpoint", ENDPOINT + "/other"), ("fetch_ready", False)):
-        worker._POLICY.write_text(json.dumps({**proof, key: value}), encoding="utf8")
-        assert not worker._permitted(ENDPOINT)
-    with TestClient(worker.app) as client:
-        response = client.post("/research", json={
-            "endpoint": ENDPOINT, "queries": ["public question"], "deep": False,
-        })
-        assert response.status_code == 403
+    token = general_access.issue(41, access._research_target(), general_access.generation())
+    headers = {"Authorization": f"Bearer {token}"}
+    result = embedded.get("/api/general/config", headers=headers)
+    assert result.status_code == 200 and ENDPOINT not in result.text
+    assert not result.json()["web_available"]  # worker is offline
+    monkeypatch.setattr(settings, "donsetch_url", "")
+    assert not access.capabilities({"id": 1})["web_ready"]
+    assert access._research_target() == ""
+
+
+def test_admin_probe_uses_only_saved_endpoint_and_sanitizes_failure(embedded, monkeypatch):
+    app = FastAPI()
+    app.include_router(access.router, prefix="/api")
+    user = {"role": "member", "id": 42}
+    app.dependency_overrides[access.get_current_active_user] = lambda: user
+    app.dependency_overrides[access.csrf_protect] = lambda: "csrf"
+    seen = []
+
+    def probe(request):
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(204)
+        return httpx.Response(500, text="sensitive upstream detail")
+
+    def transport(**kwargs):
+        assert kwargs == {"uds": "/app/research/worker.sock", "trust_env": False}
+        return httpx.MockTransport(probe)
+
+    monkeypatch.setattr(access.httpx, "AsyncHTTPTransport", transport)
+    path = "/api/general-chat/test-donsetch"
+    with TestClient(app) as client:
+        assert client.post(path).status_code == 403
+        assert not seen
+        user["role"] = "admin"
+        response = client.post(path, json={"endpoint": "http://other/mcp"},
+                               headers={"Authorization": "Bearer private-session"})
+        assert response.json() == {"ok": True}
+        assert str(seen[0].url) == "http://worker/test"
+        assert json.loads(seen[0].content) == {"endpoint": general_access.research_revision()}
+        assert "authorization" not in seen[0].headers
+        failure = client.post(path)
+        assert failure.status_code == 503 and "sensitive" not in failure.text
+        monkeypatch.setattr(settings, "donsetch_url", "")
+        assert client.post(path).status_code == 409
+        assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(asyncio, "start_unix_server"), reason="Linux container sockets")
+async def test_private_worker_socket_tracks_live_settings(embedded, monkeypatch, tmp_path):
+    path = tmp_path / "config.sock"
+    monkeypatch.setattr(general_access, "DONSETCH_SOCKET", path)
+    monkeypatch.setattr(worker, "PRIVATE_CONFIG_SOCKET", path)
+    monkeypatch.setattr(settings, "donsetch_api_key", "synthetic-key")
+    async with general_access.serve_grants(), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker.app), base_url="http://worker"
+    ) as client:
+        assert path.stat().st_mode & 0o777 == 0o600
+        target = {"endpoint": general_access.research_revision()}
+        assert (await client.post("/ready", json=target)).status_code == 204
+        assert (await client.post("/ready", json={"endpoint": ""})).status_code == 204
+        assert (await client.post("/ready", json={"endpoint": ENDPOINT})).status_code == 503
+        await _exercise_saved_mcp(client, target, monkeypatch)
+        # Rotate the key without changing the endpoint. Stale jobs must still fail.
+        from app.api.routes.settings import _apply_validated_settings
+
+        _apply_validated_settings({"donsetch_api_key": "replacement-key"})
+        replacement = general_access.research_revision()
+        assert replacement != target["endpoint"]
+        assert (await client.post("/ready", json=target)).status_code == 503
+        stale = await client.post("/research", json={**target, "queries": ["public"], "deep": False})
+        assert stale.status_code == 403 and "synthetic-key" not in stale.text
+        assert (await client.post("/ready", json={"endpoint": replacement})).status_code == 204
+        monkeypatch.setattr(settings, "general_chat_enabled", False)
+        assert (await client.post("/ready", json={"endpoint": replacement})).status_code == 503
+    assert not path.exists()
+
+
+async def _exercise_saved_mcp(client, target, monkeypatch):
+    """Only replace the final HTTP transport. The config socket and MCP codec are real."""
+    calls = []
+    url = "https://example.org/release"
+
+    def respond(request):
+        assert str(request.url) == ENDPOINT
+        assert request.headers["authorization"] == "Bearer synthetic-key"
+        assert "cookie" not in request.headers
+        message = json.loads(request.content)
+        method = message["method"]
+        if method == "initialize":
+            result = {"protocolVersion": message["params"]["protocolVersion"]}
+        elif method == "notifications/initialized":
+            return httpx.Response(202)
+        elif method == "tools/list":
+            result = {"tools": [{"name": "web_search"}, {"name": "web_fetch"}]}
+        else:
+            assert method == "tools/call"
+            params = message["params"]
+            calls.append(params["name"])
+            if params["name"] == "web_search":
+                assert params["arguments"]["query"] == "public release"
+                result = {"structuredContent": {"results": [{"url": url, "title": "Release"}]}}
+            else:
+                assert params["name"] == "web_fetch" and params["arguments"]["url"] == url
+                result = {"structuredContent": {"markdown": "Verified release details."}}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    real_client = httpx.AsyncClient
+
+    def mcp_client(**kwargs):
+        assert kwargs["trust_env"] is False and kwargs["follow_redirects"] is False
+        return real_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "AsyncClient", mcp_client)
+        assert (await client.post("/test", json=target)).status_code == 204
+        assert calls == []
+        response = await client.post(
+            "/research", json={**target, "queries": ["public release"], "deep": False},
+        )
+    assert calls == ["web_search", "web_fetch"]
+    assert "Verified release details." in response.text
+    assert "synthetic-key" not in response.text and ENDPOINT not in response.text

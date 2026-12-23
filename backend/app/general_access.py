@@ -15,9 +15,11 @@ _grants: dict[bytes, tuple[str, float, str]] = {}
 _lock = threading.Lock()
 _generation = 0
 _last_global_revoke = 0
+_research_revision = secrets.token_hex(16)
 _user_generations: dict[int, int] = {}
 _server: asyncio.AbstractServer | None = None
 logger = logging.getLogger(__name__)
+DONSETCH_SOCKET = Path("/app/general-donsetch/config.sock")
 
 
 def broker_available() -> bool:
@@ -27,6 +29,12 @@ def broker_available() -> bool:
 def generation() -> int:
     with _lock:
         return _generation
+
+
+def research_revision() -> str:
+    """Opaque per-configuration handle. General Chat never needs the MCP URL."""
+    with _lock:
+        return _research_revision
 
 
 def approved_endpoint(url: str) -> bool:
@@ -41,8 +49,36 @@ def approved_endpoint(url: str) -> bool:
         return False
     return bool(
         parts.scheme in {"https", "http"} and parts.hostname and port != 0
-        and url in os.getenv("GENERAL_CHAT_MCP_ENDPOINTS", "").split(",")
+        and not parts.netloc.endswith(":")
+        and (os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
+             or url in os.getenv("GENERAL_CHAT_MCP_ENDPOINTS", "").split(","))
     )
+
+
+async def _donsetch_config(_reader, writer):
+    """One-way configuration for the dedicated worker. No grant or chat data."""
+    from app.config import settings, settings_publication_lock
+    from app.general_inference import _peer_allowed
+
+    try:
+        if not _peer_allowed(writer):
+            return
+        with settings_publication_lock:
+            endpoint = settings.donsetch_url
+            config = None
+            if (os.getenv("GENERAL_CHAT_EMBEDDED") == "1" and settings.users_enabled
+                    and settings.general_chat_enabled and approved_endpoint(endpoint)):
+                config = {
+                    "endpoint": endpoint, "api_key": settings.donsetch_api_key,
+                    "revision": research_revision(),
+                }
+        frame = json.dumps(config).encode() + b"\n"
+        writer.write(frame if len(frame) <= 8192 else b"null\n")
+        await asyncio.wait_for(writer.drain(), 2)
+    except (OSError, TimeoutError):
+        pass
+    finally:
+        writer.close()
 
 
 def grant_file() -> Path | None:
@@ -86,11 +122,12 @@ def issue(user_id: int, endpoint: str, expected_generation: int) -> str | None:
 
 
 def revoke(user_id: int | None = None) -> None:
-    global _generation, _last_global_revoke
+    global _generation, _last_global_revoke, _research_revision
     with _lock:
         _generation += 1
         if user_id is None:
             _last_global_revoke = _generation
+            _research_revision = secrets.token_hex(16)
             _user_generations.clear()
         else:
             _user_generations[user_id] = _generation
@@ -131,12 +168,18 @@ async def serve_grants():
     path = None
     inference_server = None
     inference_path = None
+    donsetch_server = None
 
     async def sync_broker():
-        nonlocal path, inference_server, inference_path
+        nonlocal path, inference_server, inference_path, donsetch_server
         global _server
         enabled = settings.users_enabled and settings.general_chat_enabled
         embedded = os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
+        if donsetch_server is not None and not embedded:
+            from app.general_inference import stop_private_socket
+
+            await stop_private_socket(donsetch_server, DONSETCH_SOCKET)
+            donsetch_server = None
         if inference_server is not None and (not enabled or not embedded):
             from app.general_inference import stop_inference
 
@@ -169,6 +212,15 @@ async def serve_grants():
                 inference_path = candidate
             except (OSError, NotImplementedError):
                 logger.warning("General Chat inference broker unavailable")
+        # Answer with null while disabled. A connection test immediately
+        # after the first save need not wait for the next broker sync.
+        if embedded and donsetch_server is None and DONSETCH_SOCKET.parent.is_dir():
+            from app.general_inference import start_private_socket
+
+            try:
+                donsetch_server = await start_private_socket(DONSETCH_SOCKET, _donsetch_config, 128)
+            except (OSError, NotImplementedError):
+                logger.warning("General Chat research settings socket unavailable")
 
     async def monitor():
         while True:
@@ -186,6 +238,10 @@ async def serve_grants():
         except asyncio.CancelledError:
             pass
         revoke()
+        if donsetch_server is not None:
+            from app.general_inference import stop_private_socket
+
+            await stop_private_socket(donsetch_server, DONSETCH_SOCKET)
         if inference_server is not None:
             from app.general_inference import stop_inference
 

@@ -250,6 +250,10 @@ async def handle_inference(reader, writer):
 
 
 async def start_inference(path: Path):
+    return await start_private_socket(path, handle_inference, MAX_REQUEST + 1)
+
+
+async def start_private_socket(path: Path, handler, limit: int):
     # Recover an owned, demonstrably dead socket after an unclean stop. A live
     # listener or any non-socket pathname is never replaced.
     if os.path.lexists(path):
@@ -270,9 +274,9 @@ async def start_inference(path: Path):
             probe.close()
             await probe.wait_closed()
             raise FileExistsError(path)
-    server = await asyncio.start_unix_server(handle_inference, path=path, limit=MAX_REQUEST + 1)
+    server = await asyncio.start_unix_server(handler, path=path, limit=limit)
     identity = path.stat()
-    server._inference_identity = (identity.st_dev, identity.st_ino)
+    server._socket_identity = (identity.st_dev, identity.st_ino)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -280,7 +284,7 @@ async def start_inference(path: Path):
         await server.wait_closed()
         try:
             current = path.lstat()
-            if (current.st_dev, current.st_ino) == server._inference_identity:
+            if (current.st_dev, current.st_ino) == server._socket_identity:
                 path.unlink()
         except FileNotFoundError:
             pass
@@ -294,10 +298,15 @@ async def stop_inference(server, path: Path):
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await stop_private_socket(server, path)
+
+
+async def stop_private_socket(server, path: Path):
+    server.close()
     await server.wait_closed()
     try:
         identity = path.lstat()
-        if (identity.st_dev, identity.st_ino) == server._inference_identity:
+        if (identity.st_dev, identity.st_ino) == server._socket_identity:
             path.unlink()
     except FileNotFoundError:
         pass

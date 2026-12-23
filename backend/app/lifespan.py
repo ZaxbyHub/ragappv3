@@ -350,6 +350,8 @@ def _replay_persisted_groups(converted_pairs: dict) -> None:
 
 def _load_persisted_settings(sqlite_path: str) -> None:
     """Load user-configurable settings from DB if they were previously saved."""
+    environment_donsetch_url = settings.donsetch_url
+    environment_donsetch_key_configured = bool(settings.donsetch_api_key)
     conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     try:
@@ -504,6 +506,7 @@ def _load_persisted_settings(sqlite_path: str) -> None:
             "draft_room_enabled",
             "general_chat_enabled",
             "donsetch_url",
+            "donsetch_api_key",
             # Multimodal artifact enrichment (issue #461)
             "multimodal_enrichment_enabled",
             "multimodal_allowed_model_origins",
@@ -617,11 +620,53 @@ def _load_persisted_settings(sqlite_path: str) -> None:
                 for name in editorial_fields:
                     converted_pairs.pop(name, None)
                 logger.warning("Persisted Editorial endpoint or credential failed validation")
+        if "donsetch_api_key" in persisted:
+            donsetch_key = converted_pairs.get("donsetch_api_key")
+            destination = converted_pairs.get("donsetch_url", settings.donsetch_url)
+            raw_binding = persisted.get("donsetch_api_key_url")
+            try:
+                persisted_key_value = json.loads(persisted["donsetch_api_key"])
+            except (TypeError, ValueError):
+                persisted_key_value = None
+            try:
+                binding = json.loads(raw_binding) if raw_binding is not None else None
+            except (TypeError, ValueError):
+                binding = None
+            invalid_binding = (
+                not isinstance(persisted_key_value, str)
+                or not isinstance(donsetch_key, str)
+                or len(donsetch_key) > 2048
+                or any(
+                    not (0x21 <= ord(char) <= 0x7E) or char in {'"', "\\"}
+                    for char in donsetch_key
+                )
+            )
+            if isinstance(donsetch_key, str) and donsetch_key:
+                invalid_binding = (
+                    invalid_binding
+                    or not isinstance(destination, str)
+                    or not destination
+                    or binding != destination
+                )
+            if invalid_binding:
+                converted_pairs["donsetch_api_key"] = ""
+                logger.warning(
+                    "Ignored persisted Donsetch API key because its endpoint binding was invalid"
+                )
         if converted_pairs and _batch_validate_persisted(converted_pairs):
             for key, converted in converted_pairs.items():
                 setattr(settings, key, converted)
         elif converted_pairs:
             _replay_persisted_groups(converted_pairs)
+        if (
+            "donsetch_api_key" not in persisted
+            and environment_donsetch_key_configured
+            and settings.donsetch_url != environment_donsetch_url
+        ):
+            settings.donsetch_api_key = ""
+            logger.warning(
+                "Cleared environment Donsetch API key because the persisted endpoint changed"
+            )
     except sqlite3.OperationalError:
         logger.debug(
             "Settings table not yet created; skipping persisted settings load (expected on first startup)"

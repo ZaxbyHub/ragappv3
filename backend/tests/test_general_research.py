@@ -35,6 +35,14 @@ def test_client_preserves_exact_configured_mcp_endpoint():
     assert research.DonsetchMCPClient(ENDPOINT).endpoint == ENDPOINT
 
 
+def test_client_rejects_malformed_mcp_endpoint_and_unsafe_bearer_tokens():
+    with pytest.raises(research.DonsetchError, match="valid absolute"):
+        research.DonsetchMCPClient("http://[invalid/mcp")
+    for token in ("contains space", "line\nbreak", 'quote"', "back\\slash", "x" * 2049):
+        with pytest.raises(research.DonsetchError, match="API key is invalid"):
+            research.DonsetchMCPClient(ENDPOINT, api_key=token)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_type", ["application/json", "text/event-stream"])
 async def test_mcp_post_accepts_json_and_sse_responses(content_type):
@@ -62,6 +70,161 @@ async def test_mcp_post_accepts_json_and_sse_responses(content_type):
 
     assert response == response_message
     assert client._session_id == "fixture-session"
+
+
+@pytest.mark.asyncio
+async def test_mcp_bearer_auth_covers_initialize_tools_and_session_cleanup():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        message = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            result = {"protocolVersion": research._MCP_PROTOCOL_VERSION}
+        else:
+            result = {"tools": [{"name": "web_search"}, {"name": "web_fetch"}]}
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json", "MCP-Session-Id": "fixture-session"},
+            json={"jsonrpc": "2.0", "id": message["id"], "result": result},
+        )
+
+    client = research.DonsetchMCPClient(ENDPOINT, api_key="fixture-token")
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        await client._initialize()
+        assert await client.check_tools() is True
+    finally:
+        await client.__aexit__(None, None, None)
+
+    assert [request.method for request in requests] == ["POST", "POST", "POST", "DELETE"]
+    assert all(request.headers["Authorization"] == "Bearer fixture-token" for request in requests)
+    assert requests[-1].headers["MCP-Session-Id"] == "fixture-session"
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_check_requires_both_pinned_tools(monkeypatch):
+    client = research.DonsetchMCPClient(ENDPOINT)
+    result = {"tools": [{"name": "web_search"}, {"name": "web_fetch"}]}
+
+    async def fake_rpc(_method, _params=None):
+        return result
+
+    monkeypatch.setattr(client, "_rpc", fake_rpc)
+    assert await client.check_tools() is True
+    result["tools"] = [{"name": "web_search"}]
+    assert await client.check_tools() is False
+
+
+@pytest.mark.asyncio
+async def test_research_stops_when_embedded_config_revision_changes(monkeypatch):
+    class RotatedClient:
+        def __init__(self, _endpoint, *, api_key=None, config_guard=None):
+            self.api_key = api_key
+            self.config_guard = config_guard
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, _exc_type, _exc, _traceback):
+            return None
+
+        async def search(self, _query):
+            raise research.DonsetchConfigurationChanged("Research configuration changed")
+
+    monkeypatch.setattr(research, "DonsetchMCPClient", RotatedClient)
+    with pytest.raises(research.DonsetchConfigurationChanged, match="configuration changed"):
+        [
+            event
+            async for event in research.run_public_research(
+                donsetch_url=ENDPOINT,
+                queries=["public warranty"],
+                deep=False,
+                api_key="fixture-secret",
+            )
+        ]
+
+
+@pytest.mark.asyncio
+async def test_mcp_discards_response_when_config_changes_before_first_poll():
+    rotated = False
+
+    async def guard():
+        if rotated:
+            raise research.DonsetchConfigurationChanged("Research configuration changed")
+
+    def respond(_request):
+        nonlocal rotated
+        rotated = True
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": []}})
+
+    client = research.DonsetchMCPClient(ENDPOINT, config_guard=guard)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        client._http = transport
+        with pytest.raises(research.DonsetchConfigurationChanged):
+            await client.check_tools()
+    assert rotated
+
+
+@pytest.mark.asyncio
+async def test_mcp_config_guard_rejects_before_request_and_cancels_active_request(monkeypatch):
+    requests = []
+    cancelled = []
+
+    async def rotated_guard():
+        raise research.DonsetchError("Research configuration changed")
+
+    def record_request(request):
+        requests.append(request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    client = research.DonsetchMCPClient(
+        ENDPOINT, api_key="fixture-secret", config_guard=rotated_guard
+    )
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(record_request))
+    try:
+        with pytest.raises(research.DonsetchError, match="configuration changed") as failure:
+            await client._post({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    finally:
+        await client._http.aclose()
+    assert requests == []
+    assert "fixture-secret" not in str(failure.value)
+
+    async def changing_guard():
+        cancelled.append(None)
+        if len(cancelled) > 1:
+            raise research.DonsetchError("Research configuration changed")
+
+    class NeverEndingStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                await asyncio.sleep(0.01)
+                yield b" "
+
+    def hanging_handler(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            stream=NeverEndingStream(),
+        )
+
+    monkeypatch.setattr(research, "_CONFIG_RECHECK_INTERVAL_SECONDS", 0.01)
+    client = research.DonsetchMCPClient(
+        ENDPOINT, api_key="fixture-secret", config_guard=changing_guard
+    )
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(hanging_handler))
+    try:
+        with pytest.raises(research.DonsetchError, match="configuration changed") as failure:
+            await client._post({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    finally:
+        await client._http.aclose()
+    assert len(requests) == 1
+    assert "fixture-secret" not in str(failure.value)
 
 
 @pytest.mark.asyncio
@@ -148,6 +311,7 @@ async def test_mcp_timeout_stops_sse_stream_without_matching_event(monkeypatch):
         "http://[::127.0.0.1]/",
         "http://[64:ff9b::7f00:1]/",
         "http://example.org:8080/",
+        "https://example.org/" + "x" * 2_000,
     ],
 )
 def test_public_http_url_rejects_noncanonical_or_local_hosts(url):

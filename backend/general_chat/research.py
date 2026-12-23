@@ -10,7 +10,7 @@ import asyncio
 import ipaddress
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urldefrag, urlsplit
@@ -20,6 +20,7 @@ import httpx
 _MCP_PROTOCOL_VERSION = "2025-11-25"
 _MAX_MCP_RESPONSE_BYTES = 2 * 1024 * 1024
 _MCP_CALL_TIMEOUT_SECONDS = 20
+_CONFIG_RECHECK_INTERVAL_SECONDS = 1
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _MAX_FETCH_CHARS = 8_000
 _MAX_SEARCH_RESULTS = 7
@@ -29,6 +30,10 @@ _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", re.IGNOREC
 
 class DonsetchError(RuntimeError):
     """A safe, bounded failure from the Donsetch MCP service."""
+
+
+class DonsetchConfigurationChanged(DonsetchError):
+    """The embedded private endpoint or its credential rotated mid-request."""
 
 
 @dataclass(frozen=True)
@@ -52,11 +57,28 @@ class FetchedPage:
 def _mcp_endpoint(value: str) -> str:
     if not isinstance(value, str) or value != value.strip():
         raise DonsetchError("Donsetch URL must be an exact absolute HTTP URL")
-    parsed = urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise DonsetchError("Donsetch URL must be an absolute HTTP URL")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise DonsetchError("Donsetch URL cannot contain credentials or query data")
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise DonsetchError("Donsetch URL must be an absolute HTTP URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise DonsetchError("Donsetch URL cannot contain credentials or query data")
+    except (ValueError, TypeError):
+        raise DonsetchError("Donsetch URL must be a valid absolute HTTP URL") from None
+    return value
+
+
+def _validate_bearer_token(value: str | None, *, max_bytes: int = 2048) -> str:
+    """Validate a bounded header token without including it in any error."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not value.isascii() or value != value.strip():
+        raise DonsetchError("Donsetch API key is invalid")
+    encoded = value.encode("ascii")
+    if len(encoded) > max_bytes or any(ord(char) < 0x21 or ord(char) > 0x7E for char in value):
+        raise DonsetchError("Donsetch API key is invalid")
+    if any(char in value for char in '\"\\'):
+        raise DonsetchError("Donsetch API key is invalid")
     return value
 
 
@@ -67,6 +89,8 @@ def _public_http_url(value: str) -> str | None:
         return None
     try:
         source = value.strip()
+        if len(source) > 2_000:
+            return None
         parsed = urlsplit(source)
         host = parsed.hostname
         if parsed.scheme not in {"http", "https"} or not host:
@@ -249,8 +273,20 @@ class DonsetchMCPClient:
 
     _ALLOWED_TOOLS = frozenset({"web_search", "web_fetch"})
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        config_guard: Callable[[], Awaitable[None]] | None = None,
+        call_timeout_seconds: float | None = None,
+    ) -> None:
         self.endpoint = _mcp_endpoint(base_url)
+        self.api_key = _validate_bearer_token(api_key)
+        self._config_guard = config_guard
+        self._call_timeout_seconds = (
+            _MCP_CALL_TIMEOUT_SECONDS if call_timeout_seconds is None else call_timeout_seconds
+        )
         self._http: httpx.AsyncClient | None = None
         self._session_id: str | None = None
         self._protocol_version: str | None = None
@@ -265,16 +301,22 @@ class DonsetchMCPClient:
         )
         try:
             await self._initialize()
-        except Exception:
-            await self._http.aclose()
-            self._http = None
+        except BaseException:
+            try:
+                await self._delete_session()
+            finally:
+                await self._http.aclose()
+                self._http = None
             raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         if self._http is not None:
-            await self._http.aclose()
-            self._http = None
+            try:
+                await self._delete_session()
+            finally:
+                await self._http.aclose()
+                self._http = None
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -285,13 +327,47 @@ class DonsetchMCPClient:
             headers["MCP-Session-Id"] = self._session_id
         if self._protocol_version:
             headers["MCP-Protocol-Version"] = self._protocol_version
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    async def _post(self, message: dict[str, Any], *, notification: bool = False) -> dict[str, Any] | None:
+    async def _guarded_request(self, operation: Callable[[], Awaitable[Any]]) -> Any:
+        """Keep each MCP exchange bound to the live embedded config revision."""
+        if self._config_guard is None:
+            return await operation()
+        await self._config_guard()
+        task = asyncio.create_task(operation())
+        try:
+            while not task.done():
+                done, _pending = await asyncio.wait(
+                    {task}, timeout=_CONFIG_RECHECK_INTERVAL_SECONDS
+                )
+                if not done:
+                    await self._config_guard()
+            result = await task
+            # A short request can finish between polls after a settings change.
+            await self._config_guard()
+            return result
+        except BaseException:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    async def _post(
+        self, message: dict[str, Any], *, notification: bool = False
+    ) -> dict[str, Any] | None:
+        return await self._guarded_request(
+            lambda: self._post_request(message, notification=notification)
+        )
+
+    async def _post_request(
+        self, message: dict[str, Any], *, notification: bool = False
+    ) -> dict[str, Any] | None:
         if self._http is None:
             raise DonsetchError("Donsetch client is not connected")
         try:
-            async with asyncio.timeout(_MCP_CALL_TIMEOUT_SECONDS):
+            async with asyncio.timeout(self._call_timeout_seconds):
                 async with self._http.stream(
                     "POST", self.endpoint, headers=self._headers(), json=message
                 ) as response:
@@ -341,10 +417,30 @@ class DonsetchMCPClient:
                     except json.JSONDecodeError as exc:
                         raise DonsetchError("Donsetch returned invalid MCP JSON") from exc
                     return decoded if isinstance(decoded, dict) else None
-        except TimeoutError as exc:
-            raise DonsetchError("Donsetch MCP request timed out") from exc
-        except httpx.HTTPError as exc:
-            raise DonsetchError("Donsetch MCP request was unavailable") from exc
+        except TimeoutError:
+            raise DonsetchError("Donsetch MCP request timed out") from None
+        except httpx.HTTPError:
+            raise DonsetchError("Donsetch MCP request was unavailable") from None
+
+    async def _delete_session(self) -> None:
+        if self._http is None or self._session_id is None:
+            return
+
+        async def delete() -> None:
+            if self._http is None:
+                return
+            async with self._http.stream(
+                "DELETE", self.endpoint, headers=self._headers()
+            ):
+                return
+
+        try:
+            async with asyncio.timeout(2):
+                await self._guarded_request(delete)
+        except (DonsetchError, TimeoutError, httpx.HTTPError):
+            pass
+        finally:
+            self._session_id = None
 
     async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self._request_id += 1
@@ -361,8 +457,7 @@ class DonsetchMCPClient:
             raise DonsetchError("Donsetch returned no matching MCP response")
         error = response.get("error")
         if isinstance(error, dict):
-            code = error.get("code")
-            raise DonsetchError(f"Donsetch MCP protocol error ({code})")
+            raise DonsetchError("Donsetch MCP protocol error")
         result = response.get("result")
         if not isinstance(result, dict):
             raise DonsetchError("Donsetch returned an invalid MCP result")
@@ -393,6 +488,19 @@ class DonsetchMCPClient:
         if result.get("isError") is True:
             raise DonsetchError(f"Donsetch {name} call failed")
         return result
+
+    async def check_tools(self) -> bool:
+        """Return whether the server publishes the two pinned read-only tools."""
+        result = await self._rpc("tools/list")
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return False
+        names = {
+            item.get("name")
+            for item in tools
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        return self._ALLOWED_TOOLS <= names
 
     async def search(self, query: str) -> list[SearchCandidate]:
         """Search public web results using one bounded, typed call."""
@@ -472,6 +580,8 @@ async def _fetch_candidates(
         for task in asyncio.as_completed(tasks):
             try:
                 candidate, page = await task
+            except DonsetchConfigurationChanged:
+                raise
             except DonsetchError:
                 failed = True
                 continue
@@ -526,6 +636,8 @@ async def run_public_research(
     donsetch_url: str,
     queries: list[str],
     deep: bool,
+    api_key: str | None = None,
+    config_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run public search with only query strings and Donsetch evidence.
 
@@ -546,12 +658,16 @@ async def run_public_research(
     pages: list[tuple[SearchCandidate, FetchedPage]] = []
     failed = False
     try:
-        async with DonsetchMCPClient(donsetch_url) as client:
+        async with DonsetchMCPClient(
+            donsetch_url, api_key=api_key, config_guard=config_guard
+        ) as client:
             candidates_by_url: dict[str, SearchCandidate] = {}
             for query in initial_queries:
                 yield {"type": "query", "text": query}
                 try:
                     candidates = await client.search(query)
+                except DonsetchConfigurationChanged:
+                    raise
                 except DonsetchError:
                     failed = True
                     continue
@@ -589,6 +705,8 @@ async def run_public_research(
                     yield {"type": "query", "text": query}
                     try:
                         candidates = await client.search(query)
+                    except DonsetchConfigurationChanged:
+                        raise
                     except DonsetchError:
                         failed = True
                         continue
@@ -614,6 +732,8 @@ async def run_public_research(
                             "url": page.url,
                             "passage": page.text,
                         }
+    except DonsetchConfigurationChanged:
+        raise
     except DonsetchError:
         failed = True
         yield {"type": "warning", "text": "Donsetch public research is unavailable."}
