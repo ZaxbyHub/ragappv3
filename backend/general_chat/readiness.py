@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import socket
 
 import httpx
 
@@ -53,12 +54,12 @@ async def chat_ready() -> bool:
 
 
 async def web_ready(endpoint: str | None = None) -> bool:
-    if not embedded() or endpoint == "":
+    if not embedded() or endpoint == "" or not hasattr(socket, "AF_UNIX"):
         return False
-    socket = os.getenv("GENERAL_CHAT_RESEARCH_SOCKET", "/app/research/worker.sock")
+    socket_path = os.getenv("GENERAL_CHAT_RESEARCH_SOCKET", "/app/research/worker.sock")
     try:
         async with asyncio.timeout(1), httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=socket, trust_env=False),
+            transport=httpx.AsyncHTTPTransport(uds=socket_path, trust_env=False),
             trust_env=False, follow_redirects=False, timeout=1,
         ) as client:
             async with client.stream("POST", "http://worker/ready", json={"endpoint": endpoint or ""}) as result:

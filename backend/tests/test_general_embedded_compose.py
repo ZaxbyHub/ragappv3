@@ -64,6 +64,17 @@ def test_embedded_overlay_keeps_api_private_and_uses_live_donsetch_config():
 
 
 @pytest.mark.asyncio
+async def test_web_readiness_without_unix_sockets_stays_offline(monkeypatch):
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setattr(readiness, "socket", SimpleNamespace())
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport", lambda **kwargs: pytest.fail("unexpected transport")
+    )
+    assert not await readiness.web_ready(REVISION)
+    assert not await readiness.web_ready()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("models, status", [(["Thinking"], 200), ([], 503)])
 async def test_chat_readiness_requires_inherited_mode_without_research(monkeypatch, models, status):
     monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
