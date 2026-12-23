@@ -42,7 +42,7 @@ export type GeneralTurnEvent =
   | { type: 'source'; id: number; title: string; url: string }
   | { type: 'warning'; text: string }
   | { type: 'delta'; text: string }
-  | { type: 'error'; text: string }
+  | { type: 'error'; text: string; code?: 'access_revoked' | 'authorization_unavailable' }
   | { type: 'done' }
 
 export interface GeneralChatClient {

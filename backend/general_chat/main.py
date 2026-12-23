@@ -513,6 +513,8 @@ async def _turn_events(
         yield _event_line({"type": "done"})
     except asyncio.CancelledError:
         raise
+    except InferenceUnauthorized:
+        yield _event_line({"type": "error", "code": "access_revoked", "text": "Sign-in required."})
     except Exception:
         logger.error("general chat turn failed")
         yield _event_line({"type": "error", "text": "The response could not be completed."})

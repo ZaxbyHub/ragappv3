@@ -49,6 +49,46 @@ async def test_boundary_stops_running_turn_on_revocation(monkeypatch, path, unex
     assert stopped.is_set()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["access_revoked", "authorization_unavailable"])
+async def test_boundary_ends_open_stream_on_failed_grant_check(monkeypatch, code):
+    from fastapi import HTTPException
+
+    from general_chat import boundary
+
+    sent = []
+    stopped = asyncio.Event()
+
+    async def send(message):
+        sent.append(message)
+
+    async def stream(scope, receive, send):
+        scope["state"]["donsetch_url"] = ""
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/x-ndjson")]})
+        await send({"type": "http.response.body", "body": b'{"type":"delta","text":"partial"}\n',
+                    "more_body": True})
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    def denied(request):
+        if code == "authorization_unavailable":
+            raise boundary.AuthorizationUnavailable()
+        raise HTTPException(401)
+
+    monkeypatch.setattr(boundary, "current_user", denied)
+    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+             "headers": [(b"content-length", b"1")]}
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
+    assert stopped.is_set()
+    assert len(sent) == 3 and not sent[-1].get("more_body")
+    assert json.loads(sent[-1]["body"]) == {
+        "type": "error", "code": code, "text": "Sign-in required.",
+    }
+
+
 @pytest.fixture
 def service(monkeypatch, tmp_path):
     from general_chat import files as general_files
@@ -286,6 +326,25 @@ def test_plan_and_turn_persist_ndjson_events(service, monkeypatch):
         }
     ]
     assert detail["messages"][1]["queries"] == ["supplier prices"]
+
+
+def test_revoked_inference_ends_partial_turn_without_persisting_answer(service, monkeypatch):
+    client, _user, main, _files, _data_dir = service
+    path = "/api/general/threads/" + client.post("/api/general/threads", json={}).json()["id"]
+
+    async def revoked(**_kwargs):
+        yield {"type": "delta", "text": "partial"}
+        raise main.InferenceUnauthorized("private reason")
+
+    monkeypatch.setattr(main, "run_turn", revoked)
+    result = client.post(
+        path + "/turn", json={"message": "Hello", "model": "test-model", "mode": "off"}
+    )
+    assert [json.loads(line) for line in result.iter_lines()] == [
+        {"type": "delta", "text": "partial"},
+        {"type": "error", "code": "access_revoked", "text": "Sign-in required."},
+    ]
+    assert [m["role"] for m in client.get(path).json()["messages"]] == ["user"]
 
 
 def test_stream_error_is_bounded_and_does_not_log_provider_exception(

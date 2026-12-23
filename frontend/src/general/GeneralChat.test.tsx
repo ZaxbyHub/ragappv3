@@ -545,6 +545,71 @@ describe('General Chat isolated workspace', () => {
     expect(await screen.findByText('The provider stopped before finishing this answer.')).toBeInTheDocument()
   })
 
+  it.each(['access_revoked', 'authorization_unavailable'] as const)(
+    'expires the session immediately when a partial turn reports %s', async (code) => {
+      let emit!: (event: GeneralTurnEvent) => void
+      const getConfig = vi.fn().mockResolvedValue({ models: ['local-llama'], web_available: true })
+      const turn = vi.fn((
+        _id: string,
+        _input: { message: string; model: string; mode: 'auto' | 'off' | 'deep'; plan?: string },
+        _signal: AbortSignal,
+        onEvent: (event: GeneralTurnEvent) => void,
+      ) => {
+        emit = onEvent
+        return new Promise<void>(() => {})
+      })
+      render(<GeneralChat api={makeClient({ getConfig, turn })} />)
+
+      fireEvent.change(await screen.findByLabelText('Message General Chat'), { target: { value: 'Ask a question' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      await waitFor(() => expect(emit).toBeDefined())
+      act(() => emit({ type: 'delta', text: 'Private partial answer.' }))
+      expect(screen.getByText('Private partial answer.')).toBeInTheDocument()
+
+      act(() => emit({ type: 'error', code, text: 'Sign-in required.' }))
+
+      expect(await screen.findByRole('heading', { name: 'Your General Chat session ended' })).toBeInTheDocument()
+      expect(screen.queryByText('Private partial answer.')).not.toBeInTheDocument()
+      expect(getConfig).toHaveBeenCalledOnce()
+    },
+  )
+
+  it.each([
+    ['401', new GeneralChatApiError('Session expired', 401), true],
+    ['authorization unavailable', new GeneralChatApiError('Sign-in required.', 503, 'authorization_unavailable'), true],
+    ['ordinary service unavailable', new GeneralChatApiError('Temporary outage.', 503), false],
+  ] as const)(
+    'rechecks authorization immediately after a partial turn transport failure (%s)', async (_case, failure, expires) => {
+      const getConfig = vi.fn()
+        .mockResolvedValueOnce({ models: ['local-llama'], web_available: true })
+        .mockRejectedValueOnce(failure)
+      const turn = vi.fn(async (
+        _id: string,
+        _input: { message: string; model: string; mode: 'auto' | 'off' | 'deep'; plan?: string },
+        _signal: AbortSignal,
+        onEvent: (event: GeneralTurnEvent) => void,
+      ) => {
+        onEvent({ type: 'delta', text: 'Partial answer before disconnect.' })
+        throw new Error('Transport disconnected')
+      })
+      render(<GeneralChat api={makeClient({ getConfig, turn })} />)
+
+      const composer = await screen.findByLabelText('Message General Chat')
+      fireEvent.change(composer, { target: { value: 'Keep this question' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+      await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2))
+      if (expires) {
+        expect(await screen.findByRole('heading', { name: 'Your General Chat session ended' })).toBeInTheDocument()
+        expect(screen.queryByText('Partial answer before disconnect.')).not.toBeInTheDocument()
+      } else {
+        expect(screen.getByText('Partial answer before disconnect.')).toBeInTheDocument()
+        expect(composer).toHaveValue('Keep this question')
+        expect(screen.getByRole('alert')).toHaveTextContent('Transport disconnected')
+      }
+    },
+  )
+
   it('announces progress separately and follows new text only while near the bottom', async () => {
     let emit!: (event: GeneralTurnEvent) => void
     let finish!: () => void

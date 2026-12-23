@@ -622,7 +622,13 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       await api.turn(id, { message, model: pendingPlan?.model ?? model, mode: turnMode, ...(plan ? { plan } : {}) }, controller.signal, (event) => {
         if (sessionExpiredRef.current) return
         receivedTurnEvent = true
-        if (event.type === 'error') streamReportedError = true
+        if (event.type === 'error') {
+          if (event.code === 'access_revoked' || event.code === 'authorization_unavailable') {
+            expireSession()
+            return
+          }
+          streamReportedError = true
+        }
         handleTurnEvent(id, answer.key, event)
       })
       if (sessionExpiredRef.current) return
@@ -647,6 +653,14 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       if (isAuthorizationFailure(turnError)) {
         expireSession()
         return
+      }
+      // A monitor or relay can close an active stream before its terminal
+      // event arrives. Check now instead of waiting for the visibility poll.
+      if (!stopped && !controller.signal.aborted && (receivedTurnEvent ||
+        !(turnError instanceof GeneralChatApiError) || turnError.status === 200)) {
+        void api.getConfig().catch((error: unknown) => {
+          if (!sessionExpiredRef.current && isAuthorizationFailure(error)) expireSession()
+        })
       }
       const failureMessage = errorMessage(turnError, 'The response could not be completed.')
       if (!stopped && !receivedTurnEvent) {

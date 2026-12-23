@@ -111,6 +111,39 @@ def test_answer_filters_reasoning_and_clamps_budget(monkeypatch):
     assert seen == {"max_tokens": 100, "temperature": 0.2, "closed": True}
 
 
+def test_provider_permission_failure_does_not_revoke_chat(monkeypatch):
+    def denied():
+        raise PermissionError("provider access failed")
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", denied)
+    assert asyncio.run(invoke(request())) == [{"error": "unavailable"}]
+
+
+def test_revocation_survives_failed_provider_cleanup(monkeypatch):
+    state = {"valid": True}
+
+    class Client:
+        async def start(self):
+            pass
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            yield "first"
+            state["valid"] = False
+            yield "discarded"
+
+        async def close(self):
+            raise RuntimeError("provider cleanup failed")
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "") if state["valid"] else None)
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    assert asyncio.run(invoke(request())) == [{"text": "first"}, {"error": "unauthorized"}]
+
+
 def test_revocation_cancels_waiting_stream(monkeypatch):
     state = {"valid": True, "closed": False}
 

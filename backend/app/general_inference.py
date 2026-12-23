@@ -232,12 +232,12 @@ async def handle_inference(reader, writer):
             for child in (generation, watch):
                 child.cancel()
             await asyncio.gather(generation, watch, return_exceptions=True)
-    except PermissionError:
-        with suppress(Exception):
-            await _send(writer, {"error": "unauthorized"})
     except Exception:
         with suppress(Exception):
-            await _send(writer, {"error": "unavailable"})
+            # Provider PermissionError is not proof of revocation. Conversely,
+            # provider cleanup can mask an earlier failed grant check.
+            revoked = digest is not None and resolve_grant(digest) is None
+            await _send(writer, {"error": "unauthorized" if revoked else "unavailable"})
     finally:
         if reserved:
             _active[digest] -= 1
