@@ -120,7 +120,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-vitest -e CI=true ragapp-frontend-windows C:\Tools\node\npm.cmd test -- --maxWorkers=4 --reporter=default --reporter=json --outputFile.json=vitest.json
+          docker run --isolation process --name ragapp-vitest -e CI=true ragapp-frontend-windows C:\Tools\node\npm.cmd test -- --maxWorkers=2 --reporter=default --reporter=json --outputFile.json=vitest.json
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-vitest:C:\src\frontend\vitest.json frontend-vitest.json
           $copyExit = $LASTEXITCODE
