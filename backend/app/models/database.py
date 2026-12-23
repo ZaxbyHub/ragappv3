@@ -724,6 +724,9 @@ CREATE TABLE IF NOT EXISTS files (
     supersedes_file_id INTEGER,
     ingestion_version INTEGER DEFAULT 1,
     active_generation_hash TEXT,
+    -- Current owner token for generation-scoped stale-vector cleanup (issue #1500).
+    -- Nullable for legacy rows and operations without an active ingest token.
+    vector_ingest_token TEXT,
     -- Phase-aware progress (status stays in the canonical enum above —
     -- pending/processing/indexed/partial/error; async/queued/parsing/chunking/
     -- embedding live in `phase`).
@@ -2145,6 +2148,9 @@ def run_migrations(sqlite_path: str) -> None:
     # rebuild itself does not recreate that index — matching
     # migrate_widen_files_status's deferral semantics).
     migrate_add_files_status_cancelled(sqlite_path)
+    # Issue #1500: run after files rebuild migrations so the nullable token
+    # column survives upgrades; cleanup rows cascade with their owning file.
+    migrate_add_vector_generation_cleanup(sqlite_path)
     # Per-turn stream event log (issue #555) — the replay source for resumable
     # SSE chat streams. Registered last: purely additive table, no rebuilds.
     migrate_add_chat_stream_events(sqlite_path)
@@ -4697,6 +4703,48 @@ def migrate_add_vector_delete_pending(sqlite_path: str) -> None:
         conn.close()
 
 
+def migrate_add_vector_generation_cleanup(sqlite_path: str) -> None:
+    """Add generation-scoped stale-vector cleanup state (issue #1500).
+
+    The file owner FK invalidates live cleanup intents in the same transaction
+    as document deletion. Legacy whole-file tombstones remain unbound and intact.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        file_cols = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+        if "vector_ingest_token" not in file_cols:
+            conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
+
+        tombstone_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(vector_delete_pending)")
+        }
+        if "vector_ingest_token" not in tombstone_cols:
+            conn.execute(
+                "ALTER TABLE vector_delete_pending ADD COLUMN vector_ingest_token TEXT"
+            )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vector_generation_cleanup_pending (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                vault_id INTEGER NOT NULL,
+                vector_ingest_token TEXT NOT NULL,
+                keep_prefix TEXT NOT NULL,
+                live_identity TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                ready_to_finalize INTEGER NOT NULL DEFAULT 0,
+                target_status TEXT,
+                chunk_count INTEGER,
+                chunks_failed INTEGER,
+                parsed_text TEXT,
+                enrichment_payload TEXT,
+                ingest_attempt_id INTEGER
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def migrate_add_failed_chunks_table(sqlite_path: str) -> None:
     """Migration: add failed_chunks table for chunk-scoped retry (Issue #396).
 
@@ -5432,6 +5480,9 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
         # outcome.
         try:
             conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "vector_ingest_token" not in columns:
+                conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
             # Drop the FTS triggers first — they reference files by name and
             # would fire on the copy below.
             for trig in (
@@ -5471,6 +5522,7 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     supersedes_file_id INTEGER,
                     ingestion_version INTEGER DEFAULT 1,
                     active_generation_hash TEXT,
+                    vector_ingest_token TEXT,
                     phase TEXT,
                     phase_message TEXT,
                     progress_percent REAL,
@@ -5499,7 +5551,8 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5514,7 +5567,8 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5784,6 +5838,9 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
         # journaled as a terminal failed outcome.
         try:
             conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "vector_ingest_token" not in columns:
+                conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
             for trig in (
                 "files_search_fts_insert",
                 "files_search_fts_delete",
@@ -5821,6 +5878,7 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     supersedes_file_id INTEGER,
                     ingestion_version INTEGER DEFAULT 1,
                     active_generation_hash TEXT,
+                    vector_ingest_token TEXT,
                     phase TEXT,
                     phase_message TEXT,
                     progress_percent REAL,
@@ -5850,7 +5908,8 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5863,7 +5922,8 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,

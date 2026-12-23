@@ -97,7 +97,7 @@ async def test_record_file_centroid_runs_off_event_loop() -> None:
     conn.execute(
         "INSERT INTO files (vault_id, file_path, file_name, file_hash, file_size, status) "
         "VALUES (?, ?, ?, ?, ?, 'indexed')",
-        (vault_id, str(tmp / "doc.txt"), "doc.txt", "hashb08ac1", 12),
+        (vault_id, str(tmp / "doc.txt"), "doc.txt", "b08ac1f0", 12),
     )
     conn.commit()
     file_id = conn.execute("SELECT id FROM files LIMIT 1").fetchone()[0]
@@ -170,7 +170,7 @@ async def test_record_file_centroid_runs_off_event_loop() -> None:
                 ),
                 patch(
                     "app.services.document_processor.compute_file_hash",
-                    return_value="hashb08ac1",
+                    return_value="b08ac1f0",
                 ),
                 patch("app.services.document_processor.compute_parent_windows"),
                 patch.object(near_duplicates, "record_file_centroid", recorder),

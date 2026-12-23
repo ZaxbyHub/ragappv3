@@ -67,13 +67,13 @@ class TestEnrichmentWriterCensus(unittest.TestCase):
         self.bt = _src(BT)
 
     def test_set_enrichment_status_call_roster_is_pinned(self):
-        """Exactly the 8 sanctioned production call sites repo-wide, no drift."""
+        """Exactly the 9 sanctioned production call sites repo-wide, no drift."""
         total = 0
         for path in APP_ROOT.rglob("*.py"):
             sites = _call_sites(_src(path), "set_enrichment_status")
             if sites:
                 total += len(sites)
-        self.assertEqual(total, 8, "set_enrichment_status roster drifted")
+        self.assertEqual(total, 9, "set_enrichment_status roster drifted")
 
     def test_six_terminal_writers_carry_the_hash_currency_guard(self):
         """All four ``complete`` + both ``error`` writers pass require_file_hash.

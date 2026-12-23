@@ -176,6 +176,16 @@ class VectorStoreError(RuntimeError):
     pass
 
 
+class StaleGenerationCleanupError(VectorStoreError):
+    """A vector read or write failed during stale-generation cleanup.
+
+    Kept distinct from general vector-store errors so ingest callers can
+    retain the replacement generation and defer indexed publication.
+    """
+
+    pass
+
+
 class VectorStoreConnectionError(VectorStoreError):
     """Exception raised when connection to LanceDB fails."""
 
@@ -1443,6 +1453,7 @@ class VectorStore:
         records: List[Dict[str, Any]],
         target: Optional[DimensionRebuildHandle] = None,
         generation_prefix: Optional[str] = None,
+        skip_maintenance: bool = False,
     ) -> Dict[str, float]:
         """
         Add chunk records to the vector store.
@@ -1573,9 +1584,11 @@ class VectorStore:
                 guard_pred = (
                     f"file_id = '{safe_file_id}' AND id LIKE '{safe_prefix}%'"
                 )
+                total = 0
+                complete = False
+                guard_read_failed = False
                 try:
                     total = await table.count_rows(guard_pred)
-                    complete = False
                     if total == len(incoming_ids):
                         rows = (
                             await table.query()
@@ -1586,50 +1599,55 @@ class VectorStore:
                         )
                         existing_ids = {str(row["id"]) for row in rows}
                         complete = existing_ids == set(incoming_ids)
-                    if complete:
-                        logger.info(
-                            "add_chunks: complete same-generation re-add for "
-                            "file_id=%s (%d rows); re-writing rows in place "
-                            "via id upsert so changed embeddings/text are not "
-                            "silently skipped",
-                            safe_file_id,
-                            len(incoming_ids),
-                        )
-                        t0 = time.monotonic()
-                        try:
-                            await (
-                                table.merge_insert(on="id")
-                                .when_matched_update_all()
-                                .when_not_matched_insert_all()
-                                .execute(processed_records)
-                            )
-                        except Exception as e:
-                            # issue #704 (PRR-001): same classification
-                            # contract as the plain-add wrap above.
-                            raise VectorStoreError(
-                                f"lancedb upsert failed: {e}"
-                            ) from e
-                        timings["vector_write_ms"] += (
-                            time.monotonic() - t0
-                        ) * 1000
-                        upserted = True
-                    elif total > 0:
-                        logger.info(
-                            "add_chunks: resetting %d generation rows for "
-                            "file_id=%s whose ids differ from the incoming "
-                            "chunks (chunk layout changed under the same "
-                            "hash) before re-add",
-                            total,
-                            safe_file_id,
-                        )
-                        await table.delete(guard_pred)
-                        if target is None:
-                            self._index_mutation_generation += 1
                 except (OSError, RuntimeError, ValueError) as e:
-                    # The guard is a safety net layered over the append, not a
-                    # gate the append depends on: a transient count/query
-                    # failure falls back to the plain-append semantics.
+                    # Only the preliminary reads retain the compatibility
+                    # fallback to append. Storage mutations below must fail
+                    # closed and report their write error.
                     logger.warning("add_chunks generation guard failed: %s", e)
+                    guard_read_failed = True
+
+                if not guard_read_failed and complete:
+                    logger.info(
+                        "add_chunks: complete same-generation re-add for "
+                        "file_id=%s (%d rows); re-writing rows in place "
+                        "via id upsert so changed embeddings/text are not "
+                        "silently skipped",
+                        safe_file_id,
+                        len(incoming_ids),
+                    )
+                    t0 = time.monotonic()
+                    try:
+                        await (
+                            table.merge_insert(on="id")
+                            .when_matched_update_all()
+                            .when_not_matched_insert_all()
+                            .execute(processed_records)
+                        )
+                    except Exception as e:
+                        raise VectorStoreError(
+                            f"lancedb upsert failed: {e}"
+                        ) from e
+                    timings["vector_write_ms"] += (
+                        time.monotonic() - t0
+                    ) * 1000
+                    upserted = True
+                elif not guard_read_failed and total > 0:
+                    logger.info(
+                        "add_chunks: resetting %d generation rows for "
+                        "file_id=%s whose ids differ from the incoming "
+                        "chunks (chunk layout changed under the same "
+                        "hash) before re-add",
+                        total,
+                        safe_file_id,
+                    )
+                    try:
+                        await table.delete(guard_pred)
+                    except Exception as e:
+                        raise VectorStoreError(
+                            f"lancedb generation reset failed: {e}"
+                        ) from e
+                    if target is None:
+                        self._index_mutation_generation += 1
 
         if not upserted:
             t0 = time.monotonic()
@@ -1650,8 +1668,16 @@ class VectorStore:
             return timings
 
         self._index_mutation_generation += 1
+        if not skip_maintenance:
+            await self._maintain_after_add_unlocked(len(processed_records), timings)
+        return timings
 
-        # Compact the table per configured optimize_mode
+    async def _maintain_after_add_unlocked(
+        self, record_count: int, timings: Dict[str, float]
+    ) -> None:
+        """Run optional add-side compaction/index work under the vector lock."""
+        if self.table is None:
+            return
         optimize_mode = settings.optimize_mode
         if optimize_mode == "after_every_write":
             try:
@@ -1661,7 +1687,7 @@ class VectorStore:
             except Exception as e:
                 logger.warning("table.optimize() after add_chunks failed (non-fatal): %s", e)
         elif optimize_mode == "periodic":
-            self._optimize_counter += len(processed_records)
+            self._optimize_counter += record_count
             if self._optimize_counter >= settings.optimize_interval_chunks:
                 try:
                     t0 = time.monotonic()
@@ -1673,13 +1699,13 @@ class VectorStore:
                         "Periodic table.optimize() failed (non-fatal, counter reset): %s", e
                     )
                     self._optimize_counter = 0
-        # optimize_mode == "manual": never optimize during ingestion
-
-        # Check if we should create the vector index after adding chunks.
-        # Issue #1065: the append path accepts an already-built index instead
-        # of retraining it with replace=True on every live write.
+        # optimize_mode == "manual": never optimize during ingestion.
         await self._maybe_create_vector_index(accept_existing=True)
-        return timings
+
+    async def _maintain_after_delete_unlocked(self, deleted_count: int) -> None:
+        """Run optional delete-side ANN maintenance under the vector lock."""
+        if deleted_count > 0:
+            await self._maybe_rebuild_or_drop_vector_index(deleted_count)
 
     async def flush_optimize(self) -> None:
         """Serialize an explicit LanceDB optimize call."""
@@ -2251,6 +2277,7 @@ class VectorStore:
         file_id: str,
         file_hash: str,
         target: Optional[DimensionRebuildHandle] = None,
+        skip_index_maintenance: bool = False,
     ) -> int:
         """Delete exactly one generation of a file's chunks (issue #1131 CC-001).
 
@@ -2291,7 +2318,8 @@ class VectorStore:
             # Legacy ids carry no generation prefix; the terminal row's
             # whole-file rows are the orphans.
             return await self._delete_by_file_unlocked(
-                file_id_str, target=target
+                file_id_str, target=target,
+                skip_index_maintenance=skip_index_maintenance,
             )
         safe_hash = _lance_escape(file_hash[:8])
         prefix = f"{safe_file_id}_{safe_hash}_"
@@ -2336,11 +2364,15 @@ class VectorStore:
         await table.delete(f"file_id = '{safe_file_id}' AND id LIKE '{prefix}%'")
         if target is None:
             self._index_mutation_generation += 1
-            await self._maybe_rebuild_or_drop_vector_index(max(count_before, 1))
+            if not skip_index_maintenance:
+                await self._maintain_after_delete_unlocked(max(count_before, 1))
         return max(count_before, 1)
 
     async def _delete_by_file_unlocked(
-        self, file_id: str, target: Optional[DimensionRebuildHandle] = None
+        self,
+        file_id: str,
+        target: Optional[DimensionRebuildHandle] = None,
+        skip_index_maintenance: bool = False,
     ) -> int:
         """
         Delete all chunks for a given file_id.
@@ -2418,8 +2450,8 @@ class VectorStore:
         if count_before > 0:
             self._index_mutation_generation += 1
 
-        # Manage ANN index lifecycle after delete (Issue #13)
-        await self._maybe_rebuild_or_drop_vector_index(count_before)
+        if not skip_index_maintenance:
+            await self._maintain_after_delete_unlocked(count_before)
 
         return count_before
 
@@ -2474,10 +2506,325 @@ class VectorStore:
         if count_before > 0:
             self._index_mutation_generation += 1
 
-        # Manage ANN index lifecycle after delete (Issue #13)
-        await self._maybe_rebuild_or_drop_vector_index(count_before)
+        await self._maintain_after_delete_unlocked(count_before)
 
         return count_before
+
+    @staticmethod
+    def _canonical_cleanup_prefix(
+        file_id: str, prefix_or_hash: str
+    ) -> tuple[str, str]:
+        file_id_text = str(file_id)
+        if not file_id_text.isdigit():
+            raise VectorStoreValidationError(
+                "stale generation cleanup requires a numeric file_id"
+            )
+        supplied = str(prefix_or_hash)
+        file_marker = f"{file_id_text}_"
+        if supplied.startswith(file_marker) and supplied.endswith("_"):
+            generation_hash = supplied[len(file_marker):-1]
+        else:
+            generation_hash = supplied
+        if len(generation_hash) != 8 or any(
+            character not in "0123456789abcdefABCDEF"
+            for character in generation_hash
+        ):
+            raise VectorStoreValidationError(
+                "stale generation cleanup requires an 8-character hex hash"
+            )
+        canonical_prefix = f"{file_id_text}_{generation_hash}_"
+        if supplied.startswith(file_marker) and supplied != canonical_prefix:
+            raise VectorStoreValidationError(
+                "stale generation cleanup prefix is not canonical"
+            )
+        return file_id_text, canonical_prefix
+
+    async def _open_live_cleanup_table(self):
+        """Open the current canonical chunks table, or return None if absent."""
+        try:
+            if self.db is None:
+                await self.connect()
+            if self.db is None:
+                raise RuntimeError("LanceDB connection is unavailable")
+            table_names = await _list_table_names(self.db)
+            if "chunks" not in table_names:
+                return None
+            table = await self.db.open_table("chunks")
+            self.table = table
+            return table
+        except Exception as e:
+            raise StaleGenerationCleanupError(
+                f"Failed to open canonical chunks table for stale cleanup: {e}"
+            ) from e
+
+    async def _generation_cleanup_keep_proof(
+        self, table, file_id: str, keep_prefix: str, expected_count: int
+    ) -> str:
+        """Stream a bounded keep-prefix query into an order-independent proof."""
+        safe_file_id = _lance_escape(file_id)
+        safe_prefix = _lance_escape(keep_prefix)
+        predicate = (
+            f"file_id = '{safe_file_id}' AND id LIKE '{safe_prefix}%'"
+        )
+        digest_modulus = 1 << 256
+        digest_sum = 0
+        digest_xor = 0
+        row_count = 0
+        try:
+            batches = await (
+                table.query()
+                .where(predicate)
+                .select(["id", "file_id", "text", "embedding"])
+                .limit(expected_count + 1)
+                .to_batches(max_batch_length=128)
+            )
+            async for batch in batches:
+                for row in batch.to_pylist():
+                    if (
+                        str(row.get("file_id")) != file_id
+                        or not str(row.get("id", "")).startswith(keep_prefix)
+                    ):
+                        raise StaleGenerationCleanupError(
+                            "canonical keep-prefix query returned an out-of-scope row"
+                        )
+                    encoded = json.dumps(
+                        {
+                            "id": str(row["id"]),
+                            "file_id": str(row["file_id"]),
+                            "text": row.get("text"),
+                            "embedding": row.get("embedding"),
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    row_digest = int.from_bytes(
+                        hashlib.sha256(encoded).digest(), "big"
+                    )
+                    digest_sum = (digest_sum + row_digest) % digest_modulus
+                    digest_xor ^= row_digest
+                    row_count += 1
+            if row_count != expected_count:
+                raise StaleGenerationCleanupError(
+                    "canonical keep-prefix count changed during proof"
+                )
+        except StaleGenerationCleanupError:
+            raise
+        except Exception as e:
+            raise StaleGenerationCleanupError(
+                f"Failed to read canonical keep-generation proof: {e}"
+            ) from e
+
+        aggregate = json.dumps(
+            {
+                "count": row_count,
+                "sum": f"{digest_sum:064x}",
+                "xor": f"{digest_xor:064x}",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(aggregate).hexdigest()
+
+    async def probe_generation_cleanup(
+        self, file_id: str, keep_prefix: str, conn: sqlite3.Connection
+    ) -> tuple[str | None, int | None]:
+        """Return a stable live-generation identity and stale-row count.
+
+        Caller must hold the VectorStore write lock and the SQLite writer
+        fence. A None identity with a zero count means the count proved all
+        visible file rows are the keep generation. A None count means the
+        keep generation itself was absent or could not be counted.
+        Vector read failures raise StaleGenerationCleanupError.
+        """
+        file_id_text, canonical_prefix = self._canonical_cleanup_prefix(
+            file_id, keep_prefix
+        )
+        table = await self._open_live_cleanup_table()
+        if table is None:
+            raise StaleGenerationCleanupError(
+                "Live chunk table is unavailable; generation cleanup cannot be proven"
+            )
+
+        safe_file_id = _lance_escape(file_id_text)
+        safe_prefix = _lance_escape(canonical_prefix)
+        file_predicate = f"file_id = '{safe_file_id}'"
+        keep_predicate = (
+            f"{file_predicate} AND id LIKE '{safe_prefix}%'"
+        )
+        try:
+            total_count = await table.count_rows(file_predicate)
+            keep_count = await table.count_rows(keep_predicate)
+        except Exception as e:
+            raise StaleGenerationCleanupError(
+                f"Failed to count live vectors for stale cleanup: {e}"
+            ) from e
+        if keep_count > total_count:
+            raise StaleGenerationCleanupError(
+                "canonical keep-generation count exceeds the file row count"
+            )
+        stale_count = total_count - keep_count
+        if total_count == 0:
+            return None, None
+
+        try:
+            journal_table = conn.execute(
+                "SELECT type FROM sqlite_master "
+                "WHERE name = 'migration_journal'"
+            ).fetchone()
+            if journal_table is None or journal_table[0] != "table":
+                return None, stale_count
+            generation_row = conn.execute(
+                "SELECT id, detail FROM migration_journal "
+                "WHERE migration_name = "
+                "'index_generation:vector_store:chunks' "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            generation = (
+                None if generation_row is None else int(generation_row[0])
+            )
+            embedding_identity = self._embedding_identity_from_connection(conn)
+            swap_state = migration_journal.read_index_swap_state(
+                conn, store="vector_store", table_name="chunks"
+            )
+            markers = swap_state.get("markers")
+            debts = swap_state.get("debts")
+            if not isinstance(markers, list) or not isinstance(debts, list):
+                return None, stale_count
+            if any(
+                not isinstance(marker, dict) or marker.get("active")
+                for marker in markers
+            ) or debts:
+                return None, stale_count
+        except Exception as e:
+            logger.warning(
+                "probe_generation_cleanup could not prove journal identity: %s",
+                e,
+            )
+            return None, stale_count
+
+        keep_digest = await self._generation_cleanup_keep_proof(
+            table, file_id_text, canonical_prefix, keep_count
+        )
+        identity = json.dumps(
+            {
+                "format": 1,
+                "journal_generation": generation,
+                "journal_detail": str(generation_row[1] or "") if generation_row else "",
+                "embedding_identity": embedding_identity,
+                "keep_prefix": canonical_prefix,
+                "keep_count": keep_count,
+                "keep_sha256": keep_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return identity, stale_count
+
+    @staticmethod
+    def _generation_cleanup_identity_payload(identity: str) -> dict | None:
+        if not isinstance(identity, str):
+            return None
+        try:
+            payload = json.loads(identity)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict) or payload.get("format") != 1:
+            return None
+        if not isinstance(payload.get("keep_prefix"), str):
+            return None
+        if not isinstance(payload.get("keep_count"), int):
+            return None
+        if not isinstance(payload.get("keep_sha256"), str):
+            return None
+        if not isinstance(payload.get("embedding_identity"), dict):
+            return None
+        generation = payload.get("journal_generation")
+        if generation is not None and not isinstance(generation, int):
+            return None
+        return payload
+
+    @staticmethod
+    def generation_cleanup_identity_compatible(
+        old_identity: str, new_identity: str
+    ) -> bool:
+        """Compare cleanup identity, allowing only absent-to-present metadata."""
+        old = VectorStore._generation_cleanup_identity_payload(old_identity)
+        new = VectorStore._generation_cleanup_identity_payload(new_identity)
+        if old is None or new is None:
+            return False
+        stable_keys = (
+            "journal_generation",
+            "keep_prefix",
+            "keep_count",
+            "keep_sha256",
+        )
+        if any(old.get(key) != new.get(key) for key in stable_keys):
+            return False
+        old_embedding = old["embedding_identity"]
+        new_embedding = new["embedding_identity"]
+        if old_embedding:
+            return old_embedding == new_embedding
+        return True
+
+    @staticmethod
+    def generation_cleanup_identity_is_proven_rebuild(
+        old_identity: str, new_identity: str
+    ) -> bool:
+        old = VectorStore._generation_cleanup_identity_payload(old_identity)
+        new = VectorStore._generation_cleanup_identity_payload(new_identity)
+        return (
+            old is not None
+            and new is not None
+            and new.get("journal_generation") is not None
+            and old.get("journal_generation") != new.get("journal_generation")
+            and str(new.get("journal_detail", "")).startswith("dimension rebuild:")
+        )
+
+    @staticmethod
+    def generation_cleanup_identity_has_keep(identity: str) -> bool:
+        payload = VectorStore._generation_cleanup_identity_payload(identity)
+        return payload is not None and payload["keep_count"] > 0
+
+    async def generation_embeddings(
+        self, file_id: str, keep_prefix: str
+    ) -> list[list[float]]:
+        """Return a bounded sample of saved embeddings for an exact generation."""
+        file_id_text, canonical_prefix = self._canonical_cleanup_prefix(
+            file_id, keep_prefix
+        )
+        table = await self._open_live_cleanup_table()
+        if table is None:
+            return []
+        safe_file_id = _lance_escape(file_id_text)
+        safe_prefix = _lance_escape(canonical_prefix)
+        predicate = f"file_id = '{safe_file_id}' AND id LIKE '{safe_prefix}%'"
+        try:
+            rows = (
+                await table.query()
+                .where(predicate)
+                .select(["embedding"])
+                .limit(256)
+                .to_list()
+            )
+            vectors = []
+            for row in rows:
+                embedding = row.get("embedding")
+                if isinstance(embedding, np.ndarray):
+                    embedding = embedding.tolist()
+                if not isinstance(embedding, list):
+                    raise StaleGenerationCleanupError(
+                        "saved generation row has no embedding vector"
+                    )
+                vectors.append([float(value) for value in embedding])
+            return vectors
+        except StaleGenerationCleanupError:
+            raise
+        except Exception as e:
+            raise StaleGenerationCleanupError(
+                f"Failed to read saved generation embeddings: {e}"
+            ) from e
 
     async def delete_old_generation_by_file(
         self,
@@ -2504,95 +2851,68 @@ class VectorStore:
         file_id: str,
         new_hash_short: str,
         target: Optional[DimensionRebuildHandle] = None,
+        skip_index_maintenance: bool = False,
     ) -> int:
-        """Delete stale-generation chunks for a file after a safe re-upload (Issue #13).
+        """Delete stale file rows while preserving a proven keep generation.
 
-        During safe re-upload the new chunks are inserted with IDs of the form
-        ``{file_id}_{new_hash_short}_…``.  This method deletes every chunk for
-        *file_id* whose ``id`` does NOT start with ``{file_id}_{new_hash_short}_``,
-        i.e. chunks from the previous generation.
-
-        Called only when ``REUPLOAD_SAFE_ORDER=True`` and after the new-generation
-        chunks are already visible in the index.
-
-        Args:
-            file_id: The file ID whose old-generation chunks should be removed.
-            new_hash_short: First 8 characters of the new file hash used as
-                generation prefix for the newly inserted chunks.
-            target: Optional dimension-rebuild handle to delete from the
-                rebuild temp table instead of the live table.
-
-        Returns:
-            Number of stale-generation chunks deleted.
+        Caller must hold the VectorStore write lock. Live generation retries
+        validate the canonical table with probe_generation_cleanup first.
         """
+        file_id_text = str(file_id)
+        keep_prefix = f"{file_id_text}_{new_hash_short}_"
         if target is not None:
-            if target.table is None:
-                return 0
             table = target.table
-            safe_file_id = _lance_escape(file_id)
-            safe_hash = _lance_escape(new_hash_short)
-            new_prefix = f"{safe_file_id}_{safe_hash}_"
-            try:
-                count_before = await table.count_rows(
-                    f"file_id = '{safe_file_id}'"
-                )
-                count_new = await table.count_rows(
-                    f"file_id = '{safe_file_id}' AND id LIKE '{new_prefix}%'"
-                )
-                old_count = count_before - count_new
-                if old_count <= 0:
+            if table is None:
+                return 0
+        else:
+            table = self.table
+            if table is None:
+                table = await self._open_live_cleanup_table()
+                if table is None:
                     return 0
-                await table.delete(
-                    f"file_id = '{safe_file_id}' AND NOT (id LIKE '{new_prefix}%')"
-                )
-                return old_count
-            except (OSError, RuntimeError, ValueError) as e:
-                logger.warning(
-                    "delete_old_generation_by_file (rebuild target) failed: %s", e
-                )
-                return 0
-        if self.db is None:
-            await self.connect()
 
-        if self.table is None:
-            try:
-                if self.db is not None:
-                    table_names = await _list_table_names(self.db)
-                    if "chunks" not in table_names:
-                        return 0
-                    self.table = await self.db.open_table("chunks")
-            except (OSError, RuntimeError, ValueError):
-                return 0
-
-        if self.table is None:
-            return 0
-
-        safe_file_id = _lance_escape(file_id)
-        safe_hash = _lance_escape(new_hash_short)
-        # Keep only chunks whose id starts with "{file_id}_{hash_short}_"
-        new_prefix = f"{safe_file_id}_{safe_hash}_"
+        safe_file_id = _lance_escape(file_id_text)
+        safe_prefix = _lance_escape(keep_prefix)
+        file_predicate = f"file_id = '{safe_file_id}'"
+        keep_predicate = (
+            f"{file_predicate} AND id LIKE '{safe_prefix}%'"
+        )
+        stale_predicate = (
+            f"{file_predicate} AND NOT (id LIKE '{safe_prefix}%')"
+        )
         try:
-            count_before = await self.table.count_rows(
-                f"file_id = '{safe_file_id}'"
-            )
-            # Count how many we're keeping (new generation)
-            count_new = await self.table.count_rows(
-                f"file_id = '{safe_file_id}' AND id LIKE '{new_prefix}%'"
-            )
-            old_count = count_before - count_new
-            if old_count <= 0:
-                return 0
-            # Delete the old ones: file_id matches but id does NOT have new prefix
-            await self.table.delete(
-                f"file_id = '{safe_file_id}' AND NOT (id LIKE '{new_prefix}%')"
-            )
-            self._index_mutation_generation += 1
-            # Manage ANN index lifecycle after delete (Issue #13)
-            await self._maybe_rebuild_or_drop_vector_index(old_count)
-            return old_count
-        except (OSError, RuntimeError, ValueError) as e:
-            logger.warning("delete_old_generation_by_file failed: %s", e)
+            total_count = await table.count_rows(file_predicate)
+            keep_count = await table.count_rows(keep_predicate)
+        except Exception as e:
+            raise StaleGenerationCleanupError(
+                f"Failed to count rows before stale cleanup: {e}"
+            ) from e
+        if total_count == 0:
             return 0
+        if keep_count > total_count:
+            raise StaleGenerationCleanupError(
+                "canonical keep-generation count exceeds the file row count"
+            )
+        if keep_count == 0:
+            raise StaleGenerationCleanupError(
+                "cannot remove stale rows without a canonical keep generation"
+            )
+        stale_count = total_count - keep_count
+        if stale_count == 0:
+            return 0
+
+        try:
+            await table.delete(stale_predicate)
+        except Exception as e:
+            raise StaleGenerationCleanupError(
+                f"Failed to delete stale generation rows: {e}"
+            ) from e
+
+        if target is None:
+            self._index_mutation_generation += 1
+            if not skip_index_maintenance:
+                await self._maintain_after_delete_unlocked(stale_count)
+        return stale_count
 
     async def _safe_table_to_pandas(self, table, operation_name: str):
         """Load a LanceDB table into pandas with OOM protection.

@@ -94,6 +94,7 @@ from app.models.database import SQLiteConnectionPool, run_migrations
 from app.services.background_tasks import BackgroundProcessor
 from app.services.document_processor import (
     DocumentProcessor,
+    ProcessedDocument,
     _unwind_duplicate_loser_generation,
 )
 
@@ -1262,7 +1263,7 @@ async def test_mixed_retry_scope_reports_excluded_duplicate(tmp_path, monkeypatc
         bp.processor.embedding_service = _EmbedStub()
 
         async def _noop_process(*a, **k):
-            return None
+            return ProcessedDocument(file_id=int(a[0]), chunks=[])
 
         from unittest.mock import patch as _patch
 
@@ -1320,6 +1321,7 @@ async def test_mixed_retry_scope_reports_excluded_duplicate(tmp_path, monkeypatc
 
         async def _flip_identity(*a, **k):
             monkeypatch.setattr(_settings, "embedding_model", "fb016-flip")
+            return ProcessedDocument(file_id=int(a[0]), chunks=[])
 
         with _patch2.object(
             bp.processor, "process_existing_file", _flip_identity

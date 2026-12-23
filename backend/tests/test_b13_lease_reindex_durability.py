@@ -35,6 +35,7 @@ from types import SimpleNamespace
 from app.config import settings
 from app.models.database import SQLiteConnectionPool, run_migrations
 from app.services.background_tasks import BackgroundProcessor, TaskItem
+from app.services.document_processor import ProcessedDocument
 from app.services.job_lease import JobLease, ensure_jobs_schema
 
 INGESTION_QUEUE = "ingestion"
@@ -257,7 +258,7 @@ async def test_reindex_retry_does_not_reembed_healthy_files(tmp_path, monkeypatc
             calls.append(int(existing_id))
             if int(existing_id) == bad:
                 raise RuntimeError("b13 permanently bad file")
-            return None
+            return ProcessedDocument(file_id=int(existing_id), chunks=[])
 
         monkeypatch.setattr(processor.processor, "process_existing_file", counting)
 

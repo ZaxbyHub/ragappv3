@@ -214,8 +214,8 @@ async def _scenario() -> int:
     conn.execute("INSERT INTO vaults (name) VALUES ('v')")
     vault_id = conn.execute("SELECT id FROM vaults LIMIT 1").fetchone()[0]
     for name, seed_hash in (
-        ("docA.txt", "hashc01fileA"),
-        ("docB.txt", "hashc01fileB"),
+        ("docA.txt", "c01a0001"),
+        ("docB.txt", "c01b0002"),
     ):
         conn.execute(
             "INSERT INTO files (vault_id, file_path, file_name, file_hash, "
@@ -248,7 +248,11 @@ async def _scenario() -> int:
         # the same attribute would restore each other mid-flight.
         patch(
             "app.services.document_processor.compute_file_hash",
-            return_value="hashc01file",
+            side_effect=lambda file_path: (
+                "c01a0001"
+                if Path(file_path).name == "docA.txt"
+                else "c01b0002"
+            ),
         ),
         patch("app.services.document_processor.compute_parent_windows"),
     ):
