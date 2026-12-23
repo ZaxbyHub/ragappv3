@@ -110,12 +110,7 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
     loop = asyncio.get_running_loop()
     insert_stepping = asyncio.Event()
     insert_outcome: list[BaseException | None] = []
-
-    def _trace(statement: str) -> None:
-        # Called by sqlite3_step on the worker thread with the connection
-        # mutex held, as the INSERT starts executing (before its lock wait).
-        if statement.startswith("INSERT"):
-            loop.call_soon_threadsafe(insert_stepping.set)
+    traced: list[str] = []
 
     def _insert(db) -> None:
         try:
@@ -129,6 +124,15 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
 
     @app.get("/write")
     async def write(db=Depends(deps.get_db)):
+        def _trace(statement: str) -> None:
+            traced.append(statement)
+            if statement.startswith("INSERT"):
+                # sqlite3_step holds the connection mutex here. Disarm before
+                # cancellation so ROLLBACK cannot call back into Python and
+                # invert the mutex/GIL order with the INSERT (CPython #161065).
+                db.set_trace_callback(None)
+                loop.call_soon_threadsafe(insert_stepping.set)
+
         db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
         db.set_trace_callback(_trace)
         # Blocks in SQLite's busy handler (holding the connection mutex)
@@ -166,6 +170,7 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
         other.close()
         pool.close_all()
 
+    assert traced[-1].startswith("INSERT"), traced
     assert gaps, "loop ticker never ran"
     assert max(gaps) < _MAX_LOOP_GAP_SECONDS, (
         f"event loop stalled {max(gaps):.2f}s during the dirty release"
