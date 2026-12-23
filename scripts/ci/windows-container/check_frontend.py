@@ -5,8 +5,9 @@ import json
 import sys
 from pathlib import Path, PureWindowsPath
 
-# Sorted (relative path, ancestor titles, title) multiset at master d5850a1.
-MEMBERSHIP = "d28fb0f7750b959e3808fed44f17bf64882bf3e72f9300dc57b84eae6d2dc200"
+# Sorted (relative path, ancestor titles, title) multiset at master 62ae798
+# with the restored TranscriptPane test's obsolete SKIPPED suffix removed.
+MEMBERSHIP = "7ed977dfabbc3494750ffed607d545a078f5f9a5c9dfd3470f9fef0d3b8da0cf"
 
 
 def check(report):
@@ -44,7 +45,7 @@ def check(report):
     for key, expected in counts.items():
         if type(report.get(key)) is not int or report[key] != expected:
             raise SystemExit(f"Invalid Vitest {key}, expected {expected}")
-    if report.get("success") is not True or len(nodes) < 4239:
+    if report.get("success") is not True or len(nodes) < 4240:
         raise SystemExit("Incomplete frontend suite")
     print(f"frontend files={len(files)} passed={len(nodes)} native_exit=0")
 

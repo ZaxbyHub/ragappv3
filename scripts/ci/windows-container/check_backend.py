@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-MEMBERSHIP = "105b565efa8f4e2dec0182da34e29cae406388cd00058cee878871e338dce848"
+# Windows artifact 17617409628 plus 14 new KMS cases through master 62ae798.
+MEMBERSHIP = "a5e1cce43c93a35ccd4c169d145cbad9653d38da335a6f871f56fd8188a7569a"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
