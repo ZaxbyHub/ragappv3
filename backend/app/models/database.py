@@ -2143,6 +2143,9 @@ def run_migrations(sqlite_path: str) -> None:
     # rebuild itself does not recreate that index — matching
     # migrate_widen_files_status's deferral semantics).
     migrate_add_files_status_cancelled(sqlite_path)
+    # Issue #1500: run after files rebuild migrations so the nullable token
+    # column survives upgrades; cleanup rows cascade with their owning file.
+    migrate_add_vector_generation_cleanup(sqlite_path)
     # Per-turn stream event log (issue #555) — the replay source for resumable
     # SSE chat streams. Registered last: purely additive table, no rebuilds.
     migrate_add_chat_stream_events(sqlite_path)
@@ -4556,6 +4559,48 @@ def migrate_add_vector_delete_pending(sqlite_path: str) -> None:
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_vector_delete_pending_file_id
             ON vector_delete_pending(file_id)
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def migrate_add_vector_generation_cleanup(sqlite_path: str) -> None:
+    """Add generation-scoped stale-vector cleanup state (issue #1500).
+
+    The file owner FK invalidates live cleanup intents in the same transaction
+    as document deletion. Legacy whole-file tombstones remain unbound and intact.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        file_cols = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+        if "vector_ingest_token" not in file_cols:
+            conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
+
+        tombstone_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(vector_delete_pending)")
+        }
+        if "vector_ingest_token" not in tombstone_cols:
+            conn.execute(
+                "ALTER TABLE vector_delete_pending ADD COLUMN vector_ingest_token TEXT"
+            )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vector_generation_cleanup_pending (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                vault_id INTEGER NOT NULL,
+                vector_ingest_token TEXT NOT NULL,
+                keep_prefix TEXT NOT NULL,
+                live_identity TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                ready_to_finalize INTEGER NOT NULL DEFAULT 0,
+                target_status TEXT,
+                chunk_count INTEGER,
+                chunks_failed INTEGER,
+                parsed_text TEXT,
+                enrichment_payload TEXT,
+                ingest_attempt_id INTEGER
+            )
         """)
         conn.commit()
     finally:
