@@ -3494,7 +3494,8 @@ class BackgroundProcessor:
                 try:
                     async with self.processor.pool.connection_async() as conn:
                         conn.execute(
-                            "UPDATE vector_delete_pending SET attempts = attempts + 1 "
+                            # Predicate choices are fixed SQL, values are bound below.
+                            "UPDATE vector_delete_pending SET attempts = attempts + 1 "  # nosec B608
                             f"WHERE {tombstone_predicate}",
                             tombstone_params,
                         )
@@ -3510,7 +3511,8 @@ class BackgroundProcessor:
             try:
                 async with self.processor.pool.connection_async() as conn:
                     conn.execute(
-                        "DELETE FROM vector_delete_pending "
+                        # Predicate choices are fixed SQL, values are bound below.
+                        "DELETE FROM vector_delete_pending "  # nosec B608
                         f"WHERE {tombstone_predicate}",
                         tombstone_params,
                     )
@@ -6788,7 +6790,7 @@ class BackgroundProcessor:
                                 else {}
                             )
                             try:
-                                await self.processor.process_existing_file(
+                                result = await self.processor.process_existing_file(
                                     file_id,
                                     file_path,
                                     vault_id_file,
@@ -6796,6 +6798,10 @@ class BackgroundProcessor:
                                     progress_cb=progress_cb,
                                     **reprocess_kwargs,
                                 )
+                                if result is None or isinstance(result, GenerationCleanupPending):
+                                    raise DocumentProcessingError(
+                                        "Reindex publication did not complete for this file"
+                                    )
                                 processed_files += 1
                                 # Issue #1010: refresh the per-file progress
                                 # watermark (a lost fence stops this attempt).

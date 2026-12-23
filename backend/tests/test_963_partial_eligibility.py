@@ -59,6 +59,7 @@ from pathlib import Path
 
 from app.models.database import SQLiteConnectionPool, run_migrations
 from app.services.background_tasks import BackgroundProcessor
+from app.services.document_processor import ProcessedDocument
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 DOCUMENT_PROCESSOR_SRC = (
@@ -128,7 +129,9 @@ async def test_reindex_selection_vault_scope_includes_partial(tmp_path):
 
             async def recording_double(existing_id, file_path, vault_id, **kwargs):  # noqa: ARG001
                 picked.append(int(existing_id))
-                return None
+                return ProcessedDocument(
+                    file_id=int(existing_id), chunks=[], file_path=file_path, vault_id=vault_id
+                )
 
             processor.processor.process_existing_file = recording_double
             args = (
@@ -183,7 +186,9 @@ async def test_reindex_selection_global_and_retry_scope_include_partial(tmp_path
 
             async def recording_double(existing_id, file_path, vault_id, **kwargs):  # noqa: ARG001
                 picked.append(int(existing_id))
-                return None
+                return ProcessedDocument(
+                    file_id=int(existing_id), chunks=[], file_path=file_path, vault_id=vault_id
+                )
 
             processor.processor.process_existing_file = recording_double
             status, _result, _error = await processor._reindex_embed_all(  # noqa: SLF001
@@ -607,6 +612,44 @@ def _build_interleaving_store(tmp_path):
     async def _get_chunks_by_uid(uids, *args, **kwargs):  # noqa: ARG001
         return []
 
+    async def _probe_generation_cleanup(file_id, keep_prefix, conn):  # noqa: ARG001
+        """Prove exactly the fake live rows written for this generation.
+
+        This harness owns an in-memory data plane, so the real LanceDB probe
+        cannot see its rows. Keep the cleanup identity derived from the same
+        ids the fake store exposes, allowing the real reindex publication path
+        to distinguish successful completion from deferred cleanup.
+        """
+        import hashlib
+        import json
+
+        live = _live(file_id)
+        kept = [
+            record
+            for record in live
+            if str(record.get("id", "")).startswith(keep_prefix)
+        ]
+        stale_count = len(live) - len(kept)
+        if not kept:
+            return None, stale_count
+        keep_ids = sorted(str(record.get("id", "")) for record in kept)
+        identity = json.dumps(
+            {
+                "format": 1,
+                "journal_generation": None,
+                "journal_detail": "",
+                "embedding_identity": {},
+                "keep_prefix": keep_prefix,
+                "keep_count": len(kept),
+                "keep_sha256": hashlib.sha256(
+                    "\n".join(keep_ids).encode("utf-8")
+                ).hexdigest(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return identity, stale_count
+
     async def _noop(*args, **kwargs):  # noqa: ARG001
         return None
 
@@ -617,6 +660,7 @@ def _build_interleaving_store(tmp_path):
     store.delete_old_generation_by_file = _delete_old_generation  # noqa: SLF001
     store.delete_by_file = _delete_by_file  # noqa: SLF001
     store.get_chunks_by_uid = _get_chunks_by_uid  # noqa: SLF001
+    store.probe_generation_cleanup = _probe_generation_cleanup  # noqa: SLF001
     # The reindex completion path's embedding-identity sidecar writes
     # (record_embedding_metadata / mark_ready) target the store's own
     # metadata DB, not the pool DB — out of scope for this check (and a

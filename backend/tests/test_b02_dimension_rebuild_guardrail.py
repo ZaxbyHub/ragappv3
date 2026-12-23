@@ -56,11 +56,12 @@ def _processor(pool, store) -> object:
 
 
 async def _seeded_store(tmp_path: Path, dim: int):
-    from app.models.database import get_pool, init_db
+    from app.models.database import get_pool, init_db, run_migrations
     from app.services.vector_store import VectorStore
 
     db_path = str(tmp_path / "app.db")
     init_db(db_path)
+    run_migrations(db_path)
     import sqlite3
 
     conn = sqlite3.connect(db_path)

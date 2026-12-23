@@ -724,6 +724,9 @@ CREATE TABLE IF NOT EXISTS files (
     supersedes_file_id INTEGER,
     ingestion_version INTEGER DEFAULT 1,
     active_generation_hash TEXT,
+    -- Current owner token for generation-scoped stale-vector cleanup (issue #1500).
+    -- Nullable for legacy rows and operations without an active ingest token.
+    vector_ingest_token TEXT,
     -- Phase-aware progress (status stays in the canonical enum above —
     -- pending/processing/indexed/partial/error; async/queued/parsing/chunking/
     -- embedding live in `phase`).
@@ -5342,6 +5345,9 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
         # outcome.
         try:
             conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "vector_ingest_token" not in columns:
+                conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
             # Drop the FTS triggers first — they reference files by name and
             # would fire on the copy below.
             for trig in (
@@ -5381,6 +5387,7 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     supersedes_file_id INTEGER,
                     ingestion_version INTEGER DEFAULT 1,
                     active_generation_hash TEXT,
+                    vector_ingest_token TEXT,
                     phase TEXT,
                     phase_message TEXT,
                     progress_percent REAL,
@@ -5409,7 +5416,8 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5424,7 +5432,8 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5694,6 +5703,9 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
         # journaled as a terminal failed outcome.
         try:
             conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "vector_ingest_token" not in columns:
+                conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
             for trig in (
                 "files_search_fts_insert",
                 "files_search_fts_delete",
@@ -5731,6 +5743,7 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     supersedes_file_id INTEGER,
                     ingestion_version INTEGER DEFAULT 1,
                     active_generation_hash TEXT,
+                    vector_ingest_token TEXT,
                     phase TEXT,
                     phase_message TEXT,
                     progress_percent REAL,
@@ -5760,7 +5773,8 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5773,7 +5787,8 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,

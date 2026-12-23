@@ -1453,6 +1453,7 @@ class VectorStore:
         records: List[Dict[str, Any]],
         target: Optional[DimensionRebuildHandle] = None,
         generation_prefix: Optional[str] = None,
+        skip_maintenance: bool = False,
     ) -> Dict[str, float]:
         """
         Add chunk records to the vector store.
@@ -1667,8 +1668,16 @@ class VectorStore:
             return timings
 
         self._index_mutation_generation += 1
+        if not skip_maintenance:
+            await self._maintain_after_add_unlocked(len(processed_records), timings)
+        return timings
 
-        # Compact the table per configured optimize_mode
+    async def _maintain_after_add_unlocked(
+        self, record_count: int, timings: Dict[str, float]
+    ) -> None:
+        """Run optional add-side compaction/index work under the vector lock."""
+        if self.table is None:
+            return
         optimize_mode = settings.optimize_mode
         if optimize_mode == "after_every_write":
             try:
@@ -1678,7 +1687,7 @@ class VectorStore:
             except Exception as e:
                 logger.warning("table.optimize() after add_chunks failed (non-fatal): %s", e)
         elif optimize_mode == "periodic":
-            self._optimize_counter += len(processed_records)
+            self._optimize_counter += record_count
             if self._optimize_counter >= settings.optimize_interval_chunks:
                 try:
                     t0 = time.monotonic()
@@ -1690,13 +1699,13 @@ class VectorStore:
                         "Periodic table.optimize() failed (non-fatal, counter reset): %s", e
                     )
                     self._optimize_counter = 0
-        # optimize_mode == "manual": never optimize during ingestion
-
-        # Check if we should create the vector index after adding chunks.
-        # Issue #1065: the append path accepts an already-built index instead
-        # of retraining it with replace=True on every live write.
+        # optimize_mode == "manual": never optimize during ingestion.
         await self._maybe_create_vector_index(accept_existing=True)
-        return timings
+
+    async def _maintain_after_delete_unlocked(self, deleted_count: int) -> None:
+        """Run optional delete-side ANN maintenance under the vector lock."""
+        if deleted_count > 0:
+            await self._maybe_rebuild_or_drop_vector_index(deleted_count)
 
     async def flush_optimize(self) -> None:
         """Serialize an explicit LanceDB optimize call."""
@@ -2268,6 +2277,7 @@ class VectorStore:
         file_id: str,
         file_hash: str,
         target: Optional[DimensionRebuildHandle] = None,
+        skip_index_maintenance: bool = False,
     ) -> int:
         """Delete exactly one generation of a file's chunks (issue #1131 CC-001).
 
@@ -2308,7 +2318,8 @@ class VectorStore:
             # Legacy ids carry no generation prefix; the terminal row's
             # whole-file rows are the orphans.
             return await self._delete_by_file_unlocked(
-                file_id_str, target=target
+                file_id_str, target=target,
+                skip_index_maintenance=skip_index_maintenance,
             )
         safe_hash = _lance_escape(file_hash[:8])
         prefix = f"{safe_file_id}_{safe_hash}_"
@@ -2353,11 +2364,15 @@ class VectorStore:
         await table.delete(f"file_id = '{safe_file_id}' AND id LIKE '{prefix}%'")
         if target is None:
             self._index_mutation_generation += 1
-            await self._maybe_rebuild_or_drop_vector_index(max(count_before, 1))
+            if not skip_index_maintenance:
+                await self._maintain_after_delete_unlocked(max(count_before, 1))
         return max(count_before, 1)
 
     async def _delete_by_file_unlocked(
-        self, file_id: str, target: Optional[DimensionRebuildHandle] = None
+        self,
+        file_id: str,
+        target: Optional[DimensionRebuildHandle] = None,
+        skip_index_maintenance: bool = False,
     ) -> int:
         """
         Delete all chunks for a given file_id.
@@ -2435,8 +2450,8 @@ class VectorStore:
         if count_before > 0:
             self._index_mutation_generation += 1
 
-        # Manage ANN index lifecycle after delete (Issue #13)
-        await self._maybe_rebuild_or_drop_vector_index(count_before)
+        if not skip_index_maintenance:
+            await self._maintain_after_delete_unlocked(count_before)
 
         return count_before
 
@@ -2491,8 +2506,7 @@ class VectorStore:
         if count_before > 0:
             self._index_mutation_generation += 1
 
-        # Manage ANN index lifecycle after delete (Issue #13)
-        await self._maybe_rebuild_or_drop_vector_index(count_before)
+        await self._maintain_after_delete_unlocked(count_before)
 
         return count_before
 
@@ -2614,19 +2628,23 @@ class VectorStore:
 
     async def probe_generation_cleanup(
         self, file_id: str, keep_prefix: str, conn: sqlite3.Connection
-    ) -> tuple[str | None, int]:
+    ) -> tuple[str | None, int | None]:
         """Return a stable live-generation identity and stale-row count.
 
         Caller must hold the VectorStore write lock and the SQLite writer
-        fence. A None identity means publication state could not be proven;
-        vector read failures raise StaleGenerationCleanupError.
+        fence. A None identity with a zero count means the count proved all
+        visible file rows are the keep generation. A None count means the
+        keep generation itself was absent or could not be counted.
+        Vector read failures raise StaleGenerationCleanupError.
         """
         file_id_text, canonical_prefix = self._canonical_cleanup_prefix(
             file_id, keep_prefix
         )
         table = await self._open_live_cleanup_table()
         if table is None:
-            return None, 0
+            raise StaleGenerationCleanupError(
+                "Live chunk table is unavailable; generation cleanup cannot be proven"
+            )
 
         safe_file_id = _lance_escape(file_id_text)
         safe_prefix = _lance_escape(canonical_prefix)
@@ -2646,6 +2664,8 @@ class VectorStore:
                 "canonical keep-generation count exceeds the file row count"
             )
         stale_count = total_count - keep_count
+        if total_count == 0:
+            return None, None
 
         try:
             journal_table = conn.execute(
@@ -2831,6 +2851,7 @@ class VectorStore:
         file_id: str,
         new_hash_short: str,
         target: Optional[DimensionRebuildHandle] = None,
+        skip_index_maintenance: bool = False,
     ) -> int:
         """Delete stale file rows while preserving a proven keep generation.
 
@@ -2889,7 +2910,8 @@ class VectorStore:
 
         if target is None:
             self._index_mutation_generation += 1
-            await self._maybe_rebuild_or_drop_vector_index(stale_count)
+            if not skip_index_maintenance:
+                await self._maintain_after_delete_unlocked(stale_count)
         return stale_count
 
     async def _safe_table_to_pandas(self, table, operation_name: str):

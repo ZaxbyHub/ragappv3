@@ -158,7 +158,7 @@ async def test_cleanup_retry_cap_marks_file_selectable_error(index):
     assert error_message == (
         "VECTOR_STORE_FAILED: Stale chunk cleanup did not complete. Retry indexing."
     )
-    assert cleanup_rows()[0][4] == 2
+    assert cleanup_rows() == []
     assert len(await store.get_chunks_by_uid([old_id])) == 1
     assert await store.count_by_file(str(file_id)) == 2
 
@@ -373,7 +373,7 @@ async def test_cleanup_settles_only_the_bound_ingest_attempt(index, identity, ta
         await worker.retry_pending_vector_deletes()
 
     assert file_state()[0] == target_status
-    assert (cleanup_rows() == []) == (target_status != "error")
+    assert cleanup_rows() == []
     with sqlite3.connect(db_path) as conn:
         assert conn.execute(
             "SELECT settled_status FROM file_ingest_attempts WHERE file_id = ? ORDER BY attempt_number",
