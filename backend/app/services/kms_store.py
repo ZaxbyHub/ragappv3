@@ -346,10 +346,35 @@ class KMSStore:
         elif "title" in updates:
             updates["slug"] = self._unique_slug(vault_id, updates["title"], exclude_id=entry_id)
         updates["updated_at"] = datetime.utcnow().isoformat()
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [entry_id, vault_id]
+        assignments = [f"{field} = ?" for field in updates]
+        values = list(updates.values())
+
+        changes = []
+        for field in ("title", "body", "summary"):
+            if field not in updates:
+                continue
+            if field == "summary":
+                # The API renders a stored NULL summary as an empty string.
+                changes.append("COALESCE(summary, '') IS NOT COALESCE(?, '')")
+            else:
+                changes.append(f"{field} IS NOT ?")
+            values.append(updates[field])
+
+        if changes:
+            # Compare text against the row being updated so a concurrent edit
+            # cannot race a separate read of whether we should protect it.
+            changed_text = " OR ".join(changes)
+            assignments.append(
+                "content_edited_by_user = CASE "
+                f"WHEN source_type = 'document' AND ({changed_text}) THEN 1 "
+                "ELSE content_edited_by_user END"
+            )
+        set_clause = ", ".join(assignments)
+        values.extend((entry_id, vault_id))
+        # The assignments use allowlisted columns and fixed SQL; all values are bound.
         cur = self._db.execute(
-            f"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?", values
+            f"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?",  # nosec B608
+            values,
         )
         if cur.rowcount == 0:
             # The 0-row UPDATE opened an implicit transaction on a
@@ -393,26 +418,29 @@ class KMSStore:
     ) -> KMSEntry:
         """Create or update the document-sourced entry for a file (idempotent).
 
-        Used by the compile-on-ingest hook. Preserves a user-chosen status and
-        tags on re-compile; only refreshes title/body/summary and bumps
-        last_compiled_at.
+        Used by the compile-on-ingest hook. Refreshes generated text while
+        preserving user edits, status and tags. Records every compile.
         """
         now = datetime.utcnow().isoformat()
         existing_id = self.get_entry_by_file(vault_id, file_id, source_type="document")
         if existing_id is not None:
-            self._db.execute(
+            refreshed = self._db.execute(
                 """UPDATE kms_entries
-                   SET title = ?, body = ?, summary = ?, updated_at = ?, last_compiled_at = ?
-                   WHERE id = ?""",
+                   SET title = CASE WHEN content_edited_by_user = 0 THEN ? ELSE title END,
+                       body = CASE WHEN content_edited_by_user = 0 THEN ? ELSE body END,
+                       summary = CASE WHEN content_edited_by_user = 0 THEN ? ELSE summary END,
+                       updated_at = CASE WHEN content_edited_by_user = 0 THEN ? ELSE updated_at END,
+                       last_compiled_at = ?
+                   WHERE id = ?
+                   RETURNING content_edited_by_user""",
                 (title, body, summary, now, now, existing_id),
-            )
-            # SPEC section 12.6 (issue #516 DRAFT-025): a recompiled entry body
-            # invalidates Draft Room evidence rows carrying this kms_entry_id.
-            # Best effort, cannot raise; an unchanged body is a no-op via the
-            # hook's own hash guard (mirrors update_entry).
-            from app.services.draft_evidence_freshness import on_kms_entry_changed
+            ).fetchone()
+            if refreshed is not None and not refreshed[0]:
+                # Only a body that actually reached the entry can invalidate
+                # Draft Room evidence for it (SPEC section 12.6).
+                from app.services.draft_evidence_freshness import on_kms_entry_changed
 
-            on_kms_entry_changed(self._db, entry_id=existing_id, new_body=body)
+                on_kms_entry_changed(self._db, entry_id=existing_id, new_body=body)
             self._db.commit()
             return self.get_entry(existing_id)  # type: ignore[return-value]
         slug = self._unique_slug(vault_id, title)

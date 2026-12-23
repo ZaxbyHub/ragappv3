@@ -20,6 +20,7 @@ from app.api.deps import get_current_active_user, get_db
 from app.main import app
 from app.models.database import init_db, run_migrations
 from app.security import csrf_protect
+from app.services.kms_store import KMSStore
 
 
 def _seed_role_claim_text(name: str = "Alice Smith", org: str = "AFOMIS", role: str = "Director") -> str:
@@ -179,6 +180,20 @@ class TestReviewQueueBatch(_ReviewQueueTestBase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(resp.json()["updated"], 2)
         self.assertEqual(self._counts(), ("verified", "published"))
+
+    def test_batch_approval_keeps_untouched_kms_content_refreshable(self):
+        response = self.client.post(
+            "/api/review/queue/batch",
+            json={"vault_id": 1, "action": "approve", "items": [{"kind": "kms_entry", "id": 1}]},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["updated"], 1)
+
+        entry = KMSStore(self.conn).upsert_document_entry(1, 1, "Updated title", "Updated source")
+
+        self.assertEqual(entry.id, 1)
+        self.assertEqual(entry.status, "published")
+        self.assertEqual(entry.body, "Updated source")
 
     def test_mid_batch_failure_leaves_everything_unchanged(self):
         """Additional in-scope: force failure mid-batch; ALL rows unchanged."""
