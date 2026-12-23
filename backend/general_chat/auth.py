@@ -28,8 +28,9 @@ def current_user(request: Request) -> str:
         raise HTTPException(401, "Open General Chat from Meridian")
     if not settings.configured():
         raise HTTPException(503, "General Chat is not configured")
+    digest = hashlib.sha256(token.encode("ascii")).digest()
     try:
-        row = read_grant(hashlib.sha256(token.encode()).digest())
+        row = read_grant(digest)
     except (OSError, ValueError) as exc:
         raise AuthorizationUnavailable() from exc
     if row is None:
@@ -41,4 +42,5 @@ def current_user(request: Request) -> str:
     if endpoint and endpoint not in settings.endpoints:
         raise HTTPException(503, "Research endpoint unavailable")
     request.state.donsetch_url = endpoint
+    request.state.grant_digest = digest.hex()
     return subject

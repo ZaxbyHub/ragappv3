@@ -1,0 +1,204 @@
+"""The embedded inference boundary only exposes configured, granted chat."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+
+import pytest
+
+from app import general_inference as inference
+
+
+@pytest.fixture(autouse=True)
+def isolated_admission(monkeypatch):
+    from app.services import admission
+
+    monkeypatch.setattr(admission, "_controller", None)
+
+
+@pytest.mark.parametrize("model", ["Thinking", "Instant"])
+def test_rechecks_grant_after_waiting_for_shared_capacity(monkeypatch, model):
+    state = {"valid": True}
+    seen = []
+
+    class Controller:
+        @asynccontextmanager
+        async def admit(self, lane):
+            seen.append(lane)
+            state["valid"] = False
+            yield
+
+    monkeypatch.setattr(inference, "get_admission_controller", Controller)
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: [model])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "") if state["valid"] else None)
+    assert asyncio.run(invoke(request(model=model))) == [{"error": "unauthorized"}]
+    assert seen == [inference.AdmissionClass.INSTANT if model == "Instant" else inference.AdmissionClass.CHAT]
+
+
+class Writer:
+    def __init__(self):
+        self.frames = []
+
+    def write(self, data):
+        self.frames.append(json.loads(data))
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+def request(op="answer", model="Thinking"):
+    return {"op": op, "digest": "ab" * 32, "model": model,
+            "messages": [{"role": "user", "content": "hello"}]}
+
+
+async def invoke(payload):
+    reader = asyncio.StreamReader()
+    reader.feed_data(json.dumps(payload).encode() + b"\n")
+    writer = Writer()
+    await inference.handle_inference(reader, writer)
+    return writer.frames
+
+
+@pytest.mark.parametrize("payload", [
+    {**request(), "extra": True},
+    {**request(), "digest": "AB" * 32},
+    {**request(), "messages": [{"role": "tool", "content": "secret"}]},
+    {**request(), "messages": [{"role": "user", "content": "x"}] * 129},
+])
+def test_strict_request(payload):
+    with pytest.raises(ValueError):
+        inference._parse(json.dumps(payload).encode() + b"\n")
+
+
+def test_models_order_and_removed_alias(monkeypatch):
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "thinking_endpoint_configured", lambda: False)
+    monkeypatch.setattr(inference, "instant_endpoint_configured", lambda: True)
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    assert asyncio.run(invoke({"op": "models"})) == [{"models": ["Instant"]}]
+    assert asyncio.run(invoke(request())) == [{"error": "unavailable"}]
+
+
+def test_answer_filters_reasoning_and_clamps_budget(monkeypatch):
+    seen = {}
+
+    class Client:
+        max_tokens = 100
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            seen["closed"] = True
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            seen.update(kwargs)
+            yield object()
+            yield "visible"
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    assert asyncio.run(invoke(request())) == [{"text": "visible"}, {"done": True}]
+    assert seen == {"max_tokens": 100, "temperature": 0.2, "closed": True}
+
+
+def test_revocation_cancels_waiting_stream(monkeypatch):
+    state = {"valid": True, "closed": False}
+
+    class Client:
+        max_tokens = None
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            state["closed"] = True
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            yield "first"
+            state["valid"] = False
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint") if state["valid"] else None)
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    assert asyncio.run(invoke(request())) == [{"text": "first"}, {"error": "unauthorized"}]
+    assert state["closed"]
+
+
+def test_invalid_grant_never_constructs_client(monkeypatch):
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: None)
+    assert asyncio.run(invoke(request())) == [{"error": "unauthorized"}]
+
+
+def test_planner_uses_no_think_and_caps_tokens(monkeypatch):
+    seen = {}
+
+    class Client:
+        max_tokens = 100
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion(self, messages, **kwargs):
+            kwargs.pop("metrics_sink")
+            seen.update(kwargs)
+            return "plan"
+
+    monkeypatch.delenv("GENERAL_CHAT_PLANNER_ENABLE_THINKING", raising=False)
+    monkeypatch.delenv("GENERAL_CHAT_PLANNER_REASONING_EFFORT", raising=False)
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    monkeypatch.setattr(inference, "no_think_call_kwargs", lambda _: {"reasoning_effort": None})
+    assert asyncio.run(invoke(request("plan"))) == [{"text": "plan"}, {"done": True}]
+    assert seen == {"max_tokens": 100, "temperature": 0.2, "reasoning_effort": None}
+
+
+def test_planner_policy_overrides_and_empty_environment(monkeypatch):
+    monkeypatch.setattr(inference, "no_think_call_kwargs", lambda _: {"reasoning_effort": None})
+    monkeypatch.setenv("GENERAL_CHAT_PLANNER_ENABLE_THINKING", "")
+    monkeypatch.setenv("GENERAL_CHAT_PLANNER_REASONING_EFFORT", "")
+    assert inference._planner_options(object()) == {"reasoning_effort": None}
+    monkeypatch.setenv("GENERAL_CHAT_PLANNER_ENABLE_THINKING", "false")
+    monkeypatch.setenv("GENERAL_CHAT_PLANNER_REASONING_EFFORT", "minimal")
+    assert inference._planner_options(object()) == {
+        "reasoning_effort": "minimal", "chat_template_kwargs": {"enable_thinking": False}
+    }
+
+
+def test_truncated_plan_is_unavailable(monkeypatch):
+    class Client:
+        max_tokens = None
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion(self, messages, **kwargs):
+            kwargs["metrics_sink"]["finish_reason"] = "length"
+            return "partial"
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    monkeypatch.setattr(inference, "no_think_call_kwargs", lambda _: {})
+    assert asyncio.run(invoke(request("plan"))) == [{"error": "unavailable"}]

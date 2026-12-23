@@ -33,8 +33,14 @@ def embedded(tmp_path, monkeypatch):
     monkeypatch.setattr(access, "broker_available", lambda: True)
     monkeypatch.setattr(main.settings, "data_dir", tmp_path / "isolated")
     monkeypatch.setattr(main.settings, "grant_dir", tmp_path / "grants")
-    monkeypatch.setattr(main.settings, "models", ("local",))
-    monkeypatch.setattr(main.settings, "model_url", "http://model/v1")
+    from general_chat import inference_client
+
+    async def models():
+        return ["Thinking"]
+
+    monkeypatch.setattr(inference_client, "list_embedded_models", models)
+    monkeypatch.setattr(main.settings, "models", ())
+    monkeypatch.setattr(main.settings, "model_url", "")
     assert main.settings.configured()
 
     def read_wire_grant(digest):
@@ -285,7 +291,7 @@ def test_embedded_attachment_and_stream_stay_owner_scoped(embedded, monkeypatch)
     assert embedded.post(path + "/files", headers=bob, files=upload).status_code == 404
     file_url = path + "/files/" + str(saved.json()["id"])
     assert embedded.delete(file_url, headers=bob).status_code == 404
-    payload = {"message": "Summarize the note", "model": "local", "mode": "off"}
+    payload = {"message": "Summarize the note", "model": "Thinking", "mode": "off"}
     assert embedded.post(path + "/turn", headers=bob, json=payload).status_code == 404
     answer = embedded.post(path + "/turn", headers=alice, json=payload)
     assert answer.headers["content-type"] == "application/x-ndjson"
@@ -301,7 +307,7 @@ def test_embedded_attachment_and_stream_stay_owner_scoped(embedded, monkeypatch)
 def test_grant_resolution_failure_ends_active_access(embedded, monkeypatch):
     headers = _headers(41)
     url = "/api/general/config"
-    assert embedded.get(url, headers=headers).json()["models"] == ["local"]
+    assert embedded.get(url, headers=headers).json()["models"] == ["Thinking"]
 
     def unavailable(_digest):
         raise OSError("broker stopped")

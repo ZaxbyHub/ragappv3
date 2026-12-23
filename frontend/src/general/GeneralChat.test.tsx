@@ -349,6 +349,34 @@ describe('General Chat isolated workspace', () => {
     expect(screen.getByLabelText('Web research mode')).toHaveValue('auto')
   })
 
+  it('uses the preferred Meridian mode and sends the selected mode on a new thread', async () => {
+    const turn = vi.fn().mockResolvedValue(undefined)
+    const api = makeClient({
+      getConfig: vi.fn().mockResolvedValue({ models: ['Instant', 'Thinking'], web_available: true }),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'A space to think out loud' })
+    const selector = screen.getByLabelText('Model')
+    expect(screen.getByText('Meridian model')).toBeInTheDocument()
+    expect(selector).toHaveValue('Instant')
+    expect(within(selector).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      'Instant', 'Thinking',
+    ])
+
+    fireEvent.change(selector, { target: { value: 'Thinking' } })
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'Hello' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(turn).toHaveBeenCalledWith(
+      'thread-1',
+      { message: 'Hello', model: 'Thinking', mode: 'auto' },
+      expect.any(AbortSignal),
+      expect.any(Function),
+    ))
+  })
+
   it('keeps the web disclosure visible and moves focus into and out of the mobile drawer', async () => {
     vi.stubGlobal('matchMedia', (query: string) => ({
       matches: query === '(max-width: 760px)',

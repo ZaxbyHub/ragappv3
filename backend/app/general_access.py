@@ -129,11 +129,20 @@ async def serve_grants():
         yield
         return
     path = None
+    inference_server = None
+    inference_path = None
 
     async def sync_broker():
-        nonlocal path
+        nonlocal path, inference_server, inference_path
         global _server
         enabled = settings.users_enabled and settings.general_chat_enabled
+        embedded = os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
+        if inference_server is not None and (not enabled or not embedded):
+            from app.general_inference import stop_inference
+
+            await stop_inference(inference_server, inference_path)
+            inference_server = None
+            inference_path = None
         if not enabled and _server is not None:
             _server.close()
             await _server.wait_closed()
@@ -151,6 +160,15 @@ async def serve_grants():
                     path = candidate
                 except (OSError, NotImplementedError):
                     logger.warning("General Chat grant broker unavailable", exc_info=True)
+        if enabled and embedded and _server is not None and inference_server is None:
+            from app.general_inference import start_inference
+
+            candidate = path.parent / "inference.sock"
+            try:
+                inference_server = await start_inference(candidate)
+                inference_path = candidate
+            except (OSError, NotImplementedError):
+                logger.warning("General Chat inference broker unavailable")
 
     async def monitor():
         while True:
@@ -168,6 +186,10 @@ async def serve_grants():
         except asyncio.CancelledError:
             pass
         revoke()
+        if inference_server is not None:
+            from app.general_inference import stop_inference
+
+            await stop_inference(inference_server, inference_path)
         if _server is not None:
             _server.close()
             await _server.wait_closed()

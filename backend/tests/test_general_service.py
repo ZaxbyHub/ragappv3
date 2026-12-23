@@ -6,7 +6,7 @@ import asyncio
 import json
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 
@@ -348,12 +348,13 @@ async def test_deletion_cancels_planner_and_blocks_new_generation(monkeypatch, t
 
     monkeypatch.setattr(main, "make_plan", plan)
     body = main.PlanRequest(message="Compare", model="local", mode="deep")
-    task = asyncio.create_task(main.plan_thread(thread_id, body, "alice"))
+    request = Request({"type": "http"})
+    task = asyncio.create_task(main.plan_thread(thread_id, body, request, "alice"))
     await asyncio.wait_for(started.wait(), 3)
     async with main._deletion("alice", thread_id):
         assert stopped.is_set()
         with pytest.raises(HTTPException) as busy:
-            await main.plan_thread(thread_id, body, "alice")
+            await main.plan_thread(thread_id, body, request, "alice")
         assert busy.value.status_code == 409
     with pytest.raises(HTTPException) as cancelled:
         await task
@@ -464,7 +465,7 @@ async def test_cancelled_delete_blocks_planning_until_commit(monkeypatch):
         assert not deletion.done()
         body = main.PlanRequest(message="Compare", model="local", mode="deep")
         with pytest.raises(HTTPException) as busy:
-            await main.plan_thread("thread", body, "alice")
+            await main.plan_thread("thread", body, Request({"type": "http"}), "alice")
         assert busy.value.status_code == 409
     finally:
         release.set()

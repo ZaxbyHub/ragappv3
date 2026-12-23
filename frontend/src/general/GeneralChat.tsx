@@ -546,7 +546,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     if (prefersLocal(config) && mode !== 'off') {
       setMode('off')
       setPendingPlan(null)
-      setError('Web research was turned off. Send again to continue locally.')
+      setError('Web research was turned off. Send again to continue without search.')
       return
     }
     if (mode === 'deep' && !pendingPlan) {
@@ -792,7 +792,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
             </div>
           </div>
           <div className="gc-topbar-right">
-            <span className="gc-local-model"><ShieldCheck size={13} /> Local model</span>
+            <span className="gc-local-model"><ShieldCheck size={13} /> {embedded ? 'Meridian model' : 'Local model'}</span>
             <div className="gc-model-select-wrap">
               <span className="gc-model-caption">MODEL</span>
               <select aria-label="Model" value={model} onChange={(event) => setModel(event.target.value)} disabled={!config?.models.length || sending || planning}>
@@ -941,7 +941,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
               </div>
             </form>
             <div className="gc-composer-footnote">
-              <span>{config?.web_available && mode !== 'off' ? 'Web searches may include details from messages and files.' : 'Your attachments stay in this conversation.'}</span>
+              <span>{config?.web_available && mode !== 'off' ? 'Web searches may include details from messages and files.' : embedded ? 'The model receives messages and file excerpts even with Web off.' : 'Your attachments stay in this conversation.'}</span>
               <span className="gc-footnote-dot">·</span><span>General Chat has no access to vaults or memory.</span>
             </div>
             {config && !config.web_available && <div className="gc-web-unavailable"><Globe2 size={14} /> Web research is currently unavailable.</div>}

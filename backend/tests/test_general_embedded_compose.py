@@ -39,32 +39,41 @@ def test_embedded_overlay_keeps_api_private_and_policy_fail_closed():
         assert env["GENERAL_CHAT_MCP_ENDPOINTS"] == "${GENERAL_CHAT_MCP_ENDPOINTS:-}"
         assert env["GENERAL_CHAT_APPROVED_MCP_ENDPOINT"] == "${GENERAL_CHAT_APPROVED_MCP_ENDPOINT:-}"
     assert services["general-parser"]["network_mode"] == "none"
-    assert chat["networks"] == ["general_inference"]
+    assert chat["network_mode"] == "none"
+    assert not {"networks", "expose", "env_file"} & chat.keys()
+    assert "general_inference" not in overlay["networks"]
+    assert "general_grants:/app/grants" in app["volumes"]
+    for other in (worker, services["general-parser"]):
+        assert not any(mount.startswith("general_grants:") for mount in other["volumes"])
+    for service in services.values():
+        env = service.get("environment", {})
+        assert not {"GENERAL_CHAT_MODEL_URL", "GENERAL_CHAT_MODELS", "CHAT_API_KEY",
+                    "INSTANT_API_KEY"} & env.keys()
+    for control in ("GENERAL_CHAT_PLANNER_ENABLE_THINKING", "GENERAL_CHAT_PLANNER_REASONING_EFFORT"):
+        assert control in app["environment"]
+        assert control not in chat["environment"]
     assert worker["networks"] == ["general_research"]
     assert all(network["internal"] for network in overlay["networks"].values())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model, status", [("local", 200), ("other", 503)])
-async def test_chat_readiness_requires_served_model_without_research(monkeypatch, model, status):
+@pytest.mark.parametrize("models, status", [(["Thinking"], 200), ([], 503)])
+async def test_chat_readiness_requires_inherited_mode_without_research(monkeypatch, models, status):
     monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
     monkeypatch.delenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", raising=False)
     monkeypatch.setattr(readiness, "settings", SimpleNamespace(
-        configured=lambda: True, models=("local",), model_url="http://inference/v1",
+        configured=lambda: True,
     ))
     calls = []
 
-    def model_list(request):
-        calls.append(str(request.url))
-        return httpx.Response(200, json={"data": [{"id": model}]})
+    async def model_list():
+        calls.append("socket")
+        return models
 
-    client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(
-        transport=httpx.MockTransport(model_list), **kw,
-    ))
-    async with client(transport=httpx.ASGITransport(app=main.app), base_url="http://chat") as api:
+    monkeypatch.setattr(readiness, "list_embedded_models", model_list)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://chat") as api:
         response = await api.get("/ready")
-    assert calls == ["http://inference/v1/models"]
+    assert calls == ["socket"]
     assert response.status_code == status
     if status == 200:
         assert response.content == b"0"

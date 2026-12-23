@@ -17,7 +17,9 @@ export function GeneralChatSettings({ formData, onChange }: Props) {
         <CardDescription>
           Make General Chat available to signed-in users. The existing-site deployment adds it to
           Meridian navigation. The standalone deployment opens it from Chat. Changing these
-          settings ends active General Chat sessions.
+          settings ends active General Chat sessions. Inside Meridian, General Chat uses the
+          Thinking and Instant modes configured in Settings → Models. The selected provider
+          receives messages and file excerpts even when web research is off.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">

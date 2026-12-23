@@ -19,11 +19,13 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import readiness as _readiness
 from .auth import AuthorizationUnavailable, current_user
 from .boundary import ChatBoundary
 from .config import settings
 from .engine import make_plan, run_turn
 from .files import save_attachment
+from .inference_client import InferenceUnauthorized, InferenceUnavailable
 from .readiness import chat_ready, embedded, web_ready
 from .store import ChatLimitError, GeneralStore
 
@@ -147,6 +149,27 @@ def _validated_model(model: str) -> str:
     return model
 
 
+async def _validated_request_model(model: str) -> str:
+    if not embedded():
+        return _validated_model(model)
+    try:
+        models = await _readiness.list_embedded_models()
+    except InferenceUnauthorized as exc:
+        raise HTTPException(status_code=401, detail="Reopen General Chat from Meridian") from exc
+    except InferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Chat unavailable") from exc
+    if model not in models:
+        raise HTTPException(status_code=400, detail="unsupported model")
+    return model
+
+
+def _grant_digest(request: Request) -> str:
+    digest = getattr(request.state, "grant_digest", "")
+    if not isinstance(digest, str):
+        return ""
+    return digest
+
+
 def _donsetch_url(request: Request) -> str:
     return str(getattr(request.state, "donsetch_url", settings.donsetch_url) or "")
 
@@ -172,8 +195,12 @@ async def get_config(
     _owner: str = Depends(current_user),
 ) -> dict[str, Any]:
     endpoint = _donsetch_url(request)
+    try:
+        models = await _readiness.list_embedded_models() if embedded() else list(settings.models)
+    except (InferenceUnauthorized, InferenceUnavailable) as exc:
+        raise HTTPException(status_code=503, detail="Chat unavailable") from exc
     return {
-        "models": list(settings.models),
+        "models": models,
         "web_available": bool(endpoint) and (not embedded() or await web_ready(endpoint)),
         "preference_key": hashlib.sha256(f"general-mode:{_owner}".encode()).hexdigest(),
     }
@@ -263,10 +290,12 @@ async def delete_file(
 async def plan_thread(
     thread_id: str,
     body: PlanRequest,
+    request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, str]:
     message = _nonblank_message(body.message)
-    model = _validated_model(body.model)
+    model = await _validated_request_model(body.model)
+    grant_digest = _grant_digest(request)
     key = (owner, thread_id)
 
     async def generate():
@@ -278,6 +307,7 @@ async def plan_thread(
             files=thread["_file_context"],
             model=model,
             model_url=settings.model_url,
+            grant_digest=grant_digest,
         )
 
     async with _active_turns_lock:
@@ -291,8 +321,10 @@ async def plan_thread(
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled")
         return {"plan": str(plan)}
+    except InferenceUnauthorized as exc:
+        raise HTTPException(status_code=401, detail="Reopen General Chat from Meridian") from exc
     except (ValueError, httpx.HTTPError) as exc:
-        raise HTTPException(502, "The local planner could not complete the plan") from exc
+        raise HTTPException(502, "The planner could not complete the plan") from exc
     except asyncio.CancelledError:
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled") from None
@@ -398,6 +430,7 @@ async def _turn_events(
     history: list[dict[str, Any]],
     files: list[dict[str, str]],
     donsetch_url: str,
+    grant_digest: str = "",
 ) -> AsyncIterator[bytes]:
     answer_parts: list[str] = []
     sources: list[dict[str, Any]] = []
@@ -411,6 +444,7 @@ async def _turn_events(
         model=model,
         model_url=settings.model_url,
         donsetch_url="" if mode == "off" else donsetch_url,
+        grant_digest=grant_digest,
         plan=plan,
     )
     try:
@@ -496,7 +530,7 @@ async def turn_thread(
     owner: str = Depends(current_user),
 ) -> StreamingResponse:
     message = _nonblank_message(body.message)
-    model = _validated_model(body.model)
+    model = await _validated_request_model(body.model)
     store = _store()
     thread = await asyncio.to_thread(_store().get_thread, owner, thread_id)
     if thread is None:
@@ -536,6 +570,7 @@ async def turn_thread(
             "history": messages[:-1],
             "files": files,
             "donsetch_url": _donsetch_url(request),
+            "grant_digest": _grant_digest(request),
         }
         task = asyncio.create_task(_produce_turn(key, session, queue, kwargs))
         session.task = task

@@ -4,6 +4,8 @@ services:
     environment:
       GENERAL_CHAT_EMBEDDED: "1"
       GENERAL_CHAT_GRANTS: /app/grants
+      GENERAL_CHAT_PLANNER_REASONING_EFFORT: ${GENERAL_CHAT_PLANNER_REASONING_EFFORT:-}
+      GENERAL_CHAT_PLANNER_ENABLE_THINKING: ${GENERAL_CHAT_PLANNER_ENABLE_THINKING:-}
       GENERAL_CHAT_MCP_ENDPOINTS: ${GENERAL_CHAT_MCP_ENDPOINTS:-}
       GENERAL_CHAT_APPROVED_MCP_ENDPOINT: ${GENERAL_CHAT_APPROVED_MCP_ENDPOINT:-}
     volumes:
@@ -32,12 +34,8 @@ services:
       GENERAL_CHAT_GRANTS: /app/grants
       GENERAL_CHAT_DATA: /app/general-data
       GENERAL_CHAT_PARSER_URL: unix:///app/parser/worker.sock
-      GENERAL_CHAT_MODEL_URL: ${GENERAL_CHAT_MODEL_URL:?Set a dedicated local model gateway}
-      GENERAL_CHAT_MODELS: ${GENERAL_CHAT_MODELS:?Set the allowed model names}
       GENERAL_CHAT_MCP_ENDPOINTS: ${GENERAL_CHAT_MCP_ENDPOINTS:-}
       GENERAL_CHAT_APPROVED_MCP_ENDPOINT: ${GENERAL_CHAT_APPROVED_MCP_ENDPOINT:-}
-      GENERAL_CHAT_PLANNER_REASONING_EFFORT: ${GENERAL_CHAT_PLANNER_REASONING_EFFORT:-}
-      GENERAL_CHAT_PLANNER_ENABLE_THINKING: ${GENERAL_CHAT_PLANNER_ENABLE_THINKING:-}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - general_grants:/app/grants:ro
@@ -45,7 +43,7 @@ services:
       - general_api:/app/general-api
       - research_socket:/app/research:ro
       - parser_socket:/app/parser:ro
-    networks: [general_inference]
+    network_mode: none
     read_only: true
     tmpfs: ["/tmp:size=96m,mode=1777,noexec,nosuid"]
     cap_drop: [ALL]
@@ -110,8 +108,6 @@ services:
     restart: unless-stopped
 
 networks:
-  general_inference:
-    internal: true
   general_research:
     internal: true
 

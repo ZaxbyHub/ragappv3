@@ -5,14 +5,29 @@ import os
 
 import httpx
 
+from . import inference_client
 from .config import settings
+from .inference_client import (
+    InferenceUnauthorized,
+    InferenceUnavailable,
+)
 
 
 def embedded() -> bool:
     return os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
 
 
+async def list_embedded_models() -> list[str]:
+    """Read the built-in inference service's configured logical aliases."""
+    return await inference_client.list_embedded_models()
+
+
 async def chat_ready() -> bool:
+    if embedded():
+        try:
+            return settings.configured() and bool(await list_embedded_models())
+        except (InferenceUnauthorized, InferenceUnavailable, OSError, ValueError, TimeoutError):
+            return False
     try:
         if not settings.configured():
             return False
