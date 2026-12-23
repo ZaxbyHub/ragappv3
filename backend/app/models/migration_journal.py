@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 # Bumped whenever the SCHEMA constant in app.models.database changes shape.
 # 1 = pre-journal schema (the state before issue #512 added migration_journal).
-MIGRATION_SCHEMA_VERSION = 2
+MIGRATION_SCHEMA_VERSION = 3
 
 MIGRATION_JOURNAL_DDL = """
 CREATE TABLE IF NOT EXISTS migration_journal (

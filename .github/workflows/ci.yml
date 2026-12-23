@@ -143,6 +143,10 @@ jobs:
       - name: Install e2e dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Check stub port conflict handling
+        timeout-minutes: 2
+        run: node stub-port-check.mjs
+
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 

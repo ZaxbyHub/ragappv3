@@ -1,8 +1,5 @@
-import { render, waitFor } from "@testing-library/react";
+import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-// All module mocks are hoisted; load the page once before the timed tests.
-// Each render still opens its own stream against the per-test fetch stub.
 import WikiPage from "./WikiPage";
 
 // WikiPage subscribes to the wiki compile-job stream via an authenticated
@@ -86,17 +83,29 @@ function controllableSse() {
   const encoder = new TextEncoder();
   let pending: ((r: { value?: Uint8Array; done: boolean }) => void) | null = null;
   const queue: Array<{ value?: Uint8Array; done: boolean }> = [];
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    queue.length = 0;
+    const resolve = pending;
+    pending = null;
+    resolve?.({ done: true });
+  };
   const reader = {
     read: vi.fn(
       () =>
         new Promise<{ value?: Uint8Array; done: boolean }>((resolve) => {
-          if (queue.length) resolve(queue.shift()!);
+          if (closed) resolve({ done: true });
+          else if (queue.length) resolve(queue.shift()!);
           else pending = resolve;
         })
     ),
-    cancel: vi.fn().mockResolvedValue(undefined),
+    cancel: vi.fn(async () => close()),
+    releaseLock: vi.fn(),
   };
   const emit = (chunk: string) => {
+    if (closed) return;
     const item = { value: encoder.encode(chunk), done: false };
     if (pending) {
       const r = pending;
@@ -111,21 +120,32 @@ function controllableSse() {
     status: 200,
     body: { getReader: () => reader },
   } as unknown as Response;
-  return { response, emit };
+  const respond = (signal?: AbortSignal | null) => {
+    if (signal?.aborted) close();
+    else signal?.addEventListener("abort", close, { once: true });
+    return response;
+  };
+  return { respond, emit, reader };
 }
 
 describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
+  let fetchMock: ReturnType<typeof vi.fn<(_url: string, init: RequestInit) => Promise<Response>>>;
 
   beforeEach(() => {
     fetchPagesMock.mockReset();
     fetchLintFindingsMock.mockReset();
-    fetchMock = vi.fn().mockResolvedValue(controllableSse().response);
+    fetchMock = vi.fn(async (_url: string, init: RequestInit) =>
+      controllableSse().respond(init.signal)
+    );
     vi.stubGlobal("fetch", fetchMock);
   });
 
   afterEach(() => {
-    vi.unstubAllGlobals();
+    try {
+      cleanup();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("opens the stream through the shared API base with a Bearer header", async () => {
@@ -135,13 +155,13 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/knowledgevault/api/wiki/events?vault_id=42");
     expect(init.method).toBe("GET");
-    expect(init.headers.Authorization).toBe("Bearer test-jwt-token");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer test-jwt-token" });
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("refetches pages and lint findings on a job_completed event", async () => {
-    const { response, emit } = controllableSse();
-    fetchMock.mockResolvedValue(response);
+    const { respond, emit } = controllableSse();
+    fetchMock.mockImplementation(async (_url, init) => respond(init.signal));
 
     render(<WikiPage />);
 
@@ -161,17 +181,24 @@ describe("WikiPage SSE path wiring (fetch + Bearer)", () => {
   });
 
   it("aborts the stream on unmount", async () => {
-    let capturedSignal: AbortSignal | undefined;
-    fetchMock.mockImplementation((_url: string, init: RequestInit) => {
-      capturedSignal = init.signal as AbortSignal;
-      return Promise.resolve(controllableSse().response);
-    });
+    const { respond, reader } = controllableSse();
+    fetchMock.mockImplementation(async (_url, init) => respond(init.signal));
 
     const { unmount } = render(<WikiPage />);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(reader.read).toHaveBeenCalledTimes(1));
+    const capturedSignal = fetchMock.mock.calls[0][1].signal;
+    const pendingRead = reader.read.mock.results[0].value;
+    fetchPagesMock.mockClear();
+    fetchLintFindingsMock.mockClear();
 
     expect(capturedSignal?.aborted).toBe(false);
     unmount();
     expect(capturedSignal?.aborted).toBe(true);
+    expect(reader.cancel).toHaveBeenCalledOnce();
+    await expect(pendingRead).resolves.toEqual({ done: true });
+    await waitFor(() => expect(reader.releaseLock).toHaveBeenCalledOnce());
+    expect(fetchPagesMock).not.toHaveBeenCalled();
+    expect(fetchLintFindingsMock).not.toHaveBeenCalled();
   });
 });
