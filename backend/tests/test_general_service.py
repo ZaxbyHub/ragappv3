@@ -58,6 +58,45 @@ async def test_boundary_stops_running_turn_on_revocation(monkeypatch, path, unex
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_response_start_joins_producer_before_first_iteration(monkeypatch):
+    from general_chat import main
+
+    key = ("alice", "blocked-start")
+    session = main._TurnSession()
+    monkeypatch.setattr(main, "_active_turns", {key: session})
+    running, stopped, blocked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def produce():
+        try:
+            running.set()
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        blocked.set()
+        await asyncio.Event().wait()
+
+    producer = asyncio.create_task(produce())
+    session.task = producer
+    response = main._TurnResponse(key, session, asyncio.Queue(32), producer)
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    request = asyncio.create_task(response(scope, None, send))
+    try:
+        await asyncio.wait_for(asyncio.gather(running.wait(), blocked.wait()), 3)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, 3)
+        assert stopped.is_set() and producer.cancelled()
+        assert key not in main._active_turns
+    finally:
+        request.cancel()
+        producer.cancel()
+        await asyncio.gather(request, producer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", ["done", "error"])
 async def test_auth_outage_during_blocked_terminal_send(monkeypatch, terminal):
     from threading import Event

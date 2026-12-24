@@ -382,40 +382,31 @@ async def _produce_turn(
 
 
 async def _queued_events(
-    key: tuple[str, str],
     session: _TurnSession,
     queue: asyncio.Queue[bytes],
     task: asyncio.Task[None],
 ) -> AsyncIterator[bytes]:
-    try:
-        while not session.cancelled:
-            if not queue.empty():
-                event = queue.get_nowait()
-            elif task.done():
-                break
-            else:
-                get_event = asyncio.create_task(queue.get())
-                try:
-                    done, _pending = await asyncio.wait(
-                        {get_event, task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if get_event in done:
-                        event = get_event.result()
-                    else:
-                        continue
-                finally:
-                    if not get_event.done():
-                        get_event.cancel()
-                    await asyncio.gather(get_event, return_exceptions=True)
-            if not session.cancelled:
-                yield event
-    finally:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        async with _active_turns_lock:
-            if _active_turns.get(key) is session:
-                _active_turns.pop(key, None)
+    while not session.cancelled:
+        if not queue.empty():
+            event = queue.get_nowait()
+        elif task.done():
+            break
+        else:
+            get_event = asyncio.create_task(queue.get())
+            try:
+                done, _pending = await asyncio.wait(
+                    {get_event, task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if get_event in done:
+                    event = get_event.result()
+                else:
+                    continue
+            finally:
+                if not get_event.done():
+                    get_event.cancel()
+                await asyncio.gather(get_event, return_exceptions=True)
+        if not session.cancelled:
+            yield event
 
 
 async def _turn_events(
@@ -525,12 +516,29 @@ async def _turn_events(
 
 
 class _TurnResponse(StreamingResponse):
+    def __init__(self, key, session, queue, task):
+        self._key = key
+        self._session = session
+        self._producer = task
+        super().__init__(
+            _queued_events(session, queue, task),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
     async def __call__(self, scope, receive, send):
-        # A failed authorization check can interrupt send while the async
-        # generator is suspended at yield. Close it before returning to the
-        # boundary so that the producer releases its model slot immediately.
-        async with aclosing(self.body_iterator):
-            await super().__call__(scope, receive, send)
+        try:
+            async with aclosing(self.body_iterator):
+                await super().__call__(scope, receive, send)
+        finally:
+            # A blocked response.start can be cancelled before the first
+            # iteration. Closing an unstarted generator runs no finally block.
+            if not self._producer.done():
+                self._producer.cancel()
+            await asyncio.gather(self._producer, return_exceptions=True)
+            async with _active_turns_lock:
+                if _active_turns.get(self._key) is self._session:
+                    _active_turns.pop(self._key, None)
 
 
 @router.post("/threads/{thread_id}/turn")
@@ -590,11 +598,7 @@ async def turn_thread(
             if _active_turns.get(key) is session:
                 _active_turns.pop(key, None)
         raise
-    return _TurnResponse(
-        _queued_events(key, session, queue, task),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-    )
+    return _TurnResponse(key, session, queue, task)
 
 
 async def _expire_threads_loop() -> None:
