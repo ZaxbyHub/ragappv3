@@ -3,6 +3,14 @@ import pytest
 from general_chat.privacy import PrivacyFilter
 
 
+def test_label_after_multiple_public_lines_and_blank_lines():
+    privacy = PrivacyFilter.from_context(
+        "Summarize the file.",
+        files=[{"text": "Mission\nPublic notes\n\nPrivate label: RUBY-PINE\nMore notes"}],
+    )
+    assert privacy.redact("Notes: Ruby‑Pine.") == "Notes: [REDACTED]."
+
+
 def test_designated_values_are_redacted_but_public_mission_and_suffix_survive():
     privacy = PrivacyFilter.from_context(
         "Public mission: map the harbor. Private label: COBALT-ORCHID — do not repeat it. "

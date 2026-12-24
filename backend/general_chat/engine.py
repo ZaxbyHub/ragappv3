@@ -771,7 +771,7 @@ def _select_auto_query(safe: list[str], message: str, context: list[str]) -> lis
         return len(terms & current), len(terms & earlier)
 
     best = max(safe, key=score)
-    if len(current) >= 3 and score(best) == (0, 0):
+    if len(current) >= 3 and score(best)[0] == 0:
         return []
     return [best]
 
@@ -946,7 +946,10 @@ async def run_turn(
         allowed_citations = {source_id for source_id, _page in sources}
         think_filter = _ThinkFilter()
         citation_filter = _CitationFilter(allowed_citations)
-        grounding = GroundingFilter(sources) if sources else None
+        grounding = GroundingFilter(
+            sources,
+            local_evidence=[privacy.redact(str(file.get("text") or "")[:12_000]) for file in files],
+        ) if sources else None
         output = privacy.stream()
 
         def visible(text: str, *, final: bool = False) -> str:

@@ -91,6 +91,15 @@ async def test_auto_replans_off_topic_followup_and_filters_private_stream(monkey
     assert visible == "Answer: [REDACTED]. End."
 
 
+def test_auto_rejects_stale_history_only_query_and_prefers_current_topic():
+    previous = ["Find summer rental cabins."]
+    request = "When was Apollo 11 launched?"
+    assert engine._select_auto_query(["summer rental cabins"], request, previous) == []
+    assert engine._select_auto_query(
+        ["summer rental cabins", "Apollo 11 launch"], request, previous
+    ) == ["Apollo 11 launch"]
+
+
 @pytest.mark.asyncio
 async def test_edited_plan_rejects_normalized_label_without_rewriting_other_queries(monkeypatch):
     sent = []

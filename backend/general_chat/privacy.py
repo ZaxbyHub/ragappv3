@@ -117,8 +117,8 @@ def _extract_designated_values(text: str) -> list[str]:
     following = next(matches, None)
     line_end = text.find("\n")
     while current is not None:
-        if line_end >= 0 and current.start() >= line_end:
-            line_end = text.find("\n", line_end + 1)
+        if line_end >= 0 and current.end() > line_end:
+            line_end = text.find("\n", current.end())
         limit = line_end if line_end >= 0 else len(text)
         if following is not None and following.start() < limit:
             limit = following.start()

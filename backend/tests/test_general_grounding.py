@@ -64,6 +64,17 @@ def test_ordinary_conversational_prose_is_left_alone() -> None:
     assert rendered == answer
 
 
+def test_file_fact_can_be_stated_but_not_credited_to_unrelated_public_page():
+    grounding = GroundingFilter(
+        [_source(1, "Public program dates.")],
+        local_evidence=["The project owner is Jane Smith."],
+    )
+    rendered = grounding.feed("The file names Jane Smith. The site names Jane Smith [1].", final=True)
+    assert rendered.startswith("The file names Jane Smith.")
+    assert rendered.count("Jane Smith") == 1
+    assert "[1]" not in rendered
+
+
 def test_chunked_claim_is_checked_and_following_prose_is_preserved() -> None:
     grounding = GroundingFilter(
         [_source(1, "A separate telescope image was released on July 12, 2022.")]

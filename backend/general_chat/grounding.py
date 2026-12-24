@@ -52,8 +52,9 @@ def _details(sentence: str):
 class GroundingFilter:
     """Hold one sentence while its trailing inline citations arrive."""
 
-    def __init__(self, sources: list[tuple[int, FetchedPage]]) -> None:
+    def __init__(self, sources: list[tuple[int, FetchedPage]], *, local_evidence: list[str] | None = None) -> None:
         self._passages = {i: _words(page.text) for i, page in sources}
+        self._local = [_words(text) for text in local_evidence or []]
         self._pending = ""
         self._discarding = False
         self._in_code = False
@@ -68,7 +69,8 @@ class GroundingFilter:
         cited = {int(i) for i in _MARKER.findall(sentence)}
         passages = [self._passages[i] for i in cited if i in self._passages]
         if not cited:
-            passages = list(self._passages.values())
+            # Files may explain uncited details, never a numbered web citation.
+            passages = [*self._passages.values(), *self._local]
         for detail in _details(stripped.replace("*", "")):
             if not any(detail in passage for passage in passages):
                 return sentence.replace(stripped, _UNVERIFIED, 1)
