@@ -32,7 +32,7 @@ def check(xml, log):
     rows = json.loads(data.read_text(encoding="utf-8"))
     baseline = {(c, t): (group, typ, msg) for c, t, group, typ, msg in rows}
     bash = {k for k, v in baseline.items() if v[0] == "require-bash"}
-    require(len(bash) == 17 and len(rows) == len(baseline) == 74, "incomplete contract")
+    require(len(bash) == 17 and len(rows) == len(baseline) == 71, "incomplete contract")
     root = ET.parse(xml).getroot()
     require(
         root.tag == "testsuites" and len(root) == 1 and root[0].tag == "testsuite",
@@ -79,6 +79,22 @@ def check(xml, log):
     require(not missing, f"Bash cases not passed: {missing}")
     binary = ("tests.test_b14_deadlines_supplemental", "test_nul_heavy_binary_fails_accurately")
     require(outcomes.get(binary) == "PASSED", "binary SQL fixture did not pass")
+    recovered = (
+        (
+            "tests.test_config_alignment.TestAdminSecretTokenDefault",
+            "test_admin_secret_token_defaults_to_empty_string",
+        ),
+        (
+            "tests.test_config_alignment.TestConfigAdversarial",
+            "test_admin_secret_token_empty_by_default",
+        ),
+        (
+            "tests.test_image_processor.TestProcessImageGracefulDegradation",
+            "test_no_pil_no_tesseract_error_message",
+        ),
+    )
+    for key in recovered:
+        require(outcomes.get(key) == "PASSED", f"recovered fixture did not pass: {key}")
     require(suite.get("skipped") == str(sum(debt.values())), "skip total")
     nodes = sorted(k for k in outcomes if k[0])
     require(

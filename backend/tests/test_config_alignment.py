@@ -94,17 +94,16 @@ class TestFeatureFlagsDefaultToFalse:
 class TestAdminSecretTokenDefault:
     """Test admin_secret_token defaults to empty string."""
 
-    def test_admin_secret_token_defaults_to_empty_string(self):
+    def test_admin_secret_token_defaults_to_empty_string(self, monkeypatch):
         """Admin secret token should default to empty string, not hardcoded."""
         import os
 
-        # Note: When ADMIN_SECRET_TOKEN env var is set (as in test env), the default is overridden
-        # This test verifies the code default, not the test environment value
-        if os.environ.get("ADMIN_SECRET_TOKEN"):
-            # Env var is set, skip this specific test
-            pytest.skip("ADMIN_SECRET_TOKEN env var is set")
-        settings = Settings()
-        assert settings.admin_secret_token == ""
+        for key in tuple(os.environ):
+            if key.casefold() == "admin_secret_token":
+                monkeypatch.delenv(key)
+        assert Settings.model_fields["admin_secret_token"].get_default(call_default_factory=True) == ""
+        with pytest.raises(ValidationError, match="ADMIN_SECRET_TOKEN must be set when USERS_ENABLED=False"):
+            Settings(_env_file=None, users_enabled=False)
 
     def test_admin_secret_token_can_be_overridden(self):
         """Admin secret token can be set via environment variable."""
@@ -549,17 +548,16 @@ class TestConfigAdversarial:
             settings = Settings()
             assert settings.health_check_api_key == "injected-key"
 
-    def test_admin_secret_token_empty_by_default(self):
+    def test_admin_secret_token_empty_by_default(self, monkeypatch):
         """Admin secret token defaults to empty (no hardcoded secret)."""
         import os
 
-        # Note: When ADMIN_SECRET_TOKEN env var is set (as in test env), the default is overridden
-        # This test verifies the code default, not the test environment value
-        if os.environ.get("ADMIN_SECRET_TOKEN"):
-            # Env var is set, skip this specific test
-            pytest.skip("ADMIN_SECRET_TOKEN env var is set")
-        settings = Settings()
-        assert settings.admin_secret_token == ""
+        for key in tuple(os.environ):
+            if key.casefold() == "admin_secret_token":
+                monkeypatch.delenv(key)
+        assert Settings.model_fields["admin_secret_token"].get_default(call_default_factory=True) == ""
+        with pytest.raises(ValidationError, match="ADMIN_SECRET_TOKEN must be set when USERS_ENABLED=True"):
+            Settings(_env_file=None, users_enabled=True)
 
     # =========================================================================
     # 3. Type confusion: pass non-int to vault_dir, non-Path to data_dir
