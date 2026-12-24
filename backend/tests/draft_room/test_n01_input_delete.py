@@ -113,8 +113,13 @@ class TestN01InputDelete(DraftDeletionTestBase):
         record = self.add_input(draft.id)
         # Crash window: the file was tombstoned but the row delete never ran,
         # then a restart reconciled .trash away (age-based purge).
-        self.storage.tombstone(record.storage_relpath)
-        self.storage.reconcile(set(), max_age_seconds=0)
+        token = self.storage.tombstone(record.storage_relpath)
+        # Model a stale tombstone without racing the Windows filesystem clock.
+        entry = self.root / ".trash" / token
+        os.utime(entry, (1_600_000_000, 1_600_000_000))
+        counts = self.storage.reconcile(set(), max_age_seconds=0)
+        self.assertEqual(counts["trash_removed"], 1)
+        self.assertEqual(list(entry.parent.iterdir()), [])
 
         outcome = "ok"
         try:

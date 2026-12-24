@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: github.run_attempt == '1'
+      - name: Verify Docker readiness and clear the hosted cache
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
@@ -55,8 +55,8 @@ jobs:
           [xml]$j = Get-Content backend-pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "backend_pytest_total=$tot floor=15407"
-          if ($tot -lt 15407) { throw "backend test count floor violated: $tot < 15407" }
+          Write-Host "backend_pytest_total=$tot floor=15441"
+          if ($tot -lt 15441) { throw "backend test count floor violated: $tot < 15441" }
       - if: always()
         name: Probe the Windows-only engine failures with debug logging
         shell: pwsh
@@ -86,7 +86,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: github.run_attempt == '1'
+      - name: Verify Docker readiness and clear the hosted cache
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:SERVERCORE_IMAGE
       - shell: pwsh
@@ -147,7 +147,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - if: github.run_attempt == '1'
+      - name: Verify Docker readiness and clear the hosted cache
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
