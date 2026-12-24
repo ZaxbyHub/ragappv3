@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 240
     outputs:
       receipt: ${{ steps.runtime.outputs.receipt }}
+      binding: ${{ steps.runtime.outputs.binding }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,9 +63,24 @@ jobs:
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
           Write-Host "backend_pytest_total=$tot floor=15462"
           if ($tot -lt 15462) { throw "backend test count floor violated: $tot < 15462" }
+      - if: always()
+        name: Retain Windows raw pair evidence
+        shell: pwsh
+        run: |
+          Copy-Item "$env:RUNNER_TEMP\rag-backend.log" "$env:RUNNER_TEMP\pair.log"
+          Copy-Item backend-pytest-junit.xml "$env:RUNNER_TEMP\pair.xml"
       - id: runtime
         shell: pwsh
-        run: python scripts/ci/windows-container/runtime_pair.py win32 "$env:RUNNER_TEMP\rag-backend.log"
+        run: python -I scripts/ci/windows-container/runtime_pair.py win32 "$env:RUNNER_TEMP\pair.log" "$env:RUNNER_TEMP\pair.xml"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ragapp-backend-win32-pair-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pair.xml
+            ${{ runner.temp }}/pair.log
+          if-no-files-found: error
+          retention-days: 14
       - if: always()
         name: Probe the Windows-only engine failures with debug logging
         shell: pwsh
@@ -94,6 +110,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       receipt: ${{ steps.runtime.outputs.receipt }}
+      binding: ${{ steps.runtime.outputs.binding }}
     defaults:
       run:
         working-directory: backend
@@ -134,7 +151,7 @@ jobs:
           PYTHONPATH: ${{ runner.temp }}/watchdog-faulthandler-hook
           WATCHDOG_DUMP_DIR: ${{ runner.temp }}/watchdog-dumps
       - id: runtime
-        run: python ../scripts/ci/windows-container/runtime_pair.py linux "$RUNNER_TEMP/pair.log"
+        run: python -I ../scripts/ci/windows-container/runtime_pair.py linux "$RUNNER_TEMP/pair.log" "$RUNNER_TEMP/pair.xml"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -150,14 +167,36 @@ jobs:
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      WINDOWS: ${{ needs.backend.outputs.receipt }}
+      LINUX: ${{ needs.backend-linux-pair.outputs.receipt }}
+      WINDOWS_RESULT: ${{ needs.backend.result }}
+      LINUX_RESULT: ${{ needs.backend-linux-pair.result }}
+      WINDOWS_BINDING: ${{ needs.backend.outputs.binding }}
+      LINUX_BINDING: ${{ needs.backend-linux-pair.outputs.binding }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ragapp-backend-win32-pair-${{ github.run_attempt }}
+          path: pair-input/win32
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ragapp-backend-linux-pair-${{ github.run_attempt }}
+          path: pair-input/linux
+      - name: Reconcile raw outcomes (regression only; no skip approvals)
+        run: python3 -I scripts/ci/windows-container/runtime_pair.py compare --regression
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ragapp-backend-outcomes-${{ github.run_attempt }}
+          path: pair-outcomes.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Require same runtime, checkout, attempt and worker IDs (not skip approval)
         shell: bash
-        env:
-          WINDOWS: ${{ needs.backend.outputs.receipt }}
-          LINUX: ${{ needs.backend-linux-pair.outputs.receipt }}
-          WINDOWS_RESULT: ${{ needs.backend.result }}
-          LINUX_RESULT: ${{ needs.backend-linux-pair.result }}
         run: |
           test "$WINDOWS_RESULT" = success
           test "$LINUX_RESULT" = success
