@@ -30,14 +30,17 @@ from ..models.database import SQLiteConnectionPool
 from . import document_processor as _document_processor
 from .document_processor import (
     _INGEST_ERROR_REASONS,
+    ENRICHMENT_WRITE_NOT_CURRENT,
     INGEST_ERROR_DIMENSION_CHANGED,
     INGEST_ERROR_DUPLICATE_FILE,
     INGEST_ERROR_VECTOR_STORE_LOCK_TIMEOUT,
     DocumentProcessingError,
     DocumentProcessor,
+    GenerationCleanupPending,
     IngestCancelledError,
     ParseDeadlineError,
     ParseInFlightError,
+    ProcessedDocument,
     classify_ingest_error,
     redact_ingest_error,
 )
@@ -518,6 +521,7 @@ class TaskItem:
     # Worker identity that claimed the backed row (fencing half; the row's
     # current worker_id is the other half).
     worker_id: Optional[str] = None
+    settle_cleanup_handoff: Callable[[sqlite3.Connection, int], bool] | None = None
     # In-memory holder for a file row created by a path-only task. It survives
     # retry handoff and is never included in the durable payload.
     lease: Optional[_IngestLeaseHolder] = None
@@ -1718,6 +1722,13 @@ class BackgroundProcessor:
                             UPDATE files SET status = 'pending', phase = 'queued',
                                 error_message = NULL
                             WHERE status = 'processing'
+                              AND NOT EXISTS (
+                                SELECT 1
+                                FROM vector_generation_cleanup_pending AS cleanup
+                                WHERE cleanup.file_id = files.id
+                                  AND cleanup.vector_ingest_token = files.vector_ingest_token
+                                  AND cleanup.ready_to_finalize = 1
+                              )
                               AND id IN (
                                 SELECT CAST(json_extract(
                                     CASE WHEN json_valid(payload_json) THEN payload_json END, '$.file_id'
@@ -1786,7 +1797,11 @@ class BackgroundProcessor:
                                 "UPDATE files SET status = 'error', phase = 'error', "
                                 "error_message = 'lease_attempt_cap_exceeded', "
                                 "phase_message = 'lease_attempt_cap_exceeded' "
-                                "WHERE id = ? AND status IN ('processing', 'pending')",
+                                "WHERE id = ? AND status IN ('processing', 'pending') "
+                                "AND NOT EXISTS (SELECT 1 FROM vector_generation_cleanup_pending AS cleanup "
+                                "WHERE cleanup.file_id = files.id "
+                                "AND cleanup.vector_ingest_token = files.vector_ingest_token "
+                                "AND cleanup.ready_to_finalize = 1)",
                                 [(fid,) for fid in cap_fids],
                             )
                             cap_failed = cap_cursor.rowcount
@@ -1927,6 +1942,7 @@ class BackgroundProcessor:
         error: Optional[str] = None,
         delay: Optional[float] = None,
         lease_generation: Optional[int] = None,
+        result: Optional[dict[str, Any]] = None,
     ) -> bool | str:
         """Settle a claimed ingestion job (complete/requeue/fail/release)."""
 
@@ -1954,6 +1970,7 @@ class BackgroundProcessor:
                             lease.complete(
                                 job_id,
                                 worker_id,
+                                result,
                                 lease_generation=lease_generation,
                             )
                         )
@@ -1996,7 +2013,14 @@ class BackgroundProcessor:
                     if settled is False and lease_generation is not None:
                         conn.rollback()
                         return _OWNERSHIP_LOST
-                    if settled and outcome in ("complete", "cancel", "fail"):
+                    cleanup_handoff = bool(
+                        result and result.get("disposition") == "cleanup_pending"
+                    )
+                    if (
+                        settled
+                        and outcome in ("complete", "cancel", "fail")
+                        and not cleanup_handoff
+                    ):
                         has_attempts = conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_ingest_attempts'"
                         ).fetchone()
@@ -2098,6 +2122,13 @@ class BackgroundProcessor:
             return
         attempt = int(job["attempts"] or 1)
         lease_generation = _job_lease_generation(job)
+
+        def settle_cleanup_handoff(conn: sqlite3.Connection, file_id: int) -> bool:
+            return self._make_ingest_lease(conn).complete(
+                job_id, worker_id, {"disposition": "cleanup_pending", "file_id": file_id},
+                lease_generation=lease_generation,
+            )
+
         task = TaskItem(
             file_path=payload.get("file_path") or "",
             vault_id=int(payload.get("vault_id") or 0),
@@ -2110,6 +2141,7 @@ class BackgroundProcessor:
             recovery_claim=payload.get("recovery_claim") is True,
             job_id=job_id,
             worker_id=worker_id,
+            settle_cleanup_handoff=settle_cleanup_handoff,
         )
         lease_holder_key = (job_id, lease_generation)
         task.retry_scheduled = False
@@ -2124,6 +2156,7 @@ class BackgroundProcessor:
         )
         outcome_error: Optional[str] = None
         outcome_exc: Optional[BaseException] = None
+        processing_result: Optional[GenerationCleanupPending] = None
         keep_holder_for_retry = False
         try:
             try:
@@ -2132,7 +2165,7 @@ class BackgroundProcessor:
                 ):
                     # The RAISING core, not _process_task: the lease
                     # transport owns retry/settlement for its durable row.
-                    await self._run_task_processing(task)
+                    processing_result = await self._run_task_processing(task)
             except AdmissionRejected as exc:
                 outcome_error = f"admission rejected: {exc.reason}"
             except IngestCancelledError as exc:
@@ -2188,11 +2221,26 @@ class BackgroundProcessor:
                 outcome_exc = exc
 
             if outcome_error is None:
+                if (
+                    isinstance(processing_result, GenerationCleanupPending)
+                    and processing_result.job_completed
+                ):
+                    if task.recovery_claim and task.file_id is not None:
+                        await self._release_recovery_file_if_unowned(task.file_id)
+                    await self._release_durable_scan_holder(lease_holder_key, task)
+                    return
+                result_json = None
+                if isinstance(processing_result, GenerationCleanupPending):
+                    result_json = {
+                        "disposition": "cleanup_pending",
+                        "file_id": processing_result.file_id,
+                    }
                 settled = await self._settle_ingest_job(
                     job_id,
                     worker_id,
                     "complete",
                     lease_generation=lease_generation,
+                    result=result_json,
                 )
                 if settled is _OWNERSHIP_LOST:
                     if task.recovery_claim and task.file_id is not None:
@@ -2483,33 +2531,34 @@ class BackgroundProcessor:
                 return [item.file_id]
         return []
 
-    async def _reset_parked_retry_files(self, file_ids: list[int]) -> bool:
-        """Reset abandoned-retry files rows to the recoverable state.
+    async def _reset_parked_retry_files(self, file_ids: list[int]) -> int | None:
+        """Return the number of committed resets, or None without a pool.
 
-        The guarded UPDATE (``WHERE status = 'processing'``) can never
-        clobber a row that already settled through another path; the next
-        startup recovery re-enqueues reset rows.
+        The guarded update leaves already settled rows alone. Startup
+        recovery re-enqueues the rows reset here.
         """
-        if self.processor is None or self.processor.pool is None:
-            return False
+        pool = self.processor.pool if self.processor is not None else None
+        if pool is None:
+            return None
+        if not file_ids:
+            return 0
 
-        if file_ids:
-            def _reset() -> None:
-                with self.processor.pool.connection() as conn:
-                    conn.executemany(
-                        "UPDATE files SET status = 'pending', phase = 'queued', "
-                        "error_message = NULL WHERE id = ? AND status = 'processing'",
-                        [(fid,) for fid in file_ids],
-                    )
-                    conn.commit()
+        def _reset() -> int:
+            with pool.connection() as conn:
+                cursor = conn.executemany(
+                    "UPDATE files SET status = 'pending', phase = 'queued', "
+                    "error_message = NULL WHERE id = ? AND status = 'processing'",
+                    [(file_id,) for file_id in file_ids],
+                )
+                conn.commit()
+                return cursor.rowcount
 
-            await asyncio.to_thread(_reset)
-        return True
+        return await asyncio.to_thread(_reset)
 
     async def _reset_parked_retry_ticket(
         self, ticket: "_RetryTicket", *, reset_files: bool = True
-    ) -> int:
-        """Best-effort recoverable-state reset for one abandoned ticket."""
+    ) -> int | None:
+        """Release one abandoned ticket and report its confirmed file resets."""
         file_ids = self._parked_retry_file_ids(ticket)
         item = getattr(ticket, "item", None)
         if (
@@ -2522,17 +2571,18 @@ class BackgroundProcessor:
             for holder_key, stored in tuple(self._durable_scan_holders.items()):
                 if stored is holder:
                     self._durable_scan_holders.pop(holder_key, None)
-        if reset_files and file_ids:
-            try:
-                await self._reset_parked_retry_files(file_ids)
-            except Exception:  # noqa: BLE001 — abandonment must still proceed
-                logger.warning(
-                    "Could not reset parked-retry file(s) %s; startup "
-                    "recovery remains the backstop",
-                    file_ids,
-                    exc_info=True,
-                )
-        return len(file_ids)
+        if not reset_files or not file_ids:
+            return 0
+        try:
+            return await self._reset_parked_retry_files(file_ids)
+        except Exception:  # noqa: BLE001 — abandonment must still proceed
+            logger.warning(
+                "Could not reset parked-retry file(s) %s; startup "
+                "recovery remains the backstop",
+                file_ids,
+                exc_info=True,
+            )
+            return None
 
     async def _retry_scheduler_loop(self) -> None:
         """Deliver deferred retry tickets into their work queues at due time.
@@ -2559,12 +2609,19 @@ class BackgroundProcessor:
                     await asyncio.sleep(delay)
                 if self.shutdown_event.is_set():
                     reset = await self._reset_parked_retry_ticket(ticket)
-                    logger.warning(
-                        "Discarding pending retry during shutdown (queue=%s, "
-                        "%d file(s) reset to 'pending')",
-                        type(ticket.queue).__name__,
-                        reset,
-                    )
+                    if reset is None:
+                        logger.warning(
+                            "Discarding pending retry during shutdown (queue=%s, "
+                            "parked file reset unconfirmed)",
+                            type(ticket.queue).__name__,
+                        )
+                    else:
+                        logger.warning(
+                            "Discarding pending retry during shutdown (queue=%s, "
+                            "%d file(s) reset to 'pending')",
+                            type(ticket.queue).__name__,
+                            reset,
+                        )
                     continue
                 # Producer-side blocking put is safe here (see docstring).
                 await ticket.queue.put(ticket.item)
@@ -3105,6 +3162,11 @@ class BackgroundProcessor:
                                 "error_message='File missing after process restart', "
                                 "phase='error' WHERE id = ? "
                                 "AND status = 'processing' "
+                                "AND NOT EXISTS (SELECT 1 "
+                                "FROM vector_generation_cleanup_pending AS cleanup "
+                                "WHERE cleanup.file_id = files.id "
+                                "AND cleanup.vector_ingest_token = files.vector_ingest_token "
+                                "AND cleanup.ready_to_finalize = 1) "
                                 "AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL "
                                 "OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)",
                                 (row_id, startup_cutoff, startup_cutoff),
@@ -3140,6 +3202,11 @@ class BackgroundProcessor:
                             "UPDATE files SET status='pending', phase='queued', "
                             "error_message=NULL WHERE id = ? "
                             "AND status = 'processing' "
+                            "AND NOT EXISTS (SELECT 1 "
+                            "FROM vector_generation_cleanup_pending AS cleanup "
+                            "WHERE cleanup.file_id = files.id "
+                            "AND cleanup.vector_ingest_token = files.vector_ingest_token "
+                            "AND cleanup.ready_to_finalize = 1) "
                             "AND (? IS NULL OR COALESCE(modified_at, created_at) IS NULL "
                             "OR julianday(COALESCE(modified_at, created_at)) < julianday(?) OR julianday(COALESCE(modified_at, created_at)) IS NULL)",
                             (row_id, startup_cutoff, startup_cutoff),
@@ -3313,15 +3380,42 @@ class BackgroundProcessor:
         """
         if self.processor is None or self.processor.pool is None:
             return
+
+        retry_generation_cleanups = getattr(
+            self.processor, "retry_generation_cleanups", None
+        )
+        if callable(retry_generation_cleanups):
+            try:
+                cleanup_result = retry_generation_cleanups(
+                    max_attempts=MAX_VECTOR_DELETE_ATTEMPTS,
+                    on_indexed=self._enqueue_indexed_enrichment,
+                )
+                if inspect.isawaitable(cleanup_result):
+                    await cleanup_result
+            except Exception:  # noqa: BLE001 — this additive lane cannot stop legacy deletes
+                logger.warning(
+                    "Generation cleanup sweep failed", exc_info=True
+                )
+
         vector_store = self.processor.vector_store
         if vector_store is None:
             return
 
+        token_column_available = True
         try:
             async with self.processor.pool.connection_async() as conn:
-                cursor = conn.execute(
-                    "SELECT id, file_id, attempts FROM vector_delete_pending"
-                )
+                try:
+                    cursor = conn.execute(
+                        "SELECT id, file_id, vault_id, vector_ingest_token, attempts "
+                        "FROM vector_delete_pending"
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "no such column" not in str(exc).lower():
+                        raise
+                    token_column_available = False
+                    cursor = conn.execute(
+                        "SELECT id, file_id, attempts FROM vector_delete_pending"
+                    )
                 pending = cursor.fetchall()
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("Pending vector-delete sweep failed at SELECT: %s", e)
@@ -3332,9 +3426,23 @@ class BackgroundProcessor:
 
         logger.info("Retrying %d pending vector delete(s)", len(pending))
         for row in pending:
-            row_id = row["id"] if hasattr(row, "keys") else row[0]
-            file_id = row["file_id"] if hasattr(row, "keys") else row[1]
-            attempts = row["attempts"] if hasattr(row, "keys") else row[2]
+            if hasattr(row, "keys"):
+                row_id = row["id"]
+                file_id = row["file_id"]
+                attempts = row["attempts"]
+                vault_id = row["vault_id"] if "vault_id" in row.keys() else None
+                token = (
+                    row["vector_ingest_token"]
+                    if "vector_ingest_token" in row.keys()
+                    else None
+                )
+            elif token_column_available:
+                row_id, file_id, vault_id, token, attempts = row
+            else:
+                row_id, file_id, attempts = row
+                vault_id = None
+                token = None
+            attempts = int(attempts or 0)
 
             if attempts >= MAX_VECTOR_DELETE_ATTEMPTS:
                 logger.error(
@@ -3345,18 +3453,51 @@ class BackgroundProcessor:
                 )
                 continue
 
+            if token is None:
+                tombstone_predicate = (
+                    "id = ? AND vector_ingest_token IS NULL"
+                    if token_column_available
+                    else "id = ?"
+                )
+                tombstone_params = (row_id,)
+            else:
+                tombstone_predicate = "id = ? AND vector_ingest_token = ?"
+                tombstone_params = (row_id, token)
+
             try:
-                await vector_store.delete_by_file(str(file_id))
+                if token is not None:
+                    if vault_id is None:
+                        raise ValueError(
+                            "Bound cancellation tombstone has no vault_id"
+                        )
+                    retry_bound_cancel_delete = getattr(
+                        self.processor, "retry_bound_cancel_delete", None
+                    )
+                    if not callable(retry_bound_cancel_delete):
+                        raise RuntimeError(
+                            "Bound cancellation cleanup handler is unavailable"
+                        )
+                    retry_result = retry_bound_cancel_delete(
+                        int(file_id), int(vault_id), str(token)
+                    )
+                    if inspect.isawaitable(retry_result):
+                        await retry_result
+                else:
+                    await vector_store.delete_by_file(str(file_id))
             except Exception as e:
                 logger.warning(
-                    "Retry of vector delete for file_id=%s failed: %s", file_id, e
+                    "Retry of %s vector delete for file_id=%s failed: %s",
+                    "bound cancellation" if token is not None else "legacy",
+                    file_id,
+                    e,
                 )
                 try:
                     async with self.processor.pool.connection_async() as conn:
                         conn.execute(
-                            "UPDATE vector_delete_pending "
-                            "SET attempts = attempts + 1 WHERE id = ?",
-                            (row_id,),
+                            # Predicate choices are fixed SQL, values are bound below.
+                            "UPDATE vector_delete_pending SET attempts = attempts + 1 "  # nosec B608
+                            f"WHERE {tombstone_predicate}",
+                            tombstone_params,
                         )
                         conn.commit()
                 except Exception:  # pragma: no cover - defensive
@@ -3370,7 +3511,10 @@ class BackgroundProcessor:
             try:
                 async with self.processor.pool.connection_async() as conn:
                     conn.execute(
-                        "DELETE FROM vector_delete_pending WHERE id = ?", (row_id,)
+                        # Predicate choices are fixed SQL, values are bound below.
+                        "DELETE FROM vector_delete_pending "  # nosec B608
+                        f"WHERE {tombstone_predicate}",
+                        tombstone_params,
                     )
                     conn.commit()
                 logger.info("Completed deferred vector delete for file_id=%s", file_id)
@@ -3642,14 +3786,22 @@ class BackgroundProcessor:
         vault_id: int,
         file_hash: str,
         document_title: str,
+        require_ingest_token: str | None = None,
     ) -> bool:
         """Enqueue atom enrichment (best-effort). Returns True if enqueued."""
         if not self._should_enqueue_atom_enrichment(file_id, vault_id):
             return False
         with self.processor.pool.connection() as conn:
-            gen_row = conn.execute(
-                "SELECT active_generation_hash FROM files WHERE id = ?", (file_id,)
-            ).fetchone()
+            if require_ingest_token is None:
+                gen_row = conn.execute(
+                    "SELECT active_generation_hash FROM files WHERE id = ?", (file_id,)
+                ).fetchone()
+            else:
+                gen_row = conn.execute(
+                    "SELECT active_generation_hash FROM files WHERE id = ? AND vault_id = ? "
+                    "AND vector_ingest_token = ? AND status IN ('indexed', 'partial')",
+                    (file_id, vault_id, require_ingest_token),
+                ).fetchone()
             generation_hash = gen_row["active_generation_hash"] if gen_row else None
         if not generation_hash:
             return False
@@ -4403,23 +4555,20 @@ class BackgroundProcessor:
                     for ticket in parked_tickets
                     for file_id in self._parked_retry_file_ids(ticket)
                 ]
-                async def reset_parked_retries() -> bool:
+                async def reset_parked_retries() -> int | None:
                     try:
-                        await self._reset_parked_retry_files(parked_file_ids)
+                        return await self._reset_parked_retry_files(parked_file_ids)
                     finally:
                         for ticket in parked_tickets:
                             await self._reset_parked_retry_ticket(
                                 ticket, reset_files=False
                             )
-                    return True
 
-                reset_confirmed = False
+                files_reset = None
                 try:
-                    reset_confirmed = bool(
-                        await _bounded_call(
-                            reset_parked_retries(),
-                            "parked-retry file reset",
-                        )
+                    files_reset = await _bounded_call(
+                        reset_parked_retries(),
+                        "parked-retry file reset",
                     )
                 except Exception:  # noqa: BLE001 — best-effort recovery hint
                     logger.warning(
@@ -4427,13 +4576,13 @@ class BackgroundProcessor:
                         "startup recovery remains the backstop",
                         exc_info=True,
                     )
-                if reset_confirmed:
+                if files_reset is not None:
                     logger.warning(
                         "Discarding %d pending deferred retry ticket(s) at "
                         "shutdown; reset %d parked file(s) to 'pending' for "
                         "startup recovery",
                         pending_retries,
-                        len(parked_file_ids),
+                        files_reset,
                     )
                 else:
                     logger.warning(
@@ -6641,7 +6790,7 @@ class BackgroundProcessor:
                                 else {}
                             )
                             try:
-                                await self.processor.process_existing_file(
+                                result = await self.processor.process_existing_file(
                                     file_id,
                                     file_path,
                                     vault_id_file,
@@ -6649,6 +6798,10 @@ class BackgroundProcessor:
                                     progress_cb=progress_cb,
                                     **reprocess_kwargs,
                                 )
+                                if result is None or isinstance(result, GenerationCleanupPending):
+                                    raise DocumentProcessingError(
+                                        "Reindex publication did not complete for this file"
+                                    )
                                 processed_files += 1
                                 # Issue #1010: refresh the per-file progress
                                 # watermark (a lost fence stops this attempt).
@@ -7323,7 +7476,9 @@ class BackgroundProcessor:
             finally:
                 self.queue.task_done()
 
-    async def _run_task_processing(self, task: TaskItem) -> None:
+    async def _run_task_processing(
+        self, task: TaskItem
+    ) -> Optional[GenerationCleanupPending]:
         """Processing core shared by both transports (issue #559).
 
         Performs the work and the success-side enrichment fan-out and RAISES
@@ -7331,16 +7486,22 @@ class BackgroundProcessor:
         legacy transport wraps this with in-memory retry handling; the lease
         transport settles the durable row from the raised outcome.
         """
+        kwargs = {}
+        if task.settle_cleanup_handoff is not None:
+            kwargs["settle_cleanup_handoff"] = task.settle_cleanup_handoff
         if task.file_id is not None:
             # Async upload path: the row already exists with status='pending'
             # / phase='queued' and the duplicate check has already passed.
             # The route-computed content hash (issue #513 W8) is forwarded
             # when present so the file is hashed exactly once.
-            kwargs = {}
             if task.file_hash is not None:
                 kwargs["file_hash"] = task.file_hash
             if task.recovery_claim and task.attempt <= 1:
                 kwargs["require_pending_claim"] = True
+            if task.user_attempt_id is not None:
+                kwargs["ingest_attempt_id"] = task.user_attempt_id
+            elif task.job_id is not None:
+                kwargs["ingest_job_id"] = task.job_id
             result = await self.processor.process_existing_file(
                 file_id=task.file_id,
                 file_path=task.file_path,
@@ -7356,6 +7517,7 @@ class BackgroundProcessor:
                 email_sender=task.email_sender,
                 vault_id=task.vault_id,
                 lease=task.lease.register if task.lease is not None else None,
+                **kwargs,
             )
         if result is None:
             logger.debug(
@@ -7364,10 +7526,33 @@ class BackgroundProcessor:
                 task.file_id,
             )
             return
+        if isinstance(result, GenerationCleanupPending):
+            logger.info(
+                "Ingest handed off with generation cleanup pending (file_id=%s)",
+                result.file_id,
+            )
+            return result
+        await self._enqueue_indexed_enrichment(result)
+        logger.info(
+            f"Successfully processed (file_id={task.file_id},"
+            f" path_len={len(task.file_path)})"
+        )
+        logger.debug(f"Successfully processed: {task.file_path}")
+
+    async def _enqueue_indexed_enrichment(
+        self, result: ProcessedDocument, ingest_token: str | None = None,
+    ) -> None:
         if self.processor.should_enqueue_enrichment(
             result.chunks, result.vault_id, result.file_id
         ):
-            await self.processor.set_enrichment_status(result.file_id, "pending")
+            if ingest_token is None:
+                await self.processor.set_enrichment_status(result.file_id, "pending")
+            else:
+                status = await self.processor.set_enrichment_status(
+                    result.file_id, "pending", require_ingest_token=ingest_token
+                )
+                if status == ENRICHMENT_WRITE_NOT_CURRENT:
+                    return
             await self.enqueue_enrichment(
                 EnrichmentTaskItem(
                     file_id=result.file_id,
@@ -7386,12 +7571,8 @@ class BackgroundProcessor:
                 vault_id=result.vault_id,
                 file_hash=result.file_hash,
                 document_title=os.path.basename(result.file_path or ""),
+                **({"require_ingest_token": ingest_token} if ingest_token is not None else {}),
             )
-        logger.info(
-            f"Successfully processed (file_id={task.file_id},"
-            f" path_len={len(task.file_path)})"
-        )
-        logger.debug(f"Successfully processed: {task.file_path}")
 
     async def _settle_memory_ingest_attempt(self, task: TaskItem, cancelled: bool = False) -> None:
         if task.user_attempt_id is None or self.processor.pool is None:

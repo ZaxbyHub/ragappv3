@@ -41,6 +41,7 @@ from types import SimpleNamespace
 from app.config import settings
 from app.models.database import SQLiteConnectionPool, run_migrations
 from app.services.background_tasks import BackgroundProcessor, TaskItem
+from app.services.document_processor import ProcessedDocument
 from app.services.job_lease import JobLease, ensure_jobs_schema
 from app.services.vector_store import WriteLockTimeoutError
 
@@ -317,7 +318,9 @@ async def test_three_file_run_cancelled_on_file_two_scopes_retry_ids(
         async def first_then_stall(existing_id, file_path, vault_id, **kwargs):  # noqa: ARG001
             if int(existing_id) == ids[0]:
                 await asyncio.sleep(0.05)
-                return None
+                return ProcessedDocument(
+                    file_id=int(existing_id), chunks=[], file_path=file_path, vault_id=vault_id
+                )
             await asyncio.Event().wait()
 
         monkeypatch.setattr(
@@ -547,7 +550,7 @@ class _FakeEmbeddingService:
         return result
 
 
-def _build_store(tmp_path, written, hang_event=None):
+def _build_store(tmp_path, written, hang_event=None, *, prove_generation=False):
     """A real VectorStore with only the documented double seam replaced
     (the test_vector_lock_contention_retry.py shape: add_chunks keeps the
     REAL lock discipline; the data plane is the sanctioned double)."""
@@ -575,6 +578,45 @@ def _build_store(tmp_path, written, hang_event=None):
 
     async def _delete_by_file(file_id, *args, **kwargs):  # noqa: ARG001
         return 0
+
+    if prove_generation:
+        async def _probe_generation_cleanup(file_id, keep_prefix, conn):  # noqa: ARG001
+            """Return a stable proof for rows in this fake data plane."""
+            import hashlib
+            import json
+
+            live = [
+                record
+                for record in written
+                if str(record.get("file_id")) == str(file_id)
+            ]
+            kept = [
+                record
+                for record in live
+                if str(record.get("id", "")).startswith(keep_prefix)
+            ]
+            stale_count = len(live) - len(kept)
+            if not kept:
+                return None, stale_count
+            keep_ids = sorted(str(record.get("id", "")) for record in kept)
+            identity = json.dumps(
+                {
+                    "format": 1,
+                    "journal_generation": None,
+                    "journal_detail": "",
+                    "embedding_identity": {},
+                    "keep_prefix": keep_prefix,
+                    "keep_count": len(kept),
+                    "keep_sha256": hashlib.sha256(
+                        "\n".join(keep_ids).encode("utf-8")
+                    ).hexdigest(),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            return identity, stale_count
+
+        store.probe_generation_cleanup = _probe_generation_cleanup
 
     store._add_chunks_unlocked = _add_unlocked
     store.count_by_file = _count_by_file
@@ -732,7 +774,7 @@ async def test_one_contention_attempt_leaves_row_retryable(tmp_path, monkeypatch
         conn.commit()
 
         written: list = []
-        store = _build_store(tmp_path, written)
+        store = _build_store(tmp_path, written, prove_generation=True)
         processor = BackgroundProcessor(
             pool=pool,
             retry_delay=0.05,

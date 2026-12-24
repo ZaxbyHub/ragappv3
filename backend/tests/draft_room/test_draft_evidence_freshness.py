@@ -567,6 +567,33 @@ class TestWikiEvidence(FreshnessTestBase):
 
 
 class TestKMSEvidence(FreshnessTestBase):
+    def test_document_refresh_updates_evidence_only_when_it_changes_the_body(self):
+        for edited, expected_status in ((False, "invalidated"), (True, "passed")):
+            with self.subTest(edited=edited):
+                draft = self.make_draft()
+                job = self.make_job(draft.id)
+                revision = self.make_revision(draft.id, job)
+                file_id = self.make_file(file_hash=f"kms-refresh-{edited}")
+                store = KMSStore(self.conn)
+                entry = store.upsert_document_entry(VAULT_ID, file_id, "Document", "old source")
+                if edited:
+                    entry = store.update_entry(entry.id, VAULT_ID, body="my edited body")
+                self.add_evidence(
+                    job,
+                    label="K1",
+                    source_kind="kms",
+                    source_content_sha256=sha256_text(entry.body),
+                    kms_entry_id=entry.id,
+                )
+
+                refreshed = store.upsert_document_entry(VAULT_ID, file_id, "Document", "new source")
+
+                self.assertEqual(refreshed.body, "my edited body" if edited else "new source")
+                self.assertEqual(self.fact_status(revision), expected_status)
+                self.assertEqual(
+                    len(self.open_blockers(draft.id, "evidence_changed")), 0 if edited else 1
+                )
+
     def test_entry_update_hook_invalidates(self):
         draft = self.make_draft()
         job = self.make_job(draft.id)

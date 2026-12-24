@@ -714,7 +714,7 @@ async def unified_search(
         # descending with id ascending as the deterministic tie-break.
         wiki_typed: List[UnifiedSearchResult] = []
         for scope_vault in scope_vaults:
-            wiki_hits = wiki_store.search(scope_vault, fts_query, limit=limit)
+            wiki_hits = wiki_store.search(scope_vault, fts_query, limit=limit, current_only=True)
             for page in wiki_hits["pages"]:
                 wiki_typed.append(
                     UnifiedSearchResult(
@@ -737,7 +737,7 @@ async def unified_search(
         kms_typed: List[UnifiedSearchResult] = []
         for scope_vault in scope_vaults:
             for entry in kms_store.list_entries(
-                scope_vault, search=query_text, page=1, per_page=limit
+                scope_vault, search=query_text, page=1, per_page=limit, current_only=True
             ):
                 if entry.file_id is not None and entry.source_type == "document":
                     source_files[("kms", entry.vault_id, entry.id)] = entry.file_id

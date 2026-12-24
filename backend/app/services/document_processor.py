@@ -17,7 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import (
@@ -31,6 +31,7 @@ from typing import (
     Tuple,
     TypeVar,
 )
+from uuid import uuid4
 
 import pandas as pd
 
@@ -90,7 +91,12 @@ from .image_processor import ImageProcessingResult, _process_image_sync
 from .image_search import build_searchable_text
 from .llm_client import LLMClient
 from .schema_parser import SchemaParser
-from .vector_store import VectorStore, VectorStoreError, WriteLockTimeoutError
+from .vector_store import (
+    StaleGenerationCleanupError,
+    VectorStore,
+    VectorStoreError,
+    WriteLockTimeoutError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +350,16 @@ class ProcessedDocument:
     vault_id: int = 0
 
 
+@dataclass(frozen=True)
+class GenerationCleanupPending:
+    file_id: int
+    job_completed: bool = False
+
+
+class _IngestSuperseded(Exception):
+    """The file is no longer owned by this publication attempt."""
+
+
 class DuplicateFileError(Exception):
     """Exception raised when a file with the same hash already exists and is indexed."""
 
@@ -352,6 +368,12 @@ class DuplicateFileError(Exception):
 
 class DocumentProcessingError(Exception):
     """Exception raised when document processing fails due to database errors."""
+
+    pass
+
+
+class FileRowRemovedError(DocumentProcessingError):
+    """The file row was removed while its ingest was still running."""
 
     pass
 
@@ -529,6 +551,8 @@ async def _unwind_duplicate_loser_generation(
     file_id: int,
     vector_target: Optional[object] = None,
     generation_hash: Optional[str] = None,
+    vault_id: Optional[int] = None,
+    ingest_token: Optional[str] = None,
 ) -> bool:
     """issue #1131 CC-001: fenced unwind of a duplicate race-loser's vectors.
 
@@ -576,40 +600,53 @@ async def _unwind_duplicate_loser_generation(
                     await claim
                     raise
                 row = conn.execute(
-                    "SELECT status, error_message, file_hash FROM files "
+                    "SELECT status, error_message, file_hash, vault_id, vector_ingest_token "
+                    "FROM files "
                     "WHERE id = ?",
                     (file_id,),
                 ).fetchone()
                 if row is None:
                     conn.commit()
                     return False
-                status = row[0]
-                error_message = row[1] or ""
-                row_hash = row[2] or ""
+                status, error_message, row_hash, row_vault, row_token = row
                 # Feedback FB-015: the row's persisted hash can be STALE
                 # (reindex re-derives from disk and never refreshes it), while
                 # the generation actually written by this attempt is keyed by
                 # the locally computed hash. Use the passed-in write-side
                 # hash for the delete; the row read stays the status fence.
                 file_hash = generation_hash or row_hash
-                if status != "error" or not error_message.startswith(
-                    "DUPLICATE_FILE:"
+                if (
+                    (vault_id is not None and row_vault != vault_id)
+                    or (ingest_token is not None and row_token != ingest_token)
+                    or status != "error"
+                    or not (error_message or "").startswith("DUPLICATE_FILE:")
                 ):
                     # The row moved on (reset/recovery won the race);
                     # nothing here is safely deletable.
                     conn.commit()
                     return False
-                await vector_store.delete_generation_by_file_locked(
-                    str(file_id), file_hash, target=vector_target
-                )
+                if isinstance(vector_store, VectorStore):
+                    deleted_count = await vector_store.delete_generation_by_file_locked(
+                        str(file_id),
+                        file_hash,
+                        target=vector_target,
+                        skip_index_maintenance=True,
+                    )
+                else:
+                    await vector_store.delete_generation_by_file_locked(
+                        str(file_id), file_hash, target=vector_target
+                    )
                 conn.commit()
-                return True
+                landed = True
             except BaseException:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
                 raise
+        if landed and vector_target is None and isinstance(vector_store, VectorStore):
+            await vector_store._maintain_after_delete_unlocked(deleted_count)
+        return landed
 
 
 def classify_ingest_error(exc: BaseException) -> str:
@@ -1821,6 +1858,7 @@ class DocumentProcessor:
         error_message: Optional[str] = None,
         *,
         require_file_hash: Optional[str] = None,
+        require_ingest_token: str | None = None,
     ) -> Optional[str]:
         """Update enrichment state without changing files.status.
 
@@ -1866,6 +1904,9 @@ class DocumentProcessor:
                 "AND status IN ('indexed', 'partial')"
             )
             params = params + [require_file_hash]
+        if require_ingest_token is not None:
+            where += " AND vector_ingest_token = ? AND status IN ('indexed', 'partial')"
+            params.append(require_ingest_token)
         try:
             async with write_session(self.pool, self._write_semaphore) as conn:
                 # The only interpolated fragments are the module-level CASE
@@ -2355,7 +2396,8 @@ class DocumentProcessor:
             )
 
     async def rollback_cancelled_ingest(
-        self, file_id: int, *, run_deletes: bool = True
+        self, file_id: int, *, run_deletes: bool = True,
+        deferred_claim: tuple[sqlite3.Connection, int, str] | None = None,
     ) -> None:
         """Idempotent unwind of a cancelled ingest generation (issue #783).
 
@@ -2375,6 +2417,10 @@ class DocumentProcessor:
         destroy the document's previously indexed live vectors/atoms, which
         the rebuild neither owns nor re-creates.
         """
+        if deferred_claim is not None:
+            conn, vault_id, token = deferred_claim
+            await self._cancel_deferred_generation(conn, file_id, vault_id, token)
+            return
         if not run_deletes:
             self.clear_cancel(file_id)
             await clear_progress(
@@ -2419,12 +2465,7 @@ class DocumentProcessor:
                     )
                     deletes_run = cur.rowcount > 0
                 if deletes_run:
-                    conn.execute(
-                        "DELETE FROM document_atoms WHERE file_id = ?", (file_id,)
-                    )
-                    conn.execute(
-                        "DELETE FROM failed_chunks WHERE file_id = ?", (file_id,)
-                    )
+                    self._purge_cancelled_ingest_rows(conn, file_id)
                 conn.commit()
         except Exception:  # noqa: BLE001 — cleanup must never raise
             logger.warning(
@@ -3630,6 +3671,9 @@ class DocumentProcessor:
         parsed: ParsedDocument,
         conn: Optional[sqlite3.Connection] = None,
         materialized: Optional[List[DocumentAsset]] = None,
+        *,
+        require_publish: bool = False,
+        settle_cleanup_handoff: Callable[[sqlite3.Connection, int], bool] | None = None,
     ) -> None:
         """Persist a generation's atoms/assets/stage rows (issue #460).
 
@@ -3688,6 +3732,9 @@ class DocumentProcessor:
                 generation_hash,
                 parsed,
                 materialized=materialized,
+                **({"require_publish": True} if require_publish else {}),
+                **({"settle_cleanup_handoff": settle_cleanup_handoff}
+                   if settle_cleanup_handoff is not None else {}),
             )
         finally:
             if own_conn:
@@ -3731,6 +3778,9 @@ class DocumentProcessor:
         generation_hash: str,
         parsed: ParsedDocument,
         materialized: Optional[List[DocumentAsset]] = None,
+        *,
+        require_publish: bool = False,
+        settle_cleanup_handoff: Callable[[sqlite3.Connection, int], bool] | None = None,
     ) -> None:
         """Publish one generation on the caller's connection (issue #460/#704).
 
@@ -3756,6 +3806,8 @@ class DocumentProcessor:
         atoms = list(parsed.atoms)
         asset_specs = list(parsed.assets)
         if not atoms and not asset_specs:
+            if settle_cleanup_handoff is not None and not settle_cleanup_handoff(conn, file_id):
+                raise _IngestSuperseded
             return
         stage_states = [
             {
@@ -3793,6 +3845,9 @@ class DocumentProcessor:
                 parser_fingerprint=parsed.parser_fingerprint,
                 implementation_version=str(ATOM_SCHEMA_VERSION),
             )
+            # The job, cleanup readiness, and artifacts must share one commit.
+            if settle_cleanup_handoff is not None and not settle_cleanup_handoff(conn, file_id):
+                raise _IngestSuperseded
             conn.commit()
         except Exception as exc:  # noqa: BLE001 - publish failure is compensated
             logger.warning(
@@ -3816,10 +3871,11 @@ class DocumentProcessor:
             # stage rows too, so record the durable failure marker now — this
             # generation's atoms/assets are stranded until a reprocess/reindex
             # republishes, and nothing else in the DB says so.
-            self._record_publish_failure(
-                conn, file_id, vault_id, generation_hash, parsed
-            )
-            if not publish_reached:
+            if not isinstance(exc, _IngestSuperseded):
+                self._record_publish_failure(
+                    conn, file_id, vault_id, generation_hash, parsed
+                )
+            if require_publish or not publish_reached or isinstance(exc, _IngestSuperseded):
                 # A materialization (disk I/O) failure occurred before any rows
                 # were published. Its partial bytes were tombstoned above;
                 # re-raise so the caller marks the file errored.
@@ -4343,6 +4399,595 @@ class DocumentProcessor:
                 _add_elapsed_ms(stage_timings, "chunk_ms", chunk_started_at)
             return chunks, document_text, parsed
 
+    @asynccontextmanager
+    async def _cleanup_write_claim(self):
+        """Claim SQLite after the caller acquires the Lance write lock."""
+        async with self._write_session() as conn:
+            conn.commit()
+            claim = asyncio.create_task(
+                asyncio.to_thread(conn.execute, "BEGIN IMMEDIATE")
+            )
+            try:
+                try:
+                    await asyncio.shield(claim)
+                except asyncio.CancelledError:
+                    await claim
+                    raise
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+
+    def _claim_ingest_attempt(self, conn, file_id: int, vault_id: int, token: str):
+        row = conn.execute(
+            "SELECT status, vector_ingest_token FROM files WHERE id = ? AND vault_id = ?",
+            (file_id, vault_id),
+        ).fetchone()
+        if row is None:
+            raise FileRowRemovedError(
+                f"File row was removed during ingestion (file_id={file_id})"
+            )
+        if row["vector_ingest_token"] != token:
+            raise _IngestSuperseded
+        if row["status"] != "processing":
+            if row["status"] == "cancelled":
+                raise IngestCancelledError("Ingest cancelled during vector write", file_id=file_id)
+            raise _IngestSuperseded
+        self._raise_if_cancelled(file_id)
+
+    async def _write_live_generation(self, records, file_id, vault_id, token, file_hash):
+        store = self.vector_store
+        prefix = f"{file_id}_{file_hash[:8]}_"
+        async with store.write_locked():
+            if not settings.reupload_safe_order:
+                async with self._cleanup_write_claim() as conn:
+                    self._claim_ingest_attempt(conn, file_id, vault_id, token)
+                    deleted_count = await store._delete_by_file_unlocked(
+                        str(file_id), skip_index_maintenance=True
+                    )
+                    timings = await store._add_chunks_unlocked(
+                        records, skip_maintenance=True
+                    )
+                await store._maintain_after_delete_unlocked(deleted_count)
+                if records:
+                    await store._maintain_after_add_unlocked(len(records), timings)
+                return timings, False
+
+            async with self._cleanup_write_claim() as conn:
+                self._claim_ingest_attempt(conn, file_id, vault_id, token)
+                timings = await store._add_chunks_unlocked(
+                    records, generation_prefix=prefix, skip_maintenance=True
+                )
+                try:
+                    identity, stale_count = await store.probe_generation_cleanup(
+                        str(file_id), prefix, conn
+                    )
+                except StaleGenerationCleanupError as exc:
+                    logger.warning(
+                        "Initial stale-chunk cleanup probe could not prove file_id=%s: %s",
+                        file_id,
+                        exc,
+                        exc_info=True,
+                    )
+                    identity, stale_count = None, None
+                if identity is not None and not store.generation_cleanup_identity_has_keep(identity):
+                    identity = None
+                if stale_count != 0:
+                    conn.execute(
+                        """
+                        INSERT INTO vector_generation_cleanup_pending
+                            (file_id, vault_id, vector_ingest_token, keep_prefix, live_identity)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (file_id, vault_id, token, prefix, identity),
+                    )
+                    conn.commit()
+            if records:
+                await store._maintain_after_add_unlocked(len(records), timings)
+            if stale_count == 0:
+                return timings, False
+            if identity is None:
+                return timings, True
+            try:
+                async with self._cleanup_write_claim() as conn:
+                    self._claim_ingest_attempt(conn, file_id, vault_id, token)
+                    current, _ = await store.probe_generation_cleanup(
+                        str(file_id), prefix, conn
+                    )
+                    if (
+                        current is None
+                        or not store.generation_cleanup_identity_has_keep(current)
+                        or not store.generation_cleanup_identity_compatible(identity, current)
+                    ):
+                        return timings, True
+                    deleted_count = await store._delete_old_generation_by_file_unlocked(
+                        str(file_id), file_hash[:8], skip_index_maintenance=True
+                    )
+                await store._maintain_after_delete_unlocked(deleted_count)
+            except StaleGenerationCleanupError:
+                logger.warning(
+                    "Deferring stale-chunk cleanup for file_id=%s", file_id, exc_info=True
+                )
+                return timings, True
+            return timings, False
+
+    def _prepare_ingest_publication(
+        self, conn, file_id, vault_id, token, *, deferred, chunks,
+        document_text, chunks_failed_count, partial_status, file_path, file_hash,
+        ingest_attempt_id=None, ingest_job_id=None,
+    ):
+        # Acquire the SQLite writer claim before checking the token. The artifact
+        # write and the ready flag share the same transaction.
+        changed = conn.execute(
+            "UPDATE files SET vector_ingest_token = vector_ingest_token "
+            "WHERE id = ? AND vault_id = ? AND vector_ingest_token = ? "
+            "AND status = 'processing'",
+            (file_id, vault_id, token),
+        ).rowcount
+        if not changed:
+            self._claim_ingest_attempt(conn, file_id, vault_id, token)
+            raise _IngestSuperseded
+        self._raise_if_cancelled(file_id)
+        if not deferred:
+            return
+        if ingest_attempt_id is None and ingest_job_id is not None:
+            attempt = conn.execute(
+                "SELECT id FROM file_ingest_attempts "
+                "WHERE job_id = ? AND file_id = ? AND vault_id = ? AND settled_status IS NULL",
+                (ingest_job_id, file_id, vault_id),
+            ).fetchone()
+            ingest_attempt_id = attempt[0] if attempt is not None else None
+        changed = conn.execute(
+            """
+            UPDATE vector_generation_cleanup_pending
+            SET ready_to_finalize = 1, target_status = ?, chunk_count = ?,
+                chunks_failed = ?, parsed_text = ?, enrichment_payload = ?, ingest_attempt_id = ?
+            WHERE file_id = ? AND vault_id = ? AND vector_ingest_token = ?
+            """,
+            (
+                partial_status if chunks_failed_count else "indexed",
+                len(chunks), chunks_failed_count, document_text or "",
+                json.dumps({
+                    "file_path": file_path, "file_hash": file_hash,
+                    "chunks": [asdict(chunk) for chunk in chunks],
+                }),
+                ingest_attempt_id,
+                file_id, vault_id, token,
+            ),
+        ).rowcount
+        if not changed:
+            raise VectorStoreError("Pending stale-chunk cleanup record is missing")
+        conn.execute(
+            "UPDATE files SET phase = ?, phase_message = ?, progress_percent = NULL "
+            "WHERE id = ? AND vector_ingest_token = ?",
+            (PHASE_WRITING_INDEX, "Waiting for stale-chunk cleanup", file_id, token),
+        )
+
+    async def retry_bound_cancel_delete(self, file_id: int, vault_id: int, token: str):
+        async with self.vector_store.write_locked():
+            deleted_count = 0
+            async with self._cleanup_write_claim() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM files WHERE id = ? AND vault_id = ? "
+                    "AND vector_ingest_token = ? AND status = 'cancelled'",
+                    (file_id, vault_id, token),
+                ).fetchone()
+                if row is not None:
+                    deleted_count = await self.vector_store._delete_by_file_unlocked(
+                        str(file_id), skip_index_maintenance=True
+                    )
+            await self.vector_store._maintain_after_delete_unlocked(deleted_count)
+
+    async def retry_generation_cleanups(
+        self,
+        max_attempts: int,
+        on_indexed: Callable[[ProcessedDocument, str], Awaitable[None]] | None = None,
+    ) -> None:
+        if not issubclass(type(self.vector_store), VectorStore):
+            return
+        async with self.pool.connection_async() as conn:
+            jobs = conn.execute(
+                "SELECT file_id, vector_ingest_token FROM vector_generation_cleanup_pending "
+                "WHERE ready_to_finalize = 1 AND attempts < ? ORDER BY file_id",
+                (max_attempts,),
+            ).fetchall()
+        for file_id, token in jobs:
+            try:
+                await self._retry_generation_cleanup(file_id, token, max_attempts, on_indexed)
+            except sqlite3.IntegrityError as exc:
+                if _is_duplicate_hash_integrity_error(exc):
+                    try:
+                        await self._settle_deferred_duplicate_finalize(
+                            file_id, token, exc
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Duplicate cleanup finalization could not settle file_id=%s",
+                            file_id,
+                        )
+                        await self._record_generation_cleanup_failure(
+                            file_id, token, max_attempts
+                        )
+                    continue
+                logger.exception(
+                    "Stale-chunk cleanup sweep failed for file_id=%s", file_id
+                )
+                try:
+                    await self._record_generation_cleanup_failure(
+                        file_id, token, max_attempts
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not record stale-chunk cleanup failure for file_id=%s",
+                        file_id,
+                    )
+            except Exception:
+                logger.exception(
+                    "Stale-chunk cleanup sweep failed for file_id=%s", file_id
+                )
+                try:
+                    await self._record_generation_cleanup_failure(
+                        file_id, token, max_attempts
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not record stale-chunk cleanup failure for file_id=%s",
+                        file_id,
+                    )
+
+    async def _record_generation_cleanup_failure(
+        self, file_id: int, token: str, max_attempts: int
+    ) -> None:
+        """Count a failed sweep under a fresh, token-fenced SQLite claim."""
+        async with self.vector_store.write_locked():
+            async with self._cleanup_write_claim() as conn:
+                job = conn.execute(
+                    "SELECT pending.attempts, pending.vault_id "
+                    "FROM vector_generation_cleanup_pending AS pending "
+                    "JOIN files ON files.id = pending.file_id "
+                    "AND files.vault_id = pending.vault_id "
+                    "AND files.vector_ingest_token = pending.vector_ingest_token "
+                    "WHERE pending.file_id = ? AND pending.vector_ingest_token = ? "
+                    "AND pending.ready_to_finalize = 1 AND pending.attempts < ? "
+                    "AND files.status = 'processing'",
+                    (file_id, token, max_attempts),
+                ).fetchone()
+                if job is None:
+                    return
+                changed = conn.execute(
+                    "UPDATE vector_generation_cleanup_pending SET attempts = attempts + 1 "
+                    "WHERE file_id = ? AND vector_ingest_token = ? "
+                    "AND ready_to_finalize = 1 AND attempts = ?",
+                    (file_id, token, job["attempts"]),
+                ).rowcount
+                if not changed:
+                    return
+                if job["attempts"] + 1 >= max_attempts:
+                    self._settle_generation_cleanup_error(
+                        conn, file_id, token,
+                        "Stale chunk cleanup did not complete. Retry indexing.",
+                    )
+                    self._clear_generation_cleanup(conn, file_id, token)
+                    logger.error(
+                        "Stale-chunk cleanup retry cap reached for file_id=%s",
+                        file_id,
+                    )
+                conn.commit()
+
+    async def _settle_deferred_duplicate_finalize(
+        self, file_id: int, token: str, exc: sqlite3.IntegrityError
+    ) -> bool:
+        """Settle a duplicate cleanup race without reacquiring a held claim."""
+        if not _is_duplicate_hash_integrity_error(exc):
+            raise exc
+        safe_error = format_ingest_error(INGEST_ERROR_DUPLICATE_FILE)
+        keep_prefix = None
+        vault_id = None
+        async with self.vector_store.write_locked():
+            async with self._cleanup_write_claim() as conn:
+                job = conn.execute(
+                    "SELECT pending.vault_id, pending.keep_prefix "
+                    "FROM vector_generation_cleanup_pending AS pending "
+                    "JOIN files ON files.id = pending.file_id "
+                    "AND files.vault_id = pending.vault_id "
+                    "AND files.vector_ingest_token = pending.vector_ingest_token "
+                    "WHERE pending.file_id = ? AND pending.vector_ingest_token = ? "
+                    "AND pending.ready_to_finalize = 1 AND files.status = 'processing'",
+                    (file_id, token),
+                ).fetchone()
+                if job is None:
+                    return False
+                vault_id, keep_prefix = job["vault_id"], job["keep_prefix"]
+                landed = conn.execute(
+                    "UPDATE files SET status = 'error', phase = 'error', "
+                    "error_message = ?, phase_message = ?, progress_percent = NULL, "
+                    "processed_units = NULL, total_units = NULL, unit_label = NULL, "
+                    "modified_at = ? WHERE id = ? AND vault_id = ? "
+                    "AND vector_ingest_token = ? AND status = 'processing'",
+                    (
+                        safe_error[:500], safe_error, datetime.now(UTC).isoformat(),
+                        file_id, vault_id, token,
+                    ),
+                ).rowcount
+                if not landed:
+                    return False
+                self._settle_cleanup_attempt(conn, file_id, token, "error")
+                self._clear_generation_cleanup(conn, file_id, token)
+                conn.commit()
+        generation_hash = (
+            keep_prefix.removeprefix(f"{file_id}_").removesuffix("_")
+            if keep_prefix
+            else None
+        )
+        if generation_hash:
+            try:
+                await _unwind_duplicate_loser_generation(
+                    self.vector_store,
+                    self.pool,
+                    file_id,
+                    vault_id=vault_id,
+                    ingest_token=token,
+                    generation_hash=generation_hash,
+                )
+            except Exception:
+                logger.warning(
+                    "Duplicate cleanup vector unwind failed for file_id=%s; "
+                    "the generation remains hidden in error state",
+                    file_id,
+                    exc_info=True,
+                )
+        return True
+
+    async def _retry_generation_cleanup(
+        self,
+        file_id: int,
+        token: str,
+        max_attempts: int,
+        on_indexed: Callable[[ProcessedDocument, str], Awaitable[None]] | None,
+    ) -> None:
+        store = self.vector_store
+        embeddings = None
+        deleted_count = 0
+        cancelled_delete_count = 0
+        cancelled = False
+        published = False
+        async with store.write_locked():
+            async with self._cleanup_write_claim() as conn:
+                job = conn.execute(
+                    """
+                    SELECT pending.*, files.status AS file_status,
+                           files.vault_id AS current_vault,
+                           files.vector_ingest_token AS current_token
+                    FROM vector_generation_cleanup_pending AS pending
+                    LEFT JOIN files ON files.id = pending.file_id
+                    WHERE pending.file_id = ? AND pending.vector_ingest_token = ?
+                      AND ready_to_finalize = 1 AND attempts < ?
+                    """,
+                    (file_id, token, max_attempts),
+                ).fetchone()
+                if job is None:
+                    return
+                vault_id = job["vault_id"]
+                if job["current_token"] != token or job["current_vault"] != vault_id:
+                    self._clear_generation_cleanup(conn, file_id, token)
+                    conn.commit()
+                    return
+                if job["file_status"] == "cancelled" or (
+                    job["file_status"] == "processing" and self.is_cancel_requested(file_id)
+                ):
+                    cancelled_delete_count = await self._cancel_deferred_generation(
+                        conn, file_id, vault_id, token,
+                        skip_index_maintenance=True,
+                    )
+                    conn.commit()
+                    self.clear_cancel(file_id)
+                    cancelled = True
+                elif job["file_status"] != "processing":
+                    self._clear_generation_cleanup(conn, file_id, token)
+                    conn.commit()
+                    return
+                else:
+                    keep_prefix = job["keep_prefix"]
+                    identity, stale_count = await store.probe_generation_cleanup(
+                        str(file_id), keep_prefix, conn
+                    )
+                    if stale_count is None:
+                        raise StaleGenerationCleanupError(
+                            "Live vector rows could not prove a replacement generation"
+                        )
+                    if identity is None:
+                        if stale_count:
+                            raise StaleGenerationCleanupError(
+                                "Live index identity is uncertain"
+                            )
+                    elif not store.generation_cleanup_identity_has_keep(identity):
+                        raise StaleGenerationCleanupError(
+                            "Replacement chunks are not visible"
+                        )
+                    previous = job["live_identity"]
+                    if (
+                        identity is not None
+                        and previous is not None
+                        and not store.generation_cleanup_identity_compatible(
+                            previous, identity
+                        )
+                    ):
+                        self._settle_generation_cleanup_error(
+                            conn, file_id, token,
+                            ("The index was rebuilt before cleanup completed. Retry indexing."
+                             if store.generation_cleanup_identity_is_proven_rebuild(previous, identity)
+                             else "The search index changed before cleanup completed. Retry indexing."),
+                        )
+                        self._clear_generation_cleanup(conn, file_id, token)
+                        conn.commit()
+                        return
+                    if previous is None and identity is not None:
+                        conn.execute(
+                            "UPDATE vector_generation_cleanup_pending SET live_identity = ? "
+                            "WHERE file_id = ? AND vector_ingest_token = ?",
+                            (identity, file_id, token),
+                        )
+                    if stale_count:
+                        short_hash = keep_prefix.removeprefix(
+                            f"{file_id}_"
+                        ).removesuffix("_")
+                        deleted_count = await store._delete_old_generation_by_file_unlocked(
+                            str(file_id), short_hash, skip_index_maintenance=True
+                        )
+                    published = self._publish_indexed_on(
+                        conn, file_id=file_id, vault_id=vault_id, ingest_token=token,
+                        status=job["target_status"], chunk_count=job["chunk_count"],
+                        chunks_failed=job["chunks_failed"], document_text=job["parsed_text"],
+                    )
+                    if published:
+                        conn.commit()
+                    else:
+                        conn.rollback()
+            if cancelled:
+                await store._maintain_after_delete_unlocked(cancelled_delete_count)
+                return
+            await store._maintain_after_delete_unlocked(deleted_count)
+            if not published:
+                return
+            try:
+                embeddings = await store.generation_embeddings(str(file_id), keep_prefix)
+            except Exception:
+                logger.warning(
+                    "Could not load saved embeddings for file_id=%s",
+                    file_id,
+                    exc_info=True,
+                )
+        await self._after_indexed_success(
+            file_id=file_id, vault_id=vault_id, document_text=job["parsed_text"],
+            embeddings=embeddings, ingest_token=token,
+        )
+        if on_indexed is not None and job["enrichment_payload"] is not None:
+            payload = json.loads(job["enrichment_payload"])
+            await on_indexed(
+                ProcessedDocument(
+                    file_id=file_id, vault_id=vault_id,
+                    chunks=[ProcessedChunk(**data) for data in payload["chunks"]],
+                    document_text=job["parsed_text"], file_hash=payload["file_hash"],
+                    file_path=payload["file_path"],
+                ),
+                token,
+            )
+
+    @staticmethod
+    def _clear_generation_cleanup(conn, file_id, token):
+        conn.execute(
+            "DELETE FROM vector_generation_cleanup_pending "
+            "WHERE file_id = ? AND vector_ingest_token = ?",
+            (file_id, token),
+        )
+
+    @staticmethod
+    def _settle_cleanup_attempt(conn, file_id, token, status):
+        attempt = conn.execute(
+            "SELECT ingest_attempt_id, vault_id FROM vector_generation_cleanup_pending "
+            "WHERE file_id = ? AND vector_ingest_token = ? AND ready_to_finalize = 1",
+            (file_id, token),
+        ).fetchone()
+        if attempt is not None and attempt[0] is not None:
+            conn.execute(
+                "UPDATE file_ingest_attempts SET settled_status = ? "
+                "WHERE id = ? AND file_id = ? AND vault_id = ? AND settled_status IS NULL",
+                (status, attempt[0], file_id, attempt[1]),
+            )
+
+    @staticmethod
+    def _settle_generation_cleanup_error(conn, file_id, token, reason):
+        message = f"{INGEST_ERROR_VECTOR_STORE_FAILED}: {reason}"
+        changed = conn.execute(
+            """
+            UPDATE files SET status = 'error', phase = 'error', error_message = ?,
+                phase_message = ?, progress_percent = NULL, modified_at = ?
+            WHERE id = ? AND vector_ingest_token = ? AND status = 'processing'
+            """,
+            (message, message, datetime.now(UTC).isoformat(), file_id, token),
+        ).rowcount
+        if changed:
+            DocumentProcessor._settle_cleanup_attempt(conn, file_id, token, "error")
+
+    @staticmethod
+    def _purge_cancelled_ingest_rows(conn, file_id):
+        conn.execute("DELETE FROM document_atoms WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM failed_chunks WHERE file_id = ?", (file_id,))
+
+    async def _cancel_deferred_generation(
+        self, conn, file_id, vault_id, token, *, skip_index_maintenance=False
+    ):
+        changed = conn.execute(
+            """
+            UPDATE files SET status = 'cancelled', phase = ?, phase_message = ?,
+                progress_percent = NULL, processed_units = NULL, total_units = NULL,
+                unit_label = NULL, phase_started_at = CURRENT_TIMESTAMP,
+                processed_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND vault_id = ? AND vector_ingest_token = ?
+              AND status IN ('processing', 'cancelled')
+            """,
+            (PHASE_CANCELLED, "Cancelled by user", file_id, vault_id, token),
+        ).rowcount
+        if not changed:
+            return 0
+        self._purge_cancelled_ingest_rows(conn, file_id)
+        deleted_count = 0
+        try:
+            deleted_count = await self.vector_store._delete_by_file_unlocked(
+                str(file_id), skip_index_maintenance=skip_index_maintenance
+            )
+        except (OSError, RuntimeError, ValueError):
+            conn.execute(
+                """
+                INSERT INTO vector_delete_pending (file_id, vault_id, vector_ingest_token)
+                SELECT ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM vector_delete_pending
+                    WHERE file_id = ? AND vector_ingest_token = ?
+                )
+                """,
+                (file_id, vault_id, token, file_id, token),
+            )
+        self._settle_cleanup_attempt(conn, file_id, token, "cancelled")
+        self._clear_generation_cleanup(conn, file_id, token)
+        return deleted_count
+
+    def _publish_indexed_on(
+        self, conn, *, file_id, vault_id, ingest_token, status,
+        chunk_count, chunks_failed, document_text,
+    ) -> bool:
+        now = datetime.now(UTC).isoformat()
+        if ingest_token is None:
+            landed = conn.execute(
+                "UPDATE files SET status = ?, chunk_count = ?, chunks_failed = ?, "
+                "partial_embeddings = ?, error_message = NULL, parsed_text = ?, "
+                "processed_at = ?, modified_at = ? "
+                "WHERE id = ? AND status IN ('pending', 'processing')",
+                (
+                    status, chunk_count, chunks_failed, int(chunks_failed > 0),
+                    document_text or "", now, now, file_id,
+                ),
+            ).rowcount > 0
+        else:
+            landed = conn.execute(
+                "UPDATE files SET status = ?, chunk_count = ?, chunks_failed = ?, "
+                "partial_embeddings = ?, error_message = NULL, parsed_text = ?, "
+                "processed_at = ?, modified_at = ?, phase = ?, phase_message = NULL, "
+                "progress_percent = NULL, processed_units = NULL, total_units = NULL, "
+                "unit_label = NULL, phase_started_at = CURRENT_TIMESTAMP "
+                "WHERE id = ? AND status = 'processing' AND vault_id = ? "
+                "AND vector_ingest_token = ?",
+                (
+                    status, chunk_count, chunks_failed, int(chunks_failed > 0),
+                    document_text or "", now, now, PHASE_INDEXED, file_id,
+                    vault_id, ingest_token,
+                ),
+            ).rowcount > 0
+        if landed and ingest_token is not None:
+            self._settle_cleanup_attempt(conn, file_id, ingest_token, status)
+            self._clear_generation_cleanup(conn, file_id, ingest_token)
+        return landed
+
     async def _finalize_indexed_success(
         self,
         *,
@@ -4354,6 +4999,7 @@ class DocumentProcessor:
         embeddings: Optional[List[List[float]]] = None,
         partial_final_status: str = "indexed",
         vector_target: object | None = None,
+        ingest_token: str | None = None,
     ) -> bool:
         """Shared success finalization for BOTH ingest entry points (W9).
 
@@ -4397,39 +5043,11 @@ class DocumentProcessor:
                 file_id=file_id,
             )
         final_status = partial_final_status if chunks_failed_count > 0 else "indexed"
-        # issue #704 (T1-25-S2-10): parsed_text commits in the SAME
-        # transaction as the terminal status. Previously it rode a second,
-        # best-effort session whose failure was swallowed — a kill between
-        # the two left an 'indexed' row carrying the previous generation's
-        # parsed_text.
-        _full_text = document_text or ""
         async with self._write_session() as conn:
-            # Reviewer finding (Phase 4.5, Important): the route can accept a
-            # cancel (guarded UPDATE rowcount 1, 200 returned) in the window
-            # between the registry check above and this commit — an
-            # unconditional success write would then bury the accepted
-            # 'cancelled' under 'indexed'. The write is therefore conditioned
-            # on the row still being pre-terminal, exactly like the route's
-            # own flip; rowcount 0 means the cancel won the race and the
-            # generation must unwind so the 200 survives.
-            landed = (
-                conn.execute(
-                    "UPDATE files SET status = ?, chunk_count = ?, chunks_failed = ?, "
-                    "partial_embeddings = ?, error_message = NULL, parsed_text = ?, "
-                    "processed_at = ?, modified_at = ? "
-                    "WHERE id = ? AND status IN ('pending', 'processing')",
-                    (
-                        final_status,
-                        len(chunks),
-                        chunks_failed_count,
-                        1 if chunks_failed_count > 0 else 0,
-                        _full_text,
-                        datetime.now(UTC).isoformat(),
-                        datetime.now(UTC).isoformat(),
-                        file_id,
-                    ),
-                ).rowcount
-                > 0
+            landed = self._publish_indexed_on(
+                conn, file_id=file_id, vault_id=vault_id, ingest_token=ingest_token,
+                status=final_status, chunk_count=len(chunks),
+                chunks_failed=chunks_failed_count, document_text=document_text,
             )
             if landed:
                 conn.commit()
@@ -4475,6 +5093,25 @@ class DocumentProcessor:
             # record-only contract).
             return False
 
+        await self._after_indexed_success(
+            file_id=file_id, vault_id=vault_id, document_text=document_text,
+            embeddings=embeddings, ingest_token=ingest_token,
+        )
+        return True
+
+    async def _after_indexed_success(
+        self, *, file_id: int, vault_id: int, document_text: str,
+        embeddings: Optional[List[List[float]]], ingest_token: str | None = None,
+    ) -> None:
+        if ingest_token is not None:
+            async with self._write_session() as conn:
+                current = conn.execute(
+                    "SELECT 1 FROM files WHERE id = ? AND vault_id = ? "
+                    "AND vector_ingest_token = ? AND status IN ('indexed', 'partial')",
+                    (file_id, vault_id, ingest_token),
+                ).fetchone()
+            if current is None:
+                return
         # Enqueue wiki compile job (fire-and-forget; non-blocking). parsed_text
         # is stored on the files row (committed with the status above) so manual
         # recompile can use it without re-parsing the original file.
@@ -4584,8 +5221,8 @@ class DocumentProcessor:
 
         # Clear transient progress fields and pin phase=indexed so polls show
         # a clean "ready" snapshot rather than stale embedding counters.
-        await clear_progress(self.pool, file_id)
-        return True
+        if ingest_token is None:
+            await clear_progress(self.pool, file_id)
 
     async def _settle_duplicate_finalize_race(
         self,
@@ -4593,6 +5230,8 @@ class DocumentProcessor:
         exc: sqlite3.IntegrityError,
         vector_target: Optional[object] = None,
         generation_hash: Optional[str] = None,
+        vault_id: Optional[int] = None,
+        ingest_token: Optional[str] = None,
     ) -> None:
         """issue #1112 finalization race backstop, shared by both ingest
         tails (review FB-008 — the tails converge per issue #513 W9/C26, so
@@ -4617,17 +5256,49 @@ class DocumentProcessor:
         if not _is_duplicate_hash_integrity_error(exc):
             raise
         safe_error = format_ingest_error(INGEST_ERROR_DUPLICATE_FILE)
+        values = (
+            safe_error[:500], safe_error, datetime.now(UTC).isoformat(), file_id
+        )
+        if vault_id is not None and ingest_token is not None:
+            statement = (
+                "UPDATE files SET status='error', phase='error', "
+                "error_message=?, phase_message=?, progress_percent=NULL, "
+                "processed_units=NULL, total_units=NULL, unit_label=NULL, "
+                "modified_at=? WHERE id = ? AND status IN ('pending', 'processing') "
+                "AND vault_id = ? AND vector_ingest_token = ?"
+            )
+            values += (vault_id, ingest_token)
+        elif vault_id is not None:
+            statement = (
+                "UPDATE files SET status='error', phase='error', "
+                "error_message=?, phase_message=?, progress_percent=NULL, "
+                "processed_units=NULL, total_units=NULL, unit_label=NULL, "
+                "modified_at=? WHERE id = ? AND status IN ('pending', 'processing') "
+                "AND vault_id = ?"
+            )
+            values += (vault_id,)
+        elif ingest_token is not None:
+            statement = (
+                "UPDATE files SET status='error', phase='error', "
+                "error_message=?, phase_message=?, progress_percent=NULL, "
+                "processed_units=NULL, total_units=NULL, unit_label=NULL, "
+                "modified_at=? WHERE id = ? AND status IN ('pending', 'processing') "
+                "AND vector_ingest_token = ?"
+            )
+            values += (ingest_token,)
+        else:
+            statement = (
+                "UPDATE files SET status='error', phase='error', "
+                "error_message=?, phase_message=?, progress_percent=NULL, "
+                "processed_units=NULL, total_units=NULL, unit_label=NULL, "
+                "modified_at=? WHERE id = ? AND status IN ('pending', 'processing')"
+            )
         landed = False
         async with self._write_session() as conn:
-            landed = (
-                conn.execute(
-                    "UPDATE files SET status='error', "
-                    "error_message=?, phase='error' WHERE id = ? "
-                    "AND status IN ('pending', 'processing')",
-                    (safe_error[:500], file_id),
-                ).rowcount
-                > 0
-            )
+            landed = conn.execute(
+                statement,
+                values,
+            ).rowcount > 0
             if landed:
                 conn.commit()
         # set_phase acquires pool.write_permit — the SAME non-reentrant
@@ -4636,13 +5307,14 @@ class DocumentProcessor:
         # it must run AFTER the session exits (the generic handler's own
         # ordering), never inside it.
         if landed:
-            await set_phase(
-                self.pool,
-                file_id,
-                phase="error",
-                message=safe_error,
-                percent=None,
-            )
+            if ingest_token is None:
+                await set_phase(
+                    self.pool,
+                    file_id,
+                    phase="error",
+                    message=safe_error,
+                    percent=None,
+                )
             # issue #1131 CC-001: the loser wrote its generation before
             # losing the race — unwind it under the fenced claim. Runs
             # AFTER the session exits (the write permit is non-reentrant,
@@ -4657,6 +5329,8 @@ class DocumentProcessor:
                     file_id,
                     vector_target=vector_target,
                     generation_hash=generation_hash,
+                    vault_id=vault_id,
+                    ingest_token=ingest_token,
                 )
             except Exception:
                 logger.warning(
@@ -4688,7 +5362,8 @@ class DocumentProcessor:
         email_sender: Optional[str] = None,
         *,
         lease: Optional[Callable[[int], Awaitable[None]]] = None,
-    ) -> ProcessedDocument:
+        settle_cleanup_handoff: Callable[[sqlite3.Connection, int], bool] | None = None,
+    ) -> ProcessedDocument | GenerationCleanupPending | None:
         """
         Process a file with status tracking and deduplication.
 
@@ -4733,6 +5408,12 @@ class DocumentProcessor:
         pre_ingest_status: Optional[str] = None
         pre_ingest_file_hash: Optional[str] = None
         prior_generation_disturbed = False
+        deferred = False
+        superseded_cleanup = False
+        ingest_token = (
+            uuid4().hex if issubclass(type(self.vector_store), VectorStore)
+            else None
+        )
         async with self._write_session() as conn:
             # Check for duplicates
             duplicate = self._check_duplicate(file_hash, conn, vault_id)
@@ -4781,6 +5462,23 @@ class DocumentProcessor:
                 raise IngestCancelledError(
                     f"Ingest cancelled before processing started (file_id={file_id})",
                     file_id=file_id,
+                )
+            if ingest_token is not None:
+                old_cleanup_tokens = conn.execute(
+                    "SELECT vector_ingest_token FROM vector_generation_cleanup_pending "
+                    "WHERE file_id = ?",
+                    (file_id,),
+                ).fetchall()
+                superseded_cleanup = bool(old_cleanup_tokens)
+                for (old_token,) in old_cleanup_tokens:
+                    self._settle_cleanup_attempt(conn, file_id, old_token, "error")
+                conn.execute(
+                    "UPDATE files SET vector_ingest_token = ? WHERE id = ? AND vault_id = ?",
+                    (ingest_token, file_id, vault_id),
+                )
+                conn.execute(
+                    "DELETE FROM vector_generation_cleanup_pending WHERE file_id = ?",
+                    (file_id,),
                 )
             # Clear stale failed-chunk records from a prior partial-failure ingest
             # (Issue #396). Idempotent re-ingest must not accumulate stale rows.
@@ -5193,7 +5891,12 @@ class DocumentProcessor:
                     await self.vector_store.init_table(embedding_dim)
                     _add_elapsed_ms(stage_timings, "vector_write_ms", stage_started_at)
 
-                    if settings.reupload_safe_order:
+                    if ingest_token is not None:
+                        vector_timings, deferred = await self._write_live_generation(
+                            records, file_id, vault_id, ingest_token, file_hash
+                        )
+                        _merge_vector_timings(stage_timings, vector_timings)
+                    elif settings.reupload_safe_order:
                         # Safe re-upload: insert new generation first, then delete old (Issue #13)
                         # Step 1+2: Insert new-generation chunks (hash-prefixed IDs);
                         # the generation prefix makes a same-hash reprocess a
@@ -5273,6 +5976,13 @@ class DocumentProcessor:
                             )
                         raise
                     async with self._write_session() as _pub_conn:
+                        if ingest_token is not None:
+                            self._prepare_ingest_publication(
+                                _pub_conn, file_id, vault_id, ingest_token, deferred=deferred,
+                                chunks=chunks, document_text=document_text,
+                                chunks_failed_count=chunks_failed_count,
+                                partial_status="indexed", file_path=file_path, file_hash=file_hash,
+                            )
                         self._publish_artifacts(
                             file_id,
                             vault_id,
@@ -5280,7 +5990,15 @@ class DocumentProcessor:
                             parsed,
                             conn=_pub_conn,
                             materialized=_materialized,
+                            **({"require_publish": True} if deferred else {}),
+                            **({"settle_cleanup_handoff": settle_cleanup_handoff}
+                               if deferred and settle_cleanup_handoff is not None else {}),
                         )
+                        if ingest_token is not None:
+                            _pub_conn.commit()
+        except _IngestSuperseded:
+            logger.info("Ingest ownership superseded for file_id=%s", file_id)
+            return None
         except IngestCancelledError:
             # issue #783: a user cancellation is not a failure — never write
             # status='error' over the terminal 'cancelled'; the transport's
@@ -5337,8 +6055,29 @@ class DocumentProcessor:
                     # drop them; the pre-attempt counters are unrecoverable
                     # (the ingest start deleted the ledger), so the restored
                     # row reports zero remaining chunks.
-                    restored = (
-                        conn.execute(
+                    if ingest_token:
+                        restored = conn.execute(
+                            "UPDATE files SET status = ?, file_hash = ?, "
+                            "chunks_failed = 0, partial_embeddings = 0, "
+                            "error_message = ?, modified_at = ?, phase = ?, "
+                            "phase_message = ?, progress_percent = NULL, "
+                            "processed_units = NULL, total_units = NULL, "
+                            "unit_label = NULL WHERE id = ? "
+                            "AND status IN ('pending', 'processing') "
+                            "AND vector_ingest_token = ?",
+                            (
+                                pre_ingest_status,
+                                pre_ingest_file_hash,
+                                safe_error,
+                                datetime.now(UTC).isoformat(),
+                                PHASE_INDEXED,
+                                "Previous index retained after an ingest error",
+                                file_id,
+                                ingest_token,
+                            ),
+                        ).rowcount > 0
+                    else:
+                        restored = conn.execute(
                             "UPDATE files SET status = ?, file_hash = ?, "
                             "chunks_failed = 0, partial_embeddings = 0, "
                             "error_message = ?, modified_at = ? WHERE id = ? "
@@ -5350,9 +6089,7 @@ class DocumentProcessor:
                                 datetime.now(UTC).isoformat(),
                                 file_id,
                             ),
-                        ).rowcount
-                        > 0
-                    )
+                        ).rowcount > 0
                     if restored:
                         conn.execute(
                             "DELETE FROM failed_chunks WHERE file_id = ?",
@@ -5369,17 +6106,29 @@ class DocumentProcessor:
                     # clear_progress (not set_phase): a terminal row must not
                     # keep the aborted attempt's in-flight progress counters
                     # (PRR-016).
-                    await clear_progress(
-                        self.pool,
-                        file_id,
-                        phase=PHASE_INDEXED,
-                        phase_message="Last ingest attempt failed before "
-                        "replacing the index; the previous version remains "
-                        "searchable",
-                    )
+                    if ingest_token is None:
+                        await clear_progress(
+                            self.pool,
+                            file_id,
+                            phase=PHASE_INDEXED,
+                            phase_message="Last ingest attempt failed before "
+                            "replacing the index; the previous version remains "
+                            "searchable",
+                        )
                     raise
             # Phase 3: Update status to error on failure
             # Get connection again to update error status
+            if ingest_token is not None:
+                async with self._write_session() as conn:
+                    conn.execute(
+                        "UPDATE files SET status = 'error', phase = 'error', "
+                        "error_message = ?, phase_message = ?, progress_percent = NULL, "
+                        "modified_at = ? WHERE id = ? AND vector_ingest_token = ? "
+                        "AND status = 'processing'",
+                        (safe_error, safe_error, datetime.now(UTC).isoformat(), file_id, ingest_token),
+                    )
+                    conn.commit()
+                raise
             async with self._write_session() as conn:
                 self._update_status(file_id, "error", conn, error_message=safe_error)
                 conn.commit()
@@ -5393,6 +6142,18 @@ class DocumentProcessor:
                 percent=None,
             )
             raise
+
+        if deferred:
+            return GenerationCleanupPending(
+                file_id, job_completed=settle_cleanup_handoff is not None
+            )
+        if superseded_cleanup and not prior_generation_disturbed:
+            async with self._write_session() as conn:
+                self._settle_generation_cleanup_error(
+                    conn, file_id, ingest_token, "Replacement chunks are unavailable. Retry indexing."
+                )
+                conn.commit()
+            raise VectorStoreError("Replacement chunks are unavailable")
 
         # Phase 3: Final DB operations - shared success finalization (status
         # write incl. the partial_embeddings marker, parsed_text + gated wiki
@@ -5408,6 +6169,7 @@ class DocumentProcessor:
                 document_text=document_text,
                 chunks_failed_count=chunks_failed_count,
                 embeddings=chunk_embeddings,
+                **({"ingest_token": ingest_token} if ingest_token is not None else {}),
             )
         except sqlite3.IntegrityError as exc:
             # issue #1112 finalization race backstop — the same fenced
@@ -5418,7 +6180,8 @@ class DocumentProcessor:
             # settle the files row — without this arm a race loser could
             # strand in 'processing'.
             await self._settle_duplicate_finalize_race(
-                file_id, exc, generation_hash=file_hash
+                file_id, exc, generation_hash=file_hash,
+                vault_id=vault_id, ingest_token=ingest_token,
             )
         if not finalized:
             logger.info(
@@ -5470,7 +6233,10 @@ class DocumentProcessor:
         retry_context: str = "upload",
         progress_cb: Optional[object] = None,
         require_pending_claim: bool = False,
-    ) -> Optional[ProcessedDocument]:
+        ingest_attempt_id: int | None = None,
+        ingest_job_id: int | None = None,
+        settle_cleanup_handoff: Callable[[sqlite3.Connection, int], bool] | None = None,
+    ) -> ProcessedDocument | GenerationCleanupPending | None:
         """Process a file whose `files` row already exists.
 
         ``retry_context`` distinguishes the two callers for issue #1011's
@@ -5598,7 +6364,23 @@ class DocumentProcessor:
         pre_ingest_status: Optional[str] = None
         pre_ingest_file_hash: Optional[str] = None
         prior_generation_disturbed = False
+        deferred = False
+        superseded_cleanup = False
+        ingest_token = (
+            uuid4().hex if vector_target is None and issubclass(type(self.vector_store), VectorStore)
+            else None
+        )
         async with self._write_session() as conn:
+            if vector_target is not None and issubclass(type(self.vector_store), VectorStore):
+                pending_cleanup = conn.execute(
+                    "SELECT 1 FROM vector_generation_cleanup_pending AS cleanup "
+                    "JOIN files ON files.id = cleanup.file_id "
+                    "AND files.vector_ingest_token = cleanup.vector_ingest_token "
+                    "WHERE files.id = ? AND cleanup.ready_to_finalize = 1",
+                    (file_id,),
+                ).fetchone()
+                if pending_cleanup is not None:
+                    return None
             status_row = conn.execute(
                 "SELECT status, file_hash FROM files WHERE id = ?", (file_id,)
             ).fetchone()
@@ -5629,6 +6411,23 @@ class DocumentProcessor:
                 raise IngestCancelledError(
                     f"Ingest cancelled before processing started (file_id={file_id})",
                     file_id=file_id,
+                )
+            if ingest_token is not None:
+                old_cleanup_tokens = conn.execute(
+                    "SELECT vector_ingest_token FROM vector_generation_cleanup_pending "
+                    "WHERE file_id = ?",
+                    (file_id,),
+                ).fetchall()
+                superseded_cleanup = bool(old_cleanup_tokens)
+                for (old_token,) in old_cleanup_tokens:
+                    self._settle_cleanup_attempt(conn, file_id, old_token, "error")
+                conn.execute(
+                    "UPDATE files SET vector_ingest_token = ? WHERE id = ? AND vault_id = ?",
+                    (ingest_token, file_id, vault_id),
+                )
+                conn.execute(
+                    "DELETE FROM vector_generation_cleanup_pending WHERE file_id = ?",
+                    (file_id,),
                 )
             # Clear stale failed-chunk records from a prior partial-failure ingest
             # (Issue #396). Idempotent re-ingest must not accumulate stale rows.
@@ -6061,7 +6860,12 @@ class DocumentProcessor:
                     await self.vector_store.init_table(embedding_dim, **_target_kwargs)
                     _add_elapsed_ms(stage_timings, "vector_write_ms", stage_started_at)
 
-                    if settings.reupload_safe_order:
+                    if ingest_token is not None:
+                        vector_timings, deferred = await self._write_live_generation(
+                            records, file_id, vault_id, ingest_token, file_hash
+                        )
+                        _merge_vector_timings(stage_timings, vector_timings)
+                    elif settings.reupload_safe_order:
                         # The generation prefix makes a same-hash reprocess a
                         # no-op instead of a duplicate append (issue #693);
                         # with a rebuild target the guard runs against the
@@ -6145,6 +6949,14 @@ class DocumentProcessor:
                             )
                         raise
                     async with self._write_session() as _pub_conn:
+                        if ingest_token is not None:
+                            self._prepare_ingest_publication(
+                                _pub_conn, file_id, vault_id, ingest_token, deferred=deferred,
+                                chunks=chunks, document_text=document_text,
+                                chunks_failed_count=chunks_failed_count,
+                                partial_status="partial", file_path=file_path, file_hash=file_hash,
+                                ingest_attempt_id=ingest_attempt_id, ingest_job_id=ingest_job_id,
+                            )
                         self._publish_artifacts(
                             file_id,
                             vault_id,
@@ -6152,7 +6964,15 @@ class DocumentProcessor:
                             parsed,
                             conn=_pub_conn,
                             materialized=_materialized,
+                            **({"require_publish": True} if deferred else {}),
+                            **({"settle_cleanup_handoff": settle_cleanup_handoff}
+                               if deferred and settle_cleanup_handoff is not None else {}),
                         )
+                        if ingest_token is not None:
+                            _pub_conn.commit()
+        except _IngestSuperseded:
+            logger.info("Ingest ownership superseded for file_id=%s", file_id)
+            return None
         except IngestCancelledError:
             # issue #783: a user cancellation is not a failure — never write
             # status='error' over the terminal 'cancelled'; the transport's
@@ -6178,22 +6998,40 @@ class DocumentProcessor:
                 "error",
             ):
                 async with self._write_session() as conn:
-                    conn.execute(
-                        "UPDATE files SET status = ? WHERE id = ? "
-                        "AND status = 'processing'",
-                        (pre_ingest_status, file_id),
-                    )
+                    if not ingest_token:
+                        conn.execute(
+                            "UPDATE files SET status = ? WHERE id = ? "
+                            "AND status = 'processing'",
+                            (pre_ingest_status, file_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE files SET status = ? WHERE id = ? "
+                            "AND status = 'processing' AND vector_ingest_token = ? "
+                            "AND NOT EXISTS (SELECT 1 FROM "
+                            "vector_generation_cleanup_pending AS cleanup "
+                            "WHERE cleanup.file_id = files.id "
+                            "AND cleanup.vector_ingest_token = files.vector_ingest_token "
+                            "AND cleanup.ready_to_finalize = 1)",
+                            (pre_ingest_status, file_id, ingest_token),
+                        )
                     conn.commit()
             elif prior_generation_disturbed and retry_context == "reindex":
                 async with self._write_session() as conn:
-                    self._update_status(
-                        file_id,
-                        "error",
-                        conn,
-                        error_message=format_ingest_error(
-                            INGEST_ERROR_REINDEX_INTERRUPTED
-                        ),
-                    )
+                    if ingest_token is None:
+                        self._update_status(
+                            file_id, "error", conn,
+                            error_message=format_ingest_error(INGEST_ERROR_REINDEX_INTERRUPTED),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE files SET status = 'error', error_message = ? "
+                            "WHERE id = ? AND vector_ingest_token = ? AND status = 'processing' "
+                            "AND NOT EXISTS (SELECT 1 FROM vector_generation_cleanup_pending AS cleanup "
+                            "WHERE cleanup.file_id = files.id AND cleanup.vector_ingest_token = files.vector_ingest_token "
+                            "AND cleanup.ready_to_finalize = 1)",
+                            (format_ingest_error(INGEST_ERROR_REINDEX_INTERRUPTED), file_id, ingest_token),
+                        )
                     conn.commit()
             logger.info(
                 "Existing-file ingestion cancelled for file_id=%s "
@@ -6329,8 +7167,29 @@ class DocumentProcessor:
                     # issue #704 review (PRR-004): restore the CONTENT hash
                     # too and drop the aborted attempt's foreign ledger —
                     # same rationale as the process_file restore block.
-                    restored = (
-                        conn.execute(
+                    if ingest_token:
+                        restored = conn.execute(
+                            "UPDATE files SET status = ?, file_hash = ?, "
+                            "chunks_failed = 0, partial_embeddings = 0, "
+                            "error_message = ?, modified_at = ?, phase = ?, "
+                            "phase_message = ?, progress_percent = NULL, "
+                            "processed_units = NULL, total_units = NULL, "
+                            "unit_label = NULL WHERE id = ? "
+                            "AND status IN ('pending', 'processing') "
+                            "AND vector_ingest_token = ?",
+                            (
+                                pre_ingest_status,
+                                pre_ingest_file_hash,
+                                safe_error,
+                                datetime.now(UTC).isoformat(),
+                                PHASE_INDEXED,
+                                "Previous index retained after an ingest error",
+                                file_id,
+                                ingest_token,
+                            ),
+                        ).rowcount > 0
+                    else:
+                        restored = conn.execute(
                             "UPDATE files SET status = ?, file_hash = ?, "
                             "chunks_failed = 0, partial_embeddings = 0, "
                             "error_message = ?, modified_at = ? WHERE id = ? "
@@ -6342,9 +7201,7 @@ class DocumentProcessor:
                                 datetime.now(UTC).isoformat(),
                                 file_id,
                             ),
-                        ).rowcount
-                        > 0
-                    )
+                        ).rowcount > 0
                     if restored:
                         conn.execute(
                             "DELETE FROM failed_chunks WHERE file_id = ?",
@@ -6359,15 +7216,27 @@ class DocumentProcessor:
                         file_id,
                         pre_ingest_status,
                     )
-                    await clear_progress(
-                        self.pool,
-                        file_id,
-                        phase=PHASE_INDEXED,
-                        phase_message="Last re-ingest attempt failed before "
-                        "replacing the index; the previous version remains "
-                        "searchable",
-                    )
+                    if ingest_token is None:
+                        await clear_progress(
+                            self.pool,
+                            file_id,
+                            phase=PHASE_INDEXED,
+                            phase_message="Last re-ingest attempt failed before "
+                            "replacing the index; the previous version remains "
+                            "searchable",
+                        )
                     raise
+            if ingest_token is not None:
+                async with self._write_session() as conn:
+                    conn.execute(
+                        "UPDATE files SET status = 'error', phase = 'error', "
+                        "error_message = ?, phase_message = ?, progress_percent = NULL, "
+                        "modified_at = ? WHERE id = ? AND vector_ingest_token = ? "
+                        "AND status = 'processing'",
+                        (safe_error, safe_error, datetime.now(UTC).isoformat(), file_id, ingest_token),
+                    )
+                    conn.commit()
+                raise
             async with self._write_session() as conn:
                 self._update_status(file_id, "error", conn, error_message=safe_error)
                 conn.commit()
@@ -6379,6 +7248,18 @@ class DocumentProcessor:
                 percent=None,
             )
             raise
+
+        if deferred:
+            return GenerationCleanupPending(
+                file_id, job_completed=settle_cleanup_handoff is not None
+            )
+        if superseded_cleanup and not prior_generation_disturbed:
+            async with self._write_session() as conn:
+                self._settle_generation_cleanup_error(
+                    conn, file_id, ingest_token, "Replacement chunks are unavailable. Retry indexing."
+                )
+                conn.commit()
+            raise VectorStoreError("Replacement chunks are unavailable")
 
         # Mark indexed (or 'partial' — the upload path's truthful partial
         # status, see the helper docstring) via the shared finalization
@@ -6394,6 +7275,7 @@ class DocumentProcessor:
                 document_text=document_text,
                 chunks_failed_count=chunks_failed_count,
                 embeddings=chunk_embeddings,
+                **({"ingest_token": ingest_token} if ingest_token is not None else {}),
                 partial_final_status="partial",
                 vector_target=vector_target,
             )
@@ -6402,7 +7284,8 @@ class DocumentProcessor:
             # same fenced settlement its process_file twin applies). The
             # loser wrote to vector_target when one was carried (#1131).
             await self._settle_duplicate_finalize_race(
-                file_id, exc, vector_target=vector_target, generation_hash=file_hash
+                file_id, exc, vector_target=vector_target, generation_hash=file_hash,
+                vault_id=vault_id, ingest_token=ingest_token,
             )
         if not finalized:
             logger.info(

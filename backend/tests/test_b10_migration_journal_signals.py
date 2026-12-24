@@ -26,6 +26,7 @@ from app.models import database as app_database  # noqa: E402
 from app.models.database import (  # noqa: E402
     migrate_add_chat_turn_columns,
     migrate_add_files_content_fts,
+    migrate_add_kms_content_edit_marker,
     migrate_add_wiki_claims_unique_claim_text,
     run_migrations,
 )
@@ -144,6 +145,44 @@ def test_begin_immediate_lock_error_records_terminal_failed_row(tmp_path):
         " AND phase = 'failed'",
     ) - snapshot
     assert new_failed == 1
+
+
+@pytest.mark.parametrize("statement", ["BEGIN IMMEDIATE", "UPDATE kms_entries"])
+def test_kms_marker_migration_rolls_back_and_journals_failure(tmp_path, monkeypatch, statement):
+    db = str(tmp_path / "kms-legacy.db")
+    original_connect = sqlite3.connect
+    conn = original_connect(db)
+    try:
+        conn.execute(
+            "CREATE TABLE kms_entries ("
+            "id INTEGER PRIMARY KEY, source_type TEXT, "
+            "updated_at TEXT, last_compiled_at TEXT)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            app_database.sqlite3,
+            "connect",
+            lambda *args, **kwargs: _FailOnceProxy(
+                original_connect(*args, **kwargs), statement, "injected migration failure"
+            ),
+        )
+        with pytest.raises(sqlite3.OperationalError, match="injected migration failure"):
+            migrate_add_kms_content_edit_marker(db)
+
+    conn = original_connect(db)
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(kms_entries)")}
+        assert "content_edited_by_user" not in columns
+        assert conn.execute(
+            "SELECT phase, outcome FROM migration_journal WHERE migration_name = ?",
+            ("migrate_add_kms_content_edit_marker",),
+        ).fetchall() == [("failed", "error")]
+    finally:
+        conn.close()
 
 
 def test_failed_row_survives_two_clean_boots_in_startup_summary(tmp_path):

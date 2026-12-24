@@ -724,6 +724,9 @@ CREATE TABLE IF NOT EXISTS files (
     supersedes_file_id INTEGER,
     ingestion_version INTEGER DEFAULT 1,
     active_generation_hash TEXT,
+    -- Current owner token for generation-scoped stale-vector cleanup (issue #1500).
+    -- Nullable for legacy rows and operations without an active ingest token.
+    vector_ingest_token TEXT,
     -- Phase-aware progress (status stays in the canonical enum above —
     -- pending/processing/indexed/partial/error; async/queued/parsing/chunking/
     -- embedding live in `phase`).
@@ -1467,6 +1470,7 @@ CREATE TABLE IF NOT EXISTS kms_entries (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_compiled_at TIMESTAMP,
+    content_edited_by_user INTEGER NOT NULL DEFAULT 0,
     UNIQUE(vault_id, slug)
 );
 
@@ -2064,6 +2068,7 @@ def run_migrations(sqlite_path: str) -> None:
     migrate_add_wiki_jobs_retry_count(sqlite_path)
     migrate_add_draft_jobs_lease_columns(sqlite_path)
     migrate_add_kms_tables(sqlite_path)
+    migrate_add_kms_content_edit_marker(sqlite_path)
     migrate_add_kms_refs(sqlite_path)
     migrate_add_chat_turn_columns(sqlite_path)
     migrate_add_quality_reports(sqlite_path)
@@ -2143,6 +2148,9 @@ def run_migrations(sqlite_path: str) -> None:
     # rebuild itself does not recreate that index — matching
     # migrate_widen_files_status's deferral semantics).
     migrate_add_files_status_cancelled(sqlite_path)
+    # Issue #1500: run after files rebuild migrations so the nullable token
+    # column survives upgrades; cleanup rows cascade with their owning file.
+    migrate_add_vector_generation_cleanup(sqlite_path)
     # Per-turn stream event log (issue #555) — the replay source for resumable
     # SSE chat streams. Registered last: purely additive table, no rebuilds.
     migrate_add_chat_stream_events(sqlite_path)
@@ -3786,6 +3794,138 @@ def migrate_add_draft_jobs_lease_columns(sqlite_path: str) -> None:
         conn.close()
 
 
+def migrate_add_kms_content_edit_marker(sqlite_path: str) -> None:
+    """Protect legacy document entries that may contain a manual text edit."""
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        # Keep the existence check, DDL and backfill under the same write lock.
+        # On later boots a status-only save must never trigger this backfill.
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(kms_entries)")}
+        if "content_edited_by_user" not in columns:
+            conn.execute(
+                "ALTER TABLE kms_entries ADD COLUMN content_edited_by_user "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+            # Legacy updates did not distinguish text edits from status and
+            # tag changes. A matching, demonstrably current source can identify
+            # metadata-only saves; preserve every row without that evidence.
+            unchanged_count = 0
+            conn.execute(
+                "CREATE TEMP TABLE kms_legacy_unchanged_entry_ids (id INTEGER PRIMARY KEY)"
+            )
+            required_entry_columns = {
+                "vault_id", "file_id", "title", "body", "summary", "source_type",
+                "updated_at", "last_compiled_at",
+            }
+            required_file_columns = {
+                "id", "vault_id", "file_name", "parsed_text", "processed_at", "modified_at",
+            }
+            file_columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if required_entry_columns <= columns and required_file_columns <= file_columns:
+                try:
+                    source_rows = conn.execute(
+                        """SELECT k.id, k.file_id, k.title, k.body, k.summary,
+                                  f.file_name, f.parsed_text
+                           FROM kms_entries AS k
+                           JOIN files AS f
+                             ON f.id = k.file_id AND f.vault_id = k.vault_id
+                           WHERE k.source_type = 'document'
+                             AND k.last_compiled_at IS NOT NULL
+                             AND k.updated_at > k.last_compiled_at
+                             AND julianday(k.updated_at) > julianday(k.last_compiled_at)
+                             AND julianday(f.processed_at) <= julianday(k.last_compiled_at)
+                             AND julianday(f.modified_at) <= julianday(k.last_compiled_at)"""
+                    )
+                except sqlite3.Error as source_error:
+                    # Missing or unreadable legacy source evidence cannot prove
+                    # that an entry is unchanged, so leave it protected below.
+                    logger.warning(
+                        "KMS legacy edit backfill could not read source evidence (%s)",
+                        type(source_error).__name__,
+                    )
+                else:
+                    entry_summary_fn = None
+                    source_read_error = None
+                    while True:
+                        try:
+                            source_row = source_rows.fetchone()
+                        except sqlite3.Error as source_error:
+                            source_read_error = source_error
+                            break
+                        if source_row is None:
+                            break
+                        (
+                            entry_id,
+                            file_id,
+                            title,
+                            body,
+                            summary,
+                            file_name,
+                            parsed_text,
+                        ) = source_row
+                        if not isinstance(parsed_text, str) or not parsed_text.strip():
+                            continue
+                        if title != (file_name or f"Document {file_id}") or body != parsed_text:
+                            continue
+                        if entry_summary_fn is None:
+                            from app.services.content_classifiers import entry_summary
+
+                            entry_summary_fn = entry_summary
+                        if summary == entry_summary_fn(parsed_text):
+                            conn.execute(
+                                "INSERT INTO kms_legacy_unchanged_entry_ids (id) VALUES (?)",
+                                (entry_id,),
+                            )
+                            unchanged_count += 1
+                    if source_read_error is not None:
+                        logger.warning(
+                            "KMS legacy edit backfill could not read source evidence (%s)",
+                            type(source_read_error).__name__,
+                        )
+                        conn.execute("DELETE FROM kms_legacy_unchanged_entry_ids")
+                        unchanged_count = 0
+            protected = conn.execute(
+                """UPDATE kms_entries
+                   SET content_edited_by_user = 1
+                   WHERE source_type = 'document'
+                     AND (
+                         last_compiled_at IS NULL
+                         OR updated_at IS NULL
+                         OR updated_at > last_compiled_at
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM kms_legacy_unchanged_entry_ids AS unchanged
+                         WHERE unchanged.id = kms_entries.id
+                     )"""
+            ).rowcount
+            record_migration_outcome(
+                conn,
+                migration_name="migrate_add_kms_content_edit_marker",
+                phase="succeeded",
+                outcome="ok",
+                detail=(
+                    f"protected legacy document entries: {protected}; "
+                    f"confirmed unchanged: {unchanged_count}"
+                ),
+            )
+        conn.commit()
+    except Exception as exc:
+        # Roll back the schema and data changes before committing a failure row.
+        conn.rollback()
+        record_migration_outcome(
+            conn,
+            migration_name="migrate_add_kms_content_edit_marker",
+            phase="failed",
+            outcome="error",
+            detail=type(exc).__name__,
+        )
+        conn.commit()
+        raise
+    finally:
+        conn.close()
+
+
 def migrate_add_kms_tables(sqlite_path: str) -> None:
     """
     Migration: Add KMS / Knowledge Management tables for existing databases.
@@ -3817,6 +3957,7 @@ def migrate_add_kms_tables(sqlite_path: str) -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 last_compiled_at TIMESTAMP,
+                content_edited_by_user INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(vault_id, slug)
             );
 
@@ -4562,6 +4703,48 @@ def migrate_add_vector_delete_pending(sqlite_path: str) -> None:
         conn.close()
 
 
+def migrate_add_vector_generation_cleanup(sqlite_path: str) -> None:
+    """Add generation-scoped stale-vector cleanup state (issue #1500).
+
+    The file owner FK invalidates live cleanup intents in the same transaction
+    as document deletion. Legacy whole-file tombstones remain unbound and intact.
+    """
+    conn = sqlite3.connect(sqlite_path, timeout=MIGRATION_CONNECT_TIMEOUT_SECONDS)
+    try:
+        file_cols = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+        if "vector_ingest_token" not in file_cols:
+            conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
+
+        tombstone_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(vector_delete_pending)")
+        }
+        if "vector_ingest_token" not in tombstone_cols:
+            conn.execute(
+                "ALTER TABLE vector_delete_pending ADD COLUMN vector_ingest_token TEXT"
+            )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS vector_generation_cleanup_pending (
+                file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+                vault_id INTEGER NOT NULL,
+                vector_ingest_token TEXT NOT NULL,
+                keep_prefix TEXT NOT NULL,
+                live_identity TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                ready_to_finalize INTEGER NOT NULL DEFAULT 0,
+                target_status TEXT,
+                chunk_count INTEGER,
+                chunks_failed INTEGER,
+                parsed_text TEXT,
+                enrichment_payload TEXT,
+                ingest_attempt_id INTEGER
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def migrate_add_failed_chunks_table(sqlite_path: str) -> None:
     """Migration: add failed_chunks table for chunk-scoped retry (Issue #396).
 
@@ -5297,6 +5480,9 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
         # outcome.
         try:
             conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "vector_ingest_token" not in columns:
+                conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
             # Drop the FTS triggers first — they reference files by name and
             # would fire on the copy below.
             for trig in (
@@ -5336,6 +5522,7 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     supersedes_file_id INTEGER,
                     ingestion_version INTEGER DEFAULT 1,
                     active_generation_hash TEXT,
+                    vector_ingest_token TEXT,
                     phase TEXT,
                     phase_message TEXT,
                     progress_percent REAL,
@@ -5364,7 +5551,8 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5379,7 +5567,8 @@ def migrate_widen_files_status(sqlite_path: str) -> None:
                     error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5649,6 +5838,9 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
         # journaled as a terminal failed outcome.
         try:
             conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
+            if "vector_ingest_token" not in columns:
+                conn.execute("ALTER TABLE files ADD COLUMN vector_ingest_token TEXT")
             for trig in (
                 "files_search_fts_insert",
                 "files_search_fts_delete",
@@ -5686,6 +5878,7 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     supersedes_file_id INTEGER,
                     ingestion_version INTEGER DEFAULT 1,
                     active_generation_hash TEXT,
+                    vector_ingest_token TEXT,
                     phase TEXT,
                     phase_message TEXT,
                     progress_percent REAL,
@@ -5715,7 +5908,8 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,
@@ -5728,7 +5922,8 @@ def migrate_add_files_status_cancelled(sqlite_path: str) -> None:
                     status, error_message,
                     source, email_subject, email_sender, created_at, processed_at,
                     modified_at, document_date, supersedes_file_id,
-                    ingestion_version, active_generation_hash, phase,
+                    ingestion_version, active_generation_hash, vector_ingest_token,
+                    phase,
                     phase_message, progress_percent, processed_units,
                     total_units, unit_label, phase_started_at,
                     processing_started_at, wiki_pending, enrichment_status,

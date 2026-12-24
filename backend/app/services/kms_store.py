@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from app.config import settings
+from app.services.document_retrieval import superseded_file_ids_for
 from app.services.fts_query import FTS_CANDIDATE_CAP, build_kms_fts_query
 from app.services.job_lease import (
     ensure_jobs_schema,
@@ -30,6 +31,11 @@ from app.services.wiki_store import (
 )
 
 KMS_QUEUE = "kms"
+
+_VISIBLE_SOURCE = (
+    "(e.source_type != 'document' OR e.file_id IS NULL "
+    "OR e.file_id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?)))"
+)
 
 # ---------------------------------------------------------------------------
 # DTO dataclasses
@@ -262,8 +268,12 @@ class KMSStore:
         search: Optional[str] = None,
         page: int = 1,
         per_page: int = 50,
+        *,
+        current_only: bool = False,
     ) -> list[KMSEntry]:
         offset = (page - 1) * per_page
+        hidden = superseded_file_ids_for(self._db, vault_id) if current_only else set()
+        hidden_file_ids_json = json.dumps(sorted(hidden))
         params: list[Any] = []
         # Issue #1002: the list path never materializes a full body — a
         # multi-megabyte compiled spreadsheet body would otherwise ship in
@@ -277,7 +287,9 @@ class KMSStore:
             "created_at, updated_at, last_compiled_at"
         )
         if search:
-            ids = self._fts_entry_ids(search, vault_id, status=status, tag=tag)
+            ids = self._fts_entry_ids(
+                search, vault_id, status=status, tag=tag, hidden_file_ids_json=hidden_file_ids_json
+            )
             if not ids:
                 return []
             placeholders = ",".join("?" * len(ids))
@@ -286,7 +298,10 @@ class KMSStore:
         else:
             where = "vault_id = ?"
             params = [vault_id]
-        sql = f"SELECT {columns} FROM kms_entries WHERE {where}"
+        sql = f"SELECT {columns} FROM kms_entries AS e WHERE {where}"
+        if hidden:
+            sql += f" AND {_VISIBLE_SOURCE}"
+            params.append(hidden_file_ids_json)
         if status:
             sql += " AND status = ?"
             params.append(status)
@@ -306,18 +321,27 @@ class KMSStore:
         status: Optional[str] = None,
         tag: Optional[str] = None,
         search: Optional[str] = None,
+        *,
+        current_only: bool = False,
     ) -> int:
+        hidden = superseded_file_ids_for(self._db, vault_id) if current_only else set()
+        hidden_file_ids_json = json.dumps(sorted(hidden))
         params: list[Any] = []
         if search:
-            ids = self._fts_entry_ids(search, vault_id, status=status, tag=tag)
+            ids = self._fts_entry_ids(
+                search, vault_id, status=status, tag=tag, hidden_file_ids_json=hidden_file_ids_json
+            )
             if not ids:
                 return 0
             placeholders = ",".join("?" * len(ids))
-            sql = f"SELECT COUNT(*) FROM kms_entries WHERE id IN ({placeholders}) AND vault_id = ?"
+            sql = f"SELECT COUNT(*) FROM kms_entries AS e WHERE id IN ({placeholders}) AND vault_id = ?"
             params = [*ids, vault_id]
         else:
-            sql = "SELECT COUNT(*) FROM kms_entries WHERE vault_id = ?"
+            sql = "SELECT COUNT(*) FROM kms_entries AS e WHERE vault_id = ?"
             params = [vault_id]
+        if hidden:
+            sql += f" AND {_VISIBLE_SOURCE}"
+            params.append(hidden_file_ids_json)
         if status:
             sql += " AND status = ?"
             params.append(status)
@@ -346,10 +370,35 @@ class KMSStore:
         elif "title" in updates:
             updates["slug"] = self._unique_slug(vault_id, updates["title"], exclude_id=entry_id)
         updates["updated_at"] = datetime.utcnow().isoformat()
-        set_clause = ", ".join(f"{k} = ?" for k in updates)
-        values = list(updates.values()) + [entry_id, vault_id]
+        assignments = [f"{field} = ?" for field in updates]
+        values = list(updates.values())
+
+        changes = []
+        for field in ("title", "body", "summary"):
+            if field not in updates:
+                continue
+            if field == "summary":
+                # The API renders a stored NULL summary as an empty string.
+                changes.append("COALESCE(summary, '') IS NOT COALESCE(?, '')")
+            else:
+                changes.append(f"{field} IS NOT ?")
+            values.append(updates[field])
+
+        if changes:
+            # Compare text against the row being updated so a concurrent edit
+            # cannot race a separate read of whether we should protect it.
+            changed_text = " OR ".join(changes)
+            assignments.append(
+                "content_edited_by_user = CASE "
+                f"WHEN source_type = 'document' AND ({changed_text}) THEN 1 "
+                "ELSE content_edited_by_user END"
+            )
+        set_clause = ", ".join(assignments)
+        values.extend((entry_id, vault_id))
+        # The assignments use allowlisted columns and fixed SQL; all values are bound.
         cur = self._db.execute(
-            f"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?", values
+            f"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?",  # nosec B608
+            values,
         )
         if cur.rowcount == 0:
             # The 0-row UPDATE opened an implicit transaction on a
@@ -393,26 +442,29 @@ class KMSStore:
     ) -> KMSEntry:
         """Create or update the document-sourced entry for a file (idempotent).
 
-        Used by the compile-on-ingest hook. Preserves a user-chosen status and
-        tags on re-compile; only refreshes title/body/summary and bumps
-        last_compiled_at.
+        Used by the compile-on-ingest hook. Refreshes generated text while
+        preserving user edits, status and tags. Records every compile.
         """
         now = datetime.utcnow().isoformat()
         existing_id = self.get_entry_by_file(vault_id, file_id, source_type="document")
         if existing_id is not None:
-            self._db.execute(
+            refreshed = self._db.execute(
                 """UPDATE kms_entries
-                   SET title = ?, body = ?, summary = ?, updated_at = ?, last_compiled_at = ?
-                   WHERE id = ?""",
+                   SET title = CASE WHEN content_edited_by_user = 0 THEN ? ELSE title END,
+                       body = CASE WHEN content_edited_by_user = 0 THEN ? ELSE body END,
+                       summary = CASE WHEN content_edited_by_user = 0 THEN ? ELSE summary END,
+                       updated_at = CASE WHEN content_edited_by_user = 0 THEN ? ELSE updated_at END,
+                       last_compiled_at = ?
+                   WHERE id = ?
+                   RETURNING content_edited_by_user""",
                 (title, body, summary, now, now, existing_id),
-            )
-            # SPEC section 12.6 (issue #516 DRAFT-025): a recompiled entry body
-            # invalidates Draft Room evidence rows carrying this kms_entry_id.
-            # Best effort, cannot raise; an unchanged body is a no-op via the
-            # hook's own hash guard (mirrors update_entry).
-            from app.services.draft_evidence_freshness import on_kms_entry_changed
+            ).fetchone()
+            if refreshed is not None and not refreshed[0]:
+                # Only a body that actually reached the entry can invalidate
+                # Draft Room evidence for it (SPEC section 12.6).
+                from app.services.draft_evidence_freshness import on_kms_entry_changed
 
-            on_kms_entry_changed(self._db, entry_id=existing_id, new_body=body)
+                on_kms_entry_changed(self._db, entry_id=existing_id, new_body=body)
             self._db.commit()
             return self.get_entry(existing_id)  # type: ignore[return-value]
         slug = self._unique_slug(vault_id, title)
@@ -433,6 +485,7 @@ class KMSStore:
         *,
         status: Optional[str],
         tag: Optional[str],
+        hidden_file_ids_json: str = "[]",
     ) -> list[int]:
         """Return vault-scoped, strictly AND-matched FTS ids.
 
@@ -444,25 +497,26 @@ class KMSStore:
             return []
         try:
             rows = self._db.execute(
-                """
-                SELECT kms_entries_fts.rowid
-                FROM kms_entries_fts
-                JOIN kms_entries e ON e.id = kms_entries_fts.rowid
-                WHERE kms_entries_fts MATCH ? AND e.vault_id = ?
-                  AND (? IS NULL OR e.status = ?)
-                  AND (
-                      ? IS NULL OR EXISTS (
-                          SELECT 1 FROM json_each(
-                              CASE WHEN json_valid(e.tags_json) THEN e.tags_json ELSE '[]' END
-                          ) WHERE value = ?
-                      )
-                  )
-                ORDER BY rank
-                LIMIT ?
-                """,
+                # Fixed source visibility predicate. All values are bound.
+                "SELECT kms_entries_fts.rowid "  # nosec B608
+                "FROM kms_entries_fts "
+                "JOIN kms_entries e ON e.id = kms_entries_fts.rowid "
+                "WHERE kms_entries_fts MATCH ? AND e.vault_id = ? "
+                f"AND {_VISIBLE_SOURCE} "
+                "AND (? IS NULL OR e.status = ?) "
+                "AND ( "
+                "? IS NULL OR EXISTS ( "
+                "SELECT 1 FROM json_each( "
+                "CASE WHEN json_valid(e.tags_json) THEN e.tags_json ELSE '[]' END "
+                ") WHERE value = ? "
+                ") "
+                ") "
+                "ORDER BY rank "
+                "LIMIT ?",
                 (
                     fts_query,
                     vault_id,
+                    hidden_file_ids_json,
                     status or None,
                     status,
                     tag or None,
