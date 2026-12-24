@@ -1222,7 +1222,9 @@ async def search_wiki(
 ):
     await _require_vault_read(evaluate, user, vault_id)
     store = WikiStore(db)
-    results = store.search(vault_id, q, page_type=page_type, status=status, sort_by=sort_by)
+    results = store.search(
+        vault_id, q, page_type=page_type, status=status, sort_by=sort_by, current_only=True
+    )
     return {
         "query": q,
         "pages": [_as_dict(p) for p in results["pages"]],

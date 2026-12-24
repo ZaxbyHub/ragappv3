@@ -75,22 +75,14 @@ def _file_id_in_expr(file_ids: Set[str]) -> str:
     return f"file_id IN ({quoted})"
 
 
-def resolve_metadata_filter(
+def resolve_metadata_file_ids(
     metadata_filter: Any,
     vault_id: Optional[int],
-) -> Optional[str]:
-    """Resolve a filter payload into a LanceDB filter expression.
+) -> Optional[Set[str]]:
+    """Resolve an active metadata filter to file IDs.
 
-    Args:
-        metadata_filter: a ``MetadataFilter`` model, a plain dict with the
-            same fields (validation errors propagate to the caller — unknown
-            fields must never be silently ignored), or ``None``.
-        vault_id: vault scope for every resolution query.
-
-    Returns:
-        ``None`` when no filter was supplied (caller must NOT filter);
-        otherwise a non-empty ``filter_expr`` string — either the resolved
-        ``file_id IN (...)`` set or the zero-match sentinel.
+    None means no effective metadata filter was supplied. An empty set is an
+    active filter with zero matches and must remain distinguishable.
     """
     if metadata_filter is None:
         return None
@@ -107,12 +99,23 @@ def resolve_metadata_filter(
         and not parsed.tags
         and parsed.author is None
     ):
-        # All-None payload is equivalent to no filter (the typed model
-        # guarantees no unknown fields reached this point).
         return None
+    return _resolve_file_ids(parsed, vault_id)
 
-    file_ids = _resolve_file_ids(parsed, vault_id)
-    return _file_id_in_expr(file_ids)
+
+def metadata_file_ids_to_expr(file_ids: Optional[Set[str]]) -> Optional[str]:
+    """Convert resolved file IDs to the established filter expression."""
+    return _file_id_in_expr(file_ids) if file_ids is not None else None
+
+
+def resolve_metadata_filter(
+    metadata_filter: Any,
+    vault_id: Optional[int],
+) -> Optional[str]:
+    """Resolve a filter payload into the established LanceDB expression."""
+    return metadata_file_ids_to_expr(
+        resolve_metadata_file_ids(metadata_filter, vault_id)
+    )
 
 
 def _resolve_file_ids(

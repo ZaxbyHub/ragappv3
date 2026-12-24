@@ -26,6 +26,7 @@ from itertools import combinations
 from typing import Any, List, Optional
 
 from app.config import settings
+from app.services.document_retrieval import superseded_file_ids_for
 from app.services.fts_query import (
     FTS_SNIPPET_MAX_COLUMN_BYTES,
     build_kms_fts_query,
@@ -60,6 +61,7 @@ _STRICT_QUERY = """
     WHERE kms_entries_fts MATCH ?
       AND e.vault_id = ?
       AND e.status IN ('draft', 'published')
+      /* FILE_VISIBILITY */
     ORDER BY rank
     LIMIT ?
 """
@@ -72,6 +74,7 @@ _QUORUM_QUERY = """
         WHERE kms_entries_fts MATCH ?
           AND e.vault_id = ?
           AND e.status IN ('draft', 'published')
+          /* FILE_VISIBILITY */
         ORDER BY rank
         LIMIT ?
     )
@@ -185,7 +188,13 @@ class KMSRetrievalService(DualPoolMixin):
     def __init__(self, pool: Any) -> None:
         self._pool = pool
 
-    def retrieve(self, query: str, vault_id: Optional[int]) -> List[KMSEvidence]:
+    def retrieve(
+        self,
+        query: str,
+        vault_id: Optional[int],
+        *,
+        allowed_file_ids: set[str] | None = None,
+    ) -> List[KMSEvidence]:
         """Return ranked KMSEvidence for the query.
 
         Returns ``[]`` immediately when ``vault_id`` is None or KMS is disabled.
@@ -199,7 +208,14 @@ class KMSRetrievalService(DualPoolMixin):
 
         conn = self._acquire()
         try:
-            return self._retrieve_sync(conn, fts_query, vault_id)
+            superseded_file_ids = superseded_file_ids_for(conn, vault_id)
+            return self._retrieve_sync(
+                conn,
+                fts_query,
+                vault_id,
+                allowed_file_ids=allowed_file_ids,
+                superseded_file_ids=superseded_file_ids,
+            )
         except Exception as exc:  # pragma: no cover — defensive
             logger.warning("KMS retrieval failed: %s", exc, exc_info=True)
             return []
@@ -213,26 +229,74 @@ class KMSRetrievalService(DualPoolMixin):
         vault_id: int,
         *,
         quorum_query: str = "",
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> list[sqlite3.Row]:
         """Run one ranked read under the same vault, status and snippet bounds."""
+        hidden = superseded_file_ids or set()
+        visibility_sql = ""
+        visibility_params = ()
+        if allowed_file_ids is not None:
+            visible_ids = sorted(allowed_file_ids - hidden)
+            if not visible_ids:
+                return []
+            visibility_sql = (
+                "AND e.source_type = 'document' "
+                "AND CAST(e.file_id AS TEXT) IN (SELECT value FROM json_each(?))"
+            )
+            visibility_params = (json.dumps(visible_ids),)
+        elif hidden:
+            visibility_sql = (
+                "AND (e.source_type <> 'document' OR e.file_id IS NULL OR "
+                "CAST(e.file_id AS TEXT) NOT IN (SELECT value FROM json_each(?)))"
+            )
+            visibility_params = (json.dumps(sorted(hidden)),)
         # Issue #1002: byte length still measures oversized columns containing
         # NULs. Skip those snippets and use the summary or bounded body prefix.
         if not quorum_query:
+            query = _STRICT_QUERY.replace("/* FILE_VISIBILITY */", visibility_sql)
             return conn.execute(
-                _STRICT_QUERY, (*_EXCERPT_PARAMS, fts_query, vault_id, _FTS_LIMIT)
+                query,
+                (
+                    *_EXCERPT_PARAMS,
+                    fts_query,
+                    vault_id,
+                    *visibility_params,
+                    _FTS_LIMIT,
+                ),
             ).fetchall()
 
         excerpt_query = " OR ".join(dict.fromkeys(fts_query.split()))
+        query = _QUORUM_QUERY.replace("/* FILE_VISIBILITY */", visibility_sql)
         return conn.execute(
-            _QUORUM_QUERY,
-            (quorum_query, vault_id, _FTS_LIMIT, *_EXCERPT_PARAMS, excerpt_query),
+            query,
+            (
+                quorum_query,
+                vault_id,
+                *visibility_params,
+                _FTS_LIMIT,
+                *_EXCERPT_PARAMS,
+                excerpt_query,
+            ),
         ).fetchall()
 
     def _retrieve_sync(
-        self, conn: sqlite3.Connection, fts_query: str, vault_id: int
+        self,
+        conn: sqlite3.Connection,
+        fts_query: str,
+        vault_id: int,
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> List[KMSEvidence]:
         try:
-            rows = self._query_rows(conn, fts_query, vault_id)
+            rows = self._query_rows(
+                conn,
+                fts_query,
+                vault_id,
+                allowed_file_ids=allowed_file_ids,
+                superseded_file_ids=superseded_file_ids,
+            )
         except sqlite3.OperationalError as exc:
             logger.debug("KMS FTS search error (query=%r): %s", fts_query, exc)
             return []
@@ -243,7 +307,12 @@ class KMSRetrievalService(DualPoolMixin):
                 return []
             try:
                 rows = self._query_rows(
-                    conn, fts_query, vault_id, quorum_query=fallback_query
+                    conn,
+                    fts_query,
+                    vault_id,
+                    quorum_query=fallback_query,
+                    allowed_file_ids=allowed_file_ids,
+                    superseded_file_ids=superseded_file_ids,
                 )
             except sqlite3.OperationalError:
                 logger.debug("KMS FTS fallback search failed", exc_info=True)
