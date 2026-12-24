@@ -1,21 +1,27 @@
 """Verify the full Vitest JSON receipt, including repeated parameterized titles."""
 
+import argparse
 import hashlib
 import json
-import sys
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # Sorted (relative path, ancestor titles, title) multiset at master 62ae798
 # with the restored TranscriptPane test's obsolete SKIPPED suffix removed.
 MEMBERSHIP = "7ed977dfabbc3494750ffed607d545a078f5f9a5c9dfd3470f9fef0d3b8da0cf"
 
 
-def check(report):
+WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")
+
+
+def check(report, root=WINDOWS_ROOT):
     nodes = []
     files = set()
     incomplete = []
     for suite in report["testResults"]:
-        path = PureWindowsPath(suite["name"]).relative_to("C:/src/frontend").as_posix()
+        try:
+            path = type(root)(suite["name"]).relative_to(root).as_posix()
+        except ValueError as exc:
+            raise SystemExit(f"Unexpected Vitest root: {exc}") from exc
         if (
             path in files
             or suite["status"] != "passed"
@@ -24,6 +30,8 @@ def check(report):
             raise SystemExit(f"Duplicate, failed or empty Vitest file: {path}")
         files.add(path)
         for case in suite["assertionResults"]:
+            if case["fullName"] != " ".join([*case["ancestorTitles"], case["title"]]):
+                raise SystemExit(f"Inconsistent Vitest assertion name in {path}")
             nodes.append((path, case["ancestorTitles"], case["title"]))
             if case["status"] != "passed":
                 incomplete.append((path, case["fullName"], case["status"]))
@@ -47,8 +55,16 @@ def check(report):
             raise SystemExit(f"Invalid Vitest {key}, expected {expected}")
     if report.get("success") is not True or len(nodes) < 4240:
         raise SystemExit("Incomplete frontend suite")
-    print(f"frontend files={len(files)} passed={len(nodes)} native_exit=0")
+    print(f"frontend files={len(files)} passed={len(nodes)} membership={MEMBERSHIP}")
 
 
 if __name__ == "__main__":
-    check(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--linux-root", type=PurePosixPath)
+    args = parser.parse_args()
+    data = json.loads(args.report.read_text(encoding="utf-8"))
+    if args.linux_root is None:
+        check(data)
+    else:
+        check(data, args.linux_root)

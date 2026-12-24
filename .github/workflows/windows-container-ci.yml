@@ -113,8 +113,11 @@ jobs:
           docker cp ragapp-frontend:C:\src\frontend\coverage frontend-coverage
           $copyExit = $LASTEXITCODE
           docker rm -f ragapp-frontend | Out-Null
+          $cleanupExit = $LASTEXITCODE
+          Write-Host "frontend_coverage_docker_exit=$nativeExit checkout=$env:GITHUB_SHA attempt=$env:GITHUB_RUN_ATTEMPT"
           if ($nativeExit -ne 0) { exit $nativeExit }
           if ($copyExit -ne 0) { exit $copyExit }
+          if ($cleanupExit -ne 0) { exit $cleanupExit }
           if (-not (Test-Path frontend-coverage/coverage-summary.json -PathType Leaf)) { throw 'Coverage summary missing' }
       - name: Build frontend
         shell: pwsh
@@ -128,8 +131,11 @@ jobs:
           docker cp ragapp-vitest:C:\src\frontend\vitest.json frontend-vitest.json
           $copyExit = $LASTEXITCODE
           docker rm -f ragapp-vitest | Out-Null
+          $cleanupExit = $LASTEXITCODE
+          Write-Host "frontend_docker_exit=$nativeExit checkout=$env:GITHUB_SHA attempt=$env:GITHUB_RUN_ATTEMPT"
           if ($nativeExit -ne 0) { exit $nativeExit }
           if ($copyExit -ne 0) { exit $copyExit }
+          if ($cleanupExit -ne 0) { exit $cleanupExit }
           python -I scripts/ci/windows-container/check_frontend.py frontend-vitest.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: always()
