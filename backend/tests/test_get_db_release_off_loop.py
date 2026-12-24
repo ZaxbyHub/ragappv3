@@ -22,6 +22,7 @@ import asyncio
 import sqlite3
 import threading
 import time
+from contextlib import suppress
 
 import pytest
 from fastapi import Depends, FastAPI
@@ -110,6 +111,7 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
     loop = asyncio.get_running_loop()
     insert_stepping = asyncio.Event()
     insert_outcome: list[BaseException | None] = []
+    insert_worker: asyncio.Task[None] | None = None
 
     def _trace(statement: str) -> None:
         # Called by sqlite3_step on the worker thread with the connection
@@ -129,11 +131,13 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
 
     @app.get("/write")
     async def write(db=Depends(deps.get_db)):
+        nonlocal insert_worker
         db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
         db.set_trace_callback(_trace)
-        # Blocks in SQLite's busy handler (holding the connection mutex)
-        # because ``other`` owns the write lock.
-        await asyncio.to_thread(_insert, db)
+        # Keep a joinable handle to the blocked SQLite write after the ASGI
+        # request is cancelled.
+        insert_worker = asyncio.create_task(asyncio.to_thread(_insert, db))
+        await asyncio.shield(insert_worker)
         return {"ok": True}
 
     other = sqlite3.connect(path)
@@ -147,24 +151,38 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
             await asyncio.sleep(0.01)
             gaps.append(time.monotonic() - start - 0.01)
 
-    tick = asyncio.ensure_future(ticker())
+    tick = asyncio.create_task(ticker())
+    request = asyncio.create_task(app(_scope("/write"), _receive, _send))
     try:
-        request = asyncio.ensure_future(app(_scope("/write"), _receive, _send))
         # The worker is inside sqlite3_step for the INSERT, holding the mutex.
         await asyncio.wait_for(insert_stepping.wait(), timeout=5)
+        assert insert_worker is not None
         returned_before_cancel = bool(insert_outcome)
         gaps.clear()
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
             await request
         released = await _wait_until(lambda: _all_returned(pool), timeout=10)
+        # The queue can report the connection returned before the worker's
+        # outcome is available. Hold the writer lock until the worker exits.
+        await asyncio.wait_for(asyncio.shield(insert_worker), timeout=5)
         # Let the ticker record the tick that spans any stall.
         await asyncio.sleep(0.05)
     finally:
         tick.cancel()
-        other.rollback()
-        other.close()
-        pool.close_all()
+        try:
+            if not request.done():
+                request.cancel()
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(request, timeout=5)
+            if insert_worker is not None and not insert_worker.done():
+                await asyncio.wait_for(asyncio.shield(insert_worker), timeout=5)
+        finally:
+            with suppress(asyncio.CancelledError):
+                await tick
+            other.rollback()
+            other.close()
+            pool.close_all()
 
     assert gaps, "loop ticker never ran"
     assert max(gaps) < _MAX_LOOP_GAP_SECONDS, (
