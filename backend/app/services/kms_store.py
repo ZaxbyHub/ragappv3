@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from app.config import settings
+from app.services.document_retrieval import superseded_file_ids_for
 from app.services.fts_query import FTS_CANDIDATE_CAP, build_kms_fts_query
 from app.services.job_lease import (
     ensure_jobs_schema,
@@ -30,6 +31,11 @@ from app.services.wiki_store import (
 )
 
 KMS_QUEUE = "kms"
+
+_VISIBLE_SOURCE = (
+    "(e.source_type != 'document' OR e.file_id IS NULL "
+    "OR e.file_id NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?)))"
+)
 
 # ---------------------------------------------------------------------------
 # DTO dataclasses
@@ -262,8 +268,12 @@ class KMSStore:
         search: Optional[str] = None,
         page: int = 1,
         per_page: int = 50,
+        *,
+        current_only: bool = False,
     ) -> list[KMSEntry]:
         offset = (page - 1) * per_page
+        hidden = superseded_file_ids_for(self._db, vault_id) if current_only else set()
+        hidden_file_ids_json = json.dumps(sorted(hidden))
         params: list[Any] = []
         # Issue #1002: the list path never materializes a full body — a
         # multi-megabyte compiled spreadsheet body would otherwise ship in
@@ -277,7 +287,9 @@ class KMSStore:
             "created_at, updated_at, last_compiled_at"
         )
         if search:
-            ids = self._fts_entry_ids(search, vault_id, status=status, tag=tag)
+            ids = self._fts_entry_ids(
+                search, vault_id, status=status, tag=tag, hidden_file_ids_json=hidden_file_ids_json
+            )
             if not ids:
                 return []
             placeholders = ",".join("?" * len(ids))
@@ -286,7 +298,10 @@ class KMSStore:
         else:
             where = "vault_id = ?"
             params = [vault_id]
-        sql = f"SELECT {columns} FROM kms_entries WHERE {where}"
+        sql = f"SELECT {columns} FROM kms_entries AS e WHERE {where}"
+        if hidden:
+            sql += f" AND {_VISIBLE_SOURCE}"
+            params.append(hidden_file_ids_json)
         if status:
             sql += " AND status = ?"
             params.append(status)
@@ -306,18 +321,27 @@ class KMSStore:
         status: Optional[str] = None,
         tag: Optional[str] = None,
         search: Optional[str] = None,
+        *,
+        current_only: bool = False,
     ) -> int:
+        hidden = superseded_file_ids_for(self._db, vault_id) if current_only else set()
+        hidden_file_ids_json = json.dumps(sorted(hidden))
         params: list[Any] = []
         if search:
-            ids = self._fts_entry_ids(search, vault_id, status=status, tag=tag)
+            ids = self._fts_entry_ids(
+                search, vault_id, status=status, tag=tag, hidden_file_ids_json=hidden_file_ids_json
+            )
             if not ids:
                 return 0
             placeholders = ",".join("?" * len(ids))
-            sql = f"SELECT COUNT(*) FROM kms_entries WHERE id IN ({placeholders}) AND vault_id = ?"
+            sql = f"SELECT COUNT(*) FROM kms_entries AS e WHERE id IN ({placeholders}) AND vault_id = ?"
             params = [*ids, vault_id]
         else:
-            sql = "SELECT COUNT(*) FROM kms_entries WHERE vault_id = ?"
+            sql = "SELECT COUNT(*) FROM kms_entries AS e WHERE vault_id = ?"
             params = [vault_id]
+        if hidden:
+            sql += f" AND {_VISIBLE_SOURCE}"
+            params.append(hidden_file_ids_json)
         if status:
             sql += " AND status = ?"
             params.append(status)
@@ -461,6 +485,7 @@ class KMSStore:
         *,
         status: Optional[str],
         tag: Optional[str],
+        hidden_file_ids_json: str = "[]",
     ) -> list[int]:
         """Return vault-scoped, strictly AND-matched FTS ids.
 
@@ -472,11 +497,12 @@ class KMSStore:
             return []
         try:
             rows = self._db.execute(
-                """
+                f"""
                 SELECT kms_entries_fts.rowid
                 FROM kms_entries_fts
                 JOIN kms_entries e ON e.id = kms_entries_fts.rowid
                 WHERE kms_entries_fts MATCH ? AND e.vault_id = ?
+                  AND {_VISIBLE_SOURCE}
                   AND (? IS NULL OR e.status = ?)
                   AND (
                       ? IS NULL OR EXISTS (
@@ -491,6 +517,7 @@ class KMSStore:
                 (
                     fts_query,
                     vault_id,
+                    hidden_file_ids_json,
                     status or None,
                     status,
                     tag or None,

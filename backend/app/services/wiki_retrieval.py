@@ -22,7 +22,13 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
+from app.services.document_retrieval import superseded_file_ids_for
 from app.services.store_utils import DualPoolMixin, decode_json_string_list
+from app.services.wiki_source_files import (
+    wiki_claim_source_visibility,
+    wiki_claim_visibility,
+    wiki_page_visibility,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,7 @@ def _chain_conf_or(d: dict, key: str, default: float) -> float:
     """None-aware single-key chain read (first key of the relation chain)."""
     c = d.get(key)
     return float(c) if c is not None else default
+
 
 # ---------------------------------------------------------------------------
 # Stop words to strip from FTS queries
@@ -226,7 +233,13 @@ class WikiRetrievalService(DualPoolMixin):
             )
         self._fts_page_search_max_candidates = max(0, fts_page_search_max_candidates)
 
-    def retrieve(self, query: str, vault_id: Optional[int]) -> List[WikiEvidence]:
+    def retrieve(
+        self,
+        query: str,
+        vault_id: Optional[int],
+        *,
+        allowed_file_ids: set[str] | None = None,
+    ) -> List[WikiEvidence]:
         """Return ranked WikiEvidence for the query.
 
         Returns [] immediately if vault_id is None.
@@ -236,7 +249,14 @@ class WikiRetrievalService(DualPoolMixin):
 
         conn = self._acquire()
         try:
-            return self._retrieve_sync(conn, query, vault_id)
+            superseded = superseded_file_ids_for(conn, vault_id)
+            return self._retrieve_sync(
+                conn,
+                query,
+                vault_id,
+                allowed_file_ids=allowed_file_ids,
+                superseded_file_ids=superseded,
+            )
         except Exception as exc:
             logger.warning("Wiki retrieval failed: %s", exc, exc_info=True)
             return []
@@ -244,8 +264,15 @@ class WikiRetrievalService(DualPoolMixin):
             self._release(conn)
 
     def _retrieve_sync(
-        self, conn: sqlite3.Connection, query: str, vault_id: int
+        self,
+        conn: sqlite3.Connection,
+        query: str,
+        vault_id: int,
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> List[WikiEvidence]:
+        superseded = superseded_file_ids or set()
         entity_candidates, predicate_terms = extract_query_intent(query)
         normalized_query = normalize_fts_query(query)
 
@@ -271,7 +298,12 @@ class WikiRetrievalService(DualPoolMixin):
         if matched_entities:
             for entity in matched_entities:
                 rel_evidence = self._relation_lookup(
-                    conn, entity, predicate_terms, vault_id
+                    conn,
+                    entity,
+                    predicate_terms,
+                    vault_id,
+                    allowed_file_ids=allowed_file_ids,
+                    superseded_file_ids=superseded,
                 )
                 for ev in rel_evidence:
                     key = f"claim_{ev.claim_id}" if ev.claim_id else f"page_{ev.page_id}"
@@ -281,7 +313,16 @@ class WikiRetrievalService(DualPoolMixin):
             # Also get direct entity page evidence
             for entity in matched_entities:
                 if entity.page_id:
-                    page_ev = self._get_page_evidence(conn, entity.page_id, vault_id, entity.canonical_name, score=0.85, score_type="exact_entity")
+                    page_ev = self._get_page_evidence(
+                        conn,
+                        entity.page_id,
+                        vault_id,
+                        entity.canonical_name,
+                        score=0.85,
+                        score_type="exact_entity",
+                        allowed_file_ids=allowed_file_ids,
+                        superseded_file_ids=superseded,
+                    )
                     if page_ev:
                         key = f"page_{page_ev.page_id}"
                         if key not in candidates or page_ev.score > candidates[key].score:
@@ -289,7 +330,13 @@ class WikiRetrievalService(DualPoolMixin):
 
         # 3. FTS claim search
         if normalized_query:
-            fts_claim_results = self._fts_claim_search(conn, normalized_query, vault_id)
+            fts_claim_results = self._fts_claim_search(
+                conn,
+                normalized_query,
+                vault_id,
+                allowed_file_ids=allowed_file_ids,
+                superseded_file_ids=superseded,
+            )
             for ev in fts_claim_results:
                 # Entity mismatch filter: if we have explicit entity candidates,
                 # reject claims where none of the expanded entity texts appear
@@ -322,7 +369,13 @@ class WikiRetrievalService(DualPoolMixin):
             self._fts_page_search_max_candidates == 0
             or len(candidates) < self._fts_page_search_max_candidates
         ):
-            fts_page_results = self._fts_page_search(conn, normalized_query, vault_id)
+            fts_page_results = self._fts_page_search(
+                conn,
+                normalized_query,
+                vault_id,
+                allowed_file_ids=allowed_file_ids,
+                superseded_file_ids=superseded,
+            )
             for ev in fts_page_results:
                 if _expanded_entity_texts:
                     title_lower = ev.title.lower()
@@ -397,10 +450,16 @@ class WikiRetrievalService(DualPoolMixin):
         entity: Any,
         predicate_terms: list[str],
         vault_id: int,
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> List[WikiEvidence]:
         """Look up relations from an entity, optionally filtered by predicate."""
+        superseded = superseded_file_ids or set()
+        claim_visible, claim_params = wiki_claim_visibility(superseded, allowed_file_ids)
+        page_visible, page_params = wiki_page_visibility(superseded, allowed_file_ids)
         rows = conn.execute(
-            """SELECT r.*, c.claim_text, c.status AS claim_status, c.confidence AS claim_confidence,
+            f"""SELECT r.*, c.claim_text, c.status AS claim_status, c.confidence AS claim_confidence,
                       c.page_id AS page_id,
                       p.title, p.slug, p.page_type, p.status AS page_status, p.last_compiled_at,
                       p.summary
@@ -410,13 +469,20 @@ class WikiRetrievalService(DualPoolMixin):
                WHERE r.vault_id = ? AND r.subject_entity_id = ?
                AND (c.status IS NULL OR c.status = 'active')
                AND (p.status IS NULL OR p.status NOT IN ('archived','stale'))
+               AND ((c.id IS NOT NULL AND ({claim_visible}))
+                    OR (c.id IS NULL AND ({page_visible})))
                ORDER BY r.confidence DESC""",
-            (vault_id, entity.id),
+            (vault_id, entity.id, *claim_params, *page_params),
         ).fetchall()
 
         results = []
         claim_ids = [d_claim_id for row in rows if (d_claim_id := dict(row).get("claim_id"))]
-        provenance_by_claim = self._claim_provenance_for(conn, claim_ids)
+        provenance_by_claim = self._claim_provenance_for(
+            conn,
+            claim_ids,
+            allowed_file_ids=allowed_file_ids,
+            superseded_file_ids=superseded,
+        )
         for row in rows:
             d = dict(row)
             predicate = (d.get("predicate") or "").lower()
@@ -450,7 +516,11 @@ class WikiRetrievalService(DualPoolMixin):
                 slug=d.get("slug") or "",
                 page_type=d.get("page_type") or "entity",
                 claim_text=d.get("claim_text"),
-                excerpt=d.get("summary") or d.get("claim_text") or "",
+                excerpt=(
+                    d.get("claim_text") or ""
+                    if allowed_file_ids is not None
+                    else d.get("summary") or d.get("claim_text") or ""
+                ),
                 confidence=_chain_conf_or(d, "claim_confidence", 0.8),
                 page_status=d.get("page_status") or "draft",
                 claim_status=d.get("claim_status"),
@@ -474,11 +544,17 @@ class WikiRetrievalService(DualPoolMixin):
         entity_name: str,
         score: float,
         score_type: str,
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> Optional[WikiEvidence]:
+        page_visible, page_params = wiki_page_visibility(
+            superseded_file_ids or set(), allowed_file_ids
+        )
         row = conn.execute(
-            "SELECT * FROM wiki_pages WHERE id = ? AND vault_id = ? "
-            "AND status NOT IN ('archived','stale')",
-            (page_id, vault_id),
+            f"SELECT p.* FROM wiki_pages AS p WHERE p.id = ? AND p.vault_id = ? "
+            f"AND p.status NOT IN ('archived','stale') AND ({page_visible})",
+            (page_id, vault_id, *page_params),
         ).fetchone()
         if not row:
             return None
@@ -491,7 +567,7 @@ class WikiRetrievalService(DualPoolMixin):
             slug=d["slug"],
             page_type=d["page_type"],
             claim_text=None,
-            excerpt=d.get("summary") or "",
+            excerpt="" if allowed_file_ids is not None else d.get("summary") or "",
             confidence=_conf_or(d, 0.8),
             page_status=d.get("status") or "draft",
             claim_status=None,
@@ -504,13 +580,21 @@ class WikiRetrievalService(DualPoolMixin):
         )
 
     def _fts_claim_search(
-        self, conn: sqlite3.Connection, normalized_query: str, vault_id: int
+        self,
+        conn: sqlite3.Connection,
+        normalized_query: str,
+        vault_id: int,
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> List[WikiEvidence]:
         if not normalized_query:
             return []
+        superseded = superseded_file_ids or set()
+        claim_visible, claim_params = wiki_claim_visibility(superseded, allowed_file_ids)
         try:
             rows = conn.execute(
-                """SELECT c.*, p.title, p.slug, p.page_type, p.status AS page_status,
+                f"""SELECT c.*, p.title, p.slug, p.page_type, p.status AS page_status,
                           p.summary, p.last_compiled_at
                    FROM wiki_claims_fts
                    JOIN wiki_claims c ON wiki_claims_fts.rowid = c.id
@@ -518,16 +602,22 @@ class WikiRetrievalService(DualPoolMixin):
                    WHERE wiki_claims_fts MATCH ? AND c.vault_id = ?
                    AND (c.status IS NULL OR c.status = 'active')
                    AND (p.status IS NULL OR p.status NOT IN ('archived','stale'))
+                   AND ({claim_visible})
                    ORDER BY rank
                    LIMIT 10""",
-                (normalized_query, vault_id),
+                (normalized_query, vault_id, *claim_params),
             ).fetchall()
         except sqlite3.OperationalError as exc:
             logger.debug("Wiki FTS claim search error (query=%r): %s", normalized_query, exc)
             return []
 
         results = []
-        provenance_by_claim = self._claim_provenance_for(conn, [dict(r)["id"] for r in rows])
+        provenance_by_claim = self._claim_provenance_for(
+            conn,
+            [dict(r)["id"] for r in rows],
+            allowed_file_ids=allowed_file_ids,
+            superseded_file_ids=superseded,
+        )
         for i, row in enumerate(rows):
             d = dict(row)
             source_count, provenance = provenance_by_claim.get(d["id"], (0, ""))
@@ -539,7 +629,11 @@ class WikiRetrievalService(DualPoolMixin):
                 slug=d.get("slug") or "",
                 page_type=d.get("page_type") or "entity",
                 claim_text=d.get("claim_text"),
-                excerpt=d.get("summary") or d.get("claim_text") or "",
+                excerpt=(
+                    d.get("claim_text") or ""
+                    if allowed_file_ids is not None
+                    else d.get("summary") or d.get("claim_text") or ""
+                ),
                 confidence=_conf_or(d, 0.7),
                 page_status=d.get("page_status") or "draft",
                 claim_status=d.get("status"),
@@ -554,20 +648,30 @@ class WikiRetrievalService(DualPoolMixin):
         return results
 
     def _fts_page_search(
-        self, conn: sqlite3.Connection, normalized_query: str, vault_id: int
+        self,
+        conn: sqlite3.Connection,
+        normalized_query: str,
+        vault_id: int,
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> List[WikiEvidence]:
         if not normalized_query:
             return []
+        page_visible, page_params = wiki_page_visibility(
+            superseded_file_ids or set(), allowed_file_ids
+        )
         try:
             rows = conn.execute(
-                """SELECT p.*
+                f"""SELECT p.*
                    FROM wiki_pages_fts
                    JOIN wiki_pages p ON wiki_pages_fts.rowid = p.id
                    WHERE wiki_pages_fts MATCH ? AND p.vault_id = ?
                    AND p.status NOT IN ('archived','stale')
+                   AND ({page_visible})
                    ORDER BY rank
                    LIMIT 5""",
-                (normalized_query, vault_id),
+                (normalized_query, vault_id, *page_params),
             ).fetchall()
         except sqlite3.OperationalError as exc:
             logger.debug("Wiki FTS page search error (query=%r): %s", normalized_query, exc)
@@ -584,7 +688,7 @@ class WikiRetrievalService(DualPoolMixin):
                 slug=d["slug"],
                 page_type=d.get("page_type") or "overview",
                 claim_text=None,
-                excerpt=d.get("summary") or "",
+                excerpt="" if allowed_file_ids is not None else d.get("summary") or "",
                 confidence=_conf_or(d, 0.6),
                 page_status=d.get("status") or "draft",
                 claim_status=None,
@@ -597,7 +701,12 @@ class WikiRetrievalService(DualPoolMixin):
         return results
 
     def _claim_provenance_for(
-        self, conn: sqlite3.Connection, claim_ids: list[int]
+        self,
+        conn: sqlite3.Connection,
+        claim_ids: list[int],
+        *,
+        allowed_file_ids: set[str] | None = None,
+        superseded_file_ids: set[str] | None = None,
     ) -> dict[int, tuple[int, str]]:
         """Batched provenance lookup (issue #276 E1-3).
 
@@ -609,11 +718,14 @@ class WikiRetrievalService(DualPoolMixin):
         if not claim_ids:
             return {}
         placeholders = ",".join("?" for _ in claim_ids)
+        source_visible, visibility_params = wiki_claim_source_visibility(
+            "wiki_claim_sources", allowed_file_ids, superseded_file_ids or set()
+        )
         try:
             rows = conn.execute(
                 f"SELECT claim_id, source_kind FROM wiki_claim_sources "
-                f"WHERE claim_id IN ({placeholders})",
-                tuple(claim_ids),
+                f"WHERE claim_id IN ({placeholders}) AND ({source_visible})",
+                (*claim_ids, *visibility_params),
             ).fetchall()
         except Exception as exc:
             logger.warning(

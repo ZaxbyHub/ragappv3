@@ -15,6 +15,7 @@ from html import unescape as _html_unescape
 from typing import Any, Iterator, Optional
 
 from app.config import settings
+from app.services.document_retrieval import superseded_file_ids_for
 from app.services.fts_query import FTS_CANDIDATE_CAP, build_fts_match_query
 from app.services.job_lease import (
     JobLease,
@@ -23,6 +24,7 @@ from app.services.job_lease import (
     redact_legacy_result_json,
 )
 from app.services.store_utils import decode_json_string_list
+from app.services.wiki_source_files import wiki_claim_visibility, wiki_page_visibility
 
 WIKI_QUEUE = "wiki"
 
@@ -944,7 +946,9 @@ class WikiStore:
             self._db.commit()
         return deleted
 
-    def _fts_page_ids(self, vault_id: int, query: str) -> list[int]:
+    def _fts_page_ids(
+        self, vault_id: int, query: str, *, hidden_file_ids: set[str] | None = None
+    ) -> list[int]:
         """FTS candidate page ids for ``query`` (bm25-ranked, bounded).
 
         SEARCH-004 (#515): the raw query is tokenized via the shared
@@ -960,11 +964,20 @@ class WikiStore:
         fts_query = build_fts_match_query(query)
         if not fts_query:
             return []
-        rows = self._db.execute(
-            "SELECT rowid FROM wiki_pages_fts WHERE wiki_pages_fts MATCH ? "
-            "ORDER BY rank LIMIT ?",
-            (fts_query, FTS_CANDIDATE_CAP),
-        ).fetchall()
+        if hidden_file_ids:
+            visible, params = wiki_page_visibility(hidden_file_ids)
+            rows = self._db.execute(
+                "SELECT p.id FROM wiki_pages_fts JOIN wiki_pages AS p ON p.id = wiki_pages_fts.rowid "
+                f"WHERE wiki_pages_fts MATCH ? AND p.vault_id = ? AND ({visible}) "
+                "ORDER BY rank LIMIT ?",
+                (fts_query, vault_id, *params, FTS_CANDIDATE_CAP),
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT rowid FROM wiki_pages_fts WHERE wiki_pages_fts MATCH ? "
+                "ORDER BY rank LIMIT ?",
+                (fts_query, FTS_CANDIDATE_CAP),
+            ).fetchall()
         return [r[0] for r in rows]
 
     # -----------------------------------------------------------------------
@@ -1345,16 +1358,27 @@ class WikiStore:
             grouped.setdefault(src.claim_id, []).append(src)
         return grouped
 
-    def _fts_claim_ids(self, vault_id: int, query: str) -> list[int]:
+    def _fts_claim_ids(
+        self, vault_id: int, query: str, *, hidden_file_ids: set[str] | None = None
+    ) -> list[int]:
         """FTS candidate claim ids for ``query`` — see ``_fts_page_ids``."""
         fts_query = build_fts_match_query(query)
         if not fts_query:
             return []
-        rows = self._db.execute(
-            "SELECT rowid FROM wiki_claims_fts WHERE wiki_claims_fts MATCH ? "
-            "ORDER BY rank LIMIT ?",
-            (fts_query, FTS_CANDIDATE_CAP),
-        ).fetchall()
+        if hidden_file_ids:
+            visible, params = wiki_claim_visibility(hidden_file_ids)
+            rows = self._db.execute(
+                "SELECT c.id FROM wiki_claims_fts JOIN wiki_claims AS c ON c.id = wiki_claims_fts.rowid "
+                f"WHERE wiki_claims_fts MATCH ? AND c.vault_id = ? AND ({visible}) "
+                "ORDER BY rank LIMIT ?",
+                (fts_query, vault_id, *params, FTS_CANDIDATE_CAP),
+            ).fetchall()
+        else:
+            rows = self._db.execute(
+                "SELECT rowid FROM wiki_claims_fts WHERE wiki_claims_fts MATCH ? "
+                "ORDER BY rank LIMIT ?",
+                (fts_query, FTS_CANDIDATE_CAP),
+            ).fetchall()
         return [r[0] for r in rows]
 
     # -----------------------------------------------------------------------
@@ -2644,6 +2668,8 @@ class WikiStore:
         page_type: Optional[str] = None,
         status: Optional[str] = None,
         sort_by: Optional[str] = None,
+        *,
+        current_only: bool = False,
     ) -> dict:
         """Vault-wide search across pages, claims, and entities.
 
@@ -2654,8 +2680,9 @@ class WikiStore:
         by a pre-cap slice, and the FTS rank order never decides visible
         order.
         """
-        page_ids = self._fts_page_ids(vault_id, query)
-        claim_ids = self._fts_claim_ids(vault_id, query)
+        hidden = superseded_file_ids_for(self._db, vault_id) if current_only else set()
+        page_ids = self._fts_page_ids(vault_id, query, hidden_file_ids=hidden)
+        claim_ids = self._fts_claim_ids(vault_id, query, hidden_file_ids=hidden)
         entity_ids = self._fts_entity_ids(vault_id, query)
 
         pages = []

@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 class TestWikiMigration(unittest.TestCase):
@@ -286,6 +287,39 @@ class TestWikiStoreFTSSearch(unittest.TestCase):
         result = self.store.search(vault_id=1, query="Justice Sakyi")
         claim_ids = [c.id for c in result["claims"]]
         self.assertIn(claim.id, claim_ids)
+
+    def test_current_claim_search_filters_before_fts_candidate_cap(self):
+        older_id = _seed_file(self.conn, file_name="predecessor.pdf")
+        successor_id = _seed_file(self.conn, file_name="successor.pdf")
+        self.conn.execute(
+            "UPDATE files SET status = 'indexed', supersedes_file_id = ? WHERE id = ?",
+            (older_id, successor_id),
+        )
+        older = self.store.create_claim(
+            vault_id=1, claim_text="quartz quartz quartz quartz", source_type="document"
+        )
+        current = self.store.create_claim(
+            vault_id=1,
+            claim_text="quartz calibration is available for the current archive",
+            source_type="document",
+        )
+        self.conn.executemany(
+            "INSERT INTO wiki_claim_sources (claim_id, source_kind, file_id, confidence) "
+            "VALUES (?, 'document', ?, 1.0)",
+            [(older.id, older_id), (current.id, successor_id)],
+        )
+        self.conn.commit()
+
+        with patch("app.services.wiki_store.FTS_CANDIDATE_CAP", 1):
+            historical = self.store.search(vault_id=1, query="quartz")
+            current_only = self.store.search(vault_id=1, query="quartz", current_only=True)
+
+        self.assertEqual([claim.id for claim in historical["claims"]], [older.id])
+        self.assertEqual(
+            [claim.id for claim in current_only["claims"]],
+            [current.id],
+            "current claim crowded out by superseded candidates",
+        )
 
     def test_search_no_results(self):
         result = self.store.search(vault_id=1, query="xyznonexistent")
