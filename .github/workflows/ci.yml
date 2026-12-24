@@ -536,6 +536,8 @@ jobs:
         timeout-minutes: 3
         run: >
           docker run --rm --network none --memory 1g --cpus 1 --pids-limit 64
+          -e ADMIN_SECRET_TOKEN=offline-smoke-test-only-token-0123456789
+          -e JWT_SECRET_KEY=offline-smoke-test-only-key-0123456789abcdef
           -v ${{ github.workspace }}/scripts/docker_smoke/general_broker.py:/app/general_broker.py:ro
           --entrypoint python ragappv3:ci-smoke /app/general_broker.py
 
