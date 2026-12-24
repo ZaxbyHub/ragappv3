@@ -2,10 +2,10 @@
 
 ``get_db`` is an ``async`` generator, so its ``finally`` runs on the event
 loop. ``release_connection`` rolls back a connection left in a transaction,
-and that rollback needs the connection's SQLite mutex. When a request is
-cancelled while an ``asyncio.to_thread`` worker is still executing a write on
-the connection (waiting on another writer's lock for up to ``busy_timeout``),
-an on-loop rollback blocks the whole event loop until the worker gives up.
+and that rollback needs the connection's SQLite mutex. The test holds that
+mutex inside a SQLite function invoked by the INSERT on an
+``asyncio.to_thread`` worker. An on-loop rollback would block the event loop
+until the worker's synchronization wait expires.
 
 Both specs drive the REAL ``get_db`` through a real FastAPI app as a raw ASGI
 call that the test cancels, so FastAPI's own dependency teardown runs:
@@ -19,7 +19,6 @@ call that the test cancels, so FastAPI's own dependency teardown runs:
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import threading
 import time
 from contextlib import suppress
@@ -30,21 +29,15 @@ from fastapi import Depends, FastAPI
 from app.api import deps
 from app.models.database import SQLiteConnectionPool
 
-# The worker's write waits this long on the other writer's lock. A release run
-# on the loop would stall it for most of this; off the loop it stalls ~0.
-_BUSY_TIMEOUT_MS = 1000
-# Max tolerated event-loop tick gap while the dirty release is blocked.
-_MAX_LOOP_GAP_SECONDS = 0.2
 # Cancellation gaps (in loop iterations) between the first and second cancel;
 # spans the teardown window from its first step to after the release starts.
 _TEARDOWN_CANCEL_GAPS = range(30)
 
 
-class _SlowReleasePool(SQLiteConnectionPool):
-    """Real pool whose release takes long enough for a cancel to land in it.
+class _ObservedReleasePool(SQLiteConnectionPool):
+    """Real pool that signals when release starts."""
 
-    ``release_entered`` is set as the release starts on its worker thread.
-    """
+    release_delay = 0.0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -52,8 +45,15 @@ class _SlowReleasePool(SQLiteConnectionPool):
 
     def release_connection(self, conn):
         self.release_entered.set()
-        time.sleep(0.02)
+        if self.release_delay:
+            time.sleep(self.release_delay)
         super().release_connection(conn)
+
+
+class _SlowReleasePool(_ObservedReleasePool):
+    """Delay release long enough for a second cancellation to land in it."""
+
+    release_delay = 0.02
 
 
 def _make_pool(tmp_path, monkeypatch, cls=SQLiteConnectionPool):
@@ -107,69 +107,69 @@ async def _wait_until(predicate, timeout: float) -> bool:
 
 
 async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monkeypatch):
-    pool, path = _make_pool(tmp_path, monkeypatch)
+    pool, _path = _make_pool(tmp_path, monkeypatch, cls=_ObservedReleasePool)
+    pool.release_entered.clear()
     loop = asyncio.get_running_loop()
     insert_stepping = asyncio.Event()
-    insert_outcome: list[BaseException | None] = []
+    finish_insert = threading.Event()
+    insert_gate_expired = threading.Event()
     insert_worker: asyncio.Task[None] | None = None
 
-    def _trace(statement: str) -> None:
-        # Called by sqlite3_step on the worker thread with the connection
-        # mutex held, as the INSERT starts executing (before its lock wait).
-        if statement.startswith("INSERT"):
-            loop.call_soon_threadsafe(insert_stepping.set)
+    def _held_value() -> int:
+        # SQLite invokes this function during the INSERT with the connection
+        # mutex held. The finite wait also lets a broken on-loop rollback
+        # finish so the ticker can report the stall.
+        loop.call_soon_threadsafe(insert_stepping.set)
+        if not finish_insert.wait(timeout=5):
+            insert_gate_expired.set()
+        return 2
 
     def _insert(db) -> None:
-        try:
-            db.execute("INSERT INTO t VALUES (2)")
-        except sqlite3.OperationalError as exc:
-            insert_outcome.append(exc)
-        else:
-            insert_outcome.append(None)
+        db.execute("INSERT INTO t VALUES (held_value())")
 
     app = FastAPI()
 
     @app.get("/write")
     async def write(db=Depends(deps.get_db)):
         nonlocal insert_worker
-        db.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-        db.set_trace_callback(_trace)
-        # Keep a joinable handle to the blocked SQLite write after the ASGI
-        # request is cancelled.
+        db.create_function("held_value", 0, _held_value)
+        # Mark the connection dirty before the worker enters sqlite3_step.
+        db.execute("BEGIN")
         insert_worker = asyncio.create_task(asyncio.to_thread(_insert, db))
         await asyncio.shield(insert_worker)
         return {"ok": True}
 
-    other = sqlite3.connect(path)
-    other.execute("BEGIN IMMEDIATE")
-    other.execute("INSERT INTO t VALUES (1)")
-    gaps: list[float] = []
-
-    async def ticker():
-        while True:
-            start = time.monotonic()
-            await asyncio.sleep(0.01)
-            gaps.append(time.monotonic() - start - 0.01)
-
-    tick = asyncio.create_task(ticker())
     request = asyncio.create_task(app(_scope("/write"), _receive, _send))
     try:
-        # The worker is inside sqlite3_step for the INSERT, holding the mutex.
-        await asyncio.wait_for(insert_stepping.wait(), timeout=5)
-        assert insert_worker is not None
-        returned_before_cancel = bool(insert_outcome)
-        gaps.clear()
+        await _wait_until(lambda: insert_stepping.is_set() or request.done(), timeout=5)
+        if request.done():
+            request.result()
+        assert insert_stepping.is_set(), "request ended before the INSERT entered SQLite"
+        assert insert_worker is not None and not insert_worker.done()
+
         request.cancel()
+        release_started = await _wait_until(pool.release_entered.is_set, timeout=5)
+        returned_while_blocked = _all_returned(pool)
+        # The loop must reach this point while the release is still pending.
+        # An on-loop rollback would wait for the mutex until the gate expires.
+        finish_insert.set()
         with pytest.raises(asyncio.CancelledError):
-            await request
+            await asyncio.wait_for(asyncio.shield(request), timeout=5)
         released = await _wait_until(lambda: _all_returned(pool), timeout=10)
-        # The queue can report the connection returned before the worker's
-        # outcome is available. Hold the writer lock until the worker exits.
         await asyncio.wait_for(asyncio.shield(insert_worker), timeout=5)
-        # Let the ticker record the tick that spans any stall.
-        await asyncio.sleep(0.05)
+
+        assert not insert_gate_expired.is_set(), "event loop stalled during the dirty release"
+        assert release_started, "release did not begin while the INSERT was blocked"
+        assert not returned_while_blocked, "dirty connection returned before the INSERT finished"
+        assert released, "cancelled request leaked its get_db connection"
+        returned = pool.get_connection()
+        try:
+            assert not returned.in_transaction, "returned connection is still dirty"
+            assert returned.execute("SELECT x FROM t").fetchall() == []
+        finally:
+            pool.release_connection(returned)
     finally:
-        tick.cancel()
+        finish_insert.set()
         try:
             if not request.done():
                 request.cancel()
@@ -178,24 +178,7 @@ async def test_cancelled_dirty_release_does_not_stall_event_loop(tmp_path, monke
             if insert_worker is not None and not insert_worker.done():
                 await asyncio.wait_for(asyncio.shield(insert_worker), timeout=5)
         finally:
-            with suppress(asyncio.CancelledError):
-                await tick
-            other.rollback()
-            other.close()
             pool.close_all()
-
-    assert gaps, "loop ticker never ran"
-    assert max(gaps) < _MAX_LOOP_GAP_SECONDS, (
-        f"event loop stalled {max(gaps):.2f}s during the dirty release"
-    )
-    assert released, "cancelled request leaked its get_db connection"
-    # The dirty release really raced a blocked write: the INSERT had not
-    # returned at the cancel and then gave up in the busy wait ("database is
-    # locked"), because ``other`` held the write lock throughout.
-    assert not returned_before_cancel, "INSERT returned before the cancel"
-    assert len(insert_outcome) == 1, insert_outcome
-    assert isinstance(insert_outcome[0], sqlite3.OperationalError), insert_outcome
-    assert "locked" in str(insert_outcome[0]), insert_outcome
 
 
 async def test_cancel_during_teardown_still_releases(tmp_path, monkeypatch):
