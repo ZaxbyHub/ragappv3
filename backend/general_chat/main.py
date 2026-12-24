@@ -524,6 +524,15 @@ async def _turn_events(
             await close()
 
 
+class _TurnResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        # A failed authorization check can interrupt send while the async
+        # generator is suspended at yield. Close it before returning to the
+        # boundary so that the producer releases its model slot immediately.
+        async with aclosing(self.body_iterator):
+            await super().__call__(scope, receive, send)
+
+
 @router.post("/threads/{thread_id}/turn")
 async def turn_thread(
     thread_id: str,
@@ -581,7 +590,7 @@ async def turn_thread(
             if _active_turns.get(key) is session:
                 _active_turns.pop(key, None)
         raise
-    return StreamingResponse(
+    return _TurnResponse(
         _queued_events(key, session, queue, task),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},

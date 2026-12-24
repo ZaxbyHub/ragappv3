@@ -40,6 +40,20 @@ def provider(monkeypatch):
     def respond(request):
         body = json.loads(request.content)
         calls.append((request.url.host, request.headers.get("authorization"), body))
+        if "Webb fixture" in body["messages"][-1]["content"]:
+            if not body["stream"]:
+                starved = body["max_tokens"] < 1024
+                return httpx.Response(200, json={"choices": [{
+                    "message": {"content": "" if starved else "Research: yes\n- Webb first image release NASA"},
+                    "finish_reason": "length" if starved else "stop",
+                }]})
+            starved = body["max_tokens"] <= 2048
+            choice = {
+                "delta": {"reasoning_content": "hidden"} if starved else {"content": "Carina Nebula [1]."},
+                "finish_reason": "length" if starved else "stop",
+            }
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text="data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n")
         if body["messages"][0]["content"] == "provider error":
             return httpx.Response(400, text="synthetic echoed private content")
         if not body["stream"]:
@@ -141,3 +155,67 @@ async def test_live_grant_to_existing_model_clients(tmp_path, monkeypatch, provi
             assert denied.status_code == 401 and len(provider) == 5
     assert not (tmp_path / "inference.sock").exists()
     assert not (tmp_path / "grants.sock").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(asyncio, "start_unix_server"), reason="Linux container sockets")
+@pytest.mark.parametrize("model", ["Thinking", "Instant"])
+async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, monkeypatch, provider, model, caplog):
+    from app.config import settings
+    from app.services import admission
+    from general_chat import engine, main
+    from general_chat.config import settings as chat_settings
+
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setenv("GENERAL_CHAT_GRANTS", str(tmp_path))
+    monkeypatch.setattr(chat_settings, "grant_dir", tmp_path)
+    monkeypatch.setattr(chat_settings, "data_dir", tmp_path / "conversations")
+    monkeypatch.setattr(admission, "_controller", None)
+    monkeypatch.setattr(settings, "general_chat_enabled", True)
+    monkeypatch.setattr(settings, "users_enabled", True)
+    monkeypatch.setattr(llm_client.settings, "thinking_max_tokens", 32768)
+    monkeypatch.setattr(llm_client.settings, "instant_max_tokens", 4096)
+    for name in ("_grants", "_user_generations"):
+        monkeypatch.setattr(general_access, name, {})
+    for name in ("_generation", "_last_global_revoke", "_research_revision"):
+        monkeypatch.setattr(general_access, name, getattr(general_access, name))
+    revision = general_access.research_revision()
+    public = []
+
+    async def research(**kwargs):
+        public.append(kwargs)
+        page = engine.FetchedPage("NASA", "https://science.nasa.gov/", "Carina Nebula")
+        yield {"type": "query", "text": kwargs["queries"][0]}
+        yield {"type": "source", "id": 1, "title": page.title, "url": page.url, "_page": page}
+
+    monkeypatch.setattr(engine, "run_public_research", research)
+    caplog.set_level(logging.INFO, logger="app.general_inference")
+    async with general_access.serve_grants():
+        token = general_access.issue(77, revision, general_access.generation())
+        store = main._store()
+        thread = store.create_thread("77")["id"]
+        assert store.append_message("77", thread, "user", "When did Webb launch?")
+        assert store.append_message("77", thread, "assistant", "It launched in 2021.")
+        assert store.add_file("77", thread, "mission.txt", "Webb fixture PRIVATE_CANARY", max_files=1)
+        path = "/api/general/threads/" + thread
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://chat",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as api:
+            turn = await api.post(path + "/turn", json={
+                "model": model, "message": "Verify the first image release and a subject.", "mode": "auto",
+            })
+            events = [json.loads(line) for line in turn.iter_lines()]
+            assert events[-1] == {"type": "done"}
+            saved = (await api.get(path)).json()["messages"][-1]
+            assert saved["content"] == "Carina Nebula [1]."
+            assert saved["sources"][0]["title"] == "NASA"
+    assert public == [{"donsetch_url": revision, "queries": ["Webb first image release NASA"], "deep": False}]
+    expected = 8192 if model == "Thinking" else 4096
+    assert [body["max_tokens"] for _, _, body in provider] == [600, 2048, expected]
+    for _, _, body in provider:
+        assert "PRIVATE_CANARY" in str(body["messages"])
+        assert "launched in 2021" in str(body["messages"])
+    assert "op=plan max_tokens=600 finish_reason=length visible=False" in caplog.text
+    assert f"op=answer max_tokens={expected} finish_reason=stop visible=True" in caplog.text
+    assert "PRIVATE_CANARY" not in caplog.text

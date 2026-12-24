@@ -29,7 +29,9 @@ When upgrading, remove the old chat inference network attachment from any site o
 
 Meridian resolves each mode against current settings and sends only the supplied General Chat messages to its inference client. Credentials stay in Meridian. The socket accepts mode discovery, planning and answering. Generation requires a live grant. Reopen the workspace after changing modes in Settings. Removing a mode blocks new requests for that mode. Readiness checks configuration and socket availability. Verify the provider with an actual turn. The main application's embedding health is a separate check.
 
-For a reasoning model that exhausts the planning budget, verify the model's reasoning controls in Settings. If necessary set a supported planner-only override on the parent with `GENERAL_CHAT_PLANNER_ENABLE_THINKING=false` or `GENERAL_CHAT_PLANNER_REASONING_EFFORT=none`. Check for a visible Auto query. Answer streaming retains the selected mode's reasoning controls.
+Embedded planning starts with up to 600 tokens. Only when the provider reports a length limit with no visible plan, Meridian retries once with up to 2,048 tokens. The retry stays on the same model within the original planning deadline. A partial plan never authorizes a search. Answers allow up to 8,192 tokens including reasoning, within the parent's five-minute inference deadline. Smaller token limits in Settings → Models always apply.
+
+For troubleshooting, the parent logs the operation, effective token budget, normalized finish reason, whether the provider supplied visible text and a status category. Inspect these fields before attributing an incomplete answer to token exhaustion. For a reasoning model that exhausts the planning budget, verify the model's reasoning controls in Settings. If necessary set a supported planner-only override on the parent with `GENERAL_CHAT_PLANNER_ENABLE_THINKING=false` or `GENERAL_CHAT_PLANNER_REASONING_EFFORT=none`. Check for a visible Auto query. Answer streaming retains the selected mode's reasoning controls.
 
 ### Research configuration and trust
 

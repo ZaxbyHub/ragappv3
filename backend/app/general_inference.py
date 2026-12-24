@@ -3,12 +3,14 @@
 import asyncio
 import errno
 import json
+import logging
 import os
 import re
 import socket
 import stat
 import struct
 from contextlib import aclosing, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import settings
@@ -23,9 +25,16 @@ from app.services.llm_client import (
     thinking_endpoint_configured,
 )
 
+logger = logging.getLogger(__name__)
 MAX_REQUEST = 2 * 1024 * 1024
 _handlers: set[asyncio.Task] = set()
 _active: dict[bytes, int] = {}
+
+
+@dataclass(frozen=True)
+class PrivateSocket:
+    server: asyncio.AbstractServer
+    socket_identity: tuple[int, int]
 
 
 def _models() -> list[str]:
@@ -141,6 +150,21 @@ def _planner_options(client):
     return options
 
 
+def _report_completion(op, limit, metrics, visible):
+    # A provider can put arbitrary text in any field. Never forward raw values.
+    reason = metrics.get("finish_reason")
+    if not isinstance(reason, str) or reason not in (*TRUNCATION_FINISH_REASONS, "stop", "content_filter"):
+        reason = "unknown"
+    log = logger.warning if not visible or reason in TRUNCATION_FINISH_REASONS else logger.info
+    status = metrics.get("status")
+    if status not in ("ok", "timeout", "invalid_response", "request_error", "http_error",
+                      "url_blocked", "provider_policy_denied", "circuit_open", "cancelled"):
+        status = "unknown"
+    log("General Chat op=%s max_tokens=%d finish_reason=%s visible=%s status=%s",
+        op, limit, reason, visible, status)
+    return reason
+
+
 async def _generate(request, writer, digest):
     factory = create_thinking_client if request["model"] == "Thinking" else create_instant_client
     client = factory()
@@ -148,28 +172,50 @@ async def _generate(request, writer, digest):
     try:
         await client.start()
         configured = getattr(client, "max_tokens", None)
-        limit = 600 if request["op"] == "plan" else 2048
+        # Reasoning tokens share the answer budget. Leave room for a visible
+        # cited answer while respecting smaller limits set in Models.
+        limit = 2048 if request["op"] == "plan" else 8192
         if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
             limit = min(limit, configured)
         if request["op"] == "plan":
-            metrics = {}
-            text = await client.chat_completion(request["messages"], temperature=0.2, max_tokens=limit,
-                                                metrics_sink=metrics, **_planner_options(client))
-            if metrics.get("finish_reason") in TRUNCATION_FINISH_REASONS:
+            # Keep ordinary planning short. Retry only a starved, empty plan
+            # once, under the same admission, grant, model and time limit.
+            budget = min(limit, 600)
+            while True:
+                metrics = {}
+                try:
+                    text = await client.chat_completion(
+                        request["messages"], temperature=0.2, max_tokens=budget,
+                        metrics_sink=metrics, **_planner_options(client),
+                    )
+                except (Exception, asyncio.CancelledError):
+                    _report_completion("plan", budget, getattr(client, "last_metrics", None) or {}, False)
+                    raise
+                visible = bool(text.strip())
+                reason = _report_completion("plan", budget, metrics, visible)
+                if resolve_grant(digest) is None:
+                    raise PermissionError
+                if visible or budget == limit or reason not in TRUNCATION_FINISH_REASONS:
+                    break
+                budget = limit
+            if reason in TRUNCATION_FINISH_REASONS:
                 raise ValueError("truncated plan")
-            if resolve_grant(digest) is None:
-                raise PermissionError
             await _text(writer, text, digest)
         else:
-            async with aclosing(client.chat_completion_stream(
-                request["messages"], temperature=0.2, max_tokens=limit
-            )) as stream:
-                async for chunk in stream:
-                    if resolve_grant(digest) is None:
-                        raise PermissionError
-                    if isinstance(chunk, str):
-                        await _text(writer, chunk, digest)
-            if (getattr(client, "last_metrics", None) or {}).get("finish_reason") in TRUNCATION_FINISH_REASONS:
+            visible = False
+            try:
+                async with aclosing(client.chat_completion_stream(
+                    request["messages"], temperature=0.2, max_tokens=limit
+                )) as stream:
+                    async for chunk in stream:
+                        if resolve_grant(digest) is None:
+                            raise PermissionError
+                        if isinstance(chunk, str):
+                            visible = visible or bool(chunk.strip())
+                            await _text(writer, chunk, digest)
+            finally:
+                reason = _report_completion("answer", limit, getattr(client, "last_metrics", None) or {}, visible)
+            if reason in TRUNCATION_FINISH_REASONS:
                 raise ValueError("truncated answer")
         if resolve_grant(digest) is None:
             raise PermissionError
@@ -276,7 +322,7 @@ async def start_private_socket(path: Path, handler, limit: int):
             raise FileExistsError(path)
     server = await asyncio.start_unix_server(handler, path=path, limit=limit)
     identity = path.stat()
-    server._socket_identity = (identity.st_dev, identity.st_ino)
+    private_socket = PrivateSocket(server, (identity.st_dev, identity.st_ino))
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -284,29 +330,29 @@ async def start_private_socket(path: Path, handler, limit: int):
         await server.wait_closed()
         try:
             current = path.lstat()
-            if (current.st_dev, current.st_ino) == server._socket_identity:
+            if (current.st_dev, current.st_ino) == private_socket.socket_identity:
                 path.unlink()
         except FileNotFoundError:
             pass
         raise
-    return server
+    return private_socket
 
 
-async def stop_inference(server, path: Path):
-    server.close()
+async def stop_inference(private_socket: PrivateSocket, path: Path):
+    private_socket.server.close()
     tasks = list(_handlers)
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
-    await stop_private_socket(server, path)
+    await stop_private_socket(private_socket, path)
 
 
-async def stop_private_socket(server, path: Path):
-    server.close()
-    await server.wait_closed()
+async def stop_private_socket(private_socket: PrivateSocket, path: Path):
+    private_socket.server.close()
+    await private_socket.server.wait_closed()
     try:
         identity = path.lstat()
-        if (identity.st_dev, identity.st_ino) == server._socket_identity:
+        if (identity.st_dev, identity.st_ino) == private_socket.socket_identity:
             path.unlink()
     except FileNotFoundError:
         pass

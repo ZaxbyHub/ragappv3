@@ -9,6 +9,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .auth import AuthorizationUnavailable, current_user
 
+GRANT_AUTH_POLL_SECONDS = 0.05
+GRANT_RECHECK_SECONDS = 0.5
+
 
 class ChatBoundary:
     def __init__(self, app: ASGIApp):
@@ -20,6 +23,7 @@ class ChatBoundary:
 
         streaming = False
         access_error = None
+        grant_check_lock = asyncio.Lock()
 
         async def protected_send(message):
             nonlocal streaming
@@ -34,8 +38,15 @@ class ChatBoundary:
                     "connect-src 'self'; img-src 'self' data:; font-src 'self'; "
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
                 )
-            elif message["type"] == "http.response.body" and not message.get("more_body"):
-                streaming = False
+            elif message["type"] == "http.response.body" and streaming:
+                # Check before forwarding each event so a grant lost between
+                # monitor ticks cannot leak another chunk or a successful done.
+                body = message.get("body", b"")
+                if access_error or (body and not await recheck_access()):
+                    raise asyncio.CancelledError
+                # The turn producer sends one complete NDJSON record per body.
+                if not message.get("more_body") or (body and json.loads(body)["type"] in ("done", "error")):
+                    streaming = False
             await send(message)
 
         request = Request(scope)
@@ -48,36 +59,54 @@ class ChatBoundary:
                 )
 
         async def monitor(task):
-            nonlocal access_error
-            # Start checking once the dependency has authenticated this request.
             while True:
-                await asyncio.sleep(2)
                 if hasattr(request.state, "donsetch_url"):
-                    try:
-                        await asyncio.to_thread(current_user, request)
-                    except Exception as exc:
+                    if not await recheck_access():
                         # A lost recheck must not leave an unmonitored request running.
-                        if isinstance(exc, AuthorizationUnavailable):
-                            access_error = "authorization_unavailable"
-                        elif isinstance(exc, HTTPException) and exc.status_code in (401, 403):
-                            access_error = "access_revoked"
                         task.cancel()
                         return
+                    await asyncio.sleep(GRANT_RECHECK_SECONDS)
+                else:
+                    # Do not begin grant checks until the auth dependency has set
+                    # request state. This also keeps pre-stream and plan requests
+                    # covered while avoiding a fixed initial two second delay.
+                    await asyncio.sleep(GRANT_AUTH_POLL_SECONDS)
+
+        async def recheck_access():
+            nonlocal access_error
+            async with grant_check_lock:
+                if access_error:
+                    return False
+                try:
+                    await asyncio.to_thread(current_user, request)
+                except Exception as exc:
+                    if isinstance(exc, HTTPException) and exc.status_code in (401, 403):
+                        access_error = "access_revoked"
+                    elif isinstance(exc, AuthorizationUnavailable) or streaming:
+                        access_error = "authorization_unavailable"
+                    return False
+                return True
 
         if request.url.path.endswith(("/turn", "/plan")):
             task = asyncio.create_task(self.app(scope, receive, protected_send))
             watcher = asyncio.create_task(monitor(task))
             try:
-                await task
+                # Shield the inner ASGI task so its monitor cancellation does
+                # not look like cancellation of this outer request task.
+                await asyncio.shield(task)
             except asyncio.CancelledError:
-                # A started response cannot change HTTP status. Wait for the
-                # producer to stop before sending the terminal event ourselves.
                 if not streaming or not access_error or asyncio.current_task().cancelling():
                     raise
-                event = {"type": "error", "code": access_error, "text": "Sign-in required."}
-                await send({"type": "http.response.body", "body": (json.dumps(event) + "\n").encode()})
             finally:
                 watcher.cancel()
-                await asyncio.gather(watcher, return_exceptions=True)
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(watcher, task, return_exceptions=True)
+            if streaming and access_error:
+                # The app may swallow cancellation inside StreamingResponse's
+                # task group. Append the terminal auth event once either way.
+                streaming = False
+                event = {"type": "error", "code": access_error, "text": "Sign-in required."}
+                await send({"type": "http.response.body", "body": (json.dumps(event) + "\n").encode()})
         else:
             await self.app(scope, receive, protected_send)

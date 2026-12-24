@@ -17,7 +17,9 @@ _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_RESPONSE_TEXT_CHARS = 200_000
 _MODEL_TIMEOUT = 2
 _PLAN_TIMEOUT = 90
-_ANSWER_TIMEOUT = 120
+# Match the parent generation deadline, including admission and reasoning.
+# Keep a small margin for the parent's terminal frame and socket cleanup.
+_ANSWER_TIMEOUT = 305
 _MODELS = {"Thinking", "Instant"}
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ROLES = {"system", "user", "assistant"}

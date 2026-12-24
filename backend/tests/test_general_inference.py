@@ -86,11 +86,12 @@ def test_models_order_and_removed_alias(monkeypatch):
     assert asyncio.run(invoke(request())) == [{"error": "unavailable"}]
 
 
-def test_answer_filters_reasoning_and_clamps_budget(monkeypatch):
+@pytest.mark.parametrize("configured, expected", [(100, 100), (4096, 4096), (32768, 8192)])
+def test_answer_filters_reasoning_and_clamps_budget(monkeypatch, configured, expected):
     seen = {}
 
     class Client:
-        max_tokens = 100
+        max_tokens = configured
 
         async def start(self):
             pass
@@ -108,7 +109,7 @@ def test_answer_filters_reasoning_and_clamps_budget(monkeypatch):
     monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
     monkeypatch.setattr(inference, "create_thinking_client", Client)
     assert asyncio.run(invoke(request())) == [{"text": "visible"}, {"done": True}]
-    assert seen == {"max_tokens": 100, "temperature": 0.2, "closed": True}
+    assert seen == {"max_tokens": expected, "temperature": 0.2, "closed": True}
 
 
 def test_provider_permission_failure_does_not_revoke_chat(monkeypatch):
@@ -235,3 +236,56 @@ def test_truncated_plan_is_unavailable(monkeypatch):
     monkeypatch.setattr(inference, "create_thinking_client", Client)
     monkeypatch.setattr(inference, "no_think_call_kwargs", lambda _: {})
     assert asyncio.run(invoke(request("plan"))) == [{"error": "unavailable"}]
+
+
+@pytest.mark.parametrize("capacity,valid,budgets", [
+    (300, True, [300]), (800, True, [600, 800]), (4096, False, [600]),
+])
+def test_empty_plan_retry_respects_grant_and_budget(monkeypatch, capacity, valid, budgets):
+    calls = []
+
+    class Client:
+        max_tokens = capacity
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion(self, messages, **kwargs):
+            calls.append(kwargs["max_tokens"])
+            kwargs["metrics_sink"]["finish_reason"] = "length"
+            return ""
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "") if valid or not calls else None)
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    result = asyncio.run(invoke(request("plan")))
+    assert result == [{"error": "unavailable" if valid else "unauthorized"}]
+    assert calls == budgets
+
+
+def test_truncated_answer_diagnostics_exclude_provider_text(monkeypatch, caplog):
+    class Client:
+        max_tokens = 4096
+        last_metrics = {"finish_reason": "length", "status": "private-status", "model": "private-model"}
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            yield object()  # non-text reasoning
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", ""))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    assert asyncio.run(invoke(request())) == [{"error": "unavailable"}]
+    assert "op=answer max_tokens=4096 finish_reason=length visible=False status=unknown" in caplog.text
+    inference._report_completion("answer", 4096, {"finish_reason": "private-response"}, False)
+    assert "private-" not in caplog.text

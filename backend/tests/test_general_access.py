@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -55,6 +56,90 @@ def deployment(tmp_path, monkeypatch):
             yield
         finally:
             revoke()
+
+
+def test_private_socket_keeps_ownership_separate_from_server(monkeypatch, tmp_path):
+    from app import general_inference
+
+    closed = []
+    removed = []
+
+    class RestrictedServer:
+        __slots__ = ()
+
+        def close(self):
+            closed.append("close")
+
+        async def wait_closed(self):
+            closed.append("wait_closed")
+
+    class FakePath:
+        def __fspath__(self):
+            return str(tmp_path / "restricted.sock")
+
+        def stat(self):
+            return SimpleNamespace(st_dev=7, st_ino=11)
+
+        def lstat(self):
+            return self.stat()
+
+        def unlink(self):
+            removed.append(True)
+
+    path = FakePath()
+    expected_path = path
+    server = RestrictedServer()
+
+    async def start_restricted_server(handler, *, path, limit):
+        assert path is expected_path
+        assert limit == 128
+        return server
+
+    monkeypatch.setattr(
+        general_inference.asyncio,
+        "start_unix_server",
+        start_restricted_server,
+        raising=False,
+    )
+    monkeypatch.setattr(general_inference.os, "chmod", lambda path, mode: None)
+
+    async def exercise():
+        private_socket = await general_inference.start_private_socket(
+            path, lambda reader, writer: None, 128
+        )
+        assert private_socket.server is server
+        assert private_socket.socket_identity == (7, 11)
+        await general_inference.stop_private_socket(private_socket, path)
+
+    asyncio.run(exercise())
+    assert closed == ["close", "wait_closed"]
+    assert removed == [True]
+
+
+def test_private_socket_starts_and_stops_under_uvloop(tmp_path):
+    uvloop = pytest.importorskip("uvloop")
+    from app import general_inference
+
+    path = tmp_path / "private.sock"
+
+    async def unused_handler(reader, writer):
+        return None
+
+    async def exercise():
+        private_socket = await general_inference.start_private_socket(
+            path, unused_handler, 128
+        )
+        try:
+            assert path.is_socket()
+        finally:
+            await general_inference.stop_private_socket(private_socket, path)
+        assert not path.exists()
+
+    loop = uvloop.new_event_loop()
+    try:
+        loop.run_until_complete(exercise())
+    finally:
+        loop.close()
 
 
 def bearer(token):

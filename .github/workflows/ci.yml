@@ -532,6 +532,13 @@ jobs:
           -v ${{ github.workspace }}/backend/tests/fixtures/real_docs/sample_table.pdf:/smoke/fixture.pdf:ro
           --entrypoint python ragappv3:ci-smoke /smoke/parse_probe.py /smoke/fixture.pdf
 
+      - name: Embedded General Chat broker lifecycle under Uvicorn
+        timeout-minutes: 3
+        run: >
+          docker run --rm --network none --memory 1g --cpus 1 --pids-limit 64
+          -v ${{ github.workspace }}/scripts/docker_smoke/general_broker.py:/app/general_broker.py:ro
+          --entrypoint python ragappv3:ci-smoke /app/general_broker.py
+
   # Issue #801: the locks promise clean hash-checked installs on Windows x64
   # and macOS (docs/engineering/lockfiles.md, backend/README.md), but every
   # other job installs them on Linux only. Whenever the lock surface changes,

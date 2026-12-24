@@ -1,6 +1,7 @@
 """Meridian's fixed, grant-only socket transport and embedded readiness gates."""
 import asyncio
 import json
+from threading import Event as ThreadEvent
 from types import SimpleNamespace
 
 import httpx
@@ -313,6 +314,100 @@ def test_grant_resolution_failure_ends_active_access(embedded, monkeypatch):
     assert embedded.get(url, headers=headers).status_code == 503
     assert embedded.get("/api/general/threads", headers=headers).status_code == 503
     assert embedded.post("/api/general/threads", headers=headers, json={}).status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("idle", [False, True])
+@pytest.mark.parametrize(
+    "failure,code",
+    [("broker", "authorization_unavailable"), ("logout", "access_revoked")],
+)
+async def test_stream_rechecks_grant_and_emits_one_terminal_authorization_event(
+    embedded, monkeypatch, failure, code, idle,
+):
+    headers = _headers(41)
+    thread = embedded.post("/api/general/threads", headers=headers, json={}).json()["id"]
+    stopped = asyncio.Event()
+    forwarded = asyncio.Event()
+    lost = ThreadEvent()
+    failed_checks = 0
+
+    def read_grant(digest):
+        nonlocal failed_checks
+        if lost.is_set():
+            failed_checks += 1
+            if failure == "broker":
+                raise OSError("broker stopped")
+            return None
+        return list(general_access.resolve_grant(digest))
+
+    async def stalled_turn(**_kwargs):
+        try:
+            yield {"type": "delta", "text": "Fresh Thinking"}
+            await forwarded.wait()
+            if not idle:
+                yield {"type": "delta", "text": "must not be sent"}
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(auth, "read_grant", read_grant)
+    monkeypatch.setattr(main, "run_turn", stalled_turn)
+    payload = {"message": "hello", "model": "Thinking", "mode": "off"}
+    path = f"/api/general/threads/{thread}/turn"
+    body = json.dumps(payload).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "server": ("chat", 80),
+        "client": ("test", 1),
+        "root_path": "",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"chat"),
+            (b"authorization", headers["Authorization"].encode()),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "state": {},
+    }
+    request_sent = False
+    sent = []
+
+    async def receive():
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body" and message.get("body"):
+            event = json.loads(message["body"])
+            if event == {"type": "delta", "text": "Fresh Thinking"}:
+                lost.set()
+                forwarded.set()
+
+    await asyncio.wait_for(main.app(scope, receive, send), timeout=5)
+
+    await asyncio.wait_for(stopped.wait(), timeout=2)
+    assert not sent[-1].get("more_body")
+    assert failed_checks == 1
+    events = [
+        json.loads(message["body"])
+        for message in sent
+        if message["type"] == "http.response.body" and message.get("body")
+    ]
+    assert events == [
+        {"type": "delta", "text": "Fresh Thinking"},
+        {"type": "error", "code": code, "text": "Sign-in required."},
+    ]
 
 
 def test_embedded_capability_uses_saved_endpoint(embedded, monkeypatch):

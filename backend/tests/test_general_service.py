@@ -74,6 +74,8 @@ async def test_boundary_ends_open_stream_on_failed_grant_check(monkeypatch, code
             stopped.set()
 
     def denied(request):
+        if len(sent) < 2:
+            return "alice"
         if code == "authorization_unavailable":
             raise boundary.AuthorizationUnavailable()
         raise HTTPException(401)
