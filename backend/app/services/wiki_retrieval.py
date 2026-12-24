@@ -459,19 +459,20 @@ class WikiRetrievalService(DualPoolMixin):
         claim_visible, claim_params = wiki_claim_visibility(superseded, allowed_file_ids)
         page_visible, page_params = wiki_page_visibility(superseded, allowed_file_ids)
         rows = conn.execute(
-            f"""SELECT r.*, c.claim_text, c.status AS claim_status, c.confidence AS claim_confidence,
-                      c.page_id AS page_id,
-                      p.title, p.slug, p.page_type, p.status AS page_status, p.last_compiled_at,
-                      p.summary
-               FROM wiki_relations r
-               LEFT JOIN wiki_claims c ON r.claim_id = c.id
-               LEFT JOIN wiki_pages p ON c.page_id = p.id
-               WHERE r.vault_id = ? AND r.subject_entity_id = ?
-               AND (c.status IS NULL OR c.status = 'active')
-               AND (p.status IS NULL OR p.status NOT IN ('archived','stale'))
-               AND ((c.id IS NOT NULL AND ({claim_visible}))
-                    OR (c.id IS NULL AND ({page_visible})))
-               ORDER BY r.confidence DESC""",
+            # Fixed claim and page visibility predicates. All values are bound.
+            "SELECT r.*, c.claim_text, c.status AS claim_status, c.confidence AS claim_confidence, "  # nosec B608
+            "c.page_id AS page_id, "
+            "p.title, p.slug, p.page_type, p.status AS page_status, p.last_compiled_at, "
+            "p.summary "
+            "FROM wiki_relations r "
+            "LEFT JOIN wiki_claims c ON r.claim_id = c.id "
+            "LEFT JOIN wiki_pages p ON c.page_id = p.id "
+            "WHERE r.vault_id = ? AND r.subject_entity_id = ? "
+            "AND (c.status IS NULL OR c.status = 'active') "
+            "AND (p.status IS NULL OR p.status NOT IN ('archived','stale')) "
+            f"AND ((c.id IS NOT NULL AND ({claim_visible})) "
+            f"OR (c.id IS NULL AND ({page_visible}))) "
+            "ORDER BY r.confidence DESC",
             (vault_id, entity.id, *claim_params, *page_params),
         ).fetchall()
 
@@ -552,7 +553,7 @@ class WikiRetrievalService(DualPoolMixin):
             superseded_file_ids or set(), allowed_file_ids
         )
         row = conn.execute(
-            f"SELECT p.* FROM wiki_pages AS p WHERE p.id = ? AND p.vault_id = ? "
+            f"SELECT p.* FROM wiki_pages AS p WHERE p.id = ? AND p.vault_id = ? "  # nosec B608 - Fixed page visibility predicate. All values are bound.
             f"AND p.status NOT IN ('archived','stale') AND ({page_visible})",
             (page_id, vault_id, *page_params),
         ).fetchone()
@@ -594,17 +595,18 @@ class WikiRetrievalService(DualPoolMixin):
         claim_visible, claim_params = wiki_claim_visibility(superseded, allowed_file_ids)
         try:
             rows = conn.execute(
-                f"""SELECT c.*, p.title, p.slug, p.page_type, p.status AS page_status,
-                          p.summary, p.last_compiled_at
-                   FROM wiki_claims_fts
-                   JOIN wiki_claims c ON wiki_claims_fts.rowid = c.id
-                   LEFT JOIN wiki_pages p ON c.page_id = p.id
-                   WHERE wiki_claims_fts MATCH ? AND c.vault_id = ?
-                   AND (c.status IS NULL OR c.status = 'active')
-                   AND (p.status IS NULL OR p.status NOT IN ('archived','stale'))
-                   AND ({claim_visible})
-                   ORDER BY rank
-                   LIMIT 10""",
+                # Fixed claim visibility predicate. All values are bound.
+                "SELECT c.*, p.title, p.slug, p.page_type, p.status AS page_status, "  # nosec B608
+                "p.summary, p.last_compiled_at "
+                "FROM wiki_claims_fts "
+                "JOIN wiki_claims c ON wiki_claims_fts.rowid = c.id "
+                "LEFT JOIN wiki_pages p ON c.page_id = p.id "
+                "WHERE wiki_claims_fts MATCH ? AND c.vault_id = ? "
+                "AND (c.status IS NULL OR c.status = 'active') "
+                "AND (p.status IS NULL OR p.status NOT IN ('archived','stale')) "
+                f"AND ({claim_visible}) "
+                "ORDER BY rank "
+                "LIMIT 10",
                 (normalized_query, vault_id, *claim_params),
             ).fetchall()
         except sqlite3.OperationalError as exc:
@@ -663,14 +665,15 @@ class WikiRetrievalService(DualPoolMixin):
         )
         try:
             rows = conn.execute(
-                f"""SELECT p.*
-                   FROM wiki_pages_fts
-                   JOIN wiki_pages p ON wiki_pages_fts.rowid = p.id
-                   WHERE wiki_pages_fts MATCH ? AND p.vault_id = ?
-                   AND p.status NOT IN ('archived','stale')
-                   AND ({page_visible})
-                   ORDER BY rank
-                   LIMIT 5""",
+                # Fixed page visibility predicate. All values are bound.
+                "SELECT p.* "  # nosec B608
+                "FROM wiki_pages_fts "
+                "JOIN wiki_pages p ON wiki_pages_fts.rowid = p.id "
+                "WHERE wiki_pages_fts MATCH ? AND p.vault_id = ? "
+                "AND p.status NOT IN ('archived','stale') "
+                f"AND ({page_visible}) "
+                "ORDER BY rank "
+                "LIMIT 5",
                 (normalized_query, vault_id, *page_params),
             ).fetchall()
         except sqlite3.OperationalError as exc:

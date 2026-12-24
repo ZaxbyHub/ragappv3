@@ -497,23 +497,22 @@ class KMSStore:
             return []
         try:
             rows = self._db.execute(
-                f"""
-                SELECT kms_entries_fts.rowid
-                FROM kms_entries_fts
-                JOIN kms_entries e ON e.id = kms_entries_fts.rowid
-                WHERE kms_entries_fts MATCH ? AND e.vault_id = ?
-                  AND {_VISIBLE_SOURCE}
-                  AND (? IS NULL OR e.status = ?)
-                  AND (
-                      ? IS NULL OR EXISTS (
-                          SELECT 1 FROM json_each(
-                              CASE WHEN json_valid(e.tags_json) THEN e.tags_json ELSE '[]' END
-                          ) WHERE value = ?
-                      )
-                  )
-                ORDER BY rank
-                LIMIT ?
-                """,
+                # Fixed source visibility predicate. All values are bound.
+                "SELECT kms_entries_fts.rowid "  # nosec B608
+                "FROM kms_entries_fts "
+                "JOIN kms_entries e ON e.id = kms_entries_fts.rowid "
+                "WHERE kms_entries_fts MATCH ? AND e.vault_id = ? "
+                f"AND {_VISIBLE_SOURCE} "
+                "AND (? IS NULL OR e.status = ?) "
+                "AND ( "
+                "? IS NULL OR EXISTS ( "
+                "SELECT 1 FROM json_each( "
+                "CASE WHEN json_valid(e.tags_json) THEN e.tags_json ELSE '[]' END "
+                ") WHERE value = ? "
+                ") "
+                ") "
+                "ORDER BY rank "
+                "LIMIT ?",
                 (
                     fts_query,
                     vault_id,

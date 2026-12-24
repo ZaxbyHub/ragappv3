@@ -1154,13 +1154,17 @@ class RAGEngine:
         # single-query path — inherits the restriction without any per-seam
         # threading. Local by the same PRR-001 rule as the controls above.
         effective_file_ids: Optional[Set[str]] = metadata_file_ids
+        explicit_selected_file_ids: Optional[Set[str]] = None
         if document_ids:
-            requested_file_ids = {str(doc_id) for doc_id in document_ids}
+            document_file_ids = {str(doc_id) for doc_id in document_ids}
             effective_file_ids = (
-                requested_file_ids
+                document_file_ids
                 if effective_file_ids is None
-                else effective_file_ids & requested_file_ids
+                else effective_file_ids & document_file_ids
             )
+            # Only explicitly selected files that survive metadata intersection
+            # may bypass supersession or partial-index visibility.
+            explicit_selected_file_ids = set(effective_file_ids)
             ledger.scope_file_ids = set(effective_file_ids)
             scope_expr = _document_scope_filter_expr(document_ids)
             active_filter_expr = (
@@ -1334,7 +1338,7 @@ class RAGEngine:
                     engine=self,
                     retrieval_mode=active_retrieval_mode,
                     filter_expr=active_filter_expr,
-                    selected_file_ids=ledger.scope_file_ids,
+                    selected_file_ids=explicit_selected_file_ids,
                 )
                 agentic_client = (
                     self.instant_client
@@ -2464,7 +2468,9 @@ class RAGEngine:
                     logger.warning("Superseded-set lookup failed (nothing hidden): %s", _exc)
                 with bind_ledger(ledger):
                     vector_results = exclude_superseded(
-                        vector_results, superseded_ids, keep_file_ids=ledger.scope_file_ids
+                        vector_results,
+                        superseded_ids,
+                        keep_file_ids=explicit_selected_file_ids,
                     )
 
             # Filter relevant chunks using document retrieval service.

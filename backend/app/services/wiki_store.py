@@ -967,7 +967,7 @@ class WikiStore:
         if hidden_file_ids:
             visible, params = wiki_page_visibility(hidden_file_ids)
             rows = self._db.execute(
-                "SELECT p.id FROM wiki_pages_fts JOIN wiki_pages AS p ON p.id = wiki_pages_fts.rowid "
+                "SELECT p.id FROM wiki_pages_fts JOIN wiki_pages AS p ON p.id = wiki_pages_fts.rowid "  # nosec B608 - Fixed page visibility predicate. All values are bound.
                 f"WHERE wiki_pages_fts MATCH ? AND p.vault_id = ? AND ({visible}) "
                 "ORDER BY rank LIMIT ?",
                 (fts_query, vault_id, *params, FTS_CANDIDATE_CAP),
@@ -1368,7 +1368,7 @@ class WikiStore:
         if hidden_file_ids:
             visible, params = wiki_claim_visibility(hidden_file_ids)
             rows = self._db.execute(
-                "SELECT c.id FROM wiki_claims_fts JOIN wiki_claims AS c ON c.id = wiki_claims_fts.rowid "
+                "SELECT c.id FROM wiki_claims_fts JOIN wiki_claims AS c ON c.id = wiki_claims_fts.rowid "  # nosec B608 - Fixed claim visibility predicate. All values are bound.
                 f"WHERE wiki_claims_fts MATCH ? AND c.vault_id = ? AND ({visible}) "
                 "ORDER BY rank LIMIT ?",
                 (fts_query, vault_id, *params, FTS_CANDIDATE_CAP),
