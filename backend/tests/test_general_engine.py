@@ -33,6 +33,36 @@ async def _fake_answer(**_kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "off"])
+async def test_document_headings_are_not_private_label_declarations(monkeypatch, mode):
+    async def plan(**kwargs):
+        return "Research: no"
+
+    async def answer(**kwargs):
+        assert "private: true" in str(kwargs["messages"])
+        yield "The flag is true."
+
+    monkeypatch.setattr(engine, "_complete_once", plan)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    files = [{"text": "private: true\nConfidential: " + "ordinary text " * 40}]
+    events = await _collect_events(mode=mode, files=files)
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "The flag is true."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "off"])
+async def test_explicit_label_overflow_stops_with_actionable_notice(monkeypatch, mode):
+    def unexpected(**kwargs):
+        pytest.fail("Do not send context when label filtering failed")
+
+    monkeypatch.setattr(engine, "make_plan", unexpected)
+    monkeypatch.setattr(engine, "_completion_deltas", unexpected)
+    events = await _collect_events(mode=mode, files=[{"text": "Private label: " + "x" * 257}])
+    assert [e["type"] for e in events] == ["warning", "delta"]
+    assert "64 labels" in events[-1]["text"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["thinking", "instant"])
 @pytest.mark.parametrize("message", ["Hello!", "  HELLO！ ", "Hi there 👋"])
 async def test_auto_greeting_does_not_resume_prior_research(monkeypatch, model, message):

@@ -19,7 +19,6 @@ _DESIGNATION_RE = re.compile(
         (?:private|secret|confidential|sensitive|hidden)[\s_-]+
         (?:label|marker|term|value|token|canary|code|phrase|name|filename|file[\s_-]*name)
         (?:[\s_-]*\d+)?
-        |(?:private|secret|confidential|sensitive|hidden)
         |canar(?:y|ies)(?:[\s_-]*\d+)?
     )
     (?!\w)

@@ -29,10 +29,26 @@ _ACRONYM = re.compile(r"\b[A-Z]{3,}\b")
 # Wait for a possible post-period citation, even across provider chunks.
 _BOUNDARY = re.compile(r"\n|[.!?](?:[ \t]*\[\d{1,4}\])*(?=[ \t]+[^\s\[])")
 _UNVERIFIED = "I couldn’t verify that detail in the available sources."
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+
+
+def _canonical_date(match: re.Match[str]) -> str:
+    parts = re.findall(r"[a-zA-Z]+|\d+", match.group(), re.I)
+    if parts[0].isalpha():
+        month, day, year = parts
+    elif parts[1].isalpha():
+        day, month, year = parts
+    else:
+        return match.group()
+    short = month[:3].casefold()
+    if short not in _MONTHS:
+        return match.group()
+    return f"{year}-{_MONTHS.index(short) + 1:02d}-{int(day):02d}"
 
 
 def _words(text: str) -> str:
-    return " " + " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())) + " "
+    normalized = _DATE.sub(_canonical_date, unicodedata.normalize("NFKC", text))
+    return " " + " ".join(re.findall(r"[^\W_]+", normalized.casefold())) + " "
 
 
 def _details(sentence: str):
@@ -64,14 +80,17 @@ class GroundingFilter:
         if stripped.startswith(("\x60\x60\x60", "~~~")):
             self._in_code = not self._in_code
             return sentence
-        if self._in_code or stripped.startswith("#") or not stripped:
+        if self._in_code or stripped.startswith(("#", "|")) or not stripped:
+            return sentence
+        if re.fullmatch(r"(?:\*\*[^*\n]+\*\*|__[^_\n]+__):?", stripped):
             return sentence
         cited = {int(i) for i in _MARKER.findall(sentence)}
         passages = [self._passages[i] for i in cited if i in self._passages]
         if not cited:
             # Files may explain uncited details, never a numbered web citation.
             passages = [*self._passages.values(), *self._local]
-        for detail in _details(stripped.replace("*", "")):
+        claim = re.sub(r"^(?:[-+*]\s+)?[A-Za-z ]{1,40}:\s+", "", stripped.replace("*", ""))
+        for detail in _details(claim):
             if not any(detail in passage for passage in passages):
                 return sentence.replace(stripped, _UNVERIFIED, 1)
         return sentence

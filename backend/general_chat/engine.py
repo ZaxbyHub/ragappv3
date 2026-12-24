@@ -798,7 +798,17 @@ async def run_turn(
         yield {"type": "warning", "text": "No chat model is configured."}
         return
 
-    privacy = PrivacyFilter.from_context(message, history, files)
+    try:
+        privacy = PrivacyFilter.from_context(message, history, files)
+    except ValueError:
+        # Do not send partial, unfiltered context to a planner or provider.
+        notice = (
+            "This context exceeds the private label limit. Remove the affected file "
+            "or start a new thread with at most 64 labels of 256 characters each."
+        )
+        yield {"type": "warning", "text": notice}
+        yield {"type": "delta", "text": notice}
+        return
     sources: list[tuple[int, FetchedPage]] = []
     research_failed = False
     should_research = False
@@ -948,7 +958,10 @@ async def run_turn(
         citation_filter = _CitationFilter(allowed_citations)
         grounding = GroundingFilter(
             sources,
-            local_evidence=[privacy.redact(str(file.get("text") or "")[:12_000]) for file in files],
+            local_evidence=[
+                *(item["content"] for item in messages[1:-1] if item["role"] == "user"),
+                *(privacy.redact(str(file.get("text") or "")[:12_000]) for file in files),
+            ],
         ) if sources else None
         output = privacy.stream()
 

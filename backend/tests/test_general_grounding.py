@@ -64,6 +64,13 @@ def test_ordinary_conversational_prose_is_left_alone() -> None:
     assert rendered == answer
 
 
+def test_equivalent_dates_and_report_structure_survive():
+    answer = "**Key Findings**\n| Launch Date | API |\n**Launch Date:** December 25, 2021 [1]."
+    for date in ("Dec. 25, 2021", "25 December 2021", "2021-12-25"):
+        assert _render([_source(1, f"Launched {date}.")], answer) == answer
+    assert "December 25" not in _render([_source(1, "Launched 2021-12-24.")], answer)
+
+
 def test_file_fact_can_be_stated_but_not_credited_to_unrelated_public_page():
     grounding = GroundingFilter(
         [_source(1, "Public program dates.")],
