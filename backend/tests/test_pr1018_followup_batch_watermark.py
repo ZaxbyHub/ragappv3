@@ -93,7 +93,7 @@ async def test_batch_progressing_large_file_completes_under_stall_budget(
 
         service._embed_batch_api = _slow_provider_batch  # noqa: SLF001
 
-        store = sup._build_store(tmp_path, [])
+        store = sup._build_store(tmp_path, [], prove_generation=True)
 
         # Round-2 hardening: the completion path's embedding-identity
         # sidecar writes (record_embedding_metadata / mark_ready) target the

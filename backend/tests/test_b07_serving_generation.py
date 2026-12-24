@@ -28,6 +28,7 @@ from app.services.background_tasks import (
     ReindexOperatorGuidance,
     _embedding_identity_changed,
 )
+from app.services.document_processor import ProcessedDocument
 from app.services.embeddings import (
     EmbeddingIdentity,
     EmbeddingService,
@@ -129,7 +130,7 @@ class _Recorder:
             self._on_call(len(self.calls))
         if self._fail_on_call is not None and len(self.calls) >= self._fail_on_call:
             raise RuntimeError(f"injected failure file_id={file_id}")
-        return None
+        return ProcessedDocument(file_id=int(file_id), chunks=[])
 
 
 @pytest.fixture()

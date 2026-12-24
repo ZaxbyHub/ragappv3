@@ -58,7 +58,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # archive for distinct legacy eval cases the one-case-per-report index converges.
 # 74 -> 75: issue #1365 adds wiki_memory_promotions.
 # 75 -> 76: issue #1353 adds file_ingest_attempts for recoverable upload history.
-EXPECTED_BASE_TABLE_COUNT = 76
+# 76 -> 77: PR #1522 (#1500/#1501) adds vector_generation_cleanup_pending for
+# deferred stale-generation cleanup.
+EXPECTED_BASE_TABLE_COUNT = 77
 
 # Curated set of critical application tables that must always exist. If any of
 # these disappears, the drift test fails with a clear message naming the table.

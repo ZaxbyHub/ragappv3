@@ -53,7 +53,7 @@ def _hermetic_env() -> None:
 
 _WAIT_S = 10.0
 _DIM = 4
-_FILE_HASH = "hashc28crash"
+_FILE_HASH = "c28c0ffe"
 
 
 class _FixedEmbedding:

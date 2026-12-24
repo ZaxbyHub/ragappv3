@@ -216,6 +216,8 @@ class RestoreLegTest(unittest.TestCase):
         pool.connection.return_value.__exit__.return_value = False
         processor = DocumentProcessor.__new__(DocumentProcessor)
         processor.pool = pool
+        processor.vector_store = MagicMock()
+        processor.vector_store.get_live_embedding_dim = AsyncMock(return_value=None)
         processor._cancel_requested = set()
         processor._detached_status_tasks = set()
         processor._write_semaphore = None

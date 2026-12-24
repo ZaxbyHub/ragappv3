@@ -211,11 +211,12 @@ async def _scenario_part_b(db_path: str, tmp: Path) -> str:
 async def _scenario() -> str:
     import app.services.background_tasks as bt
     from app.config import settings
-    from app.models.database import get_pool, init_db
+    from app.models.database import get_pool, init_db, run_migrations
 
     tmp = Path(tempfile.mkdtemp(prefix="c24_db_"))
     db_path = str(tmp / "app.db")
     init_db(db_path)
+    run_migrations(db_path)
     conn = sqlite3.connect(db_path)
     conn.execute("INSERT INTO vaults (name) VALUES ('v')")
     conn.commit()
