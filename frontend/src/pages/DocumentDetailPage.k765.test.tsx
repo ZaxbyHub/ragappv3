@@ -186,6 +186,27 @@ describe("DocumentDetailPage K765 acceptance checks", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows a CSV correction warning when the previous index remains searchable", async () => {
+    apiMock.getDocument.mockResolvedValue({
+      ...DOC_BASE,
+      metadata: {
+        status: "indexed",
+        chunk_count: 1,
+        error_message:
+          "CSV_COLUMN_MISMATCH: CSV rows do not match the header; correct the columns and re-upload the file",
+      },
+    });
+
+    await act(async () => {
+      render(<Harness />);
+      await flushMicrotasks();
+    });
+
+    expect(screen.getByRole("button", { name: /ask about this document/i })).toBeEnabled();
+    expect(screen.getByText(/previous index is still searchable.*CSV rows do not match the header/i))
+      .toBeInTheDocument();
+  });
+
   it("cancelled document Ask tooltip says indexing was cancelled", { timeout: 30_000 }, async () => {
     apiMock.getDocument.mockResolvedValue({
       ...DOC_BASE,

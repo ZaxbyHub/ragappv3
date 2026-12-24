@@ -449,6 +449,10 @@ export default function DocumentDetailPage() {
     (chunksFailed > 0 ? `${chunksFailed} chunks failed to embed` : null);
   const partialDescription =
     status === "partial" ? (failureMessage ?? "Completed with failures") : null;
+  const retainedCsvWarning =
+    status === "indexed" && failureMessage?.startsWith("CSV_COLUMN_MISMATCH:")
+      ? `Previous index is still searchable. ${failureMessage}`
+      : null;
   // Truthful failure/cancelled copy (review round 1 PRR-027/R14): there is
   // no one-click reindex affordance to point at, so the copy states the
   // outcome and the real remediation instead of a nonexistent "retry from
@@ -537,6 +541,9 @@ export default function DocumentDetailPage() {
               <StatusBadge status={status} chunksFailed={Number(doc.metadata?.chunks_failed ?? 0)} />
               {partialDescription && (
                 <p className="text-xs text-warning mt-1">{partialDescription}</p>
+              )}
+              {retainedCsvWarning && (
+                <p className="text-xs text-warning mt-1">{retainedCsvWarning}</p>
               )}
               {failedDescription && (
                 <p className="text-xs text-destructive mt-1">{failedDescription}</p>
