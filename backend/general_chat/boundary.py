@@ -7,7 +7,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .auth import AuthorizationUnavailable, current_user
+from .auth import current_user
 
 GRANT_AUTH_POLL_SECONDS = 0.05
 GRANT_RECHECK_SECONDS = 0.5
@@ -21,15 +21,16 @@ class ChatBoundary:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
-        streaming = False
+        started = streaming = False
         access_error = None
         grant_check_lock = asyncio.Lock()
 
         async def protected_send(message):
-            nonlocal streaming
+            nonlocal started, streaming
+            terminal = False
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                streaming = headers.get("content-type", "").split(";")[0] == "application/x-ndjson"
+                is_stream = headers.get("content-type", "").split(";")[0] == "application/x-ndjson"
                 headers["Cache-Control"] = "no-store"
                 headers["Referrer-Policy"] = "no-referrer"
                 headers["X-Content-Type-Options"] = "nosniff"
@@ -45,9 +46,14 @@ class ChatBoundary:
                 if access_error or (body and not await recheck_access()):
                     raise asyncio.CancelledError
                 # The turn producer sends one complete NDJSON record per body.
-                if not message.get("more_body") or (body and json.loads(body)["type"] in ("done", "error")):
-                    streaming = False
+                terminal = not message.get("more_body") or (body and json.loads(body)["type"] in ("done", "error"))
             await send(message)
+            # A blocked send can be interrupted by the grant watcher. Commit
+            # the transition only after the transport accepts the frame.
+            if message["type"] == "http.response.start":
+                started, streaming = True, is_stream
+            elif terminal:
+                streaming = False
 
         request = Request(scope)
         if request.method == "POST":
@@ -59,11 +65,12 @@ class ChatBoundary:
                 )
 
         async def monitor(task):
-            while True:
+            while not started or streaming:
                 if hasattr(request.state, "donsetch_url"):
                     if not await recheck_access():
                         # A lost recheck must not leave an unmonitored request running.
-                        task.cancel()
+                        if not started or streaming:
+                            task.cancel()
                         return
                     await asyncio.sleep(GRANT_RECHECK_SECONDS)
                 else:
@@ -82,7 +89,7 @@ class ChatBoundary:
                 except Exception as exc:
                     if isinstance(exc, HTTPException) and exc.status_code in (401, 403):
                         access_error = "access_revoked"
-                    elif isinstance(exc, AuthorizationUnavailable) or streaming:
+                    else:
                         access_error = "authorization_unavailable"
                     return False
                 return True
@@ -95,14 +102,19 @@ class ChatBoundary:
                 # not look like cancellation of this outer request task.
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                if not streaming or not access_error or asyncio.current_task().cancelling():
+                if not access_error or asyncio.current_task().cancelling():
                     raise
             finally:
                 watcher.cancel()
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(watcher, task, return_exceptions=True)
-            if streaming and access_error:
+            if not started and access_error:
+                status = 401 if access_error == "access_revoked" else 503
+                await JSONResponse({"detail": "Sign-in required.", "code": access_error}, status)(
+                    scope, receive, protected_send
+                )
+            elif streaming and access_error:
                 # The app may swallow cancellation inside StreamingResponse's
                 # task group. Append the terminal auth event once either way.
                 streaming = False

@@ -44,9 +44,55 @@ async def test_boundary_stops_running_turn_on_revocation(monkeypatch, path, unex
     monkeypatch.setattr(boundary, "current_user", revoked)
     scope = {"type": "http", "method": "POST", "path": path, "state": {},
              "headers": [(b"content-length", b"1")]}
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, None), 5)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
     assert stopped.is_set()
+    assert sent[0]["status"] == (503 if unexpected else 401)
+    assert json.loads(sent[1]["body"])["code"] == (
+        "authorization_unavailable" if unexpected else "access_revoked"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["done", "error"])
+async def test_auth_outage_during_blocked_terminal_send(monkeypatch, terminal):
+    from threading import Event
+
+    from general_chat import auth, boundary
+
+    blocked = Event()
+    sent = []
+
+    def check(_request):
+        if blocked.is_set():
+            raise auth.AuthorizationUnavailable()
+        return "alice"
+
+    async def send(message):
+        if message.get("body") == record:
+            blocked.set()
+            await asyncio.Event().wait()
+        sent.append(message)
+
+    record = (json.dumps({"type": terminal}) + "\n").encode()
+
+    async def stream(scope, receive, send):
+        scope["state"]["donsetch_url"] = ""
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/x-ndjson")]})
+        await send({"type": "http.response.body", "body": record, "more_body": True})
+
+    monkeypatch.setattr(boundary, "current_user", check)
+    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+             "headers": [(b"content-length", b"1")]}
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
+    assert blocked.is_set()
+    assert len(sent) == 2 and not sent[-1].get("more_body")
+    assert json.loads(sent[-1]["body"])["code"] == "authorization_unavailable"
 
 
 @pytest.mark.asyncio
@@ -54,7 +100,7 @@ async def test_boundary_stops_running_turn_on_revocation(monkeypatch, path, unex
 async def test_boundary_ends_open_stream_on_failed_grant_check(monkeypatch, code):
     from fastapi import HTTPException
 
-    from general_chat import boundary
+    from general_chat import auth, boundary
 
     sent = []
     stopped = asyncio.Event()
@@ -77,7 +123,7 @@ async def test_boundary_ends_open_stream_on_failed_grant_check(monkeypatch, code
         if len(sent) < 2:
             return "alice"
         if code == "authorization_unavailable":
-            raise boundary.AuthorizationUnavailable()
+            raise auth.AuthorizationUnavailable()
         raise HTTPException(401)
 
     monkeypatch.setattr(boundary, "current_user", denied)
