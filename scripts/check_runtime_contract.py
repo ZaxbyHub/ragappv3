@@ -330,10 +330,15 @@ def check_ci_versions(failures: list[str]) -> None:
                 failures.append(f"{rel}: setup-node node-version {version!r} is {why}")
         for match in CI_PYTHON_VERSION_RE.finditer(wf_text):
             version = match.group(1)
-            if version != ALLOWED_RUNTIME["python"]["version"]:
+            required = ALLOWED_RUNTIME["python"]["version"]
+            if wf_path.name == "windows-container-ci.yml":
+                jobs = re.findall(r"(?m)^  ([\w-]+):[ \t]*$", wf_text[:match.start()])
+                if jobs and jobs[-1] == "backend-linux-pair":
+                    required += ".9"  # Match the exact Windows CPython patch.
+            if version != required:
                 failures.append(
                     f"{rel}: setup-python python-version {version!r} "
-                    f"contract requires {ALLOWED_RUNTIME['python']['version']!r}"
+                    f"contract requires {required!r}"
                 )
 
 

@@ -22,6 +22,8 @@ jobs:
   backend:
     runs-on: windows-2022
     timeout-minutes: 240
+    outputs:
+      receipt: ${{ steps.runtime.outputs.receipt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,8 +60,11 @@ jobs:
           [xml]$j = Get-Content backend-pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "backend_pytest_total=$tot floor=15459"
-          if ($tot -lt 15459) { throw "backend test count floor violated: $tot < 15459" }
+          Write-Host "backend_pytest_total=$tot floor=15462"
+          if ($tot -lt 15462) { throw "backend test count floor violated: $tot < 15462" }
+      - id: runtime
+        shell: pwsh
+        run: python scripts/ci/windows-container/runtime_pair.py win32 "$env:RUNNER_TEMP\rag-backend.log"
       - if: always()
         name: Probe the Windows-only engine failures with debug logging
         shell: pwsh
@@ -81,6 +86,85 @@ jobs:
             backend-coverage.dat
           if-no-files-found: warn
           retention-days: 14
+
+
+  # Additive full-suite counterpart, not a replacement for CI / Backend.
+  backend-linux-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      receipt: ${{ steps.runtime.outputs.receipt }}
+    defaults:
+      run:
+        working-directory: backend
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11.9"
+      - name: Verify interpreter and pairing controls
+        run: |
+          python -I -c 'import sys; sys.exit(sys.version_info[:3] != (3, 11, 9))'
+          python -B tests/test_runtime_pair.py -v
+      - name: Install dependencies
+        run: |
+          python -m pip install --no-cache-dir --require-hashes -r requirements-lock-ci.txt
+          python -m pip install --no-cache-dir -r requirements-dev.txt
+          python -m pip install --no-cache-dir pytest-xdist==3.8.0 py-spy==0.4.3 uv==0.12.15
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22.22.2"
+          package-manager-cache: false
+      - name: Install TypeScript and watchdog hook
+        run: |
+          npm install --cache "$RUNNER_TEMP/pair-npm" --prefix "$RUNNER_TEMP/h03-gate-ts" typescript@6.0.3
+          mkdir -p "$RUNNER_TEMP/watchdog-faulthandler-hook" "$RUNNER_TEMP/watchdog-dumps"
+          cp ../scripts/ci_watchdog_faulthandler_hook.py "$RUNNER_TEMP/watchdog-faulthandler-hook/sitecustomize.py"
+      - name: Test
+        timeout-minutes: 50
+        run: |
+          python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 2700 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing --junitxml="$RUNNER_TEMP/pair.xml" tests/ | tee "$RUNNER_TEMP/pair.log"
+        env:
+          REDIS_URL: ""
+          NODE_PATH: ${{ runner.temp }}/h03-gate-ts/node_modules
+          PYTHONFAULTHANDLER: "1"
+          PYTHONPATH: ${{ runner.temp }}/watchdog-faulthandler-hook
+          WATCHDOG_DUMP_DIR: ${{ runner.temp }}/watchdog-dumps
+      - id: runtime
+        run: python ../scripts/ci/windows-container/runtime_pair.py linux "$RUNNER_TEMP/pair.log"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ragapp-backend-linux-pair-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pair.xml
+            ${{ runner.temp }}/pair.log
+          if-no-files-found: error
+          retention-days: 14
+
+  backend-runtime-pair:
+    needs: [backend, backend-linux-pair]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require same runtime, checkout, attempt and worker IDs (not skip approval)
+        shell: bash
+        env:
+          WINDOWS: ${{ needs.backend.outputs.receipt }}
+          LINUX: ${{ needs.backend-linux-pair.outputs.receipt }}
+          WINDOWS_RESULT: ${{ needs.backend.result }}
+          LINUX_RESULT: ${{ needs.backend-linux-pair.result }}
+        run: |
+          test "$WINDOWS_RESULT" = success
+          test "$LINUX_RESULT" = success
+          test "$WINDOWS" = "$LINUX"
+          prefix="3.11.9:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:"
+          [[ "$WINDOWS" == "$prefix"* && "${WINDOWS#"$prefix"}" =~ ^[0-9a-f]{64}$ ]]
+          echo "Matched backend runtime and inventory: $WINDOWS; case outcomes require separate review"
 
   frontend:
     runs-on: windows-2022

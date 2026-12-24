@@ -32,7 +32,7 @@ def check(xml, log):
     rows = json.loads(data.read_text(encoding="utf-8"))
     baseline = {(c, t): (group, typ, msg) for c, t, group, typ, msg in rows}
     bash = {k for k, v in baseline.items() if v[0] == "require-bash"}
-    require(len(bash) == 17 and len(rows) == len(baseline) == 71, "incomplete contract")
+    require(len(bash) == 17 and len(rows) == len(baseline) == 69, "incomplete contract")
     root = ET.parse(xml).getroot()
     require(
         root.tag == "testsuites" and len(root) == 1 and root[0].tag == "testsuite",
@@ -80,6 +80,14 @@ def check(xml, log):
     binary = ("tests.test_b14_deadlines_supplemental", "test_nul_heavy_binary_fails_accurately")
     require(outcomes.get(binary) == "PASSED", "binary SQL fixture did not pass")
     recovered = (
+        (
+            "tests.test_concurrent_vault_requests.TestPreMigrationConcurrentVaultRequests",
+            "test_pre_migration_behaviour_causes_pool_exhaustion",
+        ),
+        (
+            "tests.test_migrate_embeddings_dim.TestDetectStoredDim",
+            "test_corrupt_index_returns_none_when_real_lancedb_unavailable",
+        ),
         (
             "tests.test_config_alignment.TestAdminSecretTokenDefault",
             "test_admin_secret_token_defaults_to_empty_string",
