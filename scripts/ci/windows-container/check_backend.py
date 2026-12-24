@@ -13,8 +13,8 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# Windows artifact 17722276385 plus 34 ingestion cases through master ae73d0c.
-MEMBERSHIP = "e6b0f80ceede61b082e8b234efd6695b3201b9b91eba973699bb012b3a677347"
+# Windows artifact 17735140583 plus 18 reviewed additions through master 764d7c7.
+MEMBERSHIP = "799cc243c6f508b446765929b6454ca5361666dc48c1068a58233f95099f96c4"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
@@ -32,7 +32,7 @@ def check(xml, log):
     rows = json.loads(data.read_text(encoding="utf-8"))
     baseline = {(c, t): (group, typ, msg) for c, t, group, typ, msg in rows}
     bash = {k for k, v in baseline.items() if v[0] == "require-bash"}
-    require(len(bash) == 17 and len(rows) == len(baseline) == 75, "incomplete contract")
+    require(len(bash) == 17 and len(rows) == len(baseline) == 74, "incomplete contract")
     root = ET.parse(xml).getroot()
     require(
         root.tag == "testsuites" and len(root) == 1 and root[0].tag == "testsuite",
@@ -77,6 +77,8 @@ def check(xml, log):
     )
     missing = sorted(k for k in bash if outcomes.get(k) != "PASSED")
     require(not missing, f"Bash cases not passed: {missing}")
+    binary = ("tests.test_b14_deadlines_supplemental", "test_nul_heavy_binary_fails_accurately")
+    require(outcomes.get(binary) == "PASSED", "binary SQL fixture did not pass")
     require(suite.get("skipped") == str(sum(debt.values())), "skip total")
     nodes = sorted(k for k in outcomes if k[0])
     require(

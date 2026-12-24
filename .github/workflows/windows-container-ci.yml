@@ -41,22 +41,25 @@ jobs:
         run: |
           docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 13800 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 2 --max-worker-restart=4 --dist loadscope --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/ | Tee-Object -FilePath "$env:RUNNER_TEMP\rag-backend.log"
           $nativeExit = $LASTEXITCODE
+          Write-Host "backend_docker_exit=$nativeExit checkout=$(git rev-parse HEAD) attempt=$env:GITHUB_RUN_ATTEMPT"
           docker cp ragapp-backend:C:\src\backend\pytest-junit.xml backend-pytest-junit.xml
           $junitExit = $LASTEXITCODE
           docker cp ragapp-backend:C:\src\backend\.coverage backend-coverage.dat
           $coverageExit = $LASTEXITCODE
           docker rm ragapp-backend | Out-Null
+          $cleanupExit = $LASTEXITCODE
           if ($nativeExit -ne 0) { exit $nativeExit }
           if ($junitExit -ne 0) { exit $junitExit }
           if ($coverageExit -ne 0) { exit $coverageExit }
+          if ($cleanupExit -ne 0) { exit $cleanupExit }
           if (-not (Test-Path backend-pytest-junit.xml)) { throw 'junit receipt missing' }
           python -I scripts/ci/windows-container/check_backend.py backend-pytest-junit.xml "$env:RUNNER_TEMP\rag-backend.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$j = Get-Content backend-pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "backend_pytest_total=$tot floor=15441"
-          if ($tot -lt 15441) { throw "backend test count floor violated: $tot < 15441" }
+          Write-Host "backend_pytest_total=$tot floor=15459"
+          if ($tot -lt 15459) { throw "backend test count floor violated: $tot < 15459" }
       - if: always()
         name: Probe the Windows-only engine failures with debug logging
         shell: pwsh

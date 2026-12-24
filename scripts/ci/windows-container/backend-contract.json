@@ -12,7 +12,6 @@
   ["tests.test_518_closure_units.TestRealTracerPipeline", "test_stream_span_cm_held_for_whole_lifetime", "toolchain", "pytest.skip", "opentelemetry SDK not installed"],
   ["tests.test_943_secretscan_walk_robustness", "test_walkers_list_posix_symlink_dir_lexically_and_never_descend_it", "platform", "pytest.skip", "POSIX symlinked directories need no privilege off Windows; on Windows os.symlink requires SeCreateSymbolicLinkPrivilege (WinError 1314) — the junction arm above covers the Windows shape"],
   ["tests.test_artifact_store.TestPathConfinement", "test_rejects_symlink_escape", "platform", "pytest.skip", "symlink privileges vary on Windows"],
-  ["tests.test_b14_deadlines_supplemental", "test_nul_heavy_binary_fails_accurately", "container-repro", "pytest.skip", "Windows container temp-file write/read returns empty bytes (scripts/ci/nul_decode_probe.py READBACK_LEN 0), so parse() decodes nothing and never raises; the decode chain is verified on Linux CI."],
   ["tests.test_chat_stream_process_kill", "test_process_kill_resume_drill", "dedicated", "pytest.skip", "The kill/restart drill spawns real server subprocesses; it runs only when RAGAPP_KILL_DRILL=1 is set in the environment."],
   ["tests.test_closure_evidence_gate.TestWorkflowShellContract", "test_apply_mode_enforce_fails", "require-bash", "pytest.skip", "no working bash available"],
   ["tests.test_closure_evidence_gate.TestWorkflowShellContract", "test_apply_mode_warn_exits_zero_with_marker", "require-bash", "pytest.skip", "no working bash available"],
