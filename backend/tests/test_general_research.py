@@ -325,3 +325,112 @@ def test_public_http_url_keeps_canonical_public_urls():
     assert research._public_http_url("https://8.8.8.8:443/lookup") == (
         "https://8.8.8.8:443/lookup"
     )
+
+
+def test_candidate_selection_prioritizes_relevance_and_spreads_fact_coverage():
+    queries = ["Project Meadow launch date", "Project Meadow filing history"]
+    irrelevant = research.SearchCandidate(
+        "Community discussion about a different project",
+        "https://example.org/profile/917",
+        "Posts and comments about unrelated plans.",
+    )
+    launch = research.SearchCandidate(
+        "Project Meadow launch date",
+        "https://archive.example.org/releases/meadow",
+        "Project Meadow launched in 2018.",
+    )
+    filing = research.SearchCandidate(
+        "Project Meadow filing history",
+        "https://records.example.org/archive/meadow",
+        "Project Meadow filing history begins in 2016.",
+    )
+    mirror = research.SearchCandidate(
+        launch.title,
+        "https://community.example.org/profile/record-42",
+        launch.snippet,
+    )
+
+    selected = research._select_candidates(
+        [irrelevant, launch, mirror, filing], queries, limit=2
+    )
+
+    assert launch in selected
+    assert filing in selected
+    assert mirror not in selected
+    assert irrelevant not in selected
+
+
+def test_relevant_passage_keeps_evidence_for_multiple_query_parts():
+    unrelated = (
+        "An unrelated opening overview.\n\n"
+        + "Padding material without matching facts. " * 120
+    )
+    text = (
+        unrelated
+        + "\n\nProject Meadow records section."
+        + "\n\nProject Meadow filing history starts with a 2016 record."
+        + "\n\nProject Meadow launch date was in 2018."
+        + "\n\nThe next paragraph explains how the date was verified."
+    )
+
+    passage = research._select_relevant_passage(
+        text,
+        ["Project Meadow filing history", "Project Meadow launch date"],
+    )
+
+    assert "filing history starts with a 2016 record" in passage
+    assert "launch date was in 2018" in passage
+    assert "next paragraph explains how the date was verified" in passage
+    assert "unrelated opening overview" not in passage
+
+
+def test_relevant_passage_preserves_short_page_verbatim():
+    text = (
+        "An introductory note.\n\n"
+        "Project Meadow records section.\n\n"
+        "Project Meadow filing history starts with a 2016 record.\n\n"
+        "A following note explains the archive."
+    )
+
+    passage = research._select_relevant_passage(
+        text, ["Project Meadow filing history"]
+    )
+
+    assert passage == text
+
+
+@pytest.mark.asyncio
+async def test_fetch_candidates_limits_concurrency_and_preserves_rank_order():
+    class TrackingClient:
+        active = 0
+        peak = 0
+
+        async def fetch(self, url, *, focus=""):
+            index = int(url.rsplit("/", 1)[-1])
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            try:
+                await asyncio.sleep((5 - index) * 0.002)
+                return research.FetchedPage(
+                    f"Result {index}",
+                    url,
+                    f"Project Meadow filing detail {index}.",
+                )
+            finally:
+                self.active -= 1
+
+    candidates = [
+        research.SearchCandidate(f"Result {index}", f"https://example.org/source/{index}")
+        for index in range(1, 5)
+    ]
+    client = TrackingClient()
+
+    fetched, failed = await research._fetch_candidates(
+        client, candidates, queries=["Project Meadow filing history"], limit=4
+    )
+
+    assert failed is False
+    assert client.peak == 2
+    assert [candidate.url for candidate, _page in fetched] == [
+        candidate.url for candidate in candidates
+    ]

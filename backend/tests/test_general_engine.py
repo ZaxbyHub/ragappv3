@@ -33,6 +33,122 @@ async def _fake_answer(**_kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["thinking", "instant"])
+@pytest.mark.parametrize("message", ["Hello!", "  HELLO！ ", "Hi there 👋"])
+async def test_auto_greeting_does_not_resume_prior_research(monkeypatch, model, message):
+    async def answer(**kwargs):
+        assert "launch" not in str(kwargs["messages"][1:])
+        yield "Hello!"
+
+    def unexpected(**kwargs):
+        pytest.fail("A greeting must not invoke a planner or worker")
+
+    monkeypatch.setattr(engine, "make_plan", unexpected)
+    monkeypatch.setattr(engine, "run_public_research", unexpected)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    events = await _collect_events(
+        message=message, model=model,
+        history=[{"role": "user", "content": "When was the launch?"}],
+        files=[{"name": "launch.txt", "text": "prior launch"}],
+    )
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "Hello!"
+
+
+@pytest.mark.asyncio
+async def test_auto_replans_off_topic_followup_and_filters_private_stream(monkeypatch):
+    attempts = []
+    sent = []
+
+    async def plan(**kwargs):
+        attempts.append(kwargs["messages"])
+        assert "COBALT-ORCHID" not in str(kwargs["messages"])
+        if len(attempts) == 1:
+            return "Research: yes\n- summer rental cabins"
+        return "Research: yes\n- Voyager mission discovery date"
+
+    async def worker(**kwargs):
+        sent.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "no results"}
+
+    async def answer(**kwargs):
+        assert "COBALT-ORCHID" not in str(kwargs["messages"])
+        assert "Voyager" in str(kwargs["messages"])
+        yield "Answer: COB"
+        yield "ALT‑Or"
+        yield "chid. End."
+
+    monkeypatch.setattr(engine, "_complete_once", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    events = await _collect_events(
+        message="Hello! Verify its discovery date and name one instrument.",
+        history=[{"role": "user", "content": "When did Voyager launch?"}],
+        files=[{"name": "mission.txt", "text": "Voyager\nPrivate label: COBALT-ORCHID"}],
+    )
+    assert len(attempts) == 2
+    assert sent == ["Voyager mission discovery date"]
+    visible = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert visible == "Answer: [REDACTED]. End."
+
+
+@pytest.mark.asyncio
+async def test_edited_plan_rejects_normalized_label_without_rewriting_other_queries(monkeypatch):
+    sent = []
+
+    async def worker(**kwargs):
+        sent.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "no results"}
+
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
+    await _collect_events(
+        mode="deep", plan="Research: yes\n- COBALT ORCHID discovery\n- Voyager discovery",
+        files=[{"name": "notes.txt", "text": "Private label: COBALT-ORCHID"}],
+    )
+    assert sent == ["Voyager discovery"]
+
+
+@pytest.mark.asyncio
+async def test_redaction_cannot_change_a_negative_research_decision(monkeypatch):
+    async def plan(**kwargs):
+        return "Research: no\n- Voyager discovery"
+
+    def unexpected(**kwargs):
+        pytest.fail("Private labels cannot override Research: no")
+
+    monkeypatch.setattr(engine, "_complete_once", plan)
+    monkeypatch.setattr(engine, "run_public_research", unexpected)
+    monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
+    await _collect_events(files=[{"name": "data.txt", "text": "Private label: no"}])
+
+
+@pytest.mark.asyncio
+async def test_auto_does_not_credit_a_date_only_source_for_an_unseen_subject(monkeypatch):
+    async def plan(**kwargs):
+        return "Research: yes\n- Webb release images NASA"
+
+    async def worker(**kwargs):
+        page = research.FetchedPage(
+            "Release", "https://example.org/release",
+            "The first images were released July 12, 2022.",
+        )
+        yield {"type": "source", "id": 1, "title": page.title, "url": page.url, "_page": page}
+
+    async def answer(**kwargs):
+        yield "The images were released July 12, 2022 [1]. "
+        yield "They included the Carina Ne"
+        yield "bula [1]."
+
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    events = await _collect_events(message="When were the Webb images released? Name one subject.")
+    visible = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert "July 12, 2022 [1]" in visible
+    assert "Carina" not in visible
+
+
+@pytest.mark.asyncio
 async def test_web_off_skips_planning_and_public_research(monkeypatch):
     async def unexpected_plan(**_kwargs):
         raise AssertionError("Web off must not plan research")

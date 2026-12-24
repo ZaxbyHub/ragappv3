@@ -8,6 +8,10 @@ Sign in normally and choose **General Chat** in the left sidebar or **More → G
 
 **Auto** researches substantive questions by default when web access is ready. **Deep Research** lets you edit a plan before running it. A plan marked `Research: no` skips search even if it still contains queries. **Web off** disables research. The browser remembers that choice for your account and the service saves changes to an existing thread before the next message. The selected model can use this thread and its temporary files. Only filtered search terms go to the dedicated research worker. Derived terms can still disclose sensitive details.
 
+In Auto, a standalone greeting such as “Hello!” skips planning and search even after a researched answer. A greeting followed by a question still goes to the planner. For follow-ups, General Chat compares the proposed terms with the current question and thread before searching. It ranks search results and passages for relevance and limits each fetch batch to two simultaneous reads. Check the cited passage for each claim. Matching names and dates cannot establish that a source supports the entire claim.
+
+To mark a particular label as private, put it on its own line, for example `Private label: COBALT-ORCHID`. General Chat filters recognized labels from model context, research queries and streamed answers, including common changes of case, spaces and dashes. The original file remains in the thread. This safeguard cannot recognize every sensitive detail or paraphrase. Use Web off for confidential material.
+
 If web research is unavailable, local chat remains usable. If chat itself is unavailable, retry after the service is restored. Sign out to revoke access. After expiry or revocation, reopen the workspace from Meridian.
 
 In the embedded deployment, use the sidebar or mobile menu. General Chat is omitted from the command palette because its availability depends on separate capability discovery. Deploy matching frontend, Meridian and chat service builds together. Refresh cached clients after switching modes.

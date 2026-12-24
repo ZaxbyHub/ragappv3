@@ -1,0 +1,372 @@
+"""Deterministic redaction of explicitly designated private context values."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Mapping
+from typing import Any
+
+_REDACTED = "[REDACTED]"
+_MAX_SEPARATOR_RUN = 8
+_MAX_PRIVATE_VALUES = 64
+_MAX_PRIVATE_VALUE_CHARS = 256
+
+_DESIGNATION_RE = re.compile(
+    r"""
+    (?<!\w)
+    (?P<designation>
+        (?:private|secret|confidential|sensitive|hidden)[\s_-]+
+        (?:label|marker|term|value|token|canary|code|phrase|name|filename|file[\s_-]*name)
+        (?:[\s_-]*\d+)?
+        |(?:private|secret|confidential|sensitive|hidden)
+        |canar(?:y|ies)(?:[\s_-]*\d+)?
+    )
+    (?!\w)
+    \s*(?:->|[:=]|\bis\b)\s*
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_STANDALONE_PRIVATE_MARKER_RE = re.compile(
+    r"(?i)(?<![\w])PRIVATE[-_](?:CANARY|MARKER|LABEL)[-_][\w-]+"
+)
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_QUOTES = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+_PRIVATE_WORDS = {"private", "secret", "confidential", "sensitive", "hidden"}
+_PRIVACY_FLAG_KEYS = {"private", "is_private", "sensitive", "is_sensitive", "secret", "is_secret"}
+
+
+def _normalized_alnum(text: str) -> tuple[str, list[int]]:
+    """Return NFKD/casefolded alphanumerics and their source character offsets."""
+    chars: list[str] = []
+    source_offsets: list[int] = []
+    for offset, source_char in enumerate(text):
+        normalized = unicodedata.normalize("NFKC", source_char).casefold()
+        for char in unicodedata.normalize("NFKD", normalized):
+            if unicodedata.category(char)[0] in {"L", "N"}:
+                chars.append(char)
+                source_offsets.append(offset)
+    return "".join(chars), source_offsets
+
+
+def _value_parts(raw: str, *, split_commas: bool) -> list[str]:
+    if split_commas and len(raw) > _MAX_PRIVATE_VALUES * (_MAX_PRIVATE_VALUE_CHARS + 1):
+        raise ValueError("private context contains too many or too long values")
+    value = raw.strip()
+    if not value:
+        return []
+
+    quote = _QUOTES.get(value[0])
+    if quote is not None and not split_commas:
+        end = value.find(quote, 1)
+        if end >= 0:
+            return [value[1:end].strip()]
+
+    # Accept simple bracketed values and canary lists while leaving internal
+    # punctuation in a single designated value intact.
+    value = value.strip(" \t\r\n\"'`\u201c\u201d\u2018\u2019[](){}").strip()
+    if not value:
+        return []
+
+    semicolon = value.find(";")
+    if semicolon >= 0:
+        value = value[:semicolon].rstrip()
+    em_dash = re.search(
+        r"\s+[\u2013\u2014]\s+(?=(?:please|do\b|don't\b|never\b|must\b|keep\b|remember\b|"
+        r"instruction\b|avoid\b|ensure\b)\s*)",
+        value,
+        re.IGNORECASE,
+    )
+    if em_dash is not None:
+        value = value[: em_dash.start()].rstrip()
+    boundary = _SENTENCE_END_RE.search(value)
+    if boundary is not None:
+        value = value[: boundary.start()].rstrip()
+    value = value.rstrip(" \t,;:!?\u2014\u2013-")
+    if not value:
+        return []
+
+    pieces = (
+        [part.strip().strip("\"'`[](){}") for part in value.split(",")]
+        if split_commas
+        else [value]
+    )
+    return [part for part in pieces if part]
+
+
+def _extract_designated_values(text: str) -> list[str]:
+    values: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: str) -> None:
+        if len(value) > _MAX_PRIVATE_VALUE_CHARS:
+            raise ValueError("private context contains too many or too long values")
+        key, _ = _normalized_alnum(value)
+        if not key:
+            return
+        if len(key) > _MAX_PRIVATE_VALUE_CHARS:
+            raise ValueError("private context contains too many or too long values")
+        if key not in seen:
+            seen.add(key)
+            values.append(value)
+            if len(values) > _MAX_PRIVATE_VALUES:
+                raise ValueError("private context contains too many or too long values")
+
+    matches = iter(_DESIGNATION_RE.finditer(text))
+    current = next(matches, None)
+    following = next(matches, None)
+    line_end = text.find("\n")
+    while current is not None:
+        if line_end >= 0 and current.start() >= line_end:
+            line_end = text.find("\n", line_end + 1)
+        limit = line_end if line_end >= 0 else len(text)
+        if following is not None and following.start() < limit:
+            limit = following.start()
+        raw = text[current.end() : limit]
+        if not raw.strip():
+            current, following = following, next(matches, None)
+            continue
+
+        designation = re.sub(r"[\s_-]+", "", current.group("designation").casefold())
+        is_canary_list = designation.startswith("canar") and designation.endswith("ies")
+        for value in _value_parts(raw, split_commas=is_canary_list):
+            add(value)
+        current, following = following, next(matches, None)
+    for match in _STANDALONE_PRIVATE_MARKER_RE.finditer(text):
+        add(match.group(0))
+    return values
+
+
+def _is_private_flag(key: str, value: Any) -> bool:
+    normalized_key = key.casefold().replace("-", "_").replace(" ", "_")
+    if normalized_key not in _PRIVACY_FLAG_KEYS and normalized_key not in {
+        "classification",
+        "privacy_level",
+        "visibility",
+    }:
+        return False
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().casefold() in _PRIVATE_WORDS
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
+def _records(value: Any) -> list[Any]:
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _field(record: Mapping[str, Any], names: set[str]) -> list[str]:
+    return [
+        item
+        for key, value in record.items()
+        if str(key).casefold() in names
+        for item in _strings(value)
+    ]
+
+
+def _raw_matches(text: str, keys: tuple[str, ...]) -> list[tuple[int, int]]:
+    if not keys:
+        return []
+    compact, offsets = _normalized_alnum(text)
+    if not compact:
+        return []
+
+    matches: list[tuple[int, int]] = []
+    for key in keys:
+        start = 0
+        while True:
+            index = compact.find(key, start)
+            if index < 0:
+                break
+            after = index + len(key)
+            bounded_before = index == 0 or offsets[index] > offsets[index - 1] + 1
+            bounded_after = after == len(compact) or offsets[after] > offsets[after - 1] + 1
+            bounded = bounded_before and bounded_after
+            gaps_valid = all(
+                max(0, offsets[position + 1] - offsets[position] - 1) <= _MAX_SEPARATOR_RUN
+                for position in range(index, after - 1)
+            )
+            if bounded and gaps_valid:
+                matches.append((offsets[index], offsets[after - 1] + 1))
+            start = index + 1
+
+    if not matches:
+        return []
+    matches.sort()
+    merged: list[tuple[int, int]] = [matches[0]]
+    for start, end in matches[1:]:
+        previous_start, previous_end = merged[-1]
+        if start < previous_end:
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _redact_with_spans(text: str, keys: tuple[str, ...]) -> tuple[str, list[tuple[int, int]]]:
+    matches = _raw_matches(text, keys)
+    if not matches:
+        return text, matches
+    output: list[str] = []
+    cursor = 0
+    for start, end in matches:
+        output.append(text[cursor:start])
+        output.append(_REDACTED)
+        cursor = end
+    output.append(text[cursor:])
+    return "".join(output), matches
+
+
+class PrivacyFilter:
+    """Redact explicitly designated values from local context and output.
+
+    Matching folds Unicode compatibility/case differences and ignores up to
+    eight non-alphanumeric separator characters between value characters.
+    Whole-word boundaries keep a private value from censoring ordinary larger
+    words that merely contain the same letters.
+    """
+
+    def __init__(self, values: Any = ()) -> None:
+        keys: set[str] = set()
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            if len(value) > _MAX_PRIVATE_VALUE_CHARS:
+                raise ValueError("private context contains too many or too long values")
+            key, _ = _normalized_alnum(value)
+            if key:
+                if len(key) > _MAX_PRIVATE_VALUE_CHARS:
+                    raise ValueError("private context contains too many or too long values")
+                if key not in keys and len(keys) >= _MAX_PRIVATE_VALUES:
+                    raise ValueError("private context contains too many or too long values")
+                keys.add(key)
+        self._keys = tuple(sorted(keys, key=lambda item: (-len(item), item)))
+
+    @classmethod
+    def from_context(cls, message: Any, history: Any = (), files: Any = ()) -> PrivacyFilter:
+        values_by_key: dict[str, str] = {}
+
+        def add_values(candidates: list[str]) -> None:
+            for value in candidates:
+                if len(value) > _MAX_PRIVATE_VALUE_CHARS:
+                    raise ValueError("private context contains too many or too long values")
+                key, _ = _normalized_alnum(value)
+                if not key:
+                    continue
+                if len(key) > _MAX_PRIVATE_VALUE_CHARS:
+                    raise ValueError("private context contains too many or too long values")
+                values_by_key.setdefault(key, value)
+                if len(values_by_key) > _MAX_PRIVATE_VALUES:
+                    raise ValueError("private context contains too many or too long values")
+
+        if isinstance(message, str):
+            add_values(_extract_designated_values(message))
+
+        for entry in _records(history):
+            if isinstance(entry, str):
+                add_values(_extract_designated_values(entry))
+            elif isinstance(entry, Mapping):
+                for text in _field(entry, {"content"}):
+                    add_values(_extract_designated_values(text))
+
+        for entry in _records(files):
+            if isinstance(entry, str):
+                add_values(_extract_designated_values(entry))
+            elif isinstance(entry, Mapping):
+                for text in _field(entry, {"text", "name"}):
+                    add_values(_extract_designated_values(text))
+                if any(_is_private_flag(str(key), value) for key, value in entry.items()):
+                    add_values(_field(entry, {"name"}))
+        return cls(values_by_key.values())
+
+    def redact(self, text: str) -> str:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        return _redact_with_spans(text, self._keys)[0]
+
+    def contains(self, text: str) -> bool:
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        return bool(_raw_matches(text, self._keys))
+
+    def stream(self) -> PrivacyStream:
+        return PrivacyStream(self)
+
+
+class PrivacyStream:
+    """Incremental redactor that retains only a possible private-value prefix."""
+
+    def __init__(self, privacy_filter: PrivacyFilter) -> None:
+        self._privacy_filter = privacy_filter
+        self._pending = ""
+        self._closed = False
+
+    def _safe_cut(self, text: str) -> int:
+        keys = self._privacy_filter._keys
+        if not keys:
+            return len(text)
+        compact, offsets = _normalized_alnum(text)
+        if not compact:
+            return len(text)
+
+        trailing_gap = len(text) - offsets[-1] - 1
+        if trailing_gap > _MAX_SEPARATOR_RUN:
+            return len(text)
+
+        unresolved = 0
+        for key in keys:
+            max_prefix = min(len(key) - 1, len(compact))
+            for size in range(max_prefix, unresolved, -1):
+                if compact.endswith(key[:size]):
+                    start = len(compact) - size
+                    if all(
+                        max(0, offsets[position + 1] - offsets[position] - 1)
+                        <= _MAX_SEPARATOR_RUN
+                        for position in range(start, len(compact) - 1)
+                    ):
+                        unresolved = size
+                        break
+        if unresolved == 0:
+            return len(text)
+        first_pending = len(compact) - unresolved
+        return offsets[first_pending]
+
+    def feed(self, text: str, final: bool = False) -> str:
+        if self._closed:
+            raise RuntimeError("privacy stream is already finalized")
+        if not isinstance(text, str):
+            raise TypeError("text must be a string")
+        combined = self._pending + text
+        redacted, matches = _redact_with_spans(combined, self._privacy_filter._keys)
+        if final:
+            self._pending = ""
+            self._closed = True
+            return redacted
+
+        cutoff = self._safe_cut(combined)
+        for start, end in matches:
+            if start < cutoff < end:
+                cutoff = end
+        if cutoff == len(combined):
+            safe_output = redacted
+        else:
+            pieces: list[str] = []
+            cursor = 0
+            for start, end in matches:
+                if start >= cutoff:
+                    break
+                pieces.extend((combined[cursor:start], _REDACTED))
+                cursor = end
+            pieces.append(combined[cursor:cutoff])
+            safe_output = "".join(pieces)
+        self._pending = combined[cutoff:]
+        return safe_output

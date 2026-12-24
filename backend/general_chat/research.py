@@ -10,7 +10,7 @@ import asyncio
 import ipaddress
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urldefrag, urlsplit
@@ -23,7 +23,24 @@ _MCP_CALL_TIMEOUT_SECONDS = 20
 _CONFIG_RECHECK_INTERVAL_SECONDS = 1
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _MAX_FETCH_CHARS = 8_000
+_ANSWER_PASSAGE_CHARS = 4_000
 _MAX_SEARCH_RESULTS = 7
+_MAX_PASSAGE_CHUNK_CHARS = 900
+_QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_QUERY_STOP_WORDS = frozenset(
+    """
+    a about after all also an and any are as at be because been before being
+    between both but by can could did do does during each for from had has have
+    evidence how if in into is it its may might more most of on or other our over
+    please primary source official
+    should some such than that the their them there these they this those
+    through to under using was we were what when where which who why will with
+    would you your i s
+    """.split()
+)
+_GENERIC_PERSONAL_PATH_SEGMENTS = frozenset(
+    "activity member members profile profiles share status statuses user users".split()
+)
 _TEXT_URL_RE = re.compile(r"https?://[^\s<>\])}]+", re.IGNORECASE)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", re.IGNORECASE)
 
@@ -243,6 +260,96 @@ def _search_candidates(result: dict[str, Any], text: str, meta: dict[str, Any]) 
             seen.add(canonical)
             deduplicated.append(candidate)
     return deduplicated
+
+
+def query_terms(text: str) -> set[str]:
+    return {
+        token
+        for token in _QUERY_TOKEN_RE.findall(text.casefold())
+        if token not in _QUERY_STOP_WORDS
+    }
+
+
+def _candidate_rank_data(
+    candidate: SearchCandidate, terms_by_query: list[set[str]]
+) -> tuple[float, list[set[str]]]:
+    title_terms = query_terms(candidate.title)
+    snippet_terms = query_terms(candidate.snippet)
+    path_terms = query_terms(urlsplit(candidate.url).path)
+    source_terms = title_terms | snippet_terms | path_terms
+    matched_by_query = [terms & source_terms for terms in terms_by_query]
+    scores: list[float] = []
+    for terms, matched in zip(terms_by_query, matched_by_query, strict=True):
+        if not terms:
+            continue
+        title_coverage = len(terms & title_terms) / len(terms)
+        snippet_coverage = len(terms & snippet_terms) / len(terms)
+        path_coverage = len(terms & path_terms) / len(terms)
+        source_coverage = len(matched) / len(terms)
+        scores.append(
+            0.55 * source_coverage
+            + 0.25 * title_coverage
+            + 0.15 * snippet_coverage
+            + 0.05 * path_coverage
+        )
+
+    score = sum(scores) / len(scores) if scores else 0.0
+    path_segments = {
+        segment.casefold() for segment in urlsplit(candidate.url).path.split("/")
+    }
+    query_term_union = set().union(*terms_by_query) if terms_by_query else set()
+    if (path_segments & _GENERIC_PERSONAL_PATH_SEGMENTS) - query_term_union:
+        score = max(0.0, score - 0.32)
+    return score, matched_by_query
+
+
+def _select_candidates(
+    candidates: Iterable[SearchCandidate], queries: list[str], limit: int
+) -> list[SearchCandidate]:
+    """Choose relevant search results while spreading coverage across query facets."""
+
+    available = list(candidates)
+    if limit <= 0 or not available:
+        return []
+    terms_by_query = [terms for query in queries if (terms := query_terms(query))]
+    if not terms_by_query:
+        return available[:limit]
+
+    ranked = [
+        (candidate, *_candidate_rank_data(candidate, terms_by_query)) for candidate in available
+    ]
+    relevant = [item for item in ranked if item[1] > 0]
+    if not relevant:
+        return available[:limit]
+
+    selected: list[SearchCandidate] = []
+    covered_by_query = [set() for _ in terms_by_query]
+    selected_hosts: set[str] = set()
+    while relevant and len(selected) < limit:
+        best_index = 0
+        best_score = -1.0
+        for index, (candidate, base_score, matched_by_query) in enumerate(relevant):
+            marginal_coverage = sum(
+                len(matched - covered) / len(terms)
+                for terms, matched, covered in zip(
+                    terms_by_query, matched_by_query, covered_by_query, strict=True
+                )
+            ) / len(terms_by_query)
+            host = (urlsplit(candidate.url).hostname or "").casefold()
+            host_novelty = 0.05 if host and host not in selected_hosts else 0.0
+            score = 0.65 * marginal_coverage + 0.35 * base_score + host_novelty
+            if score > best_score:
+                best_index = index
+                best_score = score
+
+        candidate, _base_score, matched_by_query = relevant.pop(best_index)
+        selected.append(candidate)
+        host = (urlsplit(candidate.url).hostname or "").casefold()
+        if host:
+            selected_hosts.add(host)
+        for covered, matched in zip(covered_by_query, matched_by_query, strict=True):
+            covered.update(matched)
+    return selected
 
 
 def _event_messages(body: bytes) -> list[dict[str, Any]]:
@@ -558,20 +665,152 @@ class DonsetchMCPClient:
         return FetchedPage(str(title)[:240], final_url, markdown[:_MAX_FETCH_CHARS])
 
 
+def _passage_chunks(text: str) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    current_size = 0
+
+    def add_piece(piece: str) -> None:
+        nonlocal current, current_size
+        if current and current_size + 2 + len(piece) > _MAX_PASSAGE_CHUNK_CHARS:
+            chunks.append("\n\n".join(current))
+            current = []
+            current_size = 0
+        current.append(piece)
+        current_size += (2 if len(current) > 1 else 0) + len(piece)
+
+    for paragraph in re.split(r"\n\s*\n", text.strip()):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if len(paragraph) <= _MAX_PASSAGE_CHUNK_CHARS:
+            add_piece(paragraph)
+            continue
+
+        for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+            remaining = sentence.strip()
+            while remaining:
+                if len(remaining) > _MAX_PASSAGE_CHUNK_CHARS:
+                    split_at = remaining.rfind(" ", 0, _MAX_PASSAGE_CHUNK_CHARS + 1)
+                    split_at = split_at if split_at > 0 else _MAX_PASSAGE_CHUNK_CHARS
+                    bounded_piece = remaining[:split_at].strip()
+                    remaining = remaining[split_at:].strip()
+                else:
+                    bounded_piece = remaining
+                    remaining = ""
+                if bounded_piece:
+                    add_piece(bounded_piece)
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _select_relevant_passage(
+    text: str, queries: list[str], *, max_chars: int = _ANSWER_PASSAGE_CHARS
+) -> str:
+    """Keep short pages intact and select relevant blocks with neighboring context."""
+
+    terms_by_query = [terms for query in queries if (terms := query_terms(query))]
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars or not terms_by_query:
+        return text[:max_chars]
+
+    chunks = _passage_chunks(text)
+    ranked: list[tuple[int, float, list[set[str]]]] = []
+    for index, chunk in enumerate(chunks):
+        chunk_terms = query_terms(chunk)
+        matched_by_query = [terms & chunk_terms for terms in terms_by_query]
+        coverages = [
+            len(matched) / len(terms)
+            for terms, matched in zip(terms_by_query, matched_by_query, strict=True)
+        ]
+        if any(matched_by_query):
+            relevance = 0.6 * (sum(coverages) / len(coverages)) + 0.4 * max(coverages)
+            ranked.append((index, relevance, matched_by_query))
+    if not ranked:
+        return text[:max_chars]
+
+    selected: set[int] = set()
+    covered_by_query = [set() for _ in terms_by_query]
+
+    def selected_size(indices: set[int]) -> int:
+        ordered = sorted(indices)
+        size = sum(len(chunks[index]) for index in ordered)
+        for previous, current in zip(ordered, ordered[1:]):
+            size += 2 if current == previous + 1 else 9
+        return size
+
+    while ranked and selected_size(selected) < max_chars:
+        best_index = 0
+        best_score = -1.0
+        for index, (_chunk_index, relevance, matched_by_query) in enumerate(ranked):
+            marginal_coverage = sum(
+                len(matched - covered) / len(terms)
+                for terms, matched, covered in zip(
+                    terms_by_query, matched_by_query, covered_by_query, strict=True
+                )
+            ) / len(terms_by_query)
+            score = 0.7 * marginal_coverage + 0.3 * relevance
+            if score > best_score:
+                best_index = index
+                best_score = score
+
+        chunk_index, _relevance, matched_by_query = ranked.pop(best_index)
+        context_indices = set(selected)
+        for index in (chunk_index, chunk_index + 1, chunk_index - 1):
+            if 0 <= index < len(chunks) and selected_size(
+                context_indices | {index}
+            ) <= max_chars:
+                context_indices.add(index)
+        if chunk_index not in context_indices:
+            continue
+        selected = context_indices
+        for covered, matched in zip(covered_by_query, matched_by_query, strict=True):
+            covered.update(matched)
+
+    passages: list[str] = []
+    selected_size = 0
+    previous_index: int | None = None
+    for index in sorted(selected):
+        chunk = chunks[index]
+        separator = (
+            "\n\n"
+            if previous_index is None or index == previous_index + 1
+            else "\n\n[...]\n\n"
+        )
+        separator_size = len(separator) if passages else 0
+        remaining = max_chars - selected_size - separator_size
+        if remaining <= 0:
+            break
+        passages.append(f"{separator}{chunk[:remaining]}" if passages else chunk[:remaining])
+        selected_size += separator_size + min(len(chunk), remaining)
+        previous_index = index
+    return "\n\n".join(passages) if passages else text[:max_chars]
+
+
 async def _fetch_candidates(
     client: DonsetchMCPClient,
     candidates: list[SearchCandidate],
     *,
-    focus: str,
+    queries: list[str],
     limit: int,
 ) -> tuple[list[tuple[SearchCandidate, FetchedPage]], bool]:
-    semaphore = asyncio.Semaphore(3)
+    semaphore = asyncio.Semaphore(2)
+    focus = "; ".join(queries[:3])
 
     async def fetch_one(
         candidate: SearchCandidate,
     ) -> tuple[SearchCandidate, FetchedPage | None]:
         async with semaphore:
-            return candidate, await client.fetch(candidate.url, focus=focus)
+            page = await client.fetch(candidate.url, focus=focus)
+            if page is not None:
+                page = FetchedPage(
+                    page.title,
+                    page.url,
+                    _select_relevant_passage(page.text, queries),
+                )
+            return candidate, page
 
     tasks = [asyncio.create_task(fetch_one(candidate)) for candidate in candidates[:limit]]
     pages: list[tuple[SearchCandidate, FetchedPage]] = []
@@ -594,6 +833,12 @@ async def _fetch_candidates(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    candidate_order = {
+        candidate.url.rstrip("/").casefold(): index for index, candidate in enumerate(candidates)
+    }
+    pages.sort(
+        key=lambda item: candidate_order.get(item[0].url.rstrip("/").casefold(), len(candidates))
+    )
     return pages, failed
 
 
@@ -675,12 +920,14 @@ async def run_public_research(
                     key = candidate.url.rstrip("/").casefold()
                     candidates_by_url.setdefault(key, candidate)
 
-            initial_candidates = list(candidates_by_url.values())[:initial_read_limit]
+            initial_candidates = _select_candidates(
+                candidates_by_url.values(), initial_queries, initial_read_limit
+            )
             if initial_candidates:
                 fetched, fetch_failed = await _fetch_candidates(
                     client,
                     initial_candidates,
-                    focus="; ".join(initial_queries[:3]),
+                    queries=initial_queries,
                     limit=initial_read_limit,
                 )
                 failed = failed or fetch_failed
@@ -717,8 +964,10 @@ async def run_public_research(
                 if followup_candidates and remaining_reads > 0:
                     fetched, fetch_failed = await _fetch_candidates(
                         client,
-                        list(followup_candidates.values())[:remaining_reads],
-                        focus="; ".join(followups[:3]),
+                        _select_candidates(
+                            followup_candidates.values(), followups, remaining_reads
+                        ),
+                        queries=followups,
                         limit=remaining_reads,
                     )
                     failed = failed or fetch_failed

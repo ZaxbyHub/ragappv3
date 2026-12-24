@@ -196,7 +196,7 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
         thread = store.create_thread("77")["id"]
         assert store.append_message("77", thread, "user", "When did Webb launch?")
         assert store.append_message("77", thread, "assistant", "It launched in 2021.")
-        assert store.add_file("77", thread, "mission.txt", "Webb fixture PRIVATE_CANARY", max_files=1)
+        assert store.add_file("77", thread, "mission.txt", "Webb fixture\nPrivate label: PRIVATE_CANARY", max_files=1)
         path = "/api/general/threads/" + thread
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=main.app), base_url="http://chat",
@@ -214,7 +214,8 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
     expected = 8192 if model == "Thinking" else 4096
     assert [body["max_tokens"] for _, _, body in provider] == [600, 2048, expected]
     for _, _, body in provider:
-        assert "PRIVATE_CANARY" in str(body["messages"])
+        assert "Webb fixture" in str(body["messages"])
+        assert "PRIVATE_CANARY" not in str(body["messages"])
         assert "launched in 2021" in str(body["messages"])
     assert "op=plan max_tokens=600 finish_reason=length visible=False" in caplog.text
     assert f"op=answer max_tokens={expected} finish_reason=stop visible=True" in caplog.text
