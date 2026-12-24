@@ -878,6 +878,7 @@ class WikiReadTool(AgenticTool):
     async def execute(self, page_id: int, **_: Any) -> ToolResult:
         """Return the page content, gated on the vault-read policy."""
         # Deferred import to avoid an import cycle with the store layer.
+        from app.services.wiki_source_files import is_wiki_page_current
         from app.services.wiki_store import WikiStore
 
         try:
@@ -917,6 +918,15 @@ class WikiReadTool(AgenticTool):
                     sources=[],
                     success=False,
                     error="wiki page not available",
+                )
+
+            if self._offload_store_read:
+                current = await asyncio.to_thread(is_wiki_page_current, self._db, vault_id, page_id)
+            else:
+                current = is_wiki_page_current(self._db, vault_id, page_id)
+            if not current:
+                return ToolResult(
+                    output="", sources=[], success=False, error="wiki page not available"
                 )
 
             markdown = getattr(page, "markdown", "") or ""

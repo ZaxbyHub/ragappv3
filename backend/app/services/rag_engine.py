@@ -1127,28 +1127,24 @@ class RAGEngine:
         active_retrieval_mode = retrieval_mode
         active_citation_mode = citation_mode
         try:
-            from app.services.metadata_filter import resolve_metadata_filter
+            from app.services.metadata_filter import (
+                metadata_file_ids_to_expr,
+                resolve_metadata_file_ids,
+            )
 
-            # Off-loop resolution (issue #707): the resolver performs a
-            # blocking pool checkout + SQLite query; run it on a worker
-            # thread so the event loop stays responsive. Same shape as the
-            # _check_supersession/_get_indexed_file_ids precedents in this
-            # file. Under pool saturation the bounded checkout wait (up to
-            # ~15s) occupies a default-executor worker; the dedicated
-            # checkout-executor routing (#645/#592) is the established
-            # remedy should filtered turns ever run hot (plan trade-off).
-            #
-            # The no-filter case short-circuits BEFORE the offload: the
-            # resolver returns None without touching the pool, so paying a
-            # context copy + executor round-trip for it would add load to
-            # exactly the shared worker pool this call is careful not to
-            # congest (PR #881 review F-05).
+            # Resolve once off-loop: the typed IDs drive derived evidence,
+            # while the established expression continues to drive raw chunks.
             if metadata_filter is None:
-                active_filter_expr = None
+                metadata_file_ids = None
             else:
-                active_filter_expr = await asyncio.to_thread(
-                    resolve_metadata_filter, metadata_filter, vault_id
+                metadata_file_ids = await asyncio.to_thread(
+                    resolve_metadata_file_ids, metadata_filter, vault_id
                 )
+            active_filter_expr = (
+                metadata_file_ids_to_expr(metadata_file_ids)
+                if metadata_file_ids is not None
+                else None
+            )
         except Exception as exc:  # noqa: BLE001 — pydantic validation AND resolver programming errors surface here
             logger.warning("[query] metadata_filter resolution failed: %s", exc)
             raise
@@ -1157,8 +1153,19 @@ class RAGEngine:
         # RetrievalTool, multi-sub-query orchestration, and the standard
         # single-query path — inherits the restriction without any per-seam
         # threading. Local by the same PRR-001 rule as the controls above.
+        effective_file_ids: Optional[Set[str]] = metadata_file_ids
+        explicit_selected_file_ids: Optional[Set[str]] = None
         if document_ids:
-            ledger.scope_file_ids = {str(doc_id) for doc_id in document_ids}
+            document_file_ids = {str(doc_id) for doc_id in document_ids}
+            effective_file_ids = (
+                document_file_ids
+                if effective_file_ids is None
+                else effective_file_ids & document_file_ids
+            )
+            # Only explicitly selected files that survive metadata intersection
+            # may bypass supersession or partial-index visibility.
+            explicit_selected_file_ids = set(effective_file_ids)
+            ledger.scope_file_ids = set(effective_file_ids)
             scope_expr = _document_scope_filter_expr(document_ids)
             active_filter_expr = (
                 f"{active_filter_expr} AND {scope_expr}"
@@ -1169,6 +1176,8 @@ class RAGEngine:
                 "[query] document scope applied (%d ids)",
                 len(document_ids),
             )
+        elif effective_file_ids is not None:
+            ledger.scope_file_ids = set(effective_file_ids)
         if retrieval_mode is not None:
             logger.info("[query] retrieval_mode=%s", retrieval_mode)
         if citation_mode is not None:
@@ -1329,7 +1338,7 @@ class RAGEngine:
                     engine=self,
                     retrieval_mode=active_retrieval_mode,
                     filter_expr=active_filter_expr,
-                    selected_file_ids=ledger.scope_file_ids,
+                    selected_file_ids=explicit_selected_file_ids,
                 )
                 agentic_client = (
                     self.instant_client
@@ -1962,9 +1971,17 @@ class RAGEngine:
                 if self._wiki_retrieval is None or vault_id is None:
                     return []
                 try:
-                    result = await asyncio.to_thread(
-                        self._wiki_retrieval.retrieve, retrieval_query, vault_id
-                    )
+                    if effective_file_ids is None:
+                        result = await asyncio.to_thread(
+                            self._wiki_retrieval.retrieve, retrieval_query, vault_id
+                        )
+                    else:
+                        result = await asyncio.to_thread(
+                            self._wiki_retrieval.retrieve,
+                            retrieval_query,
+                            vault_id,
+                            allowed_file_ids=effective_file_ids,
+                        )
                     logger.info("[query] Wiki retrieval: %d candidates", len(result))
                     return result
                 except Exception as exc:
@@ -1979,9 +1996,17 @@ class RAGEngine:
                 ):
                     return []
                 try:
-                    result = await asyncio.to_thread(
-                        self._kms_retrieval.retrieve, retrieval_query, vault_id
-                    )
+                    if effective_file_ids is None:
+                        result = await asyncio.to_thread(
+                            self._kms_retrieval.retrieve, retrieval_query, vault_id
+                        )
+                    else:
+                        result = await asyncio.to_thread(
+                            self._kms_retrieval.retrieve,
+                            retrieval_query,
+                            vault_id,
+                            allowed_file_ids=effective_file_ids,
+                        )
                     logger.info("[query] KMS retrieval: %d candidates", len(result))
                     return result
                 except Exception as exc:
@@ -2012,7 +2037,10 @@ class RAGEngine:
             ]
 
             # Decide whether raw document RAG is needed
-            raw_rag_needed = _raw_rag_required(query_type, wiki_evidence)
+            raw_rag_needed = (
+                effective_file_ids is not None
+                or _raw_rag_required(query_type, wiki_evidence)
+            )
 
             # FR-015: Signal "Searching" stage to the SSE stream so the user sees
             # feedback before the first content token arrives.
@@ -2440,7 +2468,9 @@ class RAGEngine:
                     logger.warning("Superseded-set lookup failed (nothing hidden): %s", _exc)
                 with bind_ledger(ledger):
                     vector_results = exclude_superseded(
-                        vector_results, superseded_ids, keep_file_ids=ledger.scope_file_ids
+                        vector_results,
+                        superseded_ids,
+                        keep_file_ids=explicit_selected_file_ids,
                     )
 
             # Filter relevant chunks using document retrieval service.

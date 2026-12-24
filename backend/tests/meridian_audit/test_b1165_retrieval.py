@@ -240,7 +240,8 @@ async def _case_b1165_ac03_unified_search_preserves_grouped_views(
             ),
         ])
 
-    def wiki_search(self, vault_id, query, limit):
+    def wiki_search(self, vault_id, query, limit, *, current_only):
+        assert current_only is True
         return {"pages": [
             SimpleNamespace(
                 id=10, vault_id=1, title="wiki page", slug="wiki",

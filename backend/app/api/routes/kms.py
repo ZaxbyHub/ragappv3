@@ -307,8 +307,10 @@ async def search_kms(
     """
     await _require_vault_read(evaluate, user, vault_id)
     store = KMSStore(db)
-    entries = store.list_entries(vault_id, search=q, page=page, per_page=per_page)
-    total = store.count_entries(vault_id, search=q)
+    entries = store.list_entries(
+        vault_id, search=q, page=page, per_page=per_page, current_only=True
+    )
+    total = store.count_entries(vault_id, search=q, current_only=True)
     return {
         "query": q,
         "entries": [_entry_dict(e) for e in entries],
