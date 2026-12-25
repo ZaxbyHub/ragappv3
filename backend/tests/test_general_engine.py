@@ -45,7 +45,11 @@ async def test_document_headings_are_not_private_label_declarations(monkeypatch,
     monkeypatch.setattr(engine, "_complete_once", plan)
     monkeypatch.setattr(engine, "_completion_deltas", answer)
     files = [{"text": "private: true\nConfidential: " + "ordinary text " * 40}]
-    events = await _collect_events(mode=mode, files=files)
+    events = await _collect_events(
+        message="Use only the supplied file to answer whether private is true.",
+        mode=mode,
+        files=files,
+    )
     assert "".join(e["text"] for e in events if e["type"] == "delta") == "The flag is true."
 
 
@@ -118,7 +122,123 @@ async def test_auto_replans_off_topic_followup_and_filters_private_stream(monkey
     assert len(attempts) == 2
     assert sent == ["Voyager mission discovery date"]
     visible = "".join(e["text"] for e in events if e["type"] == "delta")
-    assert visible == "Answer: [REDACTED]. End."
+    assert visible == (
+        "Public verification is unavailable. The details below are based only "
+        "on the supplied conversation and files: Answer: [REDACTED]. End."
+    )
+
+
+def test_public_lookup_intent_excludes_local_only_and_equation_checks():
+    assert not engine._explicit_public_lookup_requested("Verify this equation: 2 + 2 = 4.")
+    assert not engine._explicit_public_lookup_requested("How do web browsers cache content?")
+    assert not engine._explicit_public_lookup_requested(
+        "Use only the supplied file to answer the latest status."
+    )
+    assert engine._explicit_public_lookup_requested("Verify the current status online and cite sources.")
+
+
+@pytest.mark.asyncio
+async def test_empty_required_public_research_without_local_evidence_is_deterministic(monkeypatch):
+    async def plan(**_kwargs):
+        return "Research: yes\n- current Widget Q warranty terms"
+
+    async def worker(**_kwargs):
+        yield {"type": "warning", "text": "Donsetch unavailable"}
+
+    async def unexpected_answer(**_kwargs):
+        pytest.fail("No free-form answer is allowed without public or local evidence")
+        yield ""
+
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", unexpected_answer)
+
+    events = await _collect_events(message="Research online and cite the current Widget Q warranty terms.")
+    answer = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert answer == "I couldn't verify this with public sources because no usable public evidence was returned."
+
+
+@pytest.mark.asyncio
+async def test_explicit_public_lookup_retries_planner_decline_with_safe_query(monkeypatch):
+    attempts = []
+    sent_queries = []
+
+    async def plan(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return "Research: no"
+        return "Research: yes\n- public Webb release date source"
+
+    async def worker(**kwargs):
+        sent_queries.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "Donsetch unavailable"}
+
+    async def unexpected_answer(**_kwargs):
+        pytest.fail("No free-form answer is allowed without public or local evidence")
+        yield ""
+
+    message = "Please research online and cite the current Webb release date."
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", unexpected_answer)
+
+    events = await _collect_events(message=message)
+    answer = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert len(attempts) == 2
+    assert attempts[1]["retry_short"] is True
+    assert sent_queries == ["public Webb release date source"]
+    assert message not in sent_queries
+    assert answer == "I couldn't verify this with public sources because no usable public evidence was returned."
+
+
+@pytest.mark.asyncio
+async def test_empty_public_research_keeps_supported_local_details_and_filters_others(monkeypatch):
+    async def plan(**_kwargs):
+        return "Research: yes\n- Webb release date"
+
+    async def worker(**_kwargs):
+        yield {"type": "warning", "text": "No usable public pages"}
+
+    async def answer(**kwargs):
+        prompt = str(kwargs["messages"])
+        assert "clearly label those details as supplied material" in prompt
+        yield "The note gives July 2022. "
+        yield "The release was announced July 12, 2024."
+
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+
+    events = await _collect_events(
+        message="Research online and cite the current Webb release date.",
+        history=[{"role": "user", "content": "The note says July 2022."}],
+        files=[{"name": "notes.txt", "text": "Webb release context."}],
+    )
+    visible = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert visible.startswith("Public verification is unavailable.")
+    assert "The note gives July 2022." in visible
+    assert "The release was announced July 12, 2024." not in visible
+    assert "I couldn’t verify that detail in the available sources." in visible
+
+
+def test_auto_prioritizes_named_subject_over_dependent_query_fragment():
+    message = "What is the latest PostgreSQL major version and when did that version first ship?"
+    safe = ["when did that version first ship", "PostgreSQL latest stable release"]
+    selected = engine._select_auto_query(safe, message, [])
+    assert selected == ["PostgreSQL latest stable release"]
+    assert engine._auto_followup(selected[0], message, safe) == [
+        "PostgreSQL latest stable release",
+        "PostgreSQL latest stable release official primary source",
+    ]
+
+
+def test_auto_followup_uses_complementary_public_query_only_for_multipart_request():
+    primary = "Voyager launch date"
+    safe = [primary, "camping gear", "Voyager science instruments"]
+    assert engine._auto_followup(primary, "When did Voyager launch?", safe) == [primary]
+    assert engine._auto_followup(primary, "Give its launch date and instruments.", safe) == [
+        primary, "Voyager science instruments",
+    ]
 
 
 def test_auto_rejects_stale_history_only_query_and_prefers_current_topic():
@@ -188,7 +308,14 @@ async def test_auto_does_not_credit_a_date_only_source_for_an_unseen_subject(mon
 
 
 @pytest.mark.asyncio
-async def test_web_off_skips_planning_and_public_research(monkeypatch):
+@pytest.mark.parametrize("instruction", [
+    "Use only supplied material for this answer.",
+    "Hello. Please reply with a short greeting and do not research.",
+    "Don’t use the web to verify the latest status.",
+    "Summarize this research without online research.",
+    "Do not ＳＥＡＲＣＨ for this topic.",
+])
+async def test_web_off_skips_planning_and_public_research(monkeypatch, instruction):
     async def unexpected_plan(**_kwargs):
         raise AssertionError("Web off must not plan research")
 
@@ -201,9 +328,7 @@ async def test_web_off_skips_planning_and_public_research(monkeypatch):
     monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
 
     events = await _collect_events(mode="off")
-    local_only_events = await _collect_events(
-        mode="auto", message="Use only supplied material for this answer."
-    )
+    local_only_events = await _collect_events(mode="auto", message=instruction)
 
     assert {event["type"] for event in events} == {"progress", "delta"}
     assert not any(
@@ -290,6 +415,39 @@ async def test_query_filter_removes_credentials_prices_and_rejects_copied_excerp
 
     assert public_queries == []
     assert any("no web request was sent" in event.get("text", "") for event in events)
+
+
+@pytest.mark.asyncio
+async def test_embedded_auto_streams_cited_claims_and_local_material(monkeypatch):
+    async def planner(**kwargs):
+        return "Research: yes\n- Voyager launch history"
+
+    async def research_worker(**kwargs):
+        page = research.FetchedPage(
+            "NASA mission record", "https://example.com/mission", "Voyager launched in 1977."
+        )
+        yield {"type": "source", "id": 2, "url": page.url, "title": page.title, "_page": page}
+
+    async def stream(**kwargs):
+        assert kwargs["structured"] is True
+        assert "Local evidence is allowed." in kwargs["messages"][0]["content"]
+        assert "COBALT-ORCHID" not in str(kwargs["messages"])
+        yield '{"claims":[{"text":"Voyager launched in 1977.","source_ids":['
+        yield '2]},{"text":"From your materials: The folder is blue.","source_ids":[]},'
+        yield '{"text":"This claim has no matching source.","source_ids":[99]}]}'
+
+    monkeypatch.setattr(engine, "embedded", lambda: True)
+    monkeypatch.setattr(engine, "make_plan", planner)
+    monkeypatch.setattr(engine, "run_public_research", research_worker)
+    monkeypatch.setattr(engine, "stream_embedded_answer", stream)
+    events = await _collect_events(
+        message="Look up the Voyager launch year and tell me my folder color.",
+        files=[{"name": "notes.txt", "text": "The folder is blue.\nPrivate label: COBALT-ORCHID"}],
+    )
+    output = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert "Voyager launched in 1977 [2]." in output
+    assert "From your materials: The folder is blue." in output
+    assert "no matching source" not in output and "source_ids" not in output
 
 
 @pytest.mark.asyncio

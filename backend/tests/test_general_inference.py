@@ -68,6 +68,7 @@ async def invoke(payload):
 
 @pytest.mark.parametrize("payload", [
     {**request(), "extra": True},
+    {**request(op="claims"), "response_format": {"type": "json_schema"}},
     {**request(), "digest": "AB" * 32},
     {**request(), "messages": [{"role": "tool", "content": "secret"}]},
     {**request(), "messages": [{"role": "user", "content": "x"}] * 129},
@@ -110,6 +111,84 @@ def test_answer_filters_reasoning_and_clamps_budget(monkeypatch, configured, exp
     monkeypatch.setattr(inference, "create_thinking_client", Client)
     assert asyncio.run(invoke(request())) == [{"text": "visible"}, {"done": True}]
     assert seen == {"max_tokens": expected, "temperature": 0.2, "closed": True}
+
+
+@pytest.mark.parametrize("configured, expected", [(100, 100), (32768, 8192)])
+@pytest.mark.parametrize(
+    "op, expected_format",
+    [
+        ("claims", inference.CLAIMS_FORMAT),
+        ("public_claims", inference.PUBLIC_CLAIMS_FORMAT),
+    ],
+)
+def test_claims_uses_fixed_response_format_and_answer_budget(
+    monkeypatch, configured, expected, op, expected_format
+):
+    seen = {}
+
+    class Client:
+        max_tokens = configured
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            seen["closed"] = True
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            seen.update(kwargs)
+            yield '{"claims":[]}'
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+
+    assert asyncio.run(invoke(request(op=op))) == [
+        {"text": '{"claims":[]}'},
+        {"done": True},
+    ]
+    assert seen == {
+        "max_tokens": expected,
+        "temperature": 0.2,
+        "response_format": expected_format,
+        "closed": True,
+    }
+
+
+def test_public_claims_requires_a_source_id():
+    source_ids = (
+        inference.PUBLIC_CLAIMS_FORMAT["json_schema"]["schema"]["properties"]["claims"]["items"][
+            "properties"
+        ]["source_ids"]
+    )
+
+    assert source_ids["minItems"] == 1
+
+
+def test_claims_provider_error_does_not_retry_as_answer(monkeypatch):
+    calls = []
+
+    class Client:
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("provider rejected structured output")
+            yield "unreachable"
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+
+    assert asyncio.run(invoke(request(op="claims"))) == [{"error": "unavailable"}]
+    assert len(calls) == 1
+    assert calls[0]["response_format"] is inference.CLAIMS_FORMAT
 
 
 def test_provider_permission_failure_does_not_revoke_chat(monkeypatch):

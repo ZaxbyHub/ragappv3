@@ -12,6 +12,7 @@ import pytest
 
 from app import general_access, general_inference
 from app.services import llm_client
+from general_chat.claims import PUBLIC_CLAIMS_FORMAT
 
 MESSAGES = [{"role": "user", "content": "synthetic general chat prompt"}]
 
@@ -48,8 +49,13 @@ def provider(monkeypatch):
                     "finish_reason": "length" if starved else "stop",
                 }]})
             starved = body["max_tokens"] <= 2048
+            content = (
+                json.dumps({"claims": [{"text": "Carina Nebula", "source_ids": [1]}]})
+                if body.get("response_format") == PUBLIC_CLAIMS_FORMAT
+                else "Carina Nebula [1]."
+            )
             choice = {
-                "delta": {"reasoning_content": "hidden"} if starved else {"content": "Carina Nebula [1]."},
+                "delta": {"reasoning_content": "hidden"} if starved else {"content": content},
                 "finish_reason": "length" if starved else "stop",
             }
             return httpx.Response(200, headers={"content-type": "text/event-stream"},
@@ -185,7 +191,8 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
     async def research(**kwargs):
         public.append(kwargs)
         page = engine.FetchedPage("NASA", "https://science.nasa.gov/", "Carina Nebula")
-        yield {"type": "query", "text": kwargs["queries"][0]}
+        for query in kwargs["queries"]:
+            yield {"type": "query", "text": query}
         yield {"type": "source", "id": 1, "title": page.title, "url": page.url, "_page": page}
 
     monkeypatch.setattr(engine, "run_public_research", research)
@@ -210,13 +217,24 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
             saved = (await api.get(path)).json()["messages"][-1]
             assert saved["content"] == "Carina Nebula [1]."
             assert saved["sources"][0]["title"] == "NASA"
-    assert public == [{"donsetch_url": revision, "queries": ["Webb first image release NASA"], "deep": False}]
+    assert public == [
+        {
+            "donsetch_url": revision,
+            "queries": [
+                "Webb first image release NASA",
+                "Webb first image release NASA official primary source",
+            ],
+            "deep": False,
+        }
+    ]
     expected = 8192 if model == "Thinking" else 4096
     assert [body["max_tokens"] for _, _, body in provider] == [600, 2048, expected]
+    assert all("response_format" not in body for _, _, body in provider[:-1])
+    assert provider[-1][2]["response_format"] == PUBLIC_CLAIMS_FORMAT
     for _, _, body in provider:
         assert "Webb fixture" in str(body["messages"])
         assert "PRIVATE_CANARY" not in str(body["messages"])
         assert "launched in 2021" in str(body["messages"])
     assert "op=plan max_tokens=600 finish_reason=length visible=False" in caplog.text
-    assert f"op=answer max_tokens={expected} finish_reason=stop visible=True" in caplog.text
+    assert f"op=public_claims max_tokens={expected} finish_reason=stop visible=True" in caplog.text
     assert "PRIVATE_CANARY" not in caplog.text

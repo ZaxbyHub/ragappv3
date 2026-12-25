@@ -12,6 +12,7 @@ import struct
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.config import settings
 from app.general_access import resolve_grant
@@ -24,6 +25,7 @@ from app.services.llm_client import (
     no_think_call_kwargs,
     thinking_endpoint_configured,
 )
+from general_chat.claims import CLAIMS_FORMAT, PUBLIC_CLAIMS_FORMAT
 
 logger = logging.getLogger(__name__)
 MAX_REQUEST = 2 * 1024 * 1024
@@ -66,7 +68,12 @@ def _parse(line: bytes) -> dict:
         return request
     if set(request) != {"op", "digest", "model", "messages"}:
         raise ValueError("invalid fields")
-    if request["op"] not in ("plan", "answer") or request["model"] not in ("Thinking", "Instant"):
+    if request["op"] not in (
+        "plan",
+        "answer",
+        "claims",
+        "public_claims",
+    ) or request["model"] not in ("Thinking", "Instant"):
         raise ValueError("invalid operation")
     digest = request["digest"]
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -203,9 +210,15 @@ async def _generate(request, writer, digest):
             await _text(writer, text, digest)
         else:
             visible = False
+            op = request["op"]
+            stream_kwargs: dict[str, Any] = {"temperature": 0.2, "max_tokens": limit}
+            if op == "claims":
+                stream_kwargs["response_format"] = CLAIMS_FORMAT
+            elif op == "public_claims":
+                stream_kwargs["response_format"] = PUBLIC_CLAIMS_FORMAT
             try:
                 async with aclosing(client.chat_completion_stream(
-                    request["messages"], temperature=0.2, max_tokens=limit
+                    request["messages"], **stream_kwargs
                 )) as stream:
                     async for chunk in stream:
                         if resolve_grant(digest) is None:
@@ -214,9 +227,9 @@ async def _generate(request, writer, digest):
                             visible = visible or bool(chunk.strip())
                             await _text(writer, chunk, digest)
             finally:
-                reason = _report_completion("answer", limit, getattr(client, "last_metrics", None) or {}, visible)
+                reason = _report_completion(op, limit, getattr(client, "last_metrics", None) or {}, visible)
             if reason in TRUNCATION_FINISH_REASONS:
-                raise ValueError("truncated answer")
+                raise ValueError(f"truncated {op}")
         if resolve_grant(digest) is None:
             raise PermissionError
         await _send(writer, {"done": True})

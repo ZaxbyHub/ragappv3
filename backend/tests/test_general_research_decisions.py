@@ -20,6 +20,7 @@ from general_chat import engine
 ])
 async def test_no_search_or_unconfirmed_plan_makes_no_research_calls(monkeypatch, mode, plan):
     calls = []
+    answer_calls = []
 
     async def forbidden(**kwargs):
         calls.append(kwargs)
@@ -27,6 +28,7 @@ async def test_no_search_or_unconfirmed_plan_makes_no_research_calls(monkeypatch
         yield
 
     async def answer(**kwargs):
+        answer_calls.append(kwargs)
         yield "local answer"
 
     monkeypatch.setattr(engine, "make_plan", forbidden)
@@ -36,7 +38,14 @@ async def test_no_search_or_unconfirmed_plan_makes_no_research_calls(monkeypatch
         message="Current weather?", history=[], files=[], mode=mode,
         model="local", model_url="http://localhost/v1", donsetch_url="http://worker", plan=plan,
     )]
-    assert any(event.get("text") == "local answer" for event in events)
+    if mode == "off":
+        assert any(event.get("text") == "local answer" for event in events)
+        assert len(answer_calls) == 1
+    else:
+        assert "".join(event["text"] for event in events if event["type"] == "delta") == (
+            "I couldn't verify this with public sources because no usable public evidence was returned."
+        )
+        assert answer_calls == []
     assert calls == []
     assert not any(event["type"] in {"query", "source"} for event in events)
 

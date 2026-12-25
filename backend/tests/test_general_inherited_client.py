@@ -115,6 +115,59 @@ class TestEmbeddedInferenceClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_payload(writer)["digest"], "b" * 64)
         self.assertTrue(writer.closed)
 
+    async def test_structured_answer_uses_public_claims_without_extra_fields(self):
+        writer = _Writer()
+        connector = AsyncMock(
+            return_value=(_reader({"text": '{"claims":[]}'}, {"done": True}), writer)
+        )
+        messages = [{"role": "user", "content": "question"}]
+
+        with patch.object(inference_client.asyncio, "open_unix_connection", connector, create=True):
+            claims = [
+                text
+                async for text in inference_client.stream_embedded_answer(
+                    digest="d" * 64,
+                    model="Instant",
+                    messages=messages,
+                    structured=True,
+                )
+            ]
+
+        self.assertEqual(claims, ['{"claims":[]}'])
+        self.assertEqual(
+            _payload(writer),
+            {
+                "op": "public_claims",
+                "digest": "d" * 64,
+                "model": "Instant",
+                "messages": messages,
+            },
+        )
+        self.assertTrue(writer.closed)
+
+    async def test_structured_answer_allows_local_claims_when_requested(self):
+        writer = _Writer()
+        connector = AsyncMock(
+            return_value=(_reader({"text": '{"claims":[]}'}, {"done": True}), writer)
+        )
+        messages = [{"role": "user", "content": "question"}]
+
+        with patch.object(inference_client.asyncio, "open_unix_connection", connector, create=True):
+            claims = [
+                text
+                async for text in inference_client.stream_embedded_answer(
+                    digest="d" * 64,
+                    model="Instant",
+                    messages=messages,
+                    structured=True,
+                    allow_local=True,
+                )
+            ]
+
+        self.assertEqual(claims, ['{"claims":[]}'])
+        self.assertEqual(_payload(writer)["op"], "claims")
+        self.assertTrue(writer.closed)
+
     async def test_rejects_unauthorized_and_incomplete_responses(self):
         unauthorized_writer = _Writer()
         unauthorized = AsyncMock(

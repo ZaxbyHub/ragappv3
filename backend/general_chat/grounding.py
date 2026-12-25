@@ -25,7 +25,18 @@ _NAME = re.compile(
     r"\b(?:[A-Z][a-z]+(?:['’]s)?(?:[ \t-]+[A-Z][a-z]+)+|"
     r"[A-Z]{2,}[ \t-]+\d{2,}[a-zA-Z]?)\b"
 )
+_INITIAL_NAME = re.compile(
+    r"\b(?:"
+    r"[A-Z][a-z]+(?:['’]s)?(?:[ \t-]+[A-Z]\.)+(?:[ \t-]+[A-Z][a-z]+)*|"
+    r"(?:[A-Z]\.[ \t-]+){2,}[A-Z][a-z]+(?:[ \t-]+[A-Z][a-z]+)*|"
+    r"[A-Z]\.[ \t-]+[A-Z][a-z]+(?:[ \t-]+[A-Z][a-z]+)+"
+    r")(?=$|[^A-Za-z])"
+)
 _ACRONYM = re.compile(r"\b[A-Z]{3,}\b")
+_ABBREVIATION = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e|U\.S|U\.K|[ap]\.m|No|Fig|Inc|Ltd)\.",
+    re.I,
+)
 # Wait for a possible post-period citation, even across provider chunks.
 _BOUNDARY = re.compile(r"\n|[.!?](?:[ \t]*\[\d{1,4}\])*(?=[ \t]+[^\s\[])")
 _UNVERIFIED = "I couldn’t verify that detail in the available sources."
@@ -57,12 +68,43 @@ def _details(sentence: str):
     for acronym in _ACRONYM.finditer(sentence):
         if acronym.group() not in {"AND", "NOT", "THE", "UTC", "GMT", "URL", "PDF"}:
             yield _words(acronym.group())
+    initialized_names = list(_INITIAL_NAME.finditer(sentence))
+    for name in initialized_names:
+        yield _words(name.group())
     for name in _NAME.finditer(sentence):
-        words = name.group().split()
-        if words[0] in {"The", "A", "An", "On", "In", "At", "By", "From", "For"}:
-            words = words[1:]
-        if len(words) > 1 or "-" in name.group():
-            yield _words(" ".join(words))
+        segments = [(name.start(), name.end())]
+        for initialized_name in initialized_names:
+            remaining = []
+            for start, end in segments:
+                if initialized_name.end() <= start or initialized_name.start() >= end:
+                    remaining.append((start, end))
+                    continue
+                if start < initialized_name.start():
+                    remaining.append((start, initialized_name.start()))
+                if initialized_name.end() < end:
+                    remaining.append((initialized_name.end(), end))
+            segments = remaining
+        for start, end in segments:
+            words = sentence[start:end].split()
+            if words and words[0] in {"The", "A", "An", "On", "In", "At", "By", "From", "For"}:
+                words = words[1:]
+            if len(words) > 1 or "-" in sentence[start:end]:
+                yield _words(" ".join(words))
+
+
+def _next_boundary(text: str) -> re.Match[str] | None:
+    protected_periods = [
+        match.span()
+        for pattern in (_DATE, _INITIAL_NAME, _ABBREVIATION)
+        for match in pattern.finditer(text)
+    ]
+    for boundary in _BOUNDARY.finditer(text):
+        if text[boundary.start()] == "." and any(
+            start <= boundary.start() < end for start, end in protected_periods
+        ):
+            continue
+        return boundary
+    return None
 
 
 class GroundingFilter:
@@ -90,7 +132,7 @@ class GroundingFilter:
             # Files may explain uncited details, never a numbered web citation.
             passages = [*self._passages.values(), *self._local]
         claim = re.sub(r"^(?:[-+*]\s+)?[A-Za-z ]{1,40}:\s+", "", stripped.replace("*", ""))
-        for detail in _details(claim):
+        for detail in _details(claim.replace("[REDACTED]", " ")):
             if not any(detail in passage for passage in passages):
                 return sentence.replace(stripped, _UNVERIFIED, 1)
         return sentence
@@ -99,7 +141,7 @@ class GroundingFilter:
         self._pending += text
         out = []
         while self._pending:
-            boundary = _BOUNDARY.search(self._pending)
+            boundary = _next_boundary(self._pending)
             if boundary:
                 end = boundary.end()
             elif len(self._pending) > _MAX_BUFFER:

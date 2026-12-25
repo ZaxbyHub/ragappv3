@@ -434,3 +434,162 @@ async def test_fetch_candidates_limits_concurrency_and_preserves_rank_order():
     assert [candidate.url for candidate, _page in fetched] == [
         candidate.url for candidate in candidates
     ]
+
+
+class _PublicResearchStub:
+    def __init__(self, search_results, final_urls=None):
+        self.search_results = search_results
+        self.final_urls = final_urls or {}
+        self.searches = []
+        self.fetches = []
+        self.entered = False
+
+    async def __aenter__(self):
+        self.entered = True
+        return self
+
+    async def __aexit__(self, _exc_type, _exc, _traceback):
+        return None
+
+    async def search(self, query):
+        self.searches.append(query)
+        result = self.search_results.get(query, [])
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def fetch(self, url, *, focus=""):
+        self.fetches.append(url)
+        return research.FetchedPage(
+            title=f"Research result for {focus}",
+            url=self.final_urls.get(url, url),
+            text=f"Public evidence for {focus}.",
+        )
+
+
+def _candidate(query, url):
+    return research.SearchCandidate(
+        title=f"{query} research result",
+        url=url,
+        snippet=f"Public evidence for {query}.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_second_query_fetches_three_new_unique_final_urls(monkeypatch):
+    first_query = "first public topic"
+    second_query = "second public topic"
+    initial_urls = [f"https://example.org/initial/{index}" for index in range(5)]
+    new_urls = [f"https://example.org/new/{index}" for index in range(3)]
+    initial_candidates = [_candidate(first_query, url) for url in initial_urls]
+    followup_candidates = [
+        _candidate(second_query, initial_urls[0]),
+        _candidate(second_query, "https://example.org/landing/"),
+        *[_candidate(second_query, url) for url in new_urls],
+    ]
+    final_urls = {
+        initial_urls[0]: "https://example.org/landing",
+        initial_urls[1]: "https://example.org/landing/",
+        new_urls[1]: "https://example.org/shared",
+        new_urls[2]: "https://example.org/shared/",
+    }
+    client = _PublicResearchStub(
+        {first_query: initial_candidates, second_query: followup_candidates},
+        final_urls,
+    )
+    monkeypatch.setattr(research, "DonsetchMCPClient", lambda *_args, **_kwargs: client)
+
+    events = [
+        event
+        async for event in research.run_public_research(
+            donsetch_url=ENDPOINT,
+            queries=[first_query, second_query],
+            deep=False,
+        )
+    ]
+
+    source_events = [event for event in events if event["type"] == "source"]
+    source_urls = [event["url"].rstrip("/").casefold() for event in source_events]
+    assert client.searches == [first_query, second_query]
+    assert len(client.fetches) == 8
+    assert set(client.fetches[:5]) == set(initial_urls)
+    assert set(client.fetches[5:]) == set(new_urls)
+    assert len(source_urls) == 6
+    assert len(source_urls) == len(set(source_urls))
+    assert [event["id"] for event in source_events] == list(range(1, 7))
+    assert [event["text"] for event in events if event["type"] == "query"] == [
+        first_query,
+        second_query,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "queries",
+    [["single public topic"], ["single public topic", " SINGLE   public topic "]],
+)
+async def test_auto_does_not_search_a_missing_or_duplicate_second_query(monkeypatch, queries):
+    query = "single public topic"
+    url = "https://example.org/single"
+    client = _PublicResearchStub({query: [_candidate(query, url)]})
+    monkeypatch.setattr(research, "DonsetchMCPClient", lambda *_args, **_kwargs: client)
+
+    events = [
+        event
+        async for event in research.run_public_research(
+            donsetch_url=ENDPOINT,
+            queries=queries,
+            deep=False,
+        )
+    ]
+
+    assert client.searches == [query]
+    assert client.fetches == [url]
+    assert [event["id"] for event in events if event["type"] == "source"] == [1]
+
+
+@pytest.mark.asyncio
+async def test_auto_rejects_more_than_two_queries_before_connecting(monkeypatch):
+    client = _PublicResearchStub({})
+    monkeypatch.setattr(research, "DonsetchMCPClient", lambda *_args, **_kwargs: client)
+
+    with pytest.raises(research.DonsetchError, match="at most two queries"):
+        [
+            event
+            async for event in research.run_public_research(
+                donsetch_url=ENDPOINT,
+                queries=["first topic", "second topic", "third topic"],
+                deep=False,
+            )
+        ]
+
+    assert client.entered is False
+    assert client.searches == []
+    assert client.fetches == []
+
+
+@pytest.mark.asyncio
+async def test_auto_second_query_propagates_configuration_changes(monkeypatch):
+    first_query = "first public topic"
+    second_query = "second public topic"
+    client = _PublicResearchStub(
+        {
+            first_query: [_candidate(first_query, "https://example.org/initial")],
+            second_query: research.DonsetchConfigurationChanged(
+                "Research configuration changed"
+            ),
+        }
+    )
+    monkeypatch.setattr(research, "DonsetchMCPClient", lambda *_args, **_kwargs: client)
+
+    with pytest.raises(research.DonsetchConfigurationChanged, match="configuration changed"):
+        [
+            event
+            async for event in research.run_public_research(
+                donsetch_url=ENDPOINT,
+                queries=[first_query, second_query],
+                deep=False,
+            )
+        ]
+
+    assert client.searches == [first_query, second_query]

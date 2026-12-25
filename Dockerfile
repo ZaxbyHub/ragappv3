@@ -144,6 +144,8 @@ RUN python -m nltk.downloader -d /usr/local/nltk_data punkt punkt_tab \
 
 # Copy backend code
 COPY backend/app ./app
+# The inference broker uses the same fixed response schema as the isolated chat.
+COPY backend/general_chat/claims.py ./general_chat/claims.py
 
 # Copy built frontend
 COPY --from=frontend-builder /app/frontend/dist ./static

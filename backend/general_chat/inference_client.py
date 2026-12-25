@@ -55,7 +55,11 @@ def _encode_request(payload: dict[str, Any]) -> bytes:
 def _validate_model_request(
     *, op: str, digest: str, model: str, messages: list[dict[str, str]]
 ) -> dict[str, Any]:
-    if op not in {"plan", "answer"} or not isinstance(model, str) or model not in _MODELS:
+    if (
+        op not in {"plan", "answer", "claims", "public_claims"}
+        or not isinstance(model, str)
+        or model not in _MODELS
+    ):
         raise InferenceUnavailable
     if not isinstance(digest, str) or _DIGEST_RE.fullmatch(digest) is None:
         raise InferenceUnavailable
@@ -216,10 +220,20 @@ async def embedded_plan(
 
 
 async def stream_embedded_answer(
-    *, digest: str, model: str, messages: list[dict[str, str]]
+    *,
+    digest: str,
+    model: str,
+    messages: list[dict[str, str]],
+    structured: bool = False,
+    allow_local: bool = False,
 ) -> AsyncIterator[str]:
+    if type(structured) is not bool or type(allow_local) is not bool:
+        raise InferenceUnavailable
     payload = _validate_model_request(
-        op="answer", digest=digest, model=model, messages=messages
+        op=("claims" if allow_local else "public_claims") if structured else "answer",
+        digest=digest,
+        model=model,
+        messages=messages,
     )
     async with aclosing(_text_frames(payload, timeout=_ANSWER_TIMEOUT)) as frames:
         async for text in frames:

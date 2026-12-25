@@ -891,16 +891,24 @@ async def run_public_research(
     public evidence signals disagreement, searches contradictory evidence.
     """
 
-    initial_queries = [" ".join(query.split())[:256] for query in queries if query.strip()]
-    initial_queries = initial_queries[:8] if deep else initial_queries[:1]
+    normalized_queries = [" ".join(query.split())[:256] for query in queries if query.strip()]
+    if not deep and len(normalized_queries) > 2:
+        raise DonsetchError("Auto research accepts at most two queries")
+    initial_queries = normalized_queries[:8] if deep else normalized_queries[:1]
+    auto_followup_query = None
+    if not deep and len(normalized_queries) > 1:
+        candidate_followup = normalized_queries[1]
+        if candidate_followup.casefold() != normalized_queries[0].casefold():
+            auto_followup_query = candidate_followup
     if not initial_queries:
         yield {"type": "warning", "text": "No safe research query was available."}
         return
 
-    read_limit = 24 if deep else 5
-    initial_read_limit = min(18, read_limit) if deep else read_limit
+    read_limit = 24 if deep else 8
+    initial_read_limit = min(18, read_limit) if deep else 5
     source_id = 0
     pages: list[tuple[SearchCandidate, FetchedPage]] = []
+    seen_final_urls: set[str] = set()
     failed = False
     try:
         async with DonsetchMCPClient(
@@ -932,6 +940,11 @@ async def run_public_research(
                 )
                 failed = failed or fetch_failed
                 for candidate, page in fetched:
+                    if not deep:
+                        final_key = page.url.rstrip("/").casefold()
+                        if final_key in seen_final_urls:
+                            continue
+                        seen_final_urls.add(final_key)
                     pages.append((candidate, page))
                     source_id += 1
                     yield {
@@ -981,6 +994,49 @@ async def run_public_research(
                             "url": page.url,
                             "passage": page.text,
                         }
+            elif auto_followup_query:
+                yield {"type": "query", "text": auto_followup_query}
+                try:
+                    candidates = await client.search(auto_followup_query)
+                except DonsetchConfigurationChanged:
+                    raise
+                except DonsetchError:
+                    failed = True
+                else:
+                    seen_candidate_urls = set(candidates_by_url)
+                    seen_candidate_urls.update(seen_final_urls)
+                    followup_candidates: dict[str, SearchCandidate] = {}
+                    for candidate in candidates:
+                        key = candidate.url.rstrip("/").casefold()
+                        if key not in seen_candidate_urls:
+                            followup_candidates.setdefault(key, candidate)
+                    followup_limit = min(3, read_limit - len(pages))
+                    if followup_candidates and followup_limit > 0:
+                        fetched, fetch_failed = await _fetch_candidates(
+                            client,
+                            _select_candidates(
+                                followup_candidates.values(),
+                                [auto_followup_query],
+                                followup_limit,
+                            ),
+                            queries=[auto_followup_query],
+                            limit=followup_limit,
+                        )
+                        failed = failed or fetch_failed
+                        for candidate, page in fetched:
+                            final_key = page.url.rstrip("/").casefold()
+                            if final_key in seen_final_urls:
+                                continue
+                            seen_final_urls.add(final_key)
+                            pages.append((candidate, page))
+                            source_id += 1
+                            yield {
+                                "type": "source",
+                                "id": source_id,
+                                "title": page.title,
+                                "url": page.url,
+                                "passage": page.text,
+                            }
     except DonsetchConfigurationChanged:
         raise
     except DonsetchError:
