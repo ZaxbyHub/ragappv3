@@ -32,6 +32,27 @@ def test_single_column_prose_keeps_unquoted_semicolons(tmp_path):
     assert "Notes; comments: was; plain; prose" in text
 
 
+@pytest.mark.parametrize(
+    "data",
+    [b"a;b;c\n1;2;3;4\n", b"Name;Price, EUR;Qty\nWidget;1,50;30;extra\n"],
+)
+def test_semicolon_surplus_in_first_row_is_reported(tmp_path, data):
+    with pytest.raises(CSVColumnMismatchError):
+        _parse_csv(tmp_path, data)
+
+
+def test_single_column_prose_without_quoted_cells_keeps_semicolons(tmp_path):
+    text = _parse_csv(tmp_path, b"Notes; comments\nwas; plain; prose\n")
+    assert "Notes; comments: was; plain; prose" in text
+
+
+@pytest.mark.parametrize("notes", ["red;a;b", "red;a;b;c"])
+def test_comma_csv_keeps_supported_columns_with_semicolon_prose(tmp_path, notes):
+    text = _parse_csv(tmp_path, f"id,notes;a;b\n7,{notes}\n".encode())
+    assert "Columns: id | notes;a;b" in text
+    assert f"id: 7 | notes;a;b: {notes}" in text
+
+
 def test_semicolon_width_mismatch_after_a_valid_record_is_visible(tmp_path):
     with pytest.raises(CSVColumnMismatchError):
         _parse_csv(tmp_path, b"Name;Price, EUR;Qty\nWidget;1,50;30\nOther;2,60;3;extra\n")
