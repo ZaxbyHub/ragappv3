@@ -13,6 +13,8 @@ from app.services.document_processor import (
     SpreadsheetParser,
     redact_ingest_error,
 )
+from app.services.vector_store import VectorStore
+from tests.test_b04_idempotent_ingest import _FakeEmbeddingService
 
 
 def _parse_csv(tmp_path, data, encoding="utf-8"):
@@ -179,15 +181,27 @@ async def test_reingest_persists_mismatch_and_keeps_the_previous_index(
     source = upload / "table.csv"
     source.write_text("sku,price\nA,12\n", encoding="utf-8")
     pool = SQLiteConnectionPool(str(db), max_size=2)
+    store = VectorStore(db_path=tmp_path / "lance")
+    embeddings = _FakeEmbeddingService(8)
     try:
+        await store.init_table(8)
         processor = DocumentProcessor(
-            chunk_size_chars=2000, chunk_overlap_chars=200, pool=pool
+            chunk_size_chars=2000,
+            chunk_overlap_chars=200,
+            pool=pool,
+            embedding_service=embeddings,
+            vector_store=store,
         )
         await processor.process_file(str(source), vault_id=7)
         with sqlite3.connect(db) as conn:
             file_id, prior = conn.execute(
                 "SELECT id, parsed_text FROM files WHERE vault_id = 7"
             ).fetchone()
+        query_vectors, _ = await embeddings.embed_batch(["sku: A | price: 12"])
+        prior_hits = await store.search(query_vectors[0], vault_id="7", hybrid=False)
+        assert len(prior_hits) == 1
+        assert prior_hits[0]["file_id"] == str(file_id)
+        assert "sku: A | price: 12" in prior_hits[0]["text"]
 
         source.write_text("sku,price\nB,24,surplus\n", encoding="utf-8")
         with pytest.raises(CSVColumnMismatchError):
@@ -205,5 +219,11 @@ async def test_reingest_persists_mismatch_and_keeps_the_previous_index(
         assert message.startswith("CSV_COLUMN_MISMATCH:")
         assert chunks == 1
         assert text == prior and "sku: A | price: 12" in text
+
+        hits = await store.search(query_vectors[0], vault_id="7", hybrid=False)
+        assert len(hits) == chunks
+        assert [(hit["id"], hit["text"]) for hit in hits] == [
+            (hit["id"], hit["text"]) for hit in prior_hits
+        ]
     finally:
         pool.close_all()
