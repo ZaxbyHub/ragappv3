@@ -3649,7 +3649,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "3945                 cursor = conn.execute(\n3946                     \"UPDATE files SET enrichment_status = (\"\n3947                     + est.aggregate_status_case_sql()\n3948                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
+      "code": "3938                 cursor = conn.execute(\n3939                     \"UPDATE files SET enrichment_status = (\"\n3940                     + est.aggregate_status_case_sql()\n3941                     + \"), enrichment_error = NULL, enrichment_updated_at = ? \"\n",
       "col_offset": 20,
       "end_col_offset": 60,
       "filename": "backend/app/services/background_tasks.py",
@@ -3660,17 +3660,17 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 3946,
+      "line_number": 3939,
       "line_range": [
-        3946,
-        3947
+        3939,
+        3940
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1915                 cursor = conn.execute(\n1916                     f\"\"\"\n1917                     UPDATE files\n1918                     SET enrichment_status = {status_sql},\n1919                         enrichment_error = ?,\n1920                         enrichment_updated_at = ?\n1921                     {where}\n1922                     \"\"\",\n1923                     params,\n",
+      "code": "2087                 cursor = conn.execute(\n2088                     f\"\"\"\n2089                     UPDATE files\n2090                     SET enrichment_status = {status_sql},\n2091                         enrichment_error = ?,\n2092                         enrichment_updated_at = ?\n2093                     {where}\n2094                     \"\"\",\n2095                     params,\n",
       "col_offset": 20,
       "end_col_offset": 23,
       "filename": "backend/app/services/document_processor.py",
@@ -3681,22 +3681,22 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1916,
+      "line_number": 2088,
       "line_range": [
-        1916,
-        1917,
-        1918,
-        1919,
-        1920,
-        1921,
-        1922
+        2088,
+        2089,
+        2090,
+        2091,
+        2092,
+        2093,
+        2094
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2752                     conn.execute(\n2753                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2754                         clear_ids,\n",
+      "code": "2924                     conn.execute(\n2925                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2926                         clear_ids,\n",
       "col_offset": 24,
       "end_col_offset": 81,
       "filename": "backend/app/services/document_processor.py",
@@ -3707,9 +3707,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2753,
+      "line_number": 2925,
       "line_range": [
-        2753
+        2925
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
