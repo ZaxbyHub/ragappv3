@@ -28,7 +28,6 @@
   ["tests.test_copilot_pr_publication_gate", "test_registration_skips_the_gate_when_the_script_is_missing", "require-bash", "pytest.skip", "bash not available"],
   ["tests.test_csrf_adversarial.TestCSRFEdgeCases", "test_multiple_csrf_headers_sent", "dedicated", "pytest.skip", "live test (real network I/O); opt in with RAGAPP_LIVE_TESTS=1"],
   ["tests.test_csrf_adversarial.TestCSRFForgery", "test_double_cookie_attack", "dedicated", "pytest.skip", "live test (real network I/O); opt in with RAGAPP_LIVE_TESTS=1"],
-  ["tests.test_csrf_adversarial.TestCSRFForgery", "test_token_with_unicode_homoglyphs", "conditional", "pytest.skip", "issued token contains no 'a' — homoglyph substitution N/A"],
   ["tests.test_document_artifacts.TestRealUnstructuredVocabulary", "test_real_element_categories_map_to_atom_kinds", "full-deps", "pytest.skip", "real unstructured not installed in this tier; the nightly full-deps job runs this test for real (ModuleNotFoundError: No module named 'unstructured')"],
   ["tests.test_general_worker", "test_research_client_uses_real_uds_and_maps_transport_errors[forbidden]", "platform", "pytest.skip", "Unix-domain socket transport requires Linux/macOS"],
   ["tests.test_general_worker", "test_research_client_uses_real_uds_and_maps_transport_errors[oversized]", "platform", "pytest.skip", "Unix-domain socket transport requires Linux/macOS"],
