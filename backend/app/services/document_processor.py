@@ -1129,22 +1129,27 @@ class SpreadsheetParser:
             # A wider, unpadded semicolon header can identify the table even
             # if the first record is short or contains surplus values.
             delimiter = ";"
-        elif semicolon_width > 1:
-            # For ambiguous headers, compare at most one complete data
-            # record per dialect, ignoring trailing empties.
-            sample_width, sample_content, _ = next(semicolon_shapes, (0, 0, False))
-            if sample_content <= semicolon_width:
-                if comma_width <= 1 and sample_width > 1:
+        elif semicolon_width > 1 and comma_width <= 1:
+            # A padded header may be prose. Skip single-field records and
+            # look for a table without storing any rows. For just two header
+            # fields, overwide records alone do not distinguish the formats.
+            for width, last_nonempty, _ in semicolon_shapes:
+                if width > 1 and (semicolon_width > 2 or last_nonempty <= semicolon_width):
                     delimiter = ";"
-                elif sample_width >= semicolon_width:
-                    source.seek(0)
-                    comma_shapes = cls._csv_record_shapes(source, ",", sampling=True)
-                    next(comma_shapes, (0, 0, False))
-                    comma_sample_width, comma_sample_content, _ = next(
-                        comma_shapes, (0, 0, False)
-                    )
-                    if not comma_sample_width or comma_sample_content > comma_width:
-                        delimiter = ";"
+                    break
+        elif semicolon_width > 1:
+            # If both delimiters can describe a table, compare one complete
+            # data record per dialect, ignoring trailing empties.
+            sample_width, sample_content, _ = next(semicolon_shapes, (0, 0, False))
+            if sample_width >= semicolon_width and sample_content <= semicolon_width:
+                source.seek(0)
+                comma_shapes = cls._csv_record_shapes(source, ",", sampling=True)
+                next(comma_shapes, (0, 0, False))
+                comma_sample_width, comma_sample_content, _ = next(
+                    comma_shapes, (0, 0, False)
+                )
+                if not comma_sample_width or comma_sample_content > comma_width:
+                    delimiter = ";"
         source.seek(0)
         shapes = cls._csv_record_shapes(source, delimiter)
         header_width, _, _ = next(shapes, (0, 0, False))

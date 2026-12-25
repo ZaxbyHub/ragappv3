@@ -46,6 +46,11 @@ def test_single_column_prose_without_quoted_cells_keeps_semicolons(tmp_path):
     assert "Notes; comments: was; plain; prose" in text
 
 
+def test_quoted_single_column_heading_keeps_compact_semicolon_prose(tmp_path):
+    text = _parse_csv(tmp_path, b'"topic;subtitle;note"\nhello;world;again\n')
+    assert "topic;subtitle;note: hello;world;again" in text.splitlines()
+
+
 @pytest.mark.parametrize("notes", ["red;a;b", "red;a;b;c"])
 def test_comma_csv_keeps_supported_columns_with_semicolon_prose(tmp_path, notes):
     text = _parse_csv(tmp_path, f"id,notes;a;b\n7,{notes}\n".encode())
@@ -64,6 +69,7 @@ def test_semicolon_width_mismatch_after_a_valid_record_is_visible(tmp_path):
         ("a;b;c", "x;y", "a: x | b: y", "a: p | b: q | c: r"),
         ("a;b;c", "x", "a: x", "a: p | b: q | c: r"),
         ("a; b; c", "x;y", "a: x |  b: y", "a: p |  b: q |  c: r"),
+        ("a; b; c", "x", "a: x", "a: p |  b: q |  c: r"),
     ],
 )
 def test_semicolon_csv_keeps_short_first_row(tmp_path, header, first_row, expected_first, expected_last):
@@ -72,9 +78,21 @@ def test_semicolon_csv_keeps_short_first_row(tmp_path, header, first_row, expect
     assert expected_last in text.splitlines()
 
 
-def test_semicolon_csv_validates_later_surplus_after_short_first_row(tmp_path):
+@pytest.mark.parametrize("data", [b"a;b;c\n1;2\n3;4;5;6\n", b"a; b; c\n1\n3; 4; 5; 6\n"])
+def test_semicolon_csv_validates_later_surplus_after_short_first_row(tmp_path, data):
     with pytest.raises(CSVColumnMismatchError):
-        _parse_csv(tmp_path, b"a;b;c\n1;2\n3;4;5;6\n")
+        _parse_csv(tmp_path, data)
+
+
+def test_padded_two_field_header_checks_earlier_overflow_after_layout_is_clear(tmp_path):
+    with pytest.raises(CSVColumnMismatchError):
+        _parse_csv(tmp_path, b"a; b\nx\np; q; r\nu; v\n")
+
+
+def test_padded_two_field_heading_without_matching_data_keeps_prose(tmp_path):
+    text = _parse_csv(tmp_path, b"Notes; comments\nintro\nwas; plain; prose\n")
+    assert "Notes; comments: intro" in text.splitlines()
+    assert "Notes; comments: was; plain; prose" in text.splitlines()
 
 
 def test_csv_drops_all_entirely_empty_surplus_fields(tmp_path):
