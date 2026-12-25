@@ -1,0 +1,54 @@
+name: Windows watchdog fallback diagnostic
+on:
+  push:
+    branches: [diagnostic/watchdog-fallback-1520]
+    paths:
+      - .github/workflows/watchdog-fallback-probe.yml
+      - scripts/ci/windows-container/watchdog_fallback_probe.py
+permissions:
+  contents: read
+jobs:
+  existing-fallback:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PYTHON_IMAGE: python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
+      - name: Build the unchanged backend container
+        shell: pwsh
+        run: |
+          $ctx = Join-Path $env:RUNNER_TEMP 'rag-ci-watchdog-context'
+          robocopy . $ctx /E /XD node_modules .vite dist __pycache__ /XF *.pyc .dockerignore /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -ge 8) { exit 1 }
+          docker build --isolation process --no-cache --pull --tag ragapp-backend-windows --file scripts/ci/windows-container/backend.Dockerfile $ctx
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise existing fallback and preserve its verdict
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'watchdog-evidence'
+          New-Item -ItemType Directory $out | Out-Null
+          $image = docker image inspect ragapp-backend-windows --format '{{.Id}}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            docker run --isolation process --name rag-watchdog-probe -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci/windows-container/watchdog_fallback_probe.py C:\src\backend\watchdog-evidence
+            $native = $LASTEXITCODE
+            docker cp rag-watchdog-probe:C:\src\backend\watchdog-evidence/. $out
+            $copy = $LASTEXITCODE
+          } finally {
+            docker rm -f rag-watchdog-probe
+            $cleanup = $LASTEXITCODE
+          }
+          @{ run=$env:GITHUB_RUN_ID; attempt=$env:GITHUB_RUN_ATTEMPT; checkout=(git rev-parse HEAD); image=$image; isolation='process'; docker_exit=$native; copy_exit=$copy; cleanup_exit=$cleanup } | ConvertTo-Json | Set-Content (Join-Path $out 'job.json')
+          if ($copy -ne 0 -or $cleanup -ne 0) { exit 2 }
+          exit $native
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: watchdog-fallback-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/watchdog-evidence/
+          if-no-files-found: error
