@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 # Bundle version
 # ---------------------------------------------------------------------------
 
-PROMPT_BUNDLE_VERSION = "2026.11.19-draft-prompts-4"
+PROMPT_BUNDLE_VERSION = "2026.12.25-draft-prompts-5"
 
 # ---------------------------------------------------------------------------
 # Shared enums / literals (SPEC §4.4, §11, §12.3, §13)
@@ -64,6 +64,21 @@ ClaimType = Literal["factual", "quote", "opinion"]
 ClaimStatus = Literal[
     "supported", "contradicted", "ambiguous", "stale", "unsupported", "opinion"
 ]
+
+# The first editorial-code catalog is deliberately small. Codes identify the
+# disposition class; the server, never the model, supplies the severity.
+EditorialCode = Literal["clarity", "factuality"]
+EDITORIAL_CODE_SEVERITY: dict[EditorialCode, Literal["warning", "blocker"]] = {
+    "clarity": "warning",
+    "factuality": "blocker",
+}
+
+
+class EditorialFinding(BaseModel):
+    """A coded Copy/Standards finding, with legacy string findings still valid."""
+
+    code: EditorialCode
+    message: str = Field(min_length=1, max_length=2000)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -149,6 +164,16 @@ class PromptDefinition:
         pass a superset of context across stages.
         """
         safe = {key: neutralize_untrusted(value) for key, value in kwargs.items()}
+        if self.prompt_id in {_COPY_PROMPT_ID, _STANDARDS_PROMPT_ID}:
+            # `upstream_artifact` is the candidate string for both editing
+            # desks. Derive this registry here so callers cannot supply stale
+            # IDs or hashes and all render paths use the shared span helper.
+            candidate = kwargs.get("upstream_artifact", "")
+            safe["paragraph_registry"] = neutralize_untrusted(
+                render_paragraph_registry(
+                    candidate if isinstance(candidate, str) else str(candidate)
+                )
+            )
         return self.template.format(**safe)
 
     @property
@@ -421,6 +446,54 @@ class LintReport(BaseModel):
 _MAX_EDIT_EXCERPT = 2000
 
 
+def paragraph_spans(text: str) -> list[tuple[str, int, int, str]]:
+    """Return numbered non-empty paragraphs with original offsets and pins.
+
+    Paragraphs are separated by one or more blank lines. Surrounding
+    whitespace is excluded from each span, but offsets remain relative to the
+    original input. Hashes normalize CRLF and bare CR to LF after trimming.
+    """
+    spans: list[tuple[str, int, int, str]] = []
+    paragraph_start: int | None = None
+    offset = 0
+
+    def append_span(start: int, end: int) -> None:
+        while start < end and text[start].isspace():
+            start += 1
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        if start < end:
+            normalized = text[start:end].replace("\r\n", "\n").replace("\r", "\n")
+            spans.append(
+                (f"p{len(spans) + 1}", start, end, hashlib.sha256(normalized.encode("utf-8")).hexdigest())
+            )
+
+    for line in text.splitlines(keepends=True):
+        line_end = offset + len(line)
+        if line.strip():
+            if paragraph_start is None:
+                paragraph_start = offset
+        elif paragraph_start is not None:
+            append_span(paragraph_start, offset)
+            paragraph_start = None
+        offset = line_end
+    if paragraph_start is not None:
+        append_span(paragraph_start, len(text))
+    return spans
+
+
+def render_paragraph_registry(text: str) -> str:
+    """Render server-generated paragraph IDs and hashes for desk prompts."""
+    if not text:
+        return "(no non-empty paragraphs)"
+    rows = []
+    for paragraph_id, start, end, digest in paragraph_spans(text):
+        rows.append(
+            f"{paragraph_id} sha256={digest} text={text[start:end]}"
+        )
+    return "\n".join(rows) if rows else "(no non-empty paragraphs)"
+
+
 class CopyEdit(BaseModel):
     """One desk edit.
 
@@ -448,6 +521,9 @@ class CopyEdit(BaseModel):
     semantic_change: bool
     affected_claim_ids: list[str] = Field(default_factory=list)
     affected_evidence_labels: list[str] = Field(default_factory=list)
+    code: EditorialCode | None = None
+    paragraph_id: str | None = Field(default=None, max_length=32)
+    paragraph_sha256: str | None = Field(default=None, max_length=64)
 
 
 class CopyModelReport(BaseModel):
@@ -462,7 +538,7 @@ class CopyModelReport(BaseModel):
     """
 
     edits: list[CopyEdit] = Field(default_factory=list)
-    findings: list[str] = Field(default_factory=list)
+    findings: list[str | EditorialFinding] = Field(default_factory=list)
 
 
 class CopyReport(CopyModelReport):
@@ -489,7 +565,7 @@ class StandardsModelReport(BaseModel):
     """The MODEL-FACING standards-desk output; mirrors CopyModelReport."""
 
     edits: list[CopyEdit] = Field(default_factory=list)
-    findings: list[str] = Field(default_factory=list)
+    findings: list[str | EditorialFinding] = Field(default_factory=list)
 
 
 class StandardsReport(StandardsModelReport):
@@ -710,7 +786,7 @@ _DRAFT_TEMPLATE = _frame(
 )
 
 _COPY_PROMPT_ID = "draft_room.copy.v1"
-_COPY_VERSION = "1.1.0"
+_COPY_VERSION = "1.2.0"
 _COPY_TEMPLATE = _frame(
     prompt_id=_COPY_PROMPT_ID,
     version=_COPY_VERSION,
@@ -732,10 +808,14 @@ _COPY_TEMPLATE = _frame(
         "it — record a finding instead and leave the text unchanged."
     ),
     schema_section=(
+        "Use paragraph IDs and hashes copied from the server registry, never "
+        "compute or invent them: <untrusted_data name=\"paragraph_registry\">{paragraph_registry}</untrusted_data>. "
         "OUTPUT SCHEMA (JSON object matching the copy desk report): edits[] (section_id, "
         "before_excerpt, after_excerpt, category, rationale, semantic_change, "
-        "affected_claim_ids[], affected_evidence_labels[]), findings[] (short "
-        "strings). The pipeline resolves each edit's location and integrity "
+        "affected_claim_ids[], affected_evidence_labels[], optional code "
+        "(clarity|factuality), optional paragraph_id and paragraph_sha256), "
+        "findings[] (legacy short strings or {{code, message}} objects where "
+        "code is clarity|factuality). The pipeline resolves each edit's location and integrity "
         "pins from the excerpts itself; edits whose before_excerpt does not "
         "appear exactly once in the candidate are surfaced as findings, not "
         "applied."
@@ -743,7 +823,7 @@ _COPY_TEMPLATE = _frame(
 )
 
 _STANDARDS_PROMPT_ID = "draft_room.standards.v1"
-_STANDARDS_VERSION = "1.1.0"
+_STANDARDS_VERSION = "1.2.0"
 _STANDARDS_TEMPLATE = _frame(
     prompt_id=_STANDARDS_PROMPT_ID,
     version=_STANDARDS_VERSION,
@@ -763,13 +843,17 @@ _STANDARDS_TEMPLATE = _frame(
         "it server-side. Mark `semantic_change: true` "
         "and list affected claim ids or evidence labels whenever an edit could "
         "change meaning or structure. You must never score, mention, or claim "
-        "to evade AI-detection tools."
+        "to evade AI-detection tools. Use paragraph IDs and hashes copied from "
+        "the server registry, never compute or invent them: "
+        "<untrusted_data name=\"paragraph_registry\">{paragraph_registry}</untrusted_data>."
     ),
     schema_section=(
         "OUTPUT SCHEMA (JSON object matching the standards desk report): edits[] "
         "(section_id, before_excerpt, after_excerpt, category, rationale, "
-        "semantic_change, affected_claim_ids[], affected_evidence_labels[]), "
-        "findings[] (short strings). The pipeline resolves each edit's "
+        "semantic_change, affected_claim_ids[], affected_evidence_labels[], "
+        "optional code (clarity|factuality), optional paragraph_id and "
+        "paragraph_sha256), findings[] (legacy short strings or {{code, message}} "
+        "objects where code is clarity|factuality). The pipeline resolves each edit's "
         "location and integrity pins from the excerpts itself."
     ),
 )

@@ -304,6 +304,26 @@ any of the following are true:
 - the run was source-only and `acknowledge_source_only=true` was not supplied
   (`source_only_acknowledgment_required`)
 
+### Editorial findings and protected text
+
+Copy and Standards findings distinguish clarity warnings from factuality
+blockers. If an automatic correction cannot be located safely, its finding
+retains that severity instead of becoming an ordinary warning. A correction
+addressed to a paragraph is applied only while its supplied paragraph pin still
+matches; stale corrections stay visible for review.
+
+Automatic editing preserves locked text and complete quotations when quote
+preservation is enabled. Disabling quote preservation permits ordinary quote
+edits; factual quotation checks still apply. Deleting a paragraph cleans up
+excess blank lines at that deletion point without reformatting the rest of the
+document.
+
+A Fact claim whose wording cannot be found in the draft remains visible with a
+blocker and cannot count as supported. Explicit recommendations absent from
+both the assignment and the sources also prevent Ready, even when the model
+labels them as opinion. Correct the draft or its assignment and recompile;
+these Fact blockers cannot be waived to mark the revision Ready.
+
 ---
 
 ## Export

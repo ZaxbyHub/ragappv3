@@ -975,6 +975,36 @@ Output `CopyReport` records each applied edit with:
 
 If the copy desk requests a factual change unsupported by current evidence, record a finding and leave the text unchanged.
 
+Copy and Standards share the closed editorial finding codes below. The server
+derives severity; a model-supplied severity cannot change it. Historical plain
+string findings remain readable as warning-level desk observations.
+
+| Code | Persisted severity | Rule identity |
+|---|---|---|
+| `clarity` | `warning` | `copy.clarity` or `standards.clarity` |
+| `factuality` | `blocker` | `copy.factuality` or `standards.factuality` |
+
+Structured findings contain `code` and `message`. An edit may also carry `code`;
+an unapplied edit produces one stage-qualified `edit_not_located` or
+`edit_invalidated` finding at the severity mapped from that code. Uncoded edits
+retain the historical warning behavior.
+
+Editing prompts include server-generated paragraph IDs (`p1`, `p2`, ...) and
+SHA-256 pins. Paragraphs are nonempty runs separated by blank lines. Hash text
+excludes separator lines and surrounding whitespace, and normalizes CRLF/CR to
+LF. Character offsets still refer to the original candidate. Prompt rendering
+and edit application use the same paragraph helper. When an edit supplies an
+address, both ID and hash must match before resolving its excerpt inside that
+paragraph. A stale or incomplete address never falls back to another paragraph
+or to the legacy document-wide search. Omitting both address fields retains
+legacy offset/unique-excerpt resolution, independently of severity code.
+
+Both desks and bounded lint rewrites protect locked spans, required outline
+spans, and complete quoted passages while `preserve_quotes` is enabled (the
+default). A rejected protected edit remains visible as an unapplied finding.
+Deletion cleanup reduces only a blank-line run joined at the deletion point to
+at most two blank lines; unrelated whitespace remains unchanged.
+
 ### 11.7 Stage 6 — Standards desk
 
 The Standards desk checks stock framing, mechanical rhythm, repeated structures, vague attribution, hedging, inflated significance, silent loss of nuance, unearned certainty, and divergence from approved style exemplars. It MUST NOT score or claim to evade AI detectors.
@@ -991,6 +1021,33 @@ Applied standards edits use the same edit record as Copy. The bounded pre-Fact l
 ### 11.8 Stage 7 — Fact desk, the final semantic gate
 
 The Fact desk decomposes the complete candidate into atomic claims, runs claim-specific retrieval for every factual claim, verifies quotation fidelity, and populates the normalized ledger in section 12. It may reuse only a cached retrieval result keyed by the exact normalized claim, vault ID, immutable source snapshot, retrieval configuration, and model-independent query parameters; it may not treat drafting evidence as verification without that claim query.
+
+A proposition absent verbatim from the candidate stays in the ledger with null
+span bounds, blocker severity, and a non-waivable `fact.claim_span_unresolved`
+finding. It cannot retain a supported verdict or acquire a `supports` link.
+Already-adverse verdicts remain distinct; an otherwise nonblocking verdict is
+normalized to `unsupported`.
+
+Fact also checks explicit actionable recommendations independently of the
+model's claim type or verdict. The deterministic grammar recognizes a subject
+followed by `should`, `ought to`, or `need/needs to`, `we/I recommend/propose`,
+and sentence-initial action imperatives. A single `not` or the bounded adverbs
+`immediately`, `promptly`, and `now` may precede the action. The closed action
+verbs are: adopt, abolish, add, allocate, approve, ban, change, create, cut,
+eliminate, establish, expand, fund, implement, increase, introduce, invest,
+launch, lower, maintain, provide, reduce, reject, remove, replace, require,
+retain, revise, stop, and suspend. Quoted historical material and factual
+`must`/`shall` obligations do not become recommendations merely because of a
+model label. An unquoted occurrence is checked even if the same text also
+appears in a quotation.
+
+A detected recommendation must occur as a complete, contiguous normalized word
+sequence in explicit assignment text (`purpose`, `additional_instructions`, or
+`must_include`) or an immutable snapshotted source passage. Topic overlap and
+evidence labels alone do not establish this provenance. Without it, Fact emits
+the non-waivable `fact.untraceable_recommendation` blocker and records the claim
+as unsupported. This bounded recognition rule does not claim general semantic
+classification of arbitrary prose.
 
 Non-negotiable invariant:
 

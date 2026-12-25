@@ -1,0 +1,251 @@
+"""Fact provenance and disposition edge cases for issue #1403."""
+
+import json
+from dataclasses import replace
+
+from app.services.draft_prompts import PROMPT_BUNDLE_VERSION
+from app.services.draft_store import DraftValidationError, sha256_text
+from tests.draft_room.test_issue517_facts_acceptance import (
+    DOC_SOURCE,
+    OWNER_ID,
+    FakeModel,
+    FakeRetriever,
+    Issue517PipelineBase,
+    draft_section_json,
+    fact_json,
+    happy_responses,
+)
+
+
+class TestEditorialFactEdges(Issue517PipelineBase):
+    RECOMMENDATION = "The board should immediately abolish the review window."
+
+    async def _compile_claim(self, text, *, proposition=None, **fields):
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(proposition=proposition or text, **fields)],
+        ))
+        await self._run(model=model)
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        return revision
+
+    def _recommendation_findings(self):
+        return [
+            row for row in self._findings()
+            if row["rule_id"] == "fact.untraceable_recommendation"
+        ]
+
+    def _fresh_draft(self):
+        self.draft_id, self.input_id = self._make_draft_with_input()
+        self.job_id = self._make_compile_job()
+
+    async def test_unanchored_verdicts_are_nonwaivable_and_cannot_be_ready(self):
+        from app.api.routes.draft_room import DraftRoomHTTPError, _sync_mark_ready
+
+        for index, (claim_type, status) in enumerate((
+            ("factual", "supported"), ("opinion", "opinion"),
+        )):
+            if index:
+                self._fresh_draft()
+            with self.subTest(claim_type=claim_type):
+                revision = await self._compile_claim(
+                    "The review window is 30 days. [S1]",
+                    proposition="The review period lasts thirty days",
+                    claim_type=claim_type, status=status,
+                )
+                claim = self.conn.execute(
+                    "SELECT id, status, severity, span_start, span_end "
+                    "FROM draft_claims WHERE revision_id = ?", (revision["id"],),
+                ).fetchone()
+                self.assertEqual(claim["status"], "unsupported")
+                self.assertEqual(claim["severity"], "blocker")
+                self.assertIsNone(claim["span_start"])
+                self.assertIsNone(claim["span_end"])
+                self.assertEqual(self.conn.execute(
+                    "SELECT COUNT(*) FROM draft_claim_sources WHERE claim_id = ?",
+                    (claim["id"],),
+                ).fetchone()[0], 0)
+                finding = next(row for row in self._findings()
+                               if row["rule_id"] == "fact.claim_span_unresolved")
+                with self.assertRaises(DraftValidationError):
+                    self.store.waive_finding(
+                        draft_id=self.draft_id, finding_id=finding["id"],
+                        resolved_by=OWNER_ID, resolution_note="Accept model verdict",
+                        waiver_rule_version=PROMPT_BUNDLE_VERSION,
+                    )
+                self.assertEqual(revision["fact_status"], "findings")
+                lock = self.conn.execute(
+                    "SELECT lock_version FROM drafts WHERE id = ?", (self.draft_id,),
+                ).fetchone()[0]
+                with self.assertRaises(DraftRoomHTTPError) as caught:
+                    _sync_mark_ready(
+                        self.conn, draft_id=self.draft_id, owner_id=OWNER_ID,
+                        revision_id=revision["id"], lock_version=lock,
+                        acknowledge_source_only=True,
+                    )
+                self.assertEqual(caught.exception.code, "non_waivable_blocker")
+
+    async def test_unassigned_action_blocks_both_model_classifications(self):
+        for index, (claim_type, status) in enumerate((
+            ("opinion", "opinion"), ("factual", "supported"),
+        )):
+            if index:
+                self._fresh_draft()
+            await self._compile_claim(
+                self.RECOMMENDATION, claim_type=claim_type, status=status,
+            )
+            self.assertTrue(self._recommendation_findings())
+            self.assertTrue(all(row["severity"] == "blocker"
+                                for row in self._recommendation_findings()))
+            self.assertEqual(self._claims(self._current_revision()["id"])[0]["status"],
+                             "unsupported")
+
+    async def test_unanchored_adverse_verdicts_keep_their_distinctions(self):
+        for index, status in enumerate((
+            "contradicted", "ambiguous", "stale", "unsupported",
+        )):
+            if index:
+                self._fresh_draft()
+            revision = await self._compile_claim(
+                "The review window is 30 days. [S1]",
+                proposition="The review period lasts thirty days",
+                claim_type="factual", status=status,
+            )
+            claim = self.conn.execute(
+                "SELECT id, status, severity, span_start, span_end "
+                "FROM draft_claims WHERE revision_id = ?", (revision["id"],),
+            ).fetchone()
+            self.assertEqual(claim["status"], status)
+            self.assertEqual(claim["severity"], "blocker")
+            self.assertIsNone(claim["span_start"])
+            self.assertIsNone(claim["span_end"])
+            self.assertEqual(self.conn.execute(
+                "SELECT COUNT(*) FROM draft_claim_sources WHERE claim_id = ?",
+                (claim["id"],),
+            ).fetchone()[0], 0)
+            self.assertEqual(revision["fact_status"], "findings")
+
+    async def test_exact_user_assignment_is_traceable_in_each_allowed_field(self):
+        for index, field in enumerate((
+            "purpose", "additional_instructions", "must_include",
+        )):
+            if index:
+                self._fresh_draft()
+            brief = json.loads(self.conn.execute(
+                "SELECT brief_json FROM drafts WHERE id = ?", (self.draft_id,),
+            ).fetchone()[0])
+            brief[field] = ([self.RECOMMENDATION] if field == "must_include"
+                            else "Please explain: " + self.RECOMMENDATION)
+            self.conn.execute("UPDATE drafts SET brief_json = ? WHERE id = ?",
+                              (json.dumps(brief), self.draft_id))
+            self.conn.commit()
+            await self._compile_claim(self.RECOMMENDATION,
+                                      claim_type="opinion", status="opinion")
+            self.assertFalse(self._recommendation_findings(), field)
+
+    async def test_assignment_overlap_and_partial_words_are_not_provenance(self):
+        brief = json.loads(self.conn.execute(
+            "SELECT brief_json FROM drafts WHERE id = ?", (self.draft_id,),
+        ).fetchone()[0])
+        brief["purpose"] = "Discuss the board, review window and abolition."
+        brief["additional_instructions"] = "Un" + self.RECOMMENDATION
+        self.conn.execute("UPDATE drafts SET brief_json = ? WHERE id = ?",
+                          (json.dumps(brief), self.draft_id))
+        self.conn.commit()
+        await self._compile_claim(self.RECOMMENDATION,
+                                  claim_type="opinion", status="opinion")
+        self.assertTrue(self._recommendation_findings())
+
+    async def test_exact_immutable_source_passage_is_traceable(self):
+        source = replace(DOC_SOURCE, passage=self.RECOMMENDATION,
+                         content_sha256=sha256_text(self.RECOMMENDATION))
+        self.conn.execute("UPDATE files SET file_hash = ? WHERE id = ?",
+                          (source.content_sha256, source.file_id))
+        self.conn.commit()
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=self.RECOMMENDATION)],
+            fact=[fact_json(proposition=self.RECOMMENDATION,
+                            claim_type="opinion", status="opinion")],
+        ))
+        await self._run(model=model, retriever=FakeRetriever(sources=(source,)))
+        self.assertIsNotNone(self._current_revision(), dict(self._job_row()))
+        self.assertFalse(self._recommendation_findings())
+
+    async def test_historical_quotation_and_factual_obligation_are_not_actions(self):
+        cases = (
+            ('In 2019 the chair said, "' + self.RECOMMENDATION + '"',
+             self.RECOMMENDATION),
+            ("The law requires the board to retain records for thirty days.", None),
+            ("Under the law, the board must retain records for thirty days.", None),
+            ("Under the law, the board shall retain records for thirty days.", None),
+        )
+        for index, (text, proposition) in enumerate(cases):
+            if index:
+                self._fresh_draft()
+            await self._compile_claim(text, proposition=proposition,
+                                      claim_type="factual", status="supported")
+            self.assertFalse(self._recommendation_findings(), text)
+
+    async def test_opposite_source_proposition_does_not_ground_negated_action(self):
+        source_text = "We should adopt a new levy."
+        text = "We should not adopt a new levy."
+        source = replace(DOC_SOURCE, passage=source_text,
+                         content_sha256=sha256_text(source_text))
+        self.conn.execute("UPDATE files SET file_hash = ? WHERE id = ?",
+                          (source.content_sha256, source.file_id))
+        self.conn.commit()
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(proposition=text, claim_type="opinion", status="opinion")],
+        ))
+        await self._run(model=model, retriever=FakeRetriever(sources=(source,)))
+        self.assertIsNotNone(self._current_revision(), dict(self._job_row()))
+        self.assertTrue(self._recommendation_findings())
+
+    async def test_quoted_occurrence_does_not_hide_an_unquoted_action(self):
+        text = 'The chair said, "' + self.RECOMMENDATION + '"\n\n'
+        text += self.RECOMMENDATION
+        await self._compile_claim(text, proposition=self.RECOMMENDATION,
+                                  claim_type="opinion", status="opinion")
+        self.assertTrue(self._recommendation_findings())
+        revision = self._current_revision()
+        action_start = revision["content_md"].rindex(self.RECOMMENDATION)
+        claim = self.conn.execute(
+            "SELECT span_start, span_end FROM draft_claims WHERE revision_id = ?",
+            (revision["id"],),
+        ).fetchone()
+        self.assertEqual(claim["span_start"], action_start)
+        self.assertEqual(claim["span_end"], action_start + len(self.RECOMMENDATION))
+        finding = self.conn.execute(
+            "SELECT span_start, span_end FROM draft_findings "
+            "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+            (revision["id"],),
+        ).fetchone()
+        self.assertEqual(finding["span_start"], action_start)
+        self.assertEqual(finding["span_end"], action_start + len(self.RECOMMENDATION))
+
+    async def test_legal_frame_does_not_exempt_an_explicit_proposal(self):
+        text = "Under the law, we should adopt a new levy."
+        await self._compile_claim(text, claim_type="opinion", status="opinion")
+        self.assertTrue(self._recommendation_findings())
+
+    async def test_quoted_object_does_not_exempt_a_directive(self):
+        text = 'The board should abolish the "review window".'
+        await self._compile_claim(text, claim_type="opinion", status="opinion")
+        self.assertTrue(self._recommendation_findings())
+
+    async def test_closed_directive_forms_are_checked_independently_of_type(self):
+        for index, text in enumerate((
+            "Abolish the review window.",
+            "The board ought to abolish the review window.",
+            "The board needs to abolish the review window.",
+            "We propose to abolish the review window.",
+            "I recommend: abolish the review window.",
+            "We need to adopt a new levy.",
+            "We should not adopt a new levy.",
+        )):
+            if index:
+                self._fresh_draft()
+            await self._compile_claim(text, claim_type="opinion", status="opinion")
+            self.assertTrue(self._recommendation_findings(), text)
