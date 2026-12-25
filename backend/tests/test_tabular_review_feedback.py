@@ -58,6 +58,25 @@ def test_semicolon_width_mismatch_after_a_valid_record_is_visible(tmp_path):
         _parse_csv(tmp_path, b"Name;Price, EUR;Qty\nWidget;1,50;30\nOther;2,60;3;extra\n")
 
 
+@pytest.mark.parametrize(
+    ("header", "first_row", "expected_first", "expected_last"),
+    [
+        ("a;b;c", "x;y", "a: x | b: y", "a: p | b: q | c: r"),
+        ("a;b;c", "x", "a: x", "a: p | b: q | c: r"),
+        ("a; b; c", "x;y", "a: x |  b: y", "a: p |  b: q |  c: r"),
+    ],
+)
+def test_semicolon_csv_keeps_short_first_row(tmp_path, header, first_row, expected_first, expected_last):
+    text = _parse_csv(tmp_path, f"{header}\n{first_row}\np;q;r\n".encode())
+    assert expected_first in text.splitlines()
+    assert expected_last in text.splitlines()
+
+
+def test_semicolon_csv_validates_later_surplus_after_short_first_row(tmp_path):
+    with pytest.raises(CSVColumnMismatchError):
+        _parse_csv(tmp_path, b"a;b;c\n1;2\n3;4;5;6\n")
+
+
 def test_csv_drops_all_entirely_empty_surplus_fields(tmp_path):
     text = _parse_csv(tmp_path, b'a,b\n1,2,,"",\n3,4\n')
     assert "a: 1 | b: 2" in text

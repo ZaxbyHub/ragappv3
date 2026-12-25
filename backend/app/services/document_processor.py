@@ -1123,17 +1123,20 @@ class SpreadsheetParser:
         semicolon_shapes = cls._csv_record_shapes(source, ";", sampling=True)
         semicolon_width, _, padded_header = next(semicolon_shapes, (0, 0, False))
         delimiter = ","
-        mismatch = False
-        if semicolon_width > 1:
-            # Compare at most one complete data record per dialect, ignoring
-            # trailing empties. Validate every record in the chosen dialect.
+        if semicolon_width > max(comma_width, 1) and not padded_header and (
+            comma_width <= 1 or comma_header_padded
+        ):
+            # A wider, unpadded semicolon header can identify the table even
+            # if the first record is short or contains surplus values.
+            delimiter = ";"
+        elif semicolon_width > 1:
+            # For ambiguous headers, compare at most one complete data
+            # record per dialect, ignoring trailing empties.
             sample_width, sample_content, _ = next(semicolon_shapes, (0, 0, False))
-            if sample_width >= semicolon_width and sample_content <= semicolon_width:
-                if semicolon_width > comma_width and (
-                    comma_width <= 1 or (comma_header_padded and not padded_header)
-                ):
+            if sample_content <= semicolon_width:
+                if comma_width <= 1 and sample_width > 1:
                     delimiter = ";"
-                else:
+                elif sample_width >= semicolon_width:
                     source.seek(0)
                     comma_shapes = cls._csv_record_shapes(source, ",", sampling=True)
                     next(comma_shapes, (0, 0, False))
@@ -1142,20 +1145,12 @@ class SpreadsheetParser:
                     )
                     if not comma_sample_width or comma_sample_content > comma_width:
                         delimiter = ";"
-            elif (
-                semicolon_width > comma_width
-                and not padded_header
-                and (comma_width == 1 or comma_header_padded)
-            ):
-                # A wider, unpadded semicolon header is evidence of a table.
-                # Report extra values instead of treating the malformed row as
-                # prose. A header such as "Notes; comments" is ambiguous.
-                mismatch = sample_content > semicolon_width
         source.seek(0)
         shapes = cls._csv_record_shapes(source, delimiter)
         header_width, _, _ = next(shapes, (0, 0, False))
         if not header_width:
             raise pd.errors.EmptyDataError("No columns to parse from file")
+        mismatch = False
         for _, last_nonempty, _ in shapes:
             if last_nonempty > header_width:
                 mismatch = True
