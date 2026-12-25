@@ -1048,16 +1048,23 @@ class SpreadsheetParser:
 
     @staticmethod
     def _csv_record_shapes(
-        source: TextIO, delimiter: str
-    ) -> Iterator[tuple[int, bool]]:
-        """Yield record widths and whether the last field is empty.
+        source: TextIO, delimiter: str, *, validate_quotes: bool = True
+    ) -> Iterator[tuple[int, int]]:
+        """Yield the field count and position of the last nonempty field.
 
-        Only separators outside quoted fields affect width. Inspect syntax
-        without copying cell text or imposing another parser's cell-size limit.
-        pandas still parses the validated text and reports malformed quoting.
+        Only separators outside quotes affect width. Inspect syntax without
+        copying cell text or imposing another parser's cell-size limit.
+        A quoted empty field is empty and whitespace is content.
         """
+
+        def has_content(line: str, start: int, end: int) -> bool:
+            return end > start and not (
+                end == start + 2 and line.startswith('""', start)
+            )
+
         tokens = re.compile(rf'[{re.escape(delimiter)}"]')
         width = 1
+        last_nonempty = 0
         quoted = False
         continued = False
         for line in source:
@@ -1081,6 +1088,8 @@ class SpreadsheetParser:
                         else:
                             quoted = False
                 elif match.group() == delimiter:
+                    if continued or has_content(line, start, offset):
+                        last_nonempty = width
                     width += 1
                     start = offset + 1
                     continued = False
@@ -1089,25 +1098,49 @@ class SpreadsheetParser:
             if quoted:
                 continued = True
                 continue
-            empty = end == start or (end == start + 2 and line.startswith('""', start))
-            yield width, empty and not continued
+            if continued or has_content(line, start, end):
+                last_nonempty = width
+            yield width, last_nonempty
             width = 1
+            last_nonempty = 0
             continued = False
+        if quoted and validate_quotes:
+            raise pd.errors.ParserError("Unterminated quoted field in CSV")
 
     @classmethod
     def _read_aligned_csv(cls, source: TextIO) -> "pd.DataFrame":
-        comma_width, _ = next(cls._csv_record_shapes(source, ","), (0, False))
+        comma_shapes = cls._csv_record_shapes(source, ",", validate_quotes=False)
+        comma_width, _ = next(comma_shapes, (0, 0))
         source.seek(0)
-        semicolon_width, _ = next(cls._csv_record_shapes(source, ";"), (0, False))
+        semicolon_shapes = cls._csv_record_shapes(source, ";", validate_quotes=False)
+        semicolon_width, _ = next(semicolon_shapes, (0, 0))
+        delimiter = ","
+        if semicolon_width > 1:
+            # Compare at most one complete data record per dialect, ignoring
+            # trailing empties. Validate every record in the chosen dialect.
+            sample_width, sample_content = next(semicolon_shapes, (0, 0))
+            if sample_width >= semicolon_width and sample_content <= semicolon_width:
+                if semicolon_width > comma_width:
+                    delimiter = ";"
+                else:
+                    source.seek(0)
+                    comma_shapes = cls._csv_record_shapes(
+                        source, ",", validate_quotes=False
+                    )
+                    next(comma_shapes, (0, 0))
+                    comma_sample_width, comma_sample_content = next(
+                        comma_shapes, (0, 0)
+                    )
+                    if not comma_sample_width or comma_sample_content > comma_width:
+                        delimiter = ";"
         source.seek(0)
-        delimiter = ";" if comma_width == 1 and semicolon_width > 1 else ","
         shapes = cls._csv_record_shapes(source, delimiter)
-        header_width, _ = next(shapes, (0, False))
+        header_width, _ = next(shapes, (0, 0))
         if not header_width:
             raise pd.errors.EmptyDataError("No columns to parse from file")
         mismatch = False
-        for width, last_empty in shapes:
-            if width > header_width and not (width == header_width + 1 and last_empty):
+        for _, last_nonempty in shapes:
+            if last_nonempty > header_width:
                 mismatch = True
         # Finish decoding before rejecting width so a late Unicode error can
         # still select the legacy encoding path.
@@ -1188,10 +1221,16 @@ class SpreadsheetParser:
             for label in labels
         ):
             return 0
-        # A title marker alone is weak evidence. Text-only tables also need
-        # a blank separator before the header to keep sparse headers intact.
         if header == 1 and all(isinstance(value, str) for value in data):
-            return 0
+            # For adjacent text-only rows require a multiword title cue and
+            # a complete, distinct set of text labels before moving the header.
+            if (
+                len(title_words) < 2
+                or len(labels) != preview.shape[1]
+                or not all(isinstance(label, str) for label in labels)
+                or len({label.strip().casefold() for label in labels}) != len(labels)
+            ):
+                return 0
         return header
 
     def parse(self, file_path: str) -> List[dict]:

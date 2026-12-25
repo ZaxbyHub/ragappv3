@@ -448,7 +448,11 @@ export default function DocumentDetailPage() {
     documentField<string>(doc, "error_message") ??
     (chunksFailed > 0 ? `${chunksFailed} chunks failed to embed` : null);
   const partialDescription =
-    status === "partial" ? (failureMessage ?? "Completed with failures") : null;
+    status === "partial"
+      ? failureMessage?.startsWith("CSV_COLUMN_MISMATCH:")
+        ? `${failureMessage.slice("CSV_COLUMN_MISMATCH:".length).trim().replace(/\.$/, "")}. Use Ask about this document to search the sections indexed earlier.`
+        : (failureMessage ?? "Completed with failures")
+      : null;
   const retainedCsvWarning =
     status === "indexed" && failureMessage?.startsWith("CSV_COLUMN_MISMATCH:")
       ? `Previous index is still searchable. ${failureMessage}`

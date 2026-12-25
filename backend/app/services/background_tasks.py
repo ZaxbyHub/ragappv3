@@ -31,6 +31,7 @@ from . import document_processor as _document_processor
 from .document_processor import (
     _INGEST_ERROR_REASONS,
     ENRICHMENT_WRITE_NOT_CURRENT,
+    INGEST_ERROR_CSV_COLUMN_MISMATCH,
     INGEST_ERROR_DIMENSION_CHANGED,
     INGEST_ERROR_DUPLICATE_FILE,
     INGEST_ERROR_VECTOR_STORE_LOCK_TIMEOUT,
@@ -265,6 +266,11 @@ def _redact_reindex_error(error: "BaseException | str | None") -> Optional[str]:
 
 # Queue name for the shared jobs-lease table's ingestion rows (issue #559).
 INGESTION_QUEUE = "ingestion"
+_DETERMINISTIC_INGEST_REFUSALS = (
+    INGEST_ERROR_CSV_COLUMN_MISMATCH,
+    INGEST_ERROR_DIMENSION_CHANGED,
+    INGEST_ERROR_DUPLICATE_FILE,
+)
 _MALFORMED_JOB_PAYLOAD = "malformed_job_payload"
 
 
@@ -2291,24 +2297,11 @@ class BackgroundProcessor:
             if (
                 outcome_exc is not None
                 and classify_ingest_error(outcome_exc)
-                in (
-                    INGEST_ERROR_DIMENSION_CHANGED,
-                    INGEST_ERROR_DUPLICATE_FILE,
-                )
+                in _DETERMINISTIC_INGEST_REFUSALS
             ):
-                # Issue #820: a dimension refusal is deterministic — the live
-                # index dimension cannot change back between attempts — so
-                # the lease transport settles 'failed' on the FIRST attempt
-                # (unprefixed: the cap was never reached) and writes the same
-                # terminal file-row state the cap path uses. Issue #1112:
-                # DUPLICATE_FILE joins the deterministic set — another
-                # indexed/partial row owning the hash cannot un-own it
-                # between attempts. Only these two; contention keeps its
-                # #1011 predicate and
-                # every other class keeps the ladder. The files-row mark is
-                # gated on the fenced settle having landed: a lease lost
-                # mid-run means the successor/janitor owns the row (the
-                # cancel arm above models the same check).
+                # Retrying the same malformed CSV, dimension refusal or
+                # duplicate (issues #1476, #820 and #1112) won't resolve it.
+                # Only mark the file after the fenced settle succeeds.
                 settled = await self._settle_ingest_job(
                     job_id,
                     worker_id,
@@ -7691,28 +7684,16 @@ class BackgroundProcessor:
             )
             return
 
-        # Issue #820: an ingest refused by the #691 dimension probe is
-        # DETERMINISTICALLY non-retryable — the live index dimension cannot
-        # change back between attempts, so the generic ladder would re-parse
-        # and re-embed the whole document on every attempt before landing on
-        # the same terminal refusal. Settle to the permanent-failure path on
-        # the FIRST attempt (same terminal write the retries-exhausted path
-        # uses, so the file row lands its DIMENSION_CHANGED stable code).
-        # Only DIMENSION_CHANGED and #1112's DUPLICATE_FILE are
-        # short-circuited: another indexed/partial row owning the hash
-        # cannot un-own it between attempts, and every retry would stop at
-        # the pre-vector duplicate guard anyway; contention keeps its
-        # #1011 never-terminal predicate and every other class keeps the
-        # ladder.
+        # Both transports settle deterministic ingest refusals immediately.
         if (
             isinstance(error, BaseException)
             and classify_ingest_error(error)
-            in (INGEST_ERROR_DIMENSION_CHANGED, INGEST_ERROR_DUPLICATE_FILE)
+            in _DETERMINISTIC_INGEST_REFUSALS
         ):
             logger.warning(
                 "Task failed with a deterministic refusal "
                 "(%s); settling permanently on attempt %d "
-                "without retry (issue #820, #1112) "
+                "without retry "
                 "(path_len=%d)",
                 classify_ingest_error(error),
                 task.attempt,
