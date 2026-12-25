@@ -61,8 +61,8 @@ jobs:
           [xml]$j = Get-Content backend-pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "backend_pytest_total=$tot floor=15462"
-          if ($tot -lt 15462) { throw "backend test count floor violated: $tot < 15462" }
+          Write-Host "backend_pytest_total=$tot floor=15513"
+          if ($tot -lt 15513) { throw "backend test count floor violated: $tot < 15513" }
       - if: always()
         name: Retain Windows raw pair evidence
         shell: pwsh

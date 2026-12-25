@@ -5,9 +5,8 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# Sorted (relative path, ancestor titles, title) multiset at master 62ae798
-# with the restored TranscriptPane test's obsolete SKIPPED suffix removed.
-MEMBERSHIP = "7ed977dfabbc3494750ffed607d545a078f5f9a5c9dfd3470f9fef0d3b8da0cf"
+# 4,243 identities after #1525. Windows/Linux artifacts 17858279166/17856792052 agree.
+MEMBERSHIP = "b0b3506038e021f650cf5031ac846703657509ceac3be0402b3afa7c3df2f81c"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")
@@ -53,7 +52,7 @@ def check(report, root=WINDOWS_ROOT):
     for key, expected in counts.items():
         if type(report.get(key)) is not int or report[key] != expected:
             raise SystemExit(f"Invalid Vitest {key}, expected {expected}")
-    if report.get("success") is not True or len(nodes) < 4240:
+    if report.get("success") is not True or len(nodes) < 4243:
         raise SystemExit("Incomplete frontend suite")
     print(f"frontend files={len(files)} passed={len(nodes)} membership={MEMBERSHIP}")
 

@@ -40,7 +40,7 @@ def workers(lines):
     return rows, len(subs)
 
 
-def inventory(platform, lines, floor=15462):
+def inventory(platform, lines, floor=15513):
     lines = list(lines)
     banners = [line for line in lines if line.startswith("platform ")]
     nodes, _ = workers(lines)
