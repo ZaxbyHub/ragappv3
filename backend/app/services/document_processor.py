@@ -28,6 +28,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    TextIO,
     Tuple,
     TypeVar,
 )
@@ -442,6 +443,7 @@ class UnsupportedContentTypeError(DocumentParseError):
 
 INGEST_ERROR_PARSER_UNAVAILABLE = "PARSER_UNAVAILABLE"
 INGEST_ERROR_PARSE_FAILED = "PARSE_FAILED"
+INGEST_ERROR_CSV_COLUMN_MISMATCH = "CSV_COLUMN_MISMATCH"
 # issue #703 review: a timed-out (or in-flight-refused) parse persists a
 # distinct stable code so operators can tell a deadline hit from a
 # content failure.
@@ -482,6 +484,9 @@ INGEST_ERROR_DUPLICATE_FILE = "DUPLICATE_FILE"
 _INGEST_ERROR_REASONS = {
     INGEST_ERROR_PARSER_UNAVAILABLE: "document parser is unavailable",
     INGEST_ERROR_PARSE_FAILED: "document could not be parsed",
+    INGEST_ERROR_CSV_COLUMN_MISMATCH: (
+        "CSV rows do not match the header; correct the columns and re-upload the file"
+    ),
     INGEST_ERROR_PARSE_TIMEOUT: "document parsing exceeded its time limit",
     INGEST_ERROR_FILE_MISSING: "uploaded file is missing from storage",
     INGEST_ERROR_ENRICHMENT_FAILED: (
@@ -518,6 +523,12 @@ _INGEST_ERROR_REASONS = {
         "the all-vault admin reindex to recover, then re-ingest this file"
     ),
 }
+
+
+class CSVColumnMismatchError(DocumentParseError):
+    """CSV data contains values beyond the declared header columns."""
+
+    ingest_error_code = INGEST_ERROR_CSV_COLUMN_MISMATCH
 
 # Matches document_extraction.MAX_ERROR_MESSAGE_CHARS: persisted messages are
 # bounded and content-free, so the cap never truncates a reason mid-word.
@@ -897,87 +908,71 @@ class SpreadsheetParser:
         if not col_val_pairs:
             return []
 
-        result = []
-        group_pairs = []  # Current column group: list of (col, val) tuples
+        result: List[dict] = []
+        limit = self.MAX_CHUNK_CHARS
 
-        for col, val in col_val_pairs:
-            # Test adding this column to current group
-            group_pairs.append((col, val))
-            test_chunk_text = self._build_column_group_text(group_pairs, sheet_name)
+        def size(pairs: list[tuple[str, str]]) -> int:
+            return len(self._build_column_group_text(pairs, sheet_name))
 
-            if len(test_chunk_text) > self.MAX_CHUNK_CHARS:
-                group_pairs.pop()  # revert the probe append
-                if not group_pairs:
-                    # Single column exceeds limit: truncate this cell's value only
-                    header_section = f"Sheet: {sheet_name}\nColumns: {col}\n\n{col}: "
-                    available = self.MAX_CHUNK_CHARS - len(header_section)
-                    truncated_val = val[: max(0, available)]
-                    logger.warning(
-                        "Column '%s' value exceeds max chunk size; truncating from %d to %d chars.",
-                        col,
-                        len(val),
-                        len(truncated_val),
-                    )
-                    result.append(
-                        self._make_column_group_chunk(
-                            [(col, truncated_val)],
-                            sheet_name,
-                            row_idx,
-                            total_rows,
-                            total_col_count,
-                            len(result),
-                        )
-                    )
-                    # group_pairs stays empty, continue to next column
-                else:
-                    # Current group is full; flush it and start new group with this column
-                    result.append(
-                        self._make_column_group_chunk(
-                            group_pairs,
-                            sheet_name,
-                            row_idx,
-                            total_rows,
-                            total_col_count,
-                            len(result),
-                        )
-                    )
-                    # Validate that single column fits by itself before starting new group
-                    single_col_text = self._build_column_group_text(
-                        [(col, val)], sheet_name
-                    )
-                    if len(single_col_text) > self.MAX_CHUNK_CHARS:
-                        # Single column exceeds limit; truncate it
-                        header_section = (
-                            f"Sheet: {sheet_name}\nColumns: {col}\n\n{col}: "
-                        )
-                        available = self.MAX_CHUNK_CHARS - len(header_section)
-                        truncated_val = val[: max(0, available)]
-                        logger.warning(
-                            "Column '%s' value exceeds max chunk size; truncating from %d to %d chars.",
-                            col,
-                            len(val),
-                            len(truncated_val),
-                        )
-                        group_pairs = [(col, truncated_val)]
-                    else:
-                        group_pairs = [(col, val)]
-            else:
-                # Column fits; already appended above
-                pass
-
-        # Flush any remaining columns
-        if group_pairs:
+        def emit(pairs: list[tuple[str, str]]) -> None:
             result.append(
                 self._make_column_group_chunk(
-                    group_pairs,
-                    sheet_name,
-                    row_idx,
-                    total_rows,
-                    total_col_count,
-                    len(result),
+                    pairs, sheet_name, row_idx, total_rows, total_col_count, len(result)
                 )
             )
 
+        # Each label is rendered twice. Clip labels only if the widest pair
+        # cannot otherwise leave room for both values.
+        key_col, key_value = col_val_pairs[0]
+        remaining = col_val_pairs[1:]
+        widest_col = max((col for col, _ in remaining), key=len, default="")
+        reserve = min(1024, limit // 4)
+        if size([(key_col, ""), (widest_col, "")]) > limit - 2 * reserve:
+            name_budget = max(
+                1, (limit - size([("", ""), ("", "")]) - 2 * reserve) // 4
+            )
+            key_col = key_col[:name_budget]
+            remaining = [(col[:name_budget], value) for col, value in remaining]
+            widest_col = widest_col[:name_budget]
+
+        standalone_key = key_value[: limit - size([(key_col, "")])]
+        if not remaining:
+            emit([(key_col, standalone_key)])
+            return result
+
+        paired_budget = limit - size([(key_col, ""), (widest_col, "")])
+        size_needed = min(reserve, max(len(value) for _, value in remaining))
+        if len(standalone_key) > paired_budget - size_needed:
+            # Keep the longest standalone representation. Repeated copies
+            # use a prefix when the full key would leave no room for a cell.
+            emit([(key_col, standalone_key)])
+            key_value = standalone_key[: max(1, paired_budget // 2)]
+        else:
+            key_value = standalone_key
+        key = (key_col, key_value)
+        group = [key]
+        for col, value in remaining:
+            standalone_budget = limit - size([(col, "")])
+            if len(value) > standalone_budget:
+                logger.warning("Spreadsheet cell exceeds the chunk limit; truncating it")
+                value = value[:standalone_budget]
+            if size([*group, (col, value)]) <= limit:
+                group.append((col, value))
+                continue
+            if len(group) > 1:
+                emit(group)
+            group = [key]
+            available = limit - size([key, (col, "")])
+            # A value that fits on its own can still need continuations once
+            # the row key is included. Preserve its text across those groups.
+            for start in range(0, len(value), available):
+                part = value[start : start + available]
+                if start + available < len(value):
+                    emit([key, (col, part)])
+                else:
+                    group.append((col, part))
+        if len(group) > 1:
+            emit(group)
         return result
 
     def _build_column_group_text(
@@ -1051,6 +1046,133 @@ class SpreadsheetParser:
                 text = data.decode("cp1252", errors="replace")
         return SchemaParser._validated(text, what="CSV file")
 
+    @staticmethod
+    def _csv_record_shapes(
+        source: TextIO, delimiter: str, *, sampling: bool = False
+    ) -> Iterator[tuple[int, int, bool]]:
+        """Yield the field count, last nonempty position and sample padding flag.
+
+        Only separators outside quotes affect width. Inspect syntax without
+        copying cell text or imposing another parser's cell-size limit.
+        A quoted empty field is empty and whitespace is content. For dialect
+        samples, flag whitespace next to separators outside quoted fields.
+        """
+
+        def has_content(line: str, start: int, end: int) -> bool:
+            return end > start and not (
+                end == start + 2 and line.startswith('""', start)
+            )
+
+        tokens = re.compile(rf'[{re.escape(delimiter)}"]')
+        width = 1
+        last_nonempty = 0
+        padded_separator = False
+        quoted = False
+        continued = False
+        for line in source:
+            end = len(line)
+            if line.endswith("\n"):
+                end -= 1
+            if end and line[end - 1] == "\r":
+                end -= 1
+            if not quoted and not line.strip():
+                continue
+            start = 0
+            skip_before = 0
+            for match in tokens.finditer(line, 0, end):
+                offset = match.start()
+                if offset < skip_before:
+                    continue
+                if quoted:
+                    if match.group() == '"':
+                        if line.startswith('"', offset + 1, end):
+                            skip_before = offset + 2
+                        else:
+                            quoted = False
+                elif match.group() == delimiter:
+                    if sampling and not padded_separator:
+                        padded_separator = (
+                            (offset > start and line[offset - 1].isspace())
+                            or (offset + 1 < end and line[offset + 1].isspace())
+                        )
+                    if continued or has_content(line, start, offset):
+                        last_nonempty = width
+                    width += 1
+                    start = offset + 1
+                    continued = False
+                elif offset == start and not continued:
+                    quoted = True
+            if quoted:
+                continued = True
+                continue
+            if continued or has_content(line, start, end):
+                last_nonempty = width
+            yield width, last_nonempty, padded_separator
+            width = 1
+            last_nonempty = 0
+            padded_separator = False
+            continued = False
+        if quoted and not sampling:
+            raise pd.errors.ParserError("Unterminated quoted field in CSV")
+
+    @classmethod
+    def _read_aligned_csv(cls, source: TextIO) -> "pd.DataFrame":
+        comma_shapes = cls._csv_record_shapes(source, ",", sampling=True)
+        comma_width, _, comma_header_padded = next(comma_shapes, (0, 0, False))
+        source.seek(0)
+        semicolon_shapes = cls._csv_record_shapes(source, ";", sampling=True)
+        semicolon_width, _, padded_header = next(semicolon_shapes, (0, 0, False))
+        delimiter = ","
+        if semicolon_width > max(comma_width, 1) and not padded_header and (
+            comma_width <= 1 or comma_header_padded
+        ):
+            # A wider, unpadded semicolon header can identify the table even
+            # if the first record is short or contains surplus values.
+            delimiter = ";"
+        elif semicolon_width > 1 and comma_width <= 1:
+            # A padded header may be prose. Skip single-field records and
+            # look for a table without storing any rows. For just two header
+            # fields, overwide records alone do not distinguish the formats.
+            for width, last_nonempty, _ in semicolon_shapes:
+                if width > 1 and (semicolon_width > 2 or last_nonempty <= semicolon_width):
+                    delimiter = ";"
+                    break
+        elif semicolon_width > 1:
+            # If both delimiters can describe a table, compare one complete
+            # data record per dialect, ignoring trailing empties.
+            sample_width, sample_content, _ = next(semicolon_shapes, (0, 0, False))
+            if sample_width >= semicolon_width and sample_content <= semicolon_width:
+                source.seek(0)
+                comma_shapes = cls._csv_record_shapes(source, ",", sampling=True)
+                next(comma_shapes, (0, 0, False))
+                comma_sample_width, comma_sample_content, _ = next(
+                    comma_shapes, (0, 0, False)
+                )
+                if not comma_sample_width or comma_sample_content > comma_width:
+                    delimiter = ";"
+        source.seek(0)
+        shapes = cls._csv_record_shapes(source, delimiter)
+        header_width, _, _ = next(shapes, (0, 0, False))
+        if not header_width:
+            raise pd.errors.EmptyDataError("No columns to parse from file")
+        mismatch = False
+        for _, last_nonempty, _ in shapes:
+            if last_nonempty > header_width:
+                mismatch = True
+        # Finish decoding before rejecting width so a late Unicode error can
+        # still select the legacy encoding path.
+        if mismatch:
+            raise CSVColumnMismatchError("CSV record has fields beyond the header")
+        source.seek(0)
+        return pd.read_csv(
+            source,
+            sep=delimiter,
+            index_col=False,
+            usecols=range(header_width),
+            dtype=str,
+            keep_default_na=False,
+        ).fillna("")
+
     @classmethod
     def _read_csv_with_encoding_fallback(cls, file_path: str) -> "pd.DataFrame":
         """Read a CSV through a real-world encoding fallback chain.
@@ -1072,16 +1194,61 @@ class SpreadsheetParser:
             and b"\x00" not in sniff
         ):
             try:
-                return pd.read_csv(file_path, dtype=str, keep_default_na=False).fillna(
-                    ""
-                )
+                with open(file_path, encoding="utf-8", newline="") as source:
+                    return cls._read_aligned_csv(source)
             except UnicodeDecodeError:
                 pass
         data = Path(file_path).read_bytes()
         text = cls._decode_csv_buffer(data)
-        return pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False).fillna(
-            ""
+        return cls._read_aligned_csv(io.StringIO(text, newline=""))
+
+    @staticmethod
+    def _workbook_header(workbook: "pd.ExcelFile", sheet_name: str) -> int:
+        """Detect a singleton title above a labeled table in a short preview."""
+        preview = pd.read_excel(
+            workbook, sheet_name=sheet_name, header=None, nrows=4, keep_default_na=False
         )
+        rows = [
+            (number, [value for value in row if str(value).strip()])
+            for number, row in enumerate(preview.itertuples(index=False, name=None))
+        ]
+        populated = [(number, values) for number, values in rows if values]
+        if len(populated) < 3:
+            return 0
+        (top, title), (header, labels), (_, data) = populated[:3]
+        if top != 0 or len(title) != 1 or not isinstance(title[0], str):
+            return 0
+        title_words = re.findall(r"[^\W\d_]+", title[0].casefold())
+        title_markers = {
+            "directory", "export", "inventory", "list", "overview", "report",
+            "statement", "summary",
+        }
+        period_markers = {"annual", "daily", "monthly", "quarterly", "weekly", "yearly"}
+        if not title_words or not (
+            title_words[-1] in title_markers or title_words[0] in period_markers
+        ):
+            return 0
+        if len(labels) < 2 or len(data) < 2 or not isinstance(labels[0], str):
+            return 0
+        # Year labels are common in spreadsheets. Other typed numbers in a
+        # candidate row more likely belong to the first record.
+        if not all(
+            isinstance(label, str)
+            or (str(label).isdigit() and 1900 <= int(label) <= 2100)
+            for label in labels
+        ):
+            return 0
+        if header == 1 and all(isinstance(value, str) for value in data):
+            # For adjacent text-only rows require a multiword title cue and
+            # a complete, distinct set of text labels before moving the header.
+            if (
+                len(title_words) < 2
+                or len(labels) != preview.shape[1]
+                or not all(isinstance(label, str) for label in labels)
+                or len({label.strip().casefold() for label in labels}) != len(labels)
+            ):
+                return 0
+        return header
 
     def parse(self, file_path: str) -> List[dict]:
         """
@@ -1122,12 +1289,17 @@ class SpreadsheetParser:
                 df = self._read_csv_with_encoding_fallback(file_path)
                 sheets: dict = {"Sheet1": df}
             elif ext in {".xls", ".xlsx"}:
-                xf = pd.ExcelFile(file_path)
-                # Same NA-preservation rationale as the CSV branch (issue #513 W3).
-                sheets = {
-                    name: xf.parse(name, dtype=str, keep_default_na=False).fillna("")
-                    for name in xf.sheet_names
-                }
+                with pd.ExcelFile(file_path) as workbook:
+                    sheets = {
+                        name: pd.read_excel(
+                            workbook,
+                            sheet_name=name,
+                            header=self._workbook_header(workbook, name),
+                            dtype=str,
+                            keep_default_na=False,
+                        ).fillna("")
+                        for name in workbook.sheet_names
+                    }
             else:
                 raise DocumentParseError(
                     f"SpreadsheetParser received unsupported extension '{ext}'. "
@@ -1190,7 +1362,7 @@ class SpreadsheetParser:
                         # Single row exceeds limit; split into column groups
                         single_row = df.iloc[start]
                         col_val_pairs = [
-                            (col, str(val))
+                            (str(col), str(val))
                             for col, val in zip(headers, single_row)
                             if str(val).strip()
                         ]
