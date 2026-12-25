@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/watchdog-fallback-probe.yml
       - scripts/ci/windows-container/watchdog_fallback_probe.py
+      - scripts/ci_backend_watchdog.py
 permissions:
   contents: read
 jobs:
@@ -37,8 +38,11 @@ jobs:
           try {
             docker run --isolation process --name rag-watchdog-probe -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci/windows-container/watchdog_fallback_probe.py C:\src\backend\watchdog-evidence
             $native = $LASTEXITCODE
-            docker cp rag-watchdog-probe:C:\src\backend\watchdog-evidence/. $out
-            $copy = $LASTEXITCODE
+            $copy = 0
+            foreach ($file in @('watchdog.log', 'receipt.json')) {
+              docker cp "rag-watchdog-probe:C:\src\backend\watchdog-evidence\$file" (Join-Path $out $file)
+              if ($LASTEXITCODE -ne 0) { $copy = $LASTEXITCODE }
+            }
           } finally {
             docker rm -f rag-watchdog-probe
             $cleanup = $LASTEXITCODE
