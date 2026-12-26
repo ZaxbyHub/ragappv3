@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 # Bundle version
 # ---------------------------------------------------------------------------
 
-PROMPT_BUNDLE_VERSION = "2026.12.25-draft-prompts-5"
+PROMPT_BUNDLE_VERSION = "2026.12.25-draft-prompts-6"
 
 # ---------------------------------------------------------------------------
 # Shared enums / literals (SPEC §4.4, §11, §12.3, §13)
@@ -79,6 +79,14 @@ class EditorialFinding(BaseModel):
 
     code: EditorialCode
     message: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("message")
+    @classmethod
+    def _validate_nonblank_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message must contain non-whitespace text")
+        return value
+
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -786,7 +794,7 @@ _DRAFT_TEMPLATE = _frame(
 )
 
 _COPY_PROMPT_ID = "draft_room.copy.v1"
-_COPY_VERSION = "1.2.0"
+_COPY_VERSION = "1.2.1"
 _COPY_TEMPLATE = _frame(
     prompt_id=_COPY_PROMPT_ID,
     version=_COPY_VERSION,
@@ -815,10 +823,14 @@ _COPY_TEMPLATE = _frame(
         "affected_claim_ids[], affected_evidence_labels[], optional code "
         "(clarity|factuality), optional paragraph_id and paragraph_sha256), "
         "findings[] (legacy short strings or {{code, message}} objects where "
-        "code is clarity|factuality). The pipeline resolves each edit's location and integrity "
-        "pins from the excerpts itself; edits whose before_excerpt does not "
-        "appear exactly once in the candidate are surfaced as findings, not "
-        "applied."
+        "code is clarity|factuality). Supply paragraph_id and paragraph_sha256 "
+        "together, copied from the server registry. With a valid paragraph_id "
+        "and matching paragraph_sha256, before_excerpt must occur exactly once "
+        "within that paragraph, even if it also occurs in another paragraph. "
+        "With both address fields omitted, legacy excerpt resolution requires "
+        "before_excerpt to occur exactly once in the candidate. Incomplete or "
+        "stale paragraph addresses are surfaced as findings, not applied, and "
+        "never fall back to document-wide search."
     ),
 )
 
