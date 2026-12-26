@@ -130,7 +130,7 @@ Export shared types/interfaces (`Document`, `Tag`, `Vault`, `ChatSession`, etc.)
 ### TypeScript & lint
 - `tsconfig` is `strict` with `noUnusedLocals`/`noUnusedParameters`. Use `import type` for type-only imports.
 - Lint is **zero-warning**: `eslint src --max-warnings 0`. `react-hooks/exhaustive-deps` is enforced.
-- Scripts: `npm run typecheck` (`tsc --noEmit`), `npm run lint`, `npm test` (`vitest run`), `npm run build` (`tsc && vite build`).
+- Run `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build`. The typecheck and build scripts use the pinned native TypeScript compiler. ESLint uses the classic TypeScript API.
 
 ---
 
