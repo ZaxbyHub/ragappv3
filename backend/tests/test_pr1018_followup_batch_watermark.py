@@ -58,7 +58,9 @@ async def test_batch_progressing_large_file_completes_under_stall_budget(
     """AC10: a file that advances batch-by-batch (every embedding request
     succeeding) but whose total runtime exceeds the stall budget must
     complete without a lease-stall cancellation."""
-    db_path, conn = sup._seed(tmp_path, "pr1018-followup.db")
+    # VectorStore reads its metadata via settings.sqlite_path, not the pool.
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    db_path, conn = sup._seed(tmp_path, settings.sqlite_path.name)
     pool = sup.SQLiteConnectionPool(db_path, max_size=4)
     worker = None
     try:
@@ -221,7 +223,8 @@ async def _drive_fence_loss_scenario(tmp_path, monkeypatch, *, fail_batch_two):
     from app.services.embeddings import EmbeddingError
     from app.services.job_lease import ensure_jobs_schema
 
-    db_path, conn = sup._seed(tmp_path, "pr1018-r1.db")
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    db_path, conn = sup._seed(tmp_path, settings.sqlite_path.name)
     pool = sup.SQLiteConnectionPool(db_path, max_size=4)
     try:
         conn.execute(
@@ -467,7 +470,8 @@ async def test_batch_fence_loss_concurrency_distinguishes_running_from_queued(
     from app.services.background_tasks import _LeaseProgressLost  # noqa: SLF001
     from app.services.job_lease import ensure_jobs_schema
 
-    db_path, conn = sup._seed(tmp_path, "pr1018-r1c.db")
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    db_path, conn = sup._seed(tmp_path, settings.sqlite_path.name)
     pool = sup.SQLiteConnectionPool(db_path, max_size=4)
     try:
         conn.execute(
