@@ -7,11 +7,10 @@ FROM node:22.22-alpine@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba
 
 WORKDIR /app
 
-# No ENV NODE_ENV=production in the build stage (issue #640): `npm ci` must
-# install devDependencies — typescript, vite and the tailwind/postcss plugins
-# power the `tsc && vite build` step below, and npm skips devDependencies
-# under NODE_ENV=production. vite still emits a production bundle (build mode
-# is independent of NODE_ENV); the final stage ships only dist/ anyway.
+# The build installs devDependencies, including the native compiler at
+# ragapp-typescript-native, Vite, and the Tailwind/PostCSS plugins.
+# NODE_ENV=production skips those dependencies (issue #640).
+# Vite emits a production bundle in build mode. The final stage ships dist/.
 
 COPY package*.json ./
 
