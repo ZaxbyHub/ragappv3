@@ -5,7 +5,7 @@
 # an unpinned transitive dependency of the plugins below.
 # requests matches backend/requirements-lock.txt (the nightly installs this
 # file under a constraint frozen from the shipped lock).
-ruff==0.17.7
+ruff==0.17.8
 pytest==9.2.0
 pytest-cov==7.1.0
 pytest-asyncio==1.5.0
