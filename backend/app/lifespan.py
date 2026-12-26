@@ -1061,11 +1061,12 @@ async def lifespan(app: FastAPI):
         "Vector store migrate parent_window",
     )
 
-    # Initialize vector store table before FTS validation
-    await asyncio.wait_for(
-        app.state.vector_store.init_table(settings.embedding_dim),
-        timeout=10,
-    )
+    # Table initialization can finish a durable switchover from a retained stage.
+    try:
+        await app.state.vector_store.init_table(settings.embedding_dim)
+    except asyncio.CancelledError:
+        logger.critical("Startup interrupted during vector table initialization")
+        raise
 
     # Validate FTS index exists if hybrid search is enabled.
     # The return value is intentionally ignored: validation logs on failure
