@@ -108,17 +108,21 @@ class TestSchemaTemplateIsolation:
         assert "security_audit_log" in tables
         assert "user_sessions" in tables
 
-    def test_template_build_restores_data_dir_and_touches_nothing_ambient(self):
+    def test_template_build_restores_data_dir_and_touches_nothing_ambient(
+        self, tmp_path, monkeypatch
+    ):
         from user_route_helpers import _build_template_db
 
         from app.config import settings
 
-        ambient_data_dir = settings.data_dir
-        ambient_listing_before = (
-            sorted(p.name for p in Path(ambient_data_dir).glob("*"))
-            if Path(ambient_data_dir).exists()
-            else []
-        )
+        # Use a private ambient directory. Other xdist workers can open and
+        # close the shared SQLite database, changing its WAL files mid-test.
+        ambient_data_dir = tmp_path / "ambient"
+        ambient_data_dir.mkdir()
+        monkeypatch.setattr(settings, "data_dir", ambient_data_dir)
+        sentinel = ambient_data_dir / "sentinel"
+        sentinel.write_bytes(b"ambient data")
+        ambient_listing_before = sorted(p.name for p in ambient_data_dir.iterdir())
 
         template = _build_template_db()
 
@@ -138,6 +142,7 @@ class TestSchemaTemplateIsolation:
         assert ambient_listing_after == ambient_listing_before, (
             "template build created/removed entries in the ambient data dir"
         )
+        assert sentinel.read_bytes() == b"ambient data"
         # The only app.db anywhere near this build lives inside the build dir.
         assert list(template.parent.glob("**/app.db")) == []
 
