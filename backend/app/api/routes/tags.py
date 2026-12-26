@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.api.deps import (
     get_current_active_user,
@@ -20,6 +20,7 @@ from app.api.deps import (
     get_db,
     get_evaluate_policy,
 )
+from app.models.db_lease import to_thread_on_connection
 from app.security import csrf_protect
 from app.services.tag_store import TagDuplicateError, TagStore
 
@@ -75,13 +76,41 @@ class TagAssignRequest(BaseModel):
     # ceiling is a request-size bound, not a per-vault tag-count cap (tag
     # creation is uncapped): it keeps the files x tags INSERT loop at most
     # 100,000 pairs per request. Both stay far under the host-parameter limit.
-    file_ids: list[int] = Field(..., min_length=1, max_length=1000)
-    tag_ids: list[int] = Field(..., min_length=1, max_length=100)
+    # Enforcement: each axis is validated by a field_validator that raises an
+    # axis-and-bound message (issue #1410 AC02); the schema keeps the bound
+    # visible as maxItems so the OpenAPI spec does not lose it.
+    file_ids: list[int] = Field(..., min_length=1, json_schema_extra={"maxItems": 1000})
+    tag_ids: list[int] = Field(..., min_length=1, json_schema_extra={"maxItems": 100})
+
+    @field_validator("file_ids")
+    @classmethod
+    def _file_ids_within_ceiling(cls, v: list[int]) -> list[int]:
+        if len(v) > 1000:
+            raise ValueError(f"Too many files: {len(v)} supplied (max 1000)")
+        return v
+
+    @field_validator("tag_ids")
+    @classmethod
+    def _tag_ids_within_ceiling(cls, v: list[int]) -> list[int]:
+        if len(v) > 100:
+            raise ValueError(f"Too many tags: {len(v)} supplied (max 100)")
+        return v
 
 
 class DocumentTagsSetRequest(BaseModel):
     vault_id: int
-    tag_ids: list[int] = Field(default_factory=list)
+    # Bounded at 100 tag_ids (issue #1410 AC01): a document-set request is a
+    # one-at-a-time full-set replacement, not a bulk selection, so the tag
+    # ceiling keeps the assignment loop bounded and answers over-ceiling
+    # requests with a limit-specific 422 (axis + bound), before any mutation.
+    tag_ids: list[int] = Field(default_factory=list, json_schema_extra={"maxItems": 100})
+
+    @field_validator("tag_ids")
+    @classmethod
+    def _tag_ids_within_ceiling(cls, v: list[int]) -> list[int]:
+        if len(v) > 100:
+            raise ValueError(f"Too many tags: {len(v)} supplied (max 100)")
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +208,11 @@ async def assign_tags(
     """Bulk-assign one or more tags to one or more documents in a vault."""
     await _require_vault_write(evaluate, user, request.vault_id)
     store = TagStore(db)
-    created = store.assign_tags(request.vault_id, request.file_ids, request.tag_ids)
+    # Offload the per-pair insert loop to the connection's worker thread: the
+    # batch must not hold the event loop for its duration (issue #1410 AC05).
+    created = await to_thread_on_connection(
+        db, store.assign_tags, request.vault_id, request.file_ids, request.tag_ids
+    )
     return {"assigned": created}
 
 

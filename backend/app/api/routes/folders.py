@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import Callable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.api.deps import (
     get_current_active_user,
@@ -85,9 +85,19 @@ class FolderMoveRequest(BaseModel):
     # selects against, and far under SQLite's host-parameter limit) so a
     # huge batch cannot hold the global write lock for an arbitrary IN-scan
     # inside move_documents' transaction (issue #700 review, PRR-007).
-    file_ids: list[int] = Field(..., min_length=1, max_length=1000)
+    # Enforcement: the axis is validated by a field_validator that raises an
+    # axis-and-bound message (issue #1410 AC02); the schema keeps the bound
+    # visible as maxItems so the OpenAPI spec does not lose it.
+    file_ids: list[int] = Field(..., min_length=1, json_schema_extra={"maxItems": 1000})
     # null => move the documents to the root (unfiled).
     folder_id: Optional[int] = None
+
+    @field_validator("file_ids")
+    @classmethod
+    def _file_ids_within_ceiling(cls, v: list[int]) -> list[int]:
+        if len(v) > 1000:
+            raise ValueError(f"Too many files: {len(v)} supplied (max 1000)")
+        return v
 
 
 # ---------------------------------------------------------------------------
