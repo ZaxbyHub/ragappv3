@@ -33,7 +33,289 @@ async def _fake_answer(**_kwargs):
 
 
 @pytest.mark.asyncio
-async def test_web_off_skips_planning_and_public_research(monkeypatch):
+@pytest.mark.parametrize("mode", ["auto", "off"])
+async def test_document_headings_are_not_private_label_declarations(monkeypatch, mode):
+    async def plan(**kwargs):
+        return "Research: no"
+
+    async def answer(**kwargs):
+        assert "private: true" in str(kwargs["messages"])
+        yield "The flag is true."
+
+    monkeypatch.setattr(engine, "_complete_once", plan)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    files = [{"text": "private: true\nConfidential: " + "ordinary text " * 40}]
+    events = await _collect_events(
+        message="Use only the supplied file to answer whether private is true.",
+        mode=mode,
+        files=files,
+    )
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "The flag is true."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["auto", "off"])
+async def test_explicit_label_overflow_stops_with_actionable_notice(monkeypatch, mode):
+    def unexpected(**kwargs):
+        pytest.fail("Do not send context when label filtering failed")
+
+    monkeypatch.setattr(engine, "make_plan", unexpected)
+    monkeypatch.setattr(engine, "_completion_deltas", unexpected)
+    events = await _collect_events(mode=mode, files=[{"text": "Private label: " + "x" * 257}])
+    assert [e["type"] for e in events] == ["warning", "delta"]
+    assert "64 labels" in events[-1]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["thinking", "instant"])
+@pytest.mark.parametrize("message", ["Hello!", "  HELLO！ ", "Hi there 👋"])
+async def test_auto_greeting_does_not_resume_prior_research(monkeypatch, model, message):
+    async def answer(**kwargs):
+        assert "launch" not in str(kwargs["messages"][1:])
+        yield "Hello!"
+
+    def unexpected(**kwargs):
+        pytest.fail("A greeting must not invoke a planner or worker")
+
+    monkeypatch.setattr(engine, "make_plan", unexpected)
+    monkeypatch.setattr(engine, "run_public_research", unexpected)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    events = await _collect_events(
+        message=message, model=model,
+        history=[{"role": "user", "content": "When was the launch?"}],
+        files=[{"name": "launch.txt", "text": "prior launch"}],
+    )
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "Hello!"
+
+
+@pytest.mark.asyncio
+async def test_auto_replans_off_topic_followup_and_filters_private_stream(monkeypatch):
+    attempts = []
+    sent = []
+
+    async def plan(**kwargs):
+        attempts.append(kwargs["messages"])
+        assert "COBALT-ORCHID" not in str(kwargs["messages"])
+        if len(attempts) == 1:
+            return "Research: yes\n- summer rental cabins"
+        return "Research: yes\n- Voyager mission discovery date"
+
+    async def worker(**kwargs):
+        sent.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "no results"}
+
+    async def answer(**kwargs):
+        assert "COBALT-ORCHID" not in str(kwargs["messages"])
+        assert "Voyager" in str(kwargs["messages"])
+        yield "Answer: COB"
+        yield "ALT‑Or"
+        yield "chid. End."
+
+    monkeypatch.setattr(engine, "_complete_once", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    events = await _collect_events(
+        message="Hello! Verify its discovery date and name one instrument.",
+        history=[{"role": "user", "content": "When did Voyager launch?"}],
+        files=[{"name": "mission.txt", "text": "Voyager\nPrivate label: COBALT-ORCHID"}],
+    )
+    assert len(attempts) == 2
+    assert sent == ["Voyager mission discovery date"]
+    visible = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert visible == (
+        "Public verification is unavailable. The details below are based only "
+        "on the supplied conversation and files: Answer: [REDACTED]. End."
+    )
+
+
+def test_public_lookup_intent_excludes_local_only_and_equation_checks():
+    assert not engine._explicit_public_lookup_requested("Verify this equation: 2 + 2 = 4.")
+    assert not engine._explicit_public_lookup_requested("How do web browsers cache content?")
+    assert not engine._explicit_public_lookup_requested(
+        "Use only the supplied file to answer the latest status."
+    )
+    assert engine._explicit_public_lookup_requested("Verify the current status online and cite sources.")
+
+
+@pytest.mark.asyncio
+async def test_empty_required_public_research_without_local_evidence_is_deterministic(monkeypatch):
+    async def plan(**_kwargs):
+        return "Research: yes\n- current Widget Q warranty terms"
+
+    async def worker(**_kwargs):
+        yield {"type": "warning", "text": "Donsetch unavailable"}
+
+    async def unexpected_answer(**_kwargs):
+        pytest.fail("No free-form answer is allowed without public or local evidence")
+        yield ""
+
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", unexpected_answer)
+
+    events = await _collect_events(message="Research online and cite the current Widget Q warranty terms.")
+    answer = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert answer == "I couldn't verify this with public sources because no usable public evidence was returned."
+
+
+@pytest.mark.asyncio
+async def test_explicit_public_lookup_retries_planner_decline_with_safe_query(monkeypatch):
+    attempts = []
+    sent_queries = []
+
+    async def plan(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return "Research: no"
+        return "Research: yes\n- public Webb release date source"
+
+    async def worker(**kwargs):
+        sent_queries.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "Donsetch unavailable"}
+
+    async def unexpected_answer(**_kwargs):
+        pytest.fail("No free-form answer is allowed without public or local evidence")
+        yield ""
+
+    message = "Please research online and cite the current Webb release date."
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", unexpected_answer)
+
+    events = await _collect_events(message=message)
+    answer = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert len(attempts) == 2
+    assert attempts[1]["retry_short"] is True
+    assert sent_queries == ["public Webb release date source"]
+    assert message not in sent_queries
+    assert answer == "I couldn't verify this with public sources because no usable public evidence was returned."
+
+
+@pytest.mark.asyncio
+async def test_empty_public_research_keeps_supported_local_details_and_filters_others(monkeypatch):
+    async def plan(**_kwargs):
+        return "Research: yes\n- Webb release date"
+
+    async def worker(**_kwargs):
+        yield {"type": "warning", "text": "No usable public pages"}
+
+    async def answer(**kwargs):
+        prompt = str(kwargs["messages"])
+        assert "clearly label those details as supplied material" in prompt
+        yield "The note gives July 2022. "
+        yield "The release was announced July 12, 2024."
+
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+
+    events = await _collect_events(
+        message="Research online and cite the current Webb release date.",
+        history=[{"role": "user", "content": "The note says July 2022."}],
+        files=[{"name": "notes.txt", "text": "Webb release context."}],
+    )
+    visible = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert visible.startswith("Public verification is unavailable.")
+    assert "The note gives July 2022." in visible
+    assert "The release was announced July 12, 2024." not in visible
+    assert "I couldn’t verify that detail in the available sources." in visible
+
+
+def test_auto_prioritizes_named_subject_over_dependent_query_fragment():
+    message = "What is the latest PostgreSQL major version and when did that version first ship?"
+    safe = ["when did that version first ship", "PostgreSQL latest stable release"]
+    selected = engine._select_auto_query(safe, message, [])
+    assert selected == ["PostgreSQL latest stable release"]
+    assert engine._auto_followup(selected[0], message, safe) == [
+        "PostgreSQL latest stable release",
+        "PostgreSQL latest stable release official primary source",
+    ]
+
+
+def test_auto_followup_uses_complementary_public_query_only_for_multipart_request():
+    primary = "Voyager launch date"
+    safe = [primary, "camping gear", "Voyager science instruments"]
+    assert engine._auto_followup(primary, "When did Voyager launch?", safe) == [primary]
+    assert engine._auto_followup(primary, "Give its launch date and instruments.", safe) == [
+        primary, "Voyager science instruments",
+    ]
+
+
+def test_auto_rejects_stale_history_only_query_and_prefers_current_topic():
+    previous = ["Find summer rental cabins."]
+    request = "When was Apollo 11 launched?"
+    assert engine._select_auto_query(["summer rental cabins"], request, previous) == []
+    assert engine._select_auto_query(
+        ["summer rental cabins", "Apollo 11 launch"], request, previous
+    ) == ["Apollo 11 launch"]
+
+
+@pytest.mark.asyncio
+async def test_edited_plan_rejects_normalized_label_without_rewriting_other_queries(monkeypatch):
+    sent = []
+
+    async def worker(**kwargs):
+        sent.extend(kwargs["queries"])
+        yield {"type": "warning", "text": "no results"}
+
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
+    await _collect_events(
+        mode="deep", plan="Research: yes\n- COBALT ORCHID discovery\n- Voyager discovery",
+        files=[{"name": "notes.txt", "text": "Private label: COBALT-ORCHID"}],
+    )
+    assert sent == ["Voyager discovery"]
+
+
+@pytest.mark.asyncio
+async def test_redaction_cannot_change_a_negative_research_decision(monkeypatch):
+    async def plan(**kwargs):
+        return "Research: no\n- Voyager discovery"
+
+    def unexpected(**kwargs):
+        pytest.fail("Private labels cannot override Research: no")
+
+    monkeypatch.setattr(engine, "_complete_once", plan)
+    monkeypatch.setattr(engine, "run_public_research", unexpected)
+    monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
+    await _collect_events(files=[{"name": "data.txt", "text": "Private label: no"}])
+
+
+@pytest.mark.asyncio
+async def test_auto_does_not_credit_a_date_only_source_for_an_unseen_subject(monkeypatch):
+    async def plan(**kwargs):
+        return "Research: yes\n- Webb release images NASA"
+
+    async def worker(**kwargs):
+        page = research.FetchedPage(
+            "Release", "https://example.org/release",
+            "The first images were released July 12, 2022.",
+        )
+        yield {"type": "source", "id": 1, "title": page.title, "url": page.url, "_page": page}
+
+    async def answer(**kwargs):
+        yield "The images were released July 12, 2022 [1]. "
+        yield "They included the Carina Ne"
+        yield "bula [1]."
+
+    monkeypatch.setattr(engine, "make_plan", plan)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "_completion_deltas", answer)
+    events = await _collect_events(message="When were the Webb images released? Name one subject.")
+    visible = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert "July 12, 2022 [1]" in visible
+    assert "Carina" not in visible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instruction", [
+    "Use only supplied material for this answer.",
+    "Hello. Please reply with a short greeting and do not research.",
+    "Don’t use the web to verify the latest status.",
+    "Summarize this research without online research.",
+    "Do not ＳＥＡＲＣＨ for this topic.",
+])
+async def test_web_off_skips_planning_and_public_research(monkeypatch, instruction):
     async def unexpected_plan(**_kwargs):
         raise AssertionError("Web off must not plan research")
 
@@ -46,9 +328,7 @@ async def test_web_off_skips_planning_and_public_research(monkeypatch):
     monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
 
     events = await _collect_events(mode="off")
-    local_only_events = await _collect_events(
-        mode="auto", message="Use only supplied material for this answer."
-    )
+    local_only_events = await _collect_events(mode="auto", message=instruction)
 
     assert {event["type"] for event in events} == {"progress", "delta"}
     assert not any(
@@ -138,6 +418,39 @@ async def test_query_filter_removes_credentials_prices_and_rejects_copied_excerp
 
 
 @pytest.mark.asyncio
+async def test_embedded_auto_streams_cited_claims_and_local_material(monkeypatch):
+    async def planner(**kwargs):
+        return "Research: yes\n- Voyager launch history"
+
+    async def research_worker(**kwargs):
+        page = research.FetchedPage(
+            "NASA mission record", "https://example.com/mission", "Voyager launched in 1977."
+        )
+        yield {"type": "source", "id": 2, "url": page.url, "title": page.title, "_page": page}
+
+    async def stream(**kwargs):
+        assert kwargs["structured"] is True
+        assert "Local evidence is allowed." in kwargs["messages"][0]["content"]
+        assert "COBALT-ORCHID" not in str(kwargs["messages"])
+        yield '{"claims":[{"text":"Voyager launched in 1977.","source_ids":['
+        yield '2]},{"text":"From your materials: The folder is blue.","source_ids":[]},'
+        yield '{"text":"This claim has no matching source.","source_ids":[99]}]}'
+
+    monkeypatch.setattr(engine, "embedded", lambda: True)
+    monkeypatch.setattr(engine, "make_plan", planner)
+    monkeypatch.setattr(engine, "run_public_research", research_worker)
+    monkeypatch.setattr(engine, "stream_embedded_answer", stream)
+    events = await _collect_events(
+        message="Look up the Voyager launch year and tell me my folder color.",
+        files=[{"name": "notes.txt", "text": "The folder is blue.\nPrivate label: COBALT-ORCHID"}],
+    )
+    output = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert "Voyager launched in 1977 [2]." in output
+    assert "From your materials: The folder is blue." in output
+    assert "no matching source" not in output and "source_ids" not in output
+
+
+@pytest.mark.asyncio
 async def test_run_turn_only_sends_safe_queries_and_allows_fetched_citation_ids(monkeypatch):
     public_calls = []
     source = research.FetchedPage(
@@ -211,8 +524,9 @@ async def test_deep_public_worker_runs_primary_and_conflict_followups(monkeypatc
     fetches = []
 
     class FakeDonsetch:
-        def __init__(self, endpoint):
+        def __init__(self, endpoint, *, api_key, config_guard):
             assert endpoint == "http://donsetch:8765/mcp"
+            assert not api_key and config_guard is None
 
         async def __aenter__(self):
             return self
@@ -260,6 +574,10 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
 
     def handler(request):
         requests.append(request)
+        if request.method == "DELETE":
+            assert request.headers["mcp-session-id"] == "session-test"
+            assert not request.content
+            return httpx.Response(204)
         payload = json.loads(request.content)
         if payload["method"] == "initialize":
             return httpx.Response(
@@ -307,7 +625,7 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
         with pytest.raises(research.DonsetchError, match="not enabled"):
             await client._call("web_screenshot", {"url": "https://example.com"})
 
-    assert requests
+    assert [request.method for request in requests] == ["POST", "POST", "POST", "DELETE"]
     assert all(str(request.url) == endpoint for request in requests)
     assert requests[1].headers["mcp-session-id"] == "session-test"
     assert requests[1].headers["mcp-protocol-version"] == "2025-11-25"

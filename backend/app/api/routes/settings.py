@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import threading
 from typing import Optional
@@ -206,6 +207,31 @@ class SettingsUpdate(BaseModel):
     draft_room_enabled: Optional[bool] = None
     general_chat_enabled: Optional[bool] = None
     donsetch_url: Optional[str] = None
+    donsetch_api_key: Optional[str] = Field(default=None, repr=False)
+
+    @field_validator("donsetch_api_key")
+    @classmethod
+    def validate_donsetch_api_key(cls, value):
+        if value is None:
+            return value
+        if len(value) > 2048:
+            raise ValueError("Donsetch API key must be at most 2048 characters")
+        if any(
+            not (0x21 <= ord(char) <= 0x7E) or char in {'"', "\\"}
+            for char in value
+        ):
+            raise ValueError("Donsetch API key must contain visible ASCII characters only")
+        return value
+
+    @model_validator(mode="after")
+    def validate_donsetch_key_mode_and_binding(self):
+        if self.donsetch_api_key is None:
+            return self
+        if os.getenv("GENERAL_CHAT_EMBEDDED") != "1":
+            raise ValueError("Donsetch API keys are available only in embedded General Chat mode")
+        if self.donsetch_api_key and not self.donsetch_url:
+            raise ValueError("Submit donsetch_url with the Donsetch API key")
+        return self
 
     @field_validator("donsetch_url")
     @classmethod
@@ -213,6 +239,8 @@ class SettingsUpdate(BaseModel):
         from app.general_access import approved_endpoint
 
         if value and not approved_endpoint(value):
+            if os.getenv("GENERAL_CHAT_EMBEDDED") == "1":
+                raise ValueError("Use a valid HTTP(S) Donsetch MCP URL")
             raise ValueError("Use a Donsetch MCP URL approved by the deployment operator")
         return value
 
@@ -991,6 +1019,7 @@ ALLOWED_FIELDS = [
     "draft_room_enabled",
     "general_chat_enabled",
     "donsetch_url",
+    "donsetch_api_key",
     # Multimodal artifact enrichment (issue #461)
     "multimodal_enrichment_enabled",
     "multimodal_allowed_model_origins",
@@ -1047,7 +1076,11 @@ _URL_FIELDS_TO_VALIDATE = {
 _MULTIMODAL_URL_FIELD = "multimodal_chat_url"
 
 
-def _persist_settings(conn: sqlite3.Connection, update: SettingsUpdate) -> None:
+def _persist_settings(
+    conn: sqlite3.Connection,
+    update: SettingsUpdate,
+    validated_values: Optional[dict[str, object]] = None,
+) -> dict[str, object]:
     """Save changed settings to the settings_kv table.
 
     Persists the legacy→new-converted view (``apply_legacy_settings_conversion``):
@@ -1057,20 +1090,26 @@ def _persist_settings(conn: sqlite3.Connection, update: SettingsUpdate) -> None:
     instead of reverting the conversion (issue #494 CONFIG-004).
     """
     try:
-        values = apply_legacy_settings_conversion(
-            {
-                field: getattr(update, field)
-                for field in ALLOWED_FIELDS
-                if getattr(update, field) is not None
-            }
+        values = (
+            dict(validated_values)
+            if validated_values is not None
+            else apply_legacy_settings_conversion(
+                {
+                    field: getattr(update, field)
+                    for field in ALLOWED_FIELDS
+                    if getattr(update, field) is not None
+                }
+            )
         )
         _prepare_editorial_settings_write(conn, update, values)
+        _prepare_donsetch_settings_write(conn, update, values)
         for field, value in values.items():
             conn.execute(
                 "INSERT OR REPLACE INTO settings_kv (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
                 (field, json.dumps(value)),
             )
         conn.commit()
+        return values
     except Exception:
         conn.rollback()
         raise
@@ -1161,6 +1200,12 @@ def _validate_settings_update(
         value = getattr(update, field)
         if value is not None:
             values[field] = value
+    if (
+        update.donsetch_url is not None
+        and update.donsetch_url != settings.donsetch_url
+        and update.donsetch_api_key is None
+    ):
+        values["donsetch_api_key"] = ""
     if not values:
         raise HTTPException(
             status_code=400, detail="No valid fields provided for update"
@@ -1244,9 +1289,13 @@ class SettingsResponse(BaseModel):
     chat_api_key: str = ""
     instant_api_key: str = ""
     editorial_api_key: str = ""
+    donsetch_api_key: str = ""
+    general_chat_embedded: bool = False
+    # This mode flag lets admins hide embedded-only controls in standalone builds.
     chat_api_key_set: bool = False
     instant_api_key_set: bool = False
     editorial_api_key_set: bool = False
+    donsetch_api_key_set: bool = False
     chat_configured: bool = False
     instant_configured: bool = False
     default_chat_mode: str = "thinking"
@@ -1437,9 +1486,11 @@ def _build_settings_dict() -> dict:
         "chat_api_key": "",
         "instant_api_key": "",
         "editorial_api_key": "",
+        "donsetch_api_key": "",
         "chat_api_key_set": bool(settings.chat_api_key),
         "instant_api_key_set": bool(settings.instant_api_key),
         "editorial_api_key_set": bool(settings.editorial_api_key),
+        "donsetch_api_key_set": bool(settings.donsetch_api_key),
         # Role-safe configured signals (server-computed from the unredacted
         # pairs; the first-login banner consumes these, gap G5).
         "chat_configured": bool(settings.ollama_chat_url and settings.chat_model),
@@ -1546,6 +1597,7 @@ def _build_settings_dict() -> dict:
         "draft_room_enabled": settings.draft_room_enabled,
         "general_chat_enabled": settings.general_chat_enabled,
         "donsetch_url": settings.donsetch_url,
+        "general_chat_embedded": os.getenv("GENERAL_CHAT_EMBEDDED") == "1",
         # Multimodal artifact enrichment (issue #461)
         "multimodal_enrichment_enabled": settings.multimodal_enrichment_enabled,
         "multimodal_allowed_model_origins": list(settings.multimodal_allowed_model_origins),
@@ -1581,6 +1633,8 @@ def _build_settings_dict() -> dict:
 # see the real values so the Settings form is populated for them.
 INFRA_REDACTED_FIELDS: tuple[str, ...] = (
     "donsetch_url",
+    "donsetch_api_key",
+    "donsetch_api_key_set",
     "data_dir",
     "port",
     "backend_cors_origins",
@@ -1615,7 +1669,12 @@ INFRA_REDACTED_FIELDS: tuple[str, ...] = (
 # Redaction blanking is type-aware: these response fields must become False
 # (not "") below admin or SettingsResponse validation would fail.
 _REDACT_TO_FALSE_FIELDS: frozenset[str] = frozenset(
-    {"chat_api_key_set", "instant_api_key_set", "editorial_api_key_set"}
+    {
+        "chat_api_key_set",
+        "instant_api_key_set",
+        "editorial_api_key_set",
+        "donsetch_api_key_set",
+    }
 )
 
 # These feature flags can reveal which optional services are configured. Hide
@@ -1626,6 +1685,7 @@ _NON_ADMIN_HIDDEN_FEATURE_FLAG_FIELDS: frozenset[str] = frozenset(
         "wiki_llm_curator_enabled",
         "multimodal_enrichment_enabled",
         "multimodal_query_vision_enabled",
+        "general_chat_embedded",
     }
 )
 
@@ -2008,8 +2068,14 @@ def _hot_rebind_llm_clients_locked(app, update: SettingsUpdate) -> None:
 def _apply_validated_settings(values: dict[str, object]) -> SettingsResponse:
     """Apply already-validated settings to the live singleton."""
     with settings_publication_lock:
-        if any(key in values and values[key] != getattr(settings, key)
-               for key in ("general_chat_enabled", "donsetch_url")):
+        if any(
+            key in values and values[key] != getattr(settings, key)
+            for key in (
+                "general_chat_enabled",
+                "donsetch_url",
+                "donsetch_api_key",
+            )
+        ):
             from app.general_access import revoke
 
             revoke()
@@ -2270,6 +2336,85 @@ def _same_editorial_origin(left: str, right: str) -> bool:
         return False
 
 
+_DONSETCH_API_KEY_BINDING_SETTING = "donsetch_api_key_url"
+
+
+def _prepare_donsetch_settings_write(
+    conn: sqlite3.Connection, update: SettingsUpdate, values: dict
+) -> None:
+    """Keep the write-only Donsetch key bound to its exact submitted URL."""
+    if update.donsetch_url is None and update.donsetch_api_key is None:
+        return
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    stored = dict(
+        conn.execute(
+            "SELECT key, value FROM settings_kv WHERE key IN "
+            "('donsetch_url', 'donsetch_api_key', ?) ",
+            (_DONSETCH_API_KEY_BINDING_SETTING,),
+        )
+    )
+
+    def decode(field: str):
+        raw = stored.get(field)
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return raw
+
+    current_url = settings.donsetch_url
+    destination = current_url if update.donsetch_url is None else update.donsetch_url
+    submitted_key = update.donsetch_api_key
+    stored_url = decode("donsetch_url")
+    stored_key = decode("donsetch_api_key")
+    raw_bound_url = stored.get(_DONSETCH_API_KEY_BINDING_SETTING)
+    try:
+        bound_url = json.loads(raw_bound_url) if raw_bound_url is not None else None
+    except (TypeError, ValueError):
+        bound_url = None
+
+    if submitted_key:
+        if update.donsetch_url is None or not destination:
+            raise HTTPException(
+                status_code=422,
+                detail="Submit donsetch_url with the Donsetch API key.",
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings_kv (key, value, updated_at) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP)",
+            (_DONSETCH_API_KEY_BINDING_SETTING, json.dumps(destination)),
+        )
+        return
+
+    if submitted_key == "":
+        values["donsetch_api_key"] = ""
+        binding_value = ""
+    else:
+        endpoint_changed = (
+            destination != stored_url
+            if "donsetch_url" in stored and isinstance(stored_url, str)
+            else destination != current_url or "donsetch_url" in stored
+        )
+        stored_key_set = bool(stored_key)
+        binding_changed = stored_key_set and bound_url != destination
+        runtime_key_mismatch = bool(settings.donsetch_api_key) and destination != current_url
+        if not endpoint_changed and not binding_changed and not runtime_key_mismatch:
+            return
+        # The endpoint was rotated without a replacement key, or the persisted
+        # key was bound elsewhere. Persist an explicit blank to shadow any env
+        # key on this URL and on every later reload.
+        values["donsetch_api_key"] = ""
+        binding_value = ""
+
+    conn.execute(
+        "INSERT OR REPLACE INTO settings_kv (key, value, updated_at) "
+        "VALUES (?, ?, CURRENT_TIMESTAMP)",
+        (_DONSETCH_API_KEY_BINDING_SETTING, json.dumps(binding_value)),
+    )
+
+
 def _prepare_editorial_settings_write(
     conn: sqlite3.Connection, update: SettingsUpdate, values: dict
 ) -> None:
@@ -2345,7 +2490,7 @@ def _save_settings(
         values = _validate_settings_update(update, validate_urls=False)
         prior_embedding_identity = _effective_embedding_identity()
         prior_embedding_config = _prior_embedding_config()
-        _persist_settings(conn, update)
+        values = _persist_settings(conn, update, values)
         _apply_validated_settings(values)
         if _effective_embedding_identity() != prior_embedding_identity:
             # The database is already committed. Invalidate readiness before

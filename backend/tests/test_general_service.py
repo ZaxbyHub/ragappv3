@@ -6,7 +6,7 @@ import asyncio
 import json
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 
@@ -44,9 +44,136 @@ async def test_boundary_stops_running_turn_on_revocation(monkeypatch, path, unex
     monkeypatch.setattr(boundary, "current_user", revoked)
     scope = {"type": "http", "method": "POST", "path": path, "state": {},
              "headers": [(b"content-length", b"1")]}
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, None), 5)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
     assert stopped.is_set()
+    assert sent[0]["status"] == (503 if unexpected else 401)
+    assert json.loads(sent[1]["body"])["code"] == (
+        "authorization_unavailable" if unexpected else "access_revoked"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_response_start_joins_producer_before_first_iteration(monkeypatch):
+    from general_chat import main
+
+    key = ("alice", "blocked-start")
+    session = main._TurnSession()
+    monkeypatch.setattr(main, "_active_turns", {key: session})
+    running, stopped, blocked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def produce():
+        try:
+            running.set()
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def send(message):
+        assert message["type"] == "http.response.start"
+        blocked.set()
+        await asyncio.Event().wait()
+
+    producer = asyncio.create_task(produce())
+    session.task = producer
+    response = main._TurnResponse(key, session, asyncio.Queue(32), producer)
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    request = asyncio.create_task(response(scope, None, send))
+    try:
+        await asyncio.wait_for(asyncio.gather(running.wait(), blocked.wait()), 3)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, 3)
+        assert stopped.is_set() and producer.cancelled()
+        assert key not in main._active_turns
+    finally:
+        request.cancel()
+        producer.cancel()
+        await asyncio.gather(request, producer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["done", "error"])
+async def test_auth_outage_during_blocked_terminal_send(monkeypatch, terminal):
+    from threading import Event
+
+    from general_chat import auth, boundary
+
+    blocked = Event()
+    sent = []
+
+    def check(_request):
+        if blocked.is_set():
+            raise auth.AuthorizationUnavailable()
+        return "alice"
+
+    async def send(message):
+        if message.get("body") == record:
+            blocked.set()
+            await asyncio.Event().wait()
+        sent.append(message)
+
+    record = (json.dumps({"type": terminal}) + "\n").encode()
+
+    async def stream(scope, receive, send):
+        scope["state"]["donsetch_url"] = ""
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/x-ndjson")]})
+        await send({"type": "http.response.body", "body": record, "more_body": True})
+
+    monkeypatch.setattr(boundary, "current_user", check)
+    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+             "headers": [(b"content-length", b"1")]}
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
+    assert blocked.is_set()
+    assert len(sent) == 2 and not sent[-1].get("more_body")
+    assert json.loads(sent[-1]["body"])["code"] == "authorization_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["access_revoked", "authorization_unavailable"])
+async def test_boundary_ends_open_stream_on_failed_grant_check(monkeypatch, code):
+    from fastapi import HTTPException
+
+    from general_chat import auth, boundary
+
+    sent = []
+    stopped = asyncio.Event()
+
+    async def send(message):
+        sent.append(message)
+
+    async def stream(scope, receive, send):
+        scope["state"]["donsetch_url"] = ""
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/x-ndjson")]})
+        await send({"type": "http.response.body", "body": b'{"type":"delta","text":"partial"}\n',
+                    "more_body": True})
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    def denied(request):
+        if len(sent) < 2:
+            return "alice"
+        if code == "authorization_unavailable":
+            raise auth.AuthorizationUnavailable()
+        raise HTTPException(401)
+
+    monkeypatch.setattr(boundary, "current_user", denied)
+    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+             "headers": [(b"content-length", b"1")]}
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
+    assert stopped.is_set()
+    assert len(sent) == 3 and not sent[-1].get("more_body")
+    assert json.loads(sent[-1]["body"]) == {
+        "type": "error", "code": code, "text": "Sign-in required.",
+    }
 
 
 @pytest.fixture
@@ -156,7 +283,11 @@ def test_config_and_thread_access_are_authenticated_and_owner_scoped(service):
 
     config = client.get("/api/general/config")
     assert config.status_code == 200
-    assert config.json() == {"models": ["test-model"], "web_available": True}
+    assert config.json() == {
+        "models": ["test-model"], "web_available": True,
+        "preference_key": config.json()["preference_key"],
+    }
+    assert len(config.json()["preference_key"]) == 64
 
     created = client.post("/api/general/threads", json={})
     assert created.status_code == 200
@@ -199,6 +330,26 @@ def test_file_upload_stores_only_extracted_text(service, monkeypatch):
     )
     assert deleted.status_code == 200
     assert client.get(f"/api/general/threads/{thread_id}").json()["files"] == []
+
+
+def test_plan_failure_is_safe_and_retryable(service, monkeypatch):
+    client, _user, general_main, _files, _data_dir = service
+    thread_id = client.post("/api/general/threads", json={}).json()["id"]
+    path = f"/api/general/threads/{thread_id}/plan"
+    body = {"message": "Compare suppliers", "model": "test-model", "mode": "deep"}
+
+    async def unavailable(**kwargs):
+        raise ValueError("private model response")
+
+    async def recovered(**kwargs):
+        return "Research: no"
+
+    monkeypatch.setattr(general_main, "make_plan", unavailable)
+    failed = client.post(path, json=body)
+    assert failed.status_code == 502
+    assert "private model response" not in failed.text
+    monkeypatch.setattr(general_main, "make_plan", recovered)
+    assert client.post(path, json=body).json() == {"plan": "Research: no"}
 
 
 def test_plan_and_turn_persist_ndjson_events(service, monkeypatch):
@@ -264,6 +415,25 @@ def test_plan_and_turn_persist_ndjson_events(service, monkeypatch):
     assert detail["messages"][1]["queries"] == ["supplier prices"]
 
 
+def test_revoked_inference_ends_partial_turn_without_persisting_answer(service, monkeypatch):
+    client, _user, main, _files, _data_dir = service
+    path = "/api/general/threads/" + client.post("/api/general/threads", json={}).json()["id"]
+
+    async def revoked(**_kwargs):
+        yield {"type": "delta", "text": "partial"}
+        raise main.InferenceUnauthorized("private reason")
+
+    monkeypatch.setattr(main, "run_turn", revoked)
+    result = client.post(
+        path + "/turn", json={"message": "Hello", "model": "test-model", "mode": "off"}
+    )
+    assert [json.loads(line) for line in result.iter_lines()] == [
+        {"type": "delta", "text": "partial"},
+        {"type": "error", "code": "access_revoked", "text": "Sign-in required."},
+    ]
+    assert [m["role"] for m in client.get(path).json()["messages"]] == ["user"]
+
+
 def test_stream_error_is_bounded_and_does_not_log_provider_exception(
     service, monkeypatch, caplog
 ):
@@ -324,12 +494,13 @@ async def test_deletion_cancels_planner_and_blocks_new_generation(monkeypatch, t
 
     monkeypatch.setattr(main, "make_plan", plan)
     body = main.PlanRequest(message="Compare", model="local", mode="deep")
-    task = asyncio.create_task(main.plan_thread(thread_id, body, "alice"))
+    request = Request({"type": "http"})
+    task = asyncio.create_task(main.plan_thread(thread_id, body, request, "alice"))
     await asyncio.wait_for(started.wait(), 3)
     async with main._deletion("alice", thread_id):
         assert stopped.is_set()
         with pytest.raises(HTTPException) as busy:
-            await main.plan_thread(thread_id, body, "alice")
+            await main.plan_thread(thread_id, body, request, "alice")
         assert busy.value.status_code == 409
     with pytest.raises(HTTPException) as cancelled:
         await task
@@ -440,7 +611,7 @@ async def test_cancelled_delete_blocks_planning_until_commit(monkeypatch):
         assert not deletion.done()
         body = main.PlanRequest(message="Compare", model="local", mode="deep")
         with pytest.raises(HTTPException) as busy:
-            await main.plan_thread("thread", body, "alice")
+            await main.plan_thread("thread", body, Request({"type": "http"}), "alice")
         assert busy.value.status_code == 409
     finally:
         release.set()

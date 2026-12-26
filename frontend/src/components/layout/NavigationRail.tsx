@@ -25,6 +25,7 @@ import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { MessageMultiple01Icon, AiBrain01Icon, Files01Icon, Database02Icon, BookOpenTextIcon, UserSettings01Icon, UserCircleIcon, UserGroupIcon, Setting07Icon, Building03Icon, Sun02Icon, MoonIcon, Logout01Icon, PencilEdit01Icon } from "@hugeicons/core-free-icons";
 import { MeridianLogo } from "../icons/MeridianLogo";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
+import { useGeneralChatVisible } from "@/hooks/useGeneralChatVisible";
 import { DRAFT_ROOM_NAV_LABEL } from "@/components/draft-room/labels";
 
 // Re-export types for backward compatibility
@@ -50,6 +51,7 @@ interface NavConfigItem {
 // for destinations, labels and gating).
 export const navItems: NavConfigItem[] = [
   { id: "chat", label: "Chat", icon: MessageMultiple01Icon, to: "/chat", section: "workspace" },
+  { id: "generalChat", label: "General Chat", icon: MessageMultiple01Icon, to: "/general-chat", section: "workspace" },
   { id: "documents", label: "Documents", icon: Files01Icon, to: "/documents", section: "workspace" },
   { id: "memory", label: "Memory", icon: AiBrain01Icon, to: "/memory", section: "workspace" },
   { id: "wiki", label: "Wiki", icon: BookOpenTextIcon, to: "/wiki", section: "workspace" },
@@ -170,6 +172,7 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
   const logout = useAuthStore((state) => state.logout);
   const isAdmin = isAdminRole(userRole);
   const draftRoomVisible = useDraftRoomVisible();
+  const generalChatVisible = useGeneralChatVisible();
 
   // Global search state (issue #515 / PRODUCT-ENH-11) — submitting routes to
   // the /search results page, which owns the unified API call.
@@ -241,7 +244,7 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
   const activeItem = getActiveItem();
 
   const visibleItems = navItems.filter(
-    (item) => isNavItemVisible(item, isAdmin, draftRoomVisible)
+    (item) => isNavItemVisible(item, isAdmin, draftRoomVisible) && (item.id !== "generalChat" || generalChatVisible)
   );
 
   const workspaceItems = visibleItems.filter((i) => i.section === "workspace");

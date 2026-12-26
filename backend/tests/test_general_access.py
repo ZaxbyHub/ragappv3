@@ -1,9 +1,12 @@
 """Exercise live grant checks over the deployment socket where supported."""
 import asyncio
 import json
+import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
 from app.api.routes.general_access import capabilities
@@ -53,6 +56,90 @@ def deployment(tmp_path, monkeypatch):
             yield
         finally:
             revoke()
+
+
+def test_private_socket_keeps_ownership_separate_from_server(monkeypatch, tmp_path):
+    from app import general_inference
+
+    closed = []
+    removed = []
+
+    class RestrictedServer:
+        __slots__ = ()
+
+        def close(self):
+            closed.append("close")
+
+        async def wait_closed(self):
+            closed.append("wait_closed")
+
+    class FakePath:
+        def __fspath__(self):
+            return str(tmp_path / "restricted.sock")
+
+        def stat(self):
+            return SimpleNamespace(st_dev=7, st_ino=11)
+
+        def lstat(self):
+            return self.stat()
+
+        def unlink(self):
+            removed.append(True)
+
+    path = FakePath()
+    expected_path = path
+    server = RestrictedServer()
+
+    async def start_restricted_server(handler, *, path, limit):
+        assert path is expected_path
+        assert limit == 128
+        return server
+
+    monkeypatch.setattr(
+        general_inference.asyncio,
+        "start_unix_server",
+        start_restricted_server,
+        raising=False,
+    )
+    monkeypatch.setattr(general_inference.os, "chmod", lambda path, mode: None)
+
+    async def exercise():
+        private_socket = await general_inference.start_private_socket(
+            path, lambda reader, writer: None, 128
+        )
+        assert private_socket.server is server
+        assert private_socket.socket_identity == (7, 11)
+        await general_inference.stop_private_socket(private_socket, path)
+
+    asyncio.run(exercise())
+    assert closed == ["close", "wait_closed"]
+    assert removed == [True]
+
+
+def test_private_socket_starts_and_stops_under_uvloop(tmp_path):
+    uvloop = pytest.importorskip("uvloop")
+    from app import general_inference
+
+    path = tmp_path / "private.sock"
+
+    async def unused_handler(reader, writer):
+        return None
+
+    async def exercise():
+        private_socket = await general_inference.start_private_socket(
+            path, unused_handler, 128
+        )
+        try:
+            assert path.is_socket()
+        finally:
+            await general_inference.stop_private_socket(private_socket, path)
+        assert not path.exists()
+
+    loop = uvloop.new_event_loop()
+    try:
+        loop.run_until_complete(exercise())
+    finally:
+        loop.close()
 
 
 def bearer(token):
@@ -138,6 +225,274 @@ def test_gate_and_admin_only_endpoint(deployment, monkeypatch):
     with pytest.raises(ValueError):
         SettingsUpdate(donsetch_url="https://unapproved.example.org/mcp")
     assert not _redact_infra_for_non_admin({"donsetch_url": ENDPOINT}, "viewer")["donsetch_url"]
+
+
+def test_donsetch_key_validation_is_embedded_write_only_and_url_bound(
+    deployment, monkeypatch
+):
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    with pytest.raises(ValueError):
+        SettingsUpdate(donsetch_api_key="bearer-token")
+    update = SettingsUpdate(donsetch_url=ENDPOINT, donsetch_api_key="a" * 2048)
+    assert update.donsetch_api_key == "a" * 2048
+    assert "a" * 128 not in repr(update)
+    for invalid_key in (
+        "token with spaces",
+        'token"quote',
+        "token\\backslash",
+        "token\twith-tab",
+        "nonascii-\u00e9",
+        "x" * 2049,
+    ):
+        with pytest.raises(ValueError):
+            SettingsUpdate(donsetch_url=ENDPOINT, donsetch_api_key=invalid_key)
+
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "0")
+    with pytest.raises(ValueError):
+        SettingsUpdate(donsetch_url=ENDPOINT, donsetch_api_key="bearer-token")
+
+
+def test_donsetch_key_redaction_keeps_presence_admin_only(deployment, monkeypatch):
+    from app.api.routes.settings import (
+        SettingsResponse,
+        _build_settings_dict,
+        _redact_infra_for_non_admin,
+    )
+
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setattr(settings, "donsetch_api_key", "private-bearer")
+    admin = _redact_infra_for_non_admin(_build_settings_dict(), "admin")
+    assert admin["donsetch_api_key"] == ""
+    assert admin["donsetch_api_key_set"] is True
+    assert admin["general_chat_embedded"] is True
+    SettingsResponse.model_validate(admin)
+
+    member = _redact_infra_for_non_admin(admin, "member")
+    assert member["donsetch_url"] == ""
+    assert member["donsetch_api_key"] == ""
+    assert member["donsetch_api_key_set"] is False
+    assert member["general_chat_embedded"] is False
+    SettingsResponse.model_validate(member)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("donsetch_api_key", "private-bearer-value"),
+        ("donsetch_url", "https://user:password@research.example.org/mcp"),
+    ],
+)
+def test_settings_validation_errors_do_not_echo_donsetch_secrets(field, value):
+    from app.api.routes.documents import validation_exception_handler
+
+    request = Request(
+        {"type": "http", "method": "PUT", "path": "/api/settings", "headers": []}
+    )
+    error = RequestValidationError(
+        [
+            {
+                "loc": ("body", field),
+                "msg": "Invalid value",
+                "type": "value_error",
+                "input": value,
+            }
+        ]
+    )
+    response = asyncio.run(validation_exception_handler(request, error))
+    assert value.encode() not in response.body
+
+
+def test_donsetch_endpoint_rotation_clears_key_and_revokes_grants(
+    deployment, monkeypatch
+):
+    from app import general_access
+    from app.api.routes.settings import (
+        SettingsUpdate,
+        _apply_validated_settings,
+        _persist_settings,
+        _validate_settings_update,
+    )
+
+    next_endpoint = "https://next-research.example.org/mcp"
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", f"{ENDPOINT},{next_endpoint}")
+    monkeypatch.setattr(settings, "donsetch_api_key", "old-bearer")
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE settings_kv (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO settings_kv (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+        [
+            ("donsetch_url", json.dumps(ENDPOINT)),
+            ("donsetch_api_key", json.dumps("old-bearer")),
+            ("donsetch_api_key_url", json.dumps(ENDPOINT)),
+        ],
+    )
+    update = SettingsUpdate(donsetch_url=next_endpoint)
+    values = _persist_settings(conn, update, _validate_settings_update(update))
+
+    assert values["donsetch_api_key"] == ""
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key'"
+        ).fetchone()[0]
+    ) == ""
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key_url'"
+        ).fetchone()[0]
+    ) == ""
+
+    revoked = []
+    monkeypatch.setattr(general_access, "revoke", lambda: revoked.append(True))
+    _apply_validated_settings(values)
+    assert settings.donsetch_url == next_endpoint
+    assert settings.donsetch_api_key == ""
+    assert revoked == [True]
+    conn.close()
+
+
+def test_explicit_donsetch_key_clear_persists_and_revokes_grants(
+    deployment, monkeypatch
+):
+    from app import general_access
+    from app.api.routes.settings import (
+        SettingsUpdate,
+        _apply_validated_settings,
+        _persist_settings,
+        _validate_settings_update,
+    )
+
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setattr(settings, "donsetch_api_key", "old-bearer")
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE settings_kv (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO settings_kv (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+        [
+            ("donsetch_url", json.dumps(ENDPOINT)),
+            ("donsetch_api_key", json.dumps("old-bearer")),
+            ("donsetch_api_key_url", json.dumps(ENDPOINT)),
+        ],
+    )
+    update = SettingsUpdate(donsetch_url=ENDPOINT, donsetch_api_key="")
+    values = _persist_settings(conn, update, _validate_settings_update(update))
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key'"
+        ).fetchone()[0]
+    ) == ""
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key_url'"
+        ).fetchone()[0]
+    ) == ""
+
+    revoked = []
+    monkeypatch.setattr(general_access, "revoke", lambda: revoked.append(True))
+    _apply_validated_settings(values)
+    assert settings.donsetch_api_key == ""
+    assert revoked == [True]
+    conn.close()
+
+
+def test_donsetch_key_persists_with_exact_endpoint_and_restores_on_startup(
+    deployment, monkeypatch, tmp_path
+):
+    from app import lifespan
+    from app.api.routes.settings import (
+        SettingsUpdate,
+        _persist_settings,
+        _validate_settings_update,
+    )
+
+    next_endpoint = "https://next-research.example.org/mcp"
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", f"{ENDPOINT},{next_endpoint}")
+    conn = sqlite3.connect(tmp_path / "settings.sqlite")
+    conn.execute(
+        "CREATE TABLE settings_kv (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)"
+    )
+    update = SettingsUpdate(
+        donsetch_url=next_endpoint,
+        donsetch_api_key="replacement-bearer",
+    )
+    _persist_settings(conn, update, _validate_settings_update(update))
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_url'"
+        ).fetchone()[0]
+    ) == next_endpoint
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key'"
+        ).fetchone()[0]
+    ) == "replacement-bearer"
+    assert json.loads(
+        conn.execute(
+            "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key_url'"
+        ).fetchone()[0]
+    ) == next_endpoint
+    conn.commit()
+    conn.close()
+
+    startup_settings = settings.model_copy(deep=True)
+    startup_settings.donsetch_url = ENDPOINT
+    startup_settings.donsetch_api_key = "stale-environment-key"
+    monkeypatch.setattr(lifespan, "settings", startup_settings)
+    lifespan._load_persisted_settings(str(tmp_path / "settings.sqlite"))
+    assert startup_settings.donsetch_url == next_endpoint
+    assert startup_settings.donsetch_api_key == "replacement-bearer"
+
+
+def test_startup_clears_key_bound_to_previous_donsetch_url(
+    deployment, monkeypatch, tmp_path
+):
+    from app import lifespan
+
+    next_endpoint = "https://next-research.example.org/mcp"
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", f"{ENDPOINT},{next_endpoint}")
+    startup_settings = settings.model_copy(deep=True)
+    startup_settings.donsetch_url = ENDPOINT
+    startup_settings.donsetch_api_key = "environment-bearer"
+    monkeypatch.setattr(lifespan, "settings", startup_settings)
+    db_path = tmp_path / "rotated-settings.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE settings_kv (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO settings_kv (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
+        [
+            ("donsetch_url", json.dumps(next_endpoint)),
+            ("donsetch_api_key", json.dumps("old-bearer")),
+            ("donsetch_api_key_url", json.dumps(ENDPOINT)),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    lifespan._load_persisted_settings(str(db_path))
+    assert startup_settings.donsetch_url == next_endpoint
+    assert startup_settings.donsetch_api_key == ""
+    conn = sqlite3.connect(db_path)
+    try:
+        assert json.loads(
+            conn.execute(
+                "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key'"
+            ).fetchone()[0]
+        ) == "old-bearer"
+        assert json.loads(
+            conn.execute(
+                "SELECT value FROM settings_kv WHERE key = 'donsetch_api_key_url'"
+            ).fetchone()[0]
+        ) == ENDPOINT
+    finally:
+        conn.close()
 
 
 def test_revocation_during_authentication_prevents_late_issue(deployment):

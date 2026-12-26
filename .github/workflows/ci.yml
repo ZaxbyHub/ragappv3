@@ -467,6 +467,7 @@ jobs:
             docker:
               - Dockerfile
               - docker-compose.general-chat.yml
+              - docker-compose.general-chat-embedded.yml
               - backend/general_chat/**
               - frontend/general.html
               - frontend/src/general/**
@@ -553,6 +554,7 @@ jobs:
           GENERAL_CHAT_MCP_ENDPOINTS: http://donsetch:8081/mcp
         run: |
           docker compose -f docker-compose.yml -f docker-compose.general-chat.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.general-chat-embedded.yml config --quiet
           docker build --target general-chat --tag general-chat:ci-smoke .
           docker run --rm --network none --memory 512m --cpus 1 --pids-limit 64 general-chat:ci-smoke python -c "import general_chat.main, general_chat.worker, general_chat.parser, pypdf"
 
@@ -572,6 +574,15 @@ jobs:
           -v ${{ github.workspace }}/scripts/docker_smoke/offline_parse_probe.py:/smoke/parse_probe.py:ro
           -v ${{ github.workspace }}/backend/tests/fixtures/real_docs/sample_table.pdf:/smoke/fixture.pdf:ro
           --entrypoint python ragappv3:ci-smoke /smoke/parse_probe.py /smoke/fixture.pdf
+
+      - name: Embedded General Chat broker lifecycle under Uvicorn
+        timeout-minutes: 3
+        run: >
+          docker run --rm --network none --memory 1g --cpus 1 --pids-limit 64
+          -e ADMIN_SECRET_TOKEN=offline-smoke-test-only-token-0123456789
+          -e JWT_SECRET_KEY=offline-smoke-test-only-key-0123456789abcdef
+          -v ${{ github.workspace }}/scripts/docker_smoke/general_broker.py:/app/general_broker.py:ro
+          --entrypoint python ragappv3:ci-smoke /app/general_broker.py
 
   # Issue #801: the locks promise clean hash-checked installs on Windows x64
   # and macOS (docs/engineering/lockfiles.md, backend/README.md), but every

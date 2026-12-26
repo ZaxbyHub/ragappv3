@@ -11,6 +11,92 @@ assertAxeVersion({ axePath: AXE_PATH, minimum: "4.14.0" });
 
 type AxeViolation = { id: string; impact: string; html: string };
 
+// These tests exercise the built Meridian shell with the e2e auth stub and
+// synthetic General Chat responses. They do not exercise the real service.
+const site = process.env.VITE_APP_BASENAME || "";
+
+async function loginMeridian(page: Page) {
+  // Use the stub's ordinary login and refresh cookie, with a member identity
+  // on both the first login and subsequent session restoration.
+  await page.route("**/api/auth/login", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { ...body, user: { ...body.user, role: "member" } } });
+  });
+  await page.route("**/api/auth/me", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), role: "member" } });
+  });
+  await page.goto(`${site}/login`);
+  await page.locator("#login-username").fill("e2e-user");
+  await page.locator("#login-password").fill("e2e-pass");
+  await page.getByRole("button", { name: /sign in/i }).click();
+  await page.waitForURL((url) => !url.pathname.endsWith("/login"));
+}
+
+async function stubEmbeddedChat(page: Page, options: { enabled?: boolean; revoked?: () => boolean } = {}) {
+  const thread = { id: "sample", title: "Synthetic conversation", mode: "off", updated_at: 1700000000 };
+  await page.route("**/api/general-chat/capabilities*", (route) => route.fulfill({
+    json: { enabled: options.enabled !== false, embedded: true, ready: true },
+  }));
+  await page.route("**/api/general-chat/launch", (route) => route.fulfill({ json: { token: "synthetic-grant", origin: "" } }));
+  await page.route("**/api/general/config", (route) => options.revoked?.()
+    ? route.fulfill({ status: 401, json: { detail: "revoked" } })
+    : route.fulfill({ json: { models: ["e2e-local-model"], web_available: false } }));
+  await page.route("**/api/general/threads", (route) => route.fulfill({ json: [thread] }));
+  await page.route("**/api/general/threads/sample", (route) => route.fulfill({ json: {
+    ...thread,
+    messages: [{ role: "assistant", content: 'Synthetic secret <img src=x onerror="window.e2eInjected=1"> ![tracker](https://example.com/tracker.png) [bad](javascript:alert(1))', sources: [], queries: [] }],
+    files: [],
+  } }));
+}
+
+test.describe("embedded General Chat shell", () => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    test(`sidebar navigation and history at ${viewport.width}px`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await stubEmbeddedChat(page);
+      await loginMeridian(page);
+      if (viewport.width < 760) await page.getByRole("button", { name: "More navigation options" }).click();
+      const link = page.getByRole(viewport.width < 760 ? "button" : "link", { name: "General Chat", exact: true });
+      await link.focus();
+      await expect(link).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(page).toHaveURL(/\/general-chat$/);
+      await expect(page.getByLabel("Message General Chat")).toBeVisible();
+      await page.reload();
+      await expect(page.getByLabel("Message General Chat")).toBeVisible();
+      await page.goBack();
+      await expect(page).not.toHaveURL(/\/general-chat$/);
+      await page.goForward();
+      await expect(page.getByLabel("Message General Chat")).toBeVisible();
+    });
+  }
+
+  test("disabled capability reports unavailable on a direct visit", async ({ page }) => {
+    await stubEmbeddedChat(page, { enabled: false });
+    await loginMeridian(page);
+    await page.goto(`${site}/general-chat`);
+    await expect(page.getByRole("alert")).toContainText("General Chat is unavailable");
+    await expect(page.getByLabel("Message General Chat")).toHaveCount(0);
+  });
+
+  test("untrusted transcript stays inert and grant loss clears it", async ({ page }) => {
+    let revoked = false;
+    await stubEmbeddedChat(page, { revoked: () => revoked });
+    await loginMeridian(page);
+    await page.goto(`${site}/general-chat`);
+    await expect(page.getByText(/Synthetic secret/)).toBeVisible();
+    await expect(page.locator(".gc-markdown img")).toHaveCount(0);
+    await expect(page.locator('.gc-markdown a[href^="javascript:"]')).toHaveCount(0);
+    expect(await page.evaluate(() => (window as unknown as { e2eInjected?: number }).e2eInjected)).toBeUndefined();
+    revoked = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("heading", { name: "Your General Chat session ended" })).toBeVisible();
+    await expect(page.getByText(/Synthetic secret/)).toHaveCount(0);
+  });
+});
+
 async function prepareGeneralChat(page: Page, width: number, height: number) {
   await page.setViewportSize({ width, height });
   await page.route("**/api/general/config", (route) =>
@@ -23,7 +109,7 @@ async function prepareGeneralChat(page: Page, width: number, height: number) {
   await page.route("**/api/general/threads", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
   );
-  await page.goto("/general.html#token=general-chat-a11y");
+  await page.goto(`${site}/general.html#token=general-chat-a11y`);
   await expect(page.getByLabel("Message General Chat")).toBeVisible();
   await expect(page.getByLabel("Message General Chat")).toBeEnabled();
 }

@@ -4181,7 +4181,15 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     from fastapi.responses import JSONResponse
 
     error_dicts = []
-    write_only_secret_fields = {"api_key", "chat_api_key", "instant_api_key", "editorial_api_key"}
+    write_only_secret_fields = {
+        "api_key",
+        "chat_api_key",
+        "instant_api_key",
+        "editorial_api_key",
+        "donsetch_api_key",
+        # A malformed embedded endpoint may contain userinfo credentials.
+        "donsetch_url",
+    }
     for error in errors:
         entry = {
             "loc": error.get("loc"),
