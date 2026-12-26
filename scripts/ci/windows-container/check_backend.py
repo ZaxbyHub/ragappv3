@@ -13,8 +13,10 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 15,513 worker identities after #1525. Windows/Linux artifacts 17864737954/17856659124 agree.
-MEMBERSHIP = "0391768268ee4b3ffacc667b9348a92718f1eb754522936f3f019c856437099b"
+# 15,518 worker identities after #1527 (5 new recovery tests, all passing on
+# both legs). Windows/Linux pair artifacts 17895035805/17891256356 from run
+# 51891542829 agree with the old pin plus exactly those 5 IDs.
+MEMBERSHIP = "c180524de856eef366672b4f2a02cc0cd47952ffd85b35fda24f86a6ab43e405"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
