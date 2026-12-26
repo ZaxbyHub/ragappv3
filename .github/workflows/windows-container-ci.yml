@@ -22,9 +22,14 @@ jobs:
   backend:
     runs-on: windows-2022
     timeout-minutes: 240
+    outputs:
+      receipt: ${{ steps.runtime.outputs.receipt }}
+      binding: ${{ steps.runtime.outputs.binding }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: github.run_attempt == '1'
+        with:
+          persist-credentials: false
+      - name: Verify Docker readiness and clear the hosted cache
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
@@ -37,18 +42,45 @@ jobs:
       - name: Run documented backend suite and watchdog
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 13800 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 2 --max-worker-restart=4 --dist loadscope --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/
+          docker run --isolation process --name ragapp-backend -w C:\src\backend -e PYTHONPATH=C:\Tools\watchdog ragapp-backend-windows python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 13800 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n 2 --max-worker-restart=4 --dist loadscope --cov --cov-report=term-missing --junitxml=C:\src\backend\pytest-junit.xml tests/ | Tee-Object -FilePath "$env:RUNNER_TEMP\rag-backend.log"
           $nativeExit = $LASTEXITCODE
+          Write-Host "backend_docker_exit=$nativeExit checkout=$(git rev-parse HEAD) attempt=$env:GITHUB_RUN_ATTEMPT"
           docker cp ragapp-backend:C:\src\backend\pytest-junit.xml backend-pytest-junit.xml
+          $junitExit = $LASTEXITCODE
           docker cp ragapp-backend:C:\src\backend\.coverage backend-coverage.dat
+          $coverageExit = $LASTEXITCODE
           docker rm ragapp-backend | Out-Null
+          $cleanupExit = $LASTEXITCODE
           if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($junitExit -ne 0) { exit $junitExit }
+          if ($coverageExit -ne 0) { exit $coverageExit }
+          if ($cleanupExit -ne 0) { exit $cleanupExit }
           if (-not (Test-Path backend-pytest-junit.xml)) { throw 'junit receipt missing' }
+          python -I scripts/ci/windows-container/check_backend.py backend-pytest-junit.xml "$env:RUNNER_TEMP\rag-backend.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$j = Get-Content backend-pytest-junit.xml
           $tot = [int]($j.DocumentElement.GetAttribute('tests'))
           if ($tot -eq 0) { foreach ($s in $j.SelectNodes('//testsuite')) { $tot += [int]($s.GetAttribute('tests')) } }
-          Write-Host "backend_pytest_total=$tot floor=1000"
-          if ($tot -lt 1000) { throw "backend test count floor violated: $tot < 1000 (tighten from first green run)" }
+          Write-Host "backend_pytest_total=$tot floor=15513"
+          if ($tot -lt 15513) { throw "backend test count floor violated: $tot < 15513" }
+      - if: always()
+        name: Retain Windows raw pair evidence
+        shell: pwsh
+        run: |
+          Copy-Item "$env:RUNNER_TEMP\rag-backend.log" "$env:RUNNER_TEMP\pair.log"
+          Copy-Item backend-pytest-junit.xml "$env:RUNNER_TEMP\pair.xml"
+      - id: runtime
+        shell: pwsh
+        run: python -I scripts/ci/windows-container/runtime_pair.py win32 "$env:RUNNER_TEMP\pair.log" "$env:RUNNER_TEMP\pair.xml"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ragapp-backend-win32-pair-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pair.xml
+            ${{ runner.temp }}/pair.log
+          if-no-files-found: error
+          retention-days: 14
       - if: always()
         name: Probe the Windows-only engine failures with debug logging
         shell: pwsh
@@ -71,12 +103,116 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+
+  # Additive full-suite counterpart, not a replacement for CI / Backend.
+  backend-linux-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      receipt: ${{ steps.runtime.outputs.receipt }}
+      binding: ${{ steps.runtime.outputs.binding }}
+    defaults:
+      run:
+        working-directory: backend
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11.9"
+      - name: Verify interpreter and pairing controls
+        run: |
+          python -I -c 'import sys; sys.exit(sys.version_info[:3] != (3, 11, 9))'
+          python -B tests/test_runtime_pair.py -v
+      - name: Install dependencies
+        run: |
+          python -m pip install --no-cache-dir --require-hashes -r requirements-lock-ci.txt
+          python -m pip install --no-cache-dir -r requirements-dev.txt
+          python -m pip install --no-cache-dir pytest-xdist==3.8.0 py-spy==0.4.3 uv==0.12.15
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22.22.2"
+          package-manager-cache: false
+      - name: Install TypeScript and watchdog hook
+        run: |
+          npm install --cache "$RUNNER_TEMP/pair-npm" --prefix "$RUNNER_TEMP/h03-gate-ts" typescript@6.0.3
+          mkdir -p "$RUNNER_TEMP/watchdog-faulthandler-hook" "$RUNNER_TEMP/watchdog-dumps"
+          cp ../scripts/ci_watchdog_faulthandler_hook.py "$RUNNER_TEMP/watchdog-faulthandler-hook/sitecustomize.py"
+      - name: Test
+        timeout-minutes: 50
+        run: |
+          python ../scripts/ci_backend_watchdog.py --quiet-window 360 --poll-interval 5 --hard-deadline 2700 -- pytest --tb=short -v --timeout=300 --timeout-method=thread -rs -n auto --cov --cov-report=term-missing --junitxml="$RUNNER_TEMP/pair.xml" tests/ | tee "$RUNNER_TEMP/pair.log"
+        env:
+          REDIS_URL: ""
+          NODE_PATH: ${{ runner.temp }}/h03-gate-ts/node_modules
+          PYTHONFAULTHANDLER: "1"
+          PYTHONPATH: ${{ runner.temp }}/watchdog-faulthandler-hook
+          WATCHDOG_DUMP_DIR: ${{ runner.temp }}/watchdog-dumps
+      - id: runtime
+        run: python -I ../scripts/ci/windows-container/runtime_pair.py linux "$RUNNER_TEMP/pair.log" "$RUNNER_TEMP/pair.xml"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ragapp-backend-linux-pair-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pair.xml
+            ${{ runner.temp }}/pair.log
+          if-no-files-found: error
+          retention-days: 14
+
+  backend-runtime-pair:
+    needs: [backend, backend-linux-pair]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      WINDOWS: ${{ needs.backend.outputs.receipt }}
+      LINUX: ${{ needs.backend-linux-pair.outputs.receipt }}
+      WINDOWS_RESULT: ${{ needs.backend.result }}
+      LINUX_RESULT: ${{ needs.backend-linux-pair.result }}
+      WINDOWS_BINDING: ${{ needs.backend.outputs.binding }}
+      LINUX_BINDING: ${{ needs.backend-linux-pair.outputs.binding }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ragapp-backend-win32-pair-${{ github.run_attempt }}
+          path: pair-input/win32
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ragapp-backend-linux-pair-${{ github.run_attempt }}
+          path: pair-input/linux
+      - name: Reconcile raw outcomes (regression only; no skip approvals)
+        run: python3 -I scripts/ci/windows-container/runtime_pair.py compare --regression
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ragapp-backend-outcomes-${{ github.run_attempt }}
+          path: pair-outcomes.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Require same runtime, checkout, attempt and worker IDs (not skip approval)
+        shell: bash
+        run: |
+          test "$WINDOWS_RESULT" = success
+          test "$LINUX_RESULT" = success
+          test "$WINDOWS" = "$LINUX"
+          prefix="3.11.9:$GITHUB_SHA:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:"
+          [[ "$WINDOWS" == "$prefix"* && "${WINDOWS#"$prefix"}" =~ ^[0-9a-f]{64}$ ]]
+          echo "Matched backend runtime and inventory: $WINDOWS; case outcomes require separate review"
+
   frontend:
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: github.run_attempt == '1'
+        with:
+          persist-credentials: false
+      - name: Verify Docker readiness and clear the hosted cache
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:SERVERCORE_IMAGE
       - shell: pwsh
@@ -95,19 +231,43 @@ jobs:
       - name: Run frontend coverage suite
         shell: pwsh
         run: |
-          docker run --isolation process --name ragapp-frontend ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run test:coverage
+          docker run --isolation process --name ragapp-frontend ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run test:coverage -- --maxWorkers=4 --coverage.reporter=text --coverage.reporter=json-summary
           $nativeExit = $LASTEXITCODE
-          docker cp ragapp-frontend:C:\src\coverage frontend-coverage
-          docker rm ragapp-frontend | Out-Null
-          exit $nativeExit
+          docker cp ragapp-frontend:C:\src\frontend\coverage frontend-coverage
+          $copyExit = $LASTEXITCODE
+          docker rm -f ragapp-frontend | Out-Null
+          $cleanupExit = $LASTEXITCODE
+          Write-Host "frontend_coverage_docker_exit=$nativeExit checkout=$env:GITHUB_SHA attempt=$env:GITHUB_RUN_ATTEMPT"
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($copyExit -ne 0) { exit $copyExit }
+          if ($cleanupExit -ne 0) { exit $cleanupExit }
+          if (-not (Test-Path frontend-coverage/coverage-summary.json -PathType Leaf)) { throw 'Coverage summary missing' }
       - name: Build frontend
         shell: pwsh
         run: docker run --rm --isolation process ragapp-frontend-windows C:\\Tools\\node\\npm.cmd run build
+      - name: Run complete frontend suite with isolated workers
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          docker run --isolation process --name ragapp-vitest -e CI=true ragapp-frontend-windows C:\Tools\node\npm.cmd test -- --maxWorkers=2 --reporter=default --reporter=json --outputFile.json=vitest.json
+          $nativeExit = $LASTEXITCODE
+          docker cp ragapp-vitest:C:\src\frontend\vitest.json frontend-vitest.json
+          $copyExit = $LASTEXITCODE
+          docker rm -f ragapp-vitest | Out-Null
+          $cleanupExit = $LASTEXITCODE
+          Write-Host "frontend_docker_exit=$nativeExit checkout=$env:GITHUB_SHA attempt=$env:GITHUB_RUN_ATTEMPT"
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($copyExit -ne 0) { exit $copyExit }
+          if ($cleanupExit -ne 0) { exit $cleanupExit }
+          python -I scripts/ci/windows-container/check_frontend.py frontend-vitest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ragapp-frontend-windows-receipt
-          path: frontend-coverage/
+          path: |
+            frontend-coverage/
+            frontend-vitest.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -117,8 +277,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - if: github.run_attempt == '1'
+      - name: Verify Docker readiness and clear the hosted cache
         shell: pwsh
         run: ./scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage $env:PYTHON_IMAGE
       - shell: pwsh
@@ -134,8 +295,11 @@ jobs:
           docker run --isolation process --name ragapp-quality -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=C:/src ragapp-quality-windows python scripts/ci/windows-container/run_quality.py
           $nativeExit = $LASTEXITCODE
           docker cp ragapp-quality:C:\src\quality-receipt.json quality-receipt.json
-          docker rm ragapp-quality | Out-Null
-          exit $nativeExit
+          $copyExit = $LASTEXITCODE
+          docker rm -f ragapp-quality | Out-Null
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ($copyExit -ne 0) { exit $copyExit }
+          if (-not (Test-Path quality-receipt.json -PathType Leaf)) { throw 'Quality receipt missing' }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
