@@ -45,6 +45,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import pytest
 
@@ -628,16 +629,18 @@ class TestCSRFForgery(_CSRFAdversarialBase):
 
         A real CSRF token is ASCII (``secrets.token_urlsafe``). If an attacker
         swaps an ASCII letter for a visually-identical Cyrillic homoglyph, the
-        resulting value is not a valid token. We can only exercise the
-        substitution when the issued token actually contains an 'a' (the
-        homoglyph target); otherwise the test is skipped. If httpx refuses to
+        resulting value is not a valid token. Use a fixed issuance input to
+        guarantee the substitution is exercised. If httpx refuses to
         transmit the non-ASCII header, that itself prevents the attack; if it
         is transmitted, the server must reject it with 403. Either way the
         attacker's value is never accepted as valid.
         """
-        token, _ = self.get_valid_csrf()
-        if "a" not in token:
-            self.skipTest("issued token contains no 'a' — homoglyph substitution N/A")
+        fixture_token = "aBCDEFGHIJKLMNOPQRSTUQ"
+        with patch("app.security.secrets") as token_source:
+            token_source.token_urlsafe.return_value = fixture_token
+            token, cookie = self.get_valid_csrf()
+        self.assertEqual(token, fixture_token)
+        self.assertEqual(cookie, token)
         homoglyph = token.replace("a", "\u0430")
         try:
             resp = self._register(

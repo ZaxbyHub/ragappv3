@@ -19,9 +19,7 @@ Key design decisions (addressing reviewer rejection of prior art):
 3. Uses a non-superadmin member user with a real vault_members row so the policy
    check hits the database (not the superadmin short-circuit).
 4. Target route is GET /api/tags (list_tags) which calls _require_vault_read,
-   which calls get_evaluate_policy(db) directly — NOT through FastAPI DI — so
-   the patch must be applied in app.api.routes.tags (the module where the
-   helper is called), not just in app.api.deps.
+   passing the evaluator injected via Depends(get_evaluate_policy).
 5. **Barrier is inside the get_db override** (not in _fire_requests): after
    the override acquires a connection from the bounded pool, it waits on an
    asyncio.Barrier before yielding.  This guarantees all 10 endpoint
@@ -30,7 +28,7 @@ Key design decisions (addressing reviewer rejection of prior art):
    deterministic rather than probabilistic.
 6. The barrier has a 10-second timeout so the test fails fast (rather than
    hanging forever) if a bug prevents the barrier from clearing.
-7. Phase A test: patches get_evaluate_policy in app.api.routes.tags so each
+7. Phase A test: overrides get_evaluate_policy via FastAPI DI so each
    evaluate call grabs a second connection from the same bounded pool.
    With the barrier holding all 10 connections simultaneously, the patched
    evaluator's second-connection attempt causes pool exhaustion.
@@ -52,7 +50,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Callable
-from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -333,8 +330,8 @@ class TestPreMigrationConcurrentVaultRequests(BaseConcurrentVaultRequestsTest):
     pool, each request holding 1 connection and each policy call grabbing a
     second, the pool is oversubscribed (20 > 10) and some requests fail.
 
-    This class patches get_evaluate_policy in app.api.routes.tags (where the
-    helper calls it directly) so that the evaluator grabs a second connection
+    This class overrides the registered FastAPI dependency so that the
+    evaluator grabs a second connection
     from the same pool, mimicking the pre-migration standalone pattern.
 
     The barrier is INSIDE get_db (not in _fire_requests) so that all 10
@@ -345,21 +342,11 @@ class TestPreMigrationConcurrentVaultRequests(BaseConcurrentVaultRequestsTest):
     def setUp(self):
         super().setUp()
 
-        # ------------------------------------------------------------------
-        # Patch get_evaluate_policy in app.api.routes.tags so that
-        # _require_vault_read / _require_vault_write receive a patched
-        # evaluator that opens its own pool connection.
-        #
-        # The patch is applied at module level; tags.py imports
-        # get_evaluate_policy from app.api.deps and calls it directly
-        # (not through FastAPI DI), so we must patch it in the tags module.
-        #
-        # The patched evaluator mimics the PRE-migration standalone
-        # evaluate_policy() at deps.py:724-749: it acquires a second
-        # connection from the pool, performs the permission check, and
-        # releases the connection.
-        # ------------------------------------------------------------------
-        def pre_migration_get_evaluate_policy(db: sqlite3.Connection) -> Callable:
+        # FastAPI captured the dependency when the route was registered.
+        # The endpoint still acquires its own connection via get_db.
+        self.checkout_errors = []
+
+        async def pre_migration_get_evaluate_policy() -> Callable:
             """Return an evaluator that grabs a second pool connection."""
 
             async def pre_migration_evaluate(
@@ -372,7 +359,11 @@ class TestPreMigrationConcurrentVaultRequests(BaseConcurrentVaultRequestsTest):
                 # Use max_wait_attempts=1 so pool exhaustion fails fast (one 5-second
                 # timeout = ~5s total) rather than retrying 3 times (= 15s) which
                 # would make the test appear to hang.
-                extra_conn = self._connection_pool.get_connection(max_wait_attempts=1)
+                try:
+                    extra_conn = await self._connection_pool.get_connection_async(max_wait_attempts=1)
+                except RuntimeError as exc:
+                    self.checkout_errors.append(str(exc))
+                    raise
                 try:
                     result = await _evaluate_policy(
                         extra_conn,
@@ -387,18 +378,8 @@ class TestPreMigrationConcurrentVaultRequests(BaseConcurrentVaultRequestsTest):
 
             return pre_migration_evaluate
 
-        self._patch = mock.patch(
-            "app.api.routes.tags.get_evaluate_policy",
-            side_effect=pre_migration_get_evaluate_policy,
-        )
-        self._patch.start()
+        app.dependency_overrides[get_evaluate_policy] = pre_migration_get_evaluate_policy
 
-    def tearDown(self):
-        self._patch.stop()
-        self._patch = None
-        super().tearDown()
-
-    @unittest.skip("Obsolete after DI migration: patch no longer affects code path (FastAPI DI resolves get_evaluate_policy from deps, not route module)")
     async def test_pre_migration_behaviour_causes_pool_exhaustion(self):
         """Phase A: pre-migration behaviour (second-connection-per-evaluate)
         oversubscribes the size-10 pool with 10 concurrent requests, causing
@@ -432,6 +413,12 @@ class TestPreMigrationConcurrentVaultRequests(BaseConcurrentVaultRequestsTest):
                     error_reports.append(
                         f"Request {idx} returned {response.status_code}: {response.text[:200]}"
                     )
+
+        # An unrelated 500 or a barrier timeout is not proof of exhaustion.
+        self.assertTrue(
+            any("Could not obtain a connection from the pool" in msg for msg in self.checkout_errors),
+            self.checkout_errors,
+        )
 
         # Phase A: we expect at least some failures due to pool exhaustion.
         # The pool has 10 slots. Each request holds 1 connection for the

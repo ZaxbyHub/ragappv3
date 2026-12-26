@@ -33,9 +33,12 @@ def main() -> None:
         print("DECODE_RAISED")
         traceback.print_exc()
     with tempfile.TemporaryDirectory() as d:
-        p = Path(d) / "nul.sql"
+        p = Path(d) / "binary_payload.sql"
         p.write_bytes(DATA)
-        print("READBACK_LEN", len(p.read_bytes()))
+        actual = p.read_bytes()
+        print("READBACK_LEN", len(actual))
+        if actual != DATA:
+            raise RuntimeError("SQL fixture bytes changed on disk")
         try:
             chunks = SchemaParser().parse(str(p))
             print("PARSE_OK", len(chunks))

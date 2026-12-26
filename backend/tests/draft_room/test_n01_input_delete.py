@@ -21,7 +21,6 @@ service/storage/SQLite stack (no mocks), using the harness proven by
 
 import os
 import sys
-import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -114,12 +113,13 @@ class TestN01InputDelete(DraftDeletionTestBase):
         record = self.add_input(draft.id)
         # Crash window: the file was tombstoned but the row delete never ran,
         # then a restart reconciled .trash away (age-based purge).
-        trash_dir = self.root / ".trash"
         token = self.storage.tombstone(record.storage_relpath)
-        # Give the zero-age cutoff margin for filesystem timestamp rounding.
-        old_mtime = time.time() - 60
-        os.utime(trash_dir / token, (old_mtime, old_mtime))
-        self.storage.reconcile(set(), max_age_seconds=0)
+        # Model a stale tombstone without racing the Windows filesystem clock.
+        entry = self.root / ".trash" / token
+        os.utime(entry, (1_600_000_000, 1_600_000_000))
+        counts = self.storage.reconcile(set(), max_age_seconds=0)
+        self.assertEqual(counts["trash_removed"], 1)
+        self.assertEqual(list(entry.parent.iterdir()), [])
 
         outcome = "ok"
         try:
@@ -133,6 +133,7 @@ class TestN01InputDelete(DraftDeletionTestBase):
         self.assertEqual(self.store.list_inputs(draft_id=draft.id, owner_id=1), [])
         # The reconciled tombstone is already gone; this delete must not leave a
         # new one behind either.
+        trash_dir = self.root / ".trash"
         self.assertEqual(
             list(trash_dir.iterdir()) if trash_dir.is_dir() else [], []
         )

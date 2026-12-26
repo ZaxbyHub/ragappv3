@@ -408,7 +408,7 @@ export function TranscriptPane({ className, onSessionCreated }: TranscriptPanePr
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const navigate = useNavigate();
 
-  const messageIds = useMessageIds();
+  const messageIds = useMessageIds() ?? [];
   // Selector-scoped subscriptions (issue #616): destructuring the whole
   // store re-rendered the entire transcript tree on every composer input
   // event. Actions are stable zustand references; selecting primitives
@@ -1017,7 +1017,10 @@ export function TranscriptPane({ className, onSessionCreated }: TranscriptPanePr
   // already retrieved (its sources) plus the user's question — no new
   // retrieval call, no LLM call. Only the latest exchange is offered; older
   // turns keep a stable transcript on reload.
-  const lastMessage = useMessage(messageIds.length > 0 ? messageIds[messageIds.length - 1] : "__none__");
+  const lastId = messageIds[messageIds.length - 1];
+  const lastMessage = useChatStore((s) =>
+    lastId === undefined ? undefined : s.messagesById?.[lastId]
+  );
   const followUpSuggestions = useMemo(() => {
     if (isStreaming || !lastMessage || lastMessage.role !== "assistant") return [];
     if (lastMessage.status && lastMessage.status !== "complete") return [];
