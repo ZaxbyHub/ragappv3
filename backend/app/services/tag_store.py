@@ -259,15 +259,24 @@ class TagStore:
         if not file_ids:
             return result
         placeholders = ",".join("?" * len(file_ids))
-        # See get_tags_for_document: scope each file's tags to its own vault.
+        # Scope selected tags to the file's vault and count each tag once.
         rows = self._db.execute(
-            f"""SELECT dt.file_id AS _fid, t.*,
-                      (SELECT COUNT(*) FROM document_tags dt2 WHERE dt2.tag_id = t.id)
-                          AS document_count
-                FROM tags t
-                JOIN document_tags dt ON dt.tag_id = t.id
-                JOIN files f ON f.id = dt.file_id
-                WHERE dt.file_id IN ({placeholders}) AND t.vault_id = f.vault_id
+            f"""WITH selected_tags AS (
+                    SELECT dt.file_id, dt.tag_id
+                    FROM document_tags dt
+                    JOIN tags t ON t.id = dt.tag_id
+                    JOIN files f ON f.id = dt.file_id
+                    WHERE dt.file_id IN ({placeholders}) AND t.vault_id = f.vault_id
+                ), tag_counts AS (
+                    SELECT tag_id, COUNT(*) AS document_count
+                    FROM document_tags
+                    WHERE tag_id IN (SELECT tag_id FROM selected_tags)
+                    GROUP BY tag_id
+                )
+                SELECT st.file_id AS _fid, t.*, tc.document_count
+                FROM selected_tags st
+                JOIN tags t ON t.id = st.tag_id
+                JOIN tag_counts tc ON tc.tag_id = st.tag_id
                 ORDER BY t.name COLLATE NOCASE ASC""",
             tuple(file_ids),
         ).fetchall()

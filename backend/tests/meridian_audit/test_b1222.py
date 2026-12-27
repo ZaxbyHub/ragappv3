@@ -18,8 +18,7 @@ Chosen-ceiling assumption (frozen issue contract — do not reinterpret): the
 single-document set route (PUT /api/tags/documents/{id}) carries the issue's
 stated chosen ceiling of 100 tag_ids. 100 is an assumption recorded here, not
 an implementation constant — the issue fixes this bound only as "100", and the
-repo's bulk assign route already enforces the same 100 tag ceiling via
-TagAssignRequest max_length=100 (tags.py).
+repo's bulk assign route enforces the same 100-tag ceiling in TagAssignRequest.
 """
 
 import asyncio
@@ -241,10 +240,19 @@ def test_b1222_ac01(client):
     assert resp.status_code == 200, resp.text
     assert resp.json()["assigned"] == 2
 
-    # Build the over-ceiling request: 101 valid tag_ids (2 seeded + 99 more).
-    extra_tags = [_make_tag_sql(conn, 2, f"x-{i:03d}") for i in range(99)]
+    extra_tags = [
+        _make_tag_sql(conn, 2, f"x-{i:03d}") for i in range(_DOC_SET_TAG_CEILING - 1)
+    ]
     over_ceiling = original_tags + extra_tags
-    assert len(over_ceiling) > _DOC_SET_TAG_CEILING
+    at_ceiling = over_ceiling[:-1]
+    assert len(at_ceiling) == _DOC_SET_TAG_CEILING
+    resp = test_client.put(
+        f"/api/tags/documents/{f}",
+        json={"vault_id": 2, "tag_ids": at_ceiling},
+    )
+    assert resp.status_code == 200, resp.text
+    assert {tag["id"] for tag in resp.json()["tags"]} == set(at_ceiling)
+    assert _document_tag_ids(conn, [f]) == set(at_ceiling)
 
     resp = test_client.put(
         f"/api/tags/documents/{f}",
@@ -255,8 +263,8 @@ def test_b1222_ac01(client):
     # The document's tag set is unchanged, exactly as before the request.
     resp = test_client.get(f"/api/tags/documents/{f}?vault_id=2")
     assert resp.status_code == 200, resp.text
-    assert {t["id"] for t in resp.json()["tags"]} == set(original_tags)
-    assert _document_tag_ids(conn, [f]) == set(original_tags)
+    assert {t["id"] for t in resp.json()["tags"]} == set(at_ceiling)
+    assert _document_tag_ids(conn, [f]) == set(at_ceiling)
 
 
 def test_b1222_ac02(client):
@@ -420,66 +428,80 @@ def test_b1222_ac04(client):
     assert _document_tag_ids(conn, [f]) == set(tag_ids)
 
 
-def test_b1222_ac05(harness, monkeypatch):
-    """RED at base: file absent -> file-not-found ERROR.
+    # Fail the second insert after the first appears on this same connection.
+    rollback_file = _seed_file(conn, 2, "rollback.txt")
+    conn.executescript(
+        """CREATE TEMP TRIGGER reject_second_assignment
+           BEFORE INSERT ON document_tags
+           WHEN EXISTS (SELECT 1 FROM document_tags WHERE file_id = NEW.file_id)
+           BEGIN
+               SELECT RAISE(ABORT, 'second assignment rejected');
+           END;"""
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="second assignment rejected"):
+        TagStore(conn).assign_tags(2, [rollback_file], tag_ids[:2])
+    assert not conn.in_transaction
+    conn.commit()
+    assert _document_tag_ids(conn, [rollback_file]) == set()
+    assert _document_tag_ids(conn, [f]) == set(tag_ids)
 
-    GREEN after the fix (issue #1410 AC05): a maximum-size POST /api/tags/assign
-    batch (100 files x 100 tags = 10,000 pairs) runs off the event loop and
-    reconciles the full per-pair row count.
 
-    Discrimination (AMEND, owner-authorized 2026-12-25): the observable
-    property is that the per-pair insert work runs on a worker thread, not the
-    event-loop thread. The check records the thread identity inside
-    TagStore.assign_tags and asserts it differs from the loop thread that
-    drives the ASGI app. At base the route calls assign_tags synchronously on
-    the loop thread, so the assertion is RED; after the fix the route offloads
-    via to_thread_on_connection (asyncio.to_thread outside a request scope), so
-    it is GREEN. The full 10,000-pair result is still reconciled.
-
-    This check drives the ASGI app directly with httpx.ASGITransport (plain
-    asyncio, no TestClient); it never touches production code.
-    """
+def test_b1222_ac05(harness):
+    """Serve a heartbeat during a full 1000-file by 100-tag assignment."""
     app, conn = harness
-
-    files = _seed_files_bulk(conn, 2, 100)
-    tag_ids = [_make_tag_sql(conn, 2, f"tag-{i:03d}") for i in range(100)]
-    payload = {
-        "vault_id": 2,
-        "file_ids": files,
-        "tag_ids": tag_ids,
-    }
-
-    loop_ident = threading.get_ident()
-    calls: list[int] = []
-    real_assign = TagStore.assign_tags
-
-    def _recording_assign(self, vault_id, file_ids, tag_ids):
-        calls.append(threading.get_ident())
-        return real_assign(self, vault_id, file_ids, tag_ids)
-
-    monkeypatch.setattr(TagStore, "assign_tags", _recording_assign)
+    files = _seed_files_bulk(conn, 2, _FILE_CEILING)
+    tag_ids = [_make_tag_sql(conn, 2, f"tag-{i:03d}") for i in range(_TAG_CEILING)]
+    payload = {"vault_id": 2, "file_ids": files, "tag_ids": tag_ids}
 
     async def run():
+        loop = asyncio.get_running_loop()
+        loop_thread_id = threading.get_ident()
+        insert_started = asyncio.Event()
+        resume_insert = threading.Event()
+        insert_thread_ids: list[int] = []
+
+        def pause_first_insert():
+            if insert_thread_ids:
+                return
+            insert_thread_id = threading.get_ident()
+            insert_thread_ids.append(insert_thread_id)
+            if insert_thread_id == loop_thread_id:
+                raise RuntimeError("assignment ran on the event-loop thread")
+            loop.call_soon_threadsafe(insert_started.set)
+            if not resume_insert.wait(timeout=2 * _PROBE_BOUND_SECONDS):
+                raise TimeoutError("heartbeat did not release the first insert")
+
+        conn.create_function("pause_first_insert", 0, pause_first_insert)
+        conn.executescript(
+            """CREATE TEMP TRIGGER pause_assignment
+               AFTER INSERT ON document_tags
+               BEGIN
+                   SELECT pause_first_insert();
+               END;"""
+        )
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://probe.test"
-        ) as ac:
-            # The batch (10,000 pairs) — must run off the event loop.
-            batch_resp = await asyncio.wait_for(
-                ac.post("/api/tags/assign", json=payload),
-                timeout=_RECONCILE_BOUND_SECONDS,
-            )
-            assert batch_resp.status_code == 200, batch_resp.text
-            return batch_resp.json()["assigned"]
+        async with httpx.AsyncClient(transport=transport, base_url="http://probe.test") as ac:
+            batch = asyncio.create_task(ac.post("/api/tags/assign", json=payload))
+            try:
+                await asyncio.wait_for(insert_started.wait(), timeout=_PROBE_BOUND_SECONDS)
+                heartbeat = await asyncio.wait_for(
+                    ac.get("/api/__liveness"), timeout=_PROBE_BOUND_SECONDS
+                )
+                assert heartbeat.status_code == 200
+                assert heartbeat.json() == {"ok": True}
+                assert not batch.done()
+            finally:
+                resume_insert.set()
+                response = await asyncio.wait_for(batch, timeout=_RECONCILE_BOUND_SECONDS)
+            assert insert_thread_ids and insert_thread_ids[0] != loop_thread_id
+            assert response.status_code == 200, response.text
+            return response.json()["assigned"]
 
     assigned = asyncio.run(run())
-    assert assigned == len(files) * len(tag_ids)
-    assert len(_document_tag_pairs_for(conn, files)) == len(files) * len(tag_ids)
-    # The per-pair work ran off the event-loop thread (discriminates the fix).
-    assert calls, "assign_tags never ran"
-    assert all(c != loop_ident for c in calls), (
-        "assign_tags ran on the event-loop thread — the batch was not offloaded"
-    )
+    assert assigned == _FILE_CEILING * _TAG_CEILING
+    assert _document_tag_pairs_for(conn, files) == {
+        (file_id, tag_id) for file_id in files for tag_id in tag_ids
+    }
 
 
 def _document_tag_pairs_for(conn, file_ids):
