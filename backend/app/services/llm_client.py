@@ -543,6 +543,9 @@ class LLMClient:
                 no verified control for this model.
         """
         self.base_url = (base_url or settings.ollama_chat_url).rstrip("/")
+        # A provider error can echo a prompt. Isolated callers disable this
+        # diagnostic on their own client before making any requests.
+        self.log_provider_error_bodies = True
         self.model = model or settings.chat_model
         self.api_key = api_key
         self.timeout = timeout
@@ -1289,7 +1292,8 @@ class LLMClient:
                 "status": "http_error",
                 "status_code": e.response.status_code,
             }
-            logger.debug("LLM provider error body: %s", e.response.text)
+            if self.log_provider_error_bodies:
+                logger.debug("LLM provider error body: %s", e.response.text)
             raise LLMError(
                 _summarize_provider_body(e.response.status_code, e.response.text)
             ) from e
@@ -1673,9 +1677,10 @@ class LLMClient:
                                 "model": self.model,
                                 "status": "inband_error",
                             }
-                            logger.debug(
-                                "LLM in-band stream error payload: %s", error_msg
-                            )
+                            if self.log_provider_error_bodies:
+                                logger.debug(
+                                    "LLM in-band stream error payload: %s", error_msg
+                                )
                             raise LLMError(
                                 f"in-band stream error (body_len={len(error_msg)}, "
                                 f"body_sha256={hashlib.sha256(error_msg.encode('utf-8', 'replace')).hexdigest()[:10]})"
@@ -1849,7 +1854,8 @@ class LLMClient:
                 )
             except Exception:
                 response_text = "<unable to read response>"
-            logger.debug("LLM provider error body: %s", response_text)
+            if self.log_provider_error_bodies:
+                logger.debug("LLM provider error body: %s", response_text)
             raise LLMError(
                 _summarize_provider_body(e.response.status_code, response_text)
             ) from e

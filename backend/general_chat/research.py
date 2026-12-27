@@ -10,7 +10,7 @@ import asyncio
 import ipaddress
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urldefrag, urlsplit
@@ -20,15 +20,37 @@ import httpx
 _MCP_PROTOCOL_VERSION = "2025-11-25"
 _MAX_MCP_RESPONSE_BYTES = 2 * 1024 * 1024
 _MCP_CALL_TIMEOUT_SECONDS = 20
+_CONFIG_RECHECK_INTERVAL_SECONDS = 1
 _NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _MAX_FETCH_CHARS = 8_000
+_ANSWER_PASSAGE_CHARS = 4_000
 _MAX_SEARCH_RESULTS = 7
+_MAX_PASSAGE_CHUNK_CHARS = 900
+_QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_QUERY_STOP_WORDS = frozenset(
+    """
+    a about after all also an and any are as at be because been before being
+    between both but by can could did do does during each for from had has have
+    evidence how if in into is it its may might more most of on or other our over
+    please primary source official
+    should some such than that the their them there these they this those
+    through to under using was we were what when where which who why will with
+    would you your i s
+    """.split()
+)
+_GENERIC_PERSONAL_PATH_SEGMENTS = frozenset(
+    "activity member members profile profiles share status statuses user users".split()
+)
 _TEXT_URL_RE = re.compile(r"https?://[^\s<>\])}]+", re.IGNORECASE)
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", re.IGNORECASE)
 
 
 class DonsetchError(RuntimeError):
     """A safe, bounded failure from the Donsetch MCP service."""
+
+
+class DonsetchConfigurationChanged(DonsetchError):
+    """The embedded private endpoint or its credential rotated mid-request."""
 
 
 @dataclass(frozen=True)
@@ -52,11 +74,28 @@ class FetchedPage:
 def _mcp_endpoint(value: str) -> str:
     if not isinstance(value, str) or value != value.strip():
         raise DonsetchError("Donsetch URL must be an exact absolute HTTP URL")
-    parsed = urlsplit(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise DonsetchError("Donsetch URL must be an absolute HTTP URL")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise DonsetchError("Donsetch URL cannot contain credentials or query data")
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise DonsetchError("Donsetch URL must be an absolute HTTP URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise DonsetchError("Donsetch URL cannot contain credentials or query data")
+    except (ValueError, TypeError):
+        raise DonsetchError("Donsetch URL must be a valid absolute HTTP URL") from None
+    return value
+
+
+def _validate_bearer_token(value: str | None, *, max_bytes: int = 2048) -> str:
+    """Validate a bounded header token without including it in any error."""
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str) or not value.isascii() or value != value.strip():
+        raise DonsetchError("Donsetch API key is invalid")
+    encoded = value.encode("ascii")
+    if len(encoded) > max_bytes or any(ord(char) < 0x21 or ord(char) > 0x7E for char in value):
+        raise DonsetchError("Donsetch API key is invalid")
+    if any(char in value for char in '\"\\'):
+        raise DonsetchError("Donsetch API key is invalid")
     return value
 
 
@@ -67,6 +106,8 @@ def _public_http_url(value: str) -> str | None:
         return None
     try:
         source = value.strip()
+        if len(source) > 2_000:
+            return None
         parsed = urlsplit(source)
         host = parsed.hostname
         if parsed.scheme not in {"http", "https"} or not host:
@@ -221,6 +262,96 @@ def _search_candidates(result: dict[str, Any], text: str, meta: dict[str, Any]) 
     return deduplicated
 
 
+def query_terms(text: str) -> set[str]:
+    return {
+        token
+        for token in _QUERY_TOKEN_RE.findall(text.casefold())
+        if token not in _QUERY_STOP_WORDS
+    }
+
+
+def _candidate_rank_data(
+    candidate: SearchCandidate, terms_by_query: list[set[str]]
+) -> tuple[float, list[set[str]]]:
+    title_terms = query_terms(candidate.title)
+    snippet_terms = query_terms(candidate.snippet)
+    path_terms = query_terms(urlsplit(candidate.url).path)
+    source_terms = title_terms | snippet_terms | path_terms
+    matched_by_query = [terms & source_terms for terms in terms_by_query]
+    scores: list[float] = []
+    for terms, matched in zip(terms_by_query, matched_by_query, strict=True):
+        if not terms:
+            continue
+        title_coverage = len(terms & title_terms) / len(terms)
+        snippet_coverage = len(terms & snippet_terms) / len(terms)
+        path_coverage = len(terms & path_terms) / len(terms)
+        source_coverage = len(matched) / len(terms)
+        scores.append(
+            0.55 * source_coverage
+            + 0.25 * title_coverage
+            + 0.15 * snippet_coverage
+            + 0.05 * path_coverage
+        )
+
+    score = sum(scores) / len(scores) if scores else 0.0
+    path_segments = {
+        segment.casefold() for segment in urlsplit(candidate.url).path.split("/")
+    }
+    query_term_union = set().union(*terms_by_query) if terms_by_query else set()
+    if (path_segments & _GENERIC_PERSONAL_PATH_SEGMENTS) - query_term_union:
+        score = max(0.0, score - 0.32)
+    return score, matched_by_query
+
+
+def _select_candidates(
+    candidates: Iterable[SearchCandidate], queries: list[str], limit: int
+) -> list[SearchCandidate]:
+    """Choose relevant search results while spreading coverage across query facets."""
+
+    available = list(candidates)
+    if limit <= 0 or not available:
+        return []
+    terms_by_query = [terms for query in queries if (terms := query_terms(query))]
+    if not terms_by_query:
+        return available[:limit]
+
+    ranked = [
+        (candidate, *_candidate_rank_data(candidate, terms_by_query)) for candidate in available
+    ]
+    relevant = [item for item in ranked if item[1] > 0]
+    if not relevant:
+        return available[:limit]
+
+    selected: list[SearchCandidate] = []
+    covered_by_query = [set() for _ in terms_by_query]
+    selected_hosts: set[str] = set()
+    while relevant and len(selected) < limit:
+        best_index = 0
+        best_score = -1.0
+        for index, (candidate, base_score, matched_by_query) in enumerate(relevant):
+            marginal_coverage = sum(
+                len(matched - covered) / len(terms)
+                for terms, matched, covered in zip(
+                    terms_by_query, matched_by_query, covered_by_query, strict=True
+                )
+            ) / len(terms_by_query)
+            host = (urlsplit(candidate.url).hostname or "").casefold()
+            host_novelty = 0.05 if host and host not in selected_hosts else 0.0
+            score = 0.65 * marginal_coverage + 0.35 * base_score + host_novelty
+            if score > best_score:
+                best_index = index
+                best_score = score
+
+        candidate, _base_score, matched_by_query = relevant.pop(best_index)
+        selected.append(candidate)
+        host = (urlsplit(candidate.url).hostname or "").casefold()
+        if host:
+            selected_hosts.add(host)
+        for covered, matched in zip(covered_by_query, matched_by_query, strict=True):
+            covered.update(matched)
+    return selected
+
+
 def _event_messages(body: bytes) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     normalized = body.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -249,8 +380,20 @@ class DonsetchMCPClient:
 
     _ALLOWED_TOOLS = frozenset({"web_search", "web_fetch"})
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        api_key: str | None = None,
+        config_guard: Callable[[], Awaitable[None]] | None = None,
+        call_timeout_seconds: float | None = None,
+    ) -> None:
         self.endpoint = _mcp_endpoint(base_url)
+        self.api_key = _validate_bearer_token(api_key)
+        self._config_guard = config_guard
+        self._call_timeout_seconds = (
+            _MCP_CALL_TIMEOUT_SECONDS if call_timeout_seconds is None else call_timeout_seconds
+        )
         self._http: httpx.AsyncClient | None = None
         self._session_id: str | None = None
         self._protocol_version: str | None = None
@@ -265,16 +408,22 @@ class DonsetchMCPClient:
         )
         try:
             await self._initialize()
-        except Exception:
-            await self._http.aclose()
-            self._http = None
+        except BaseException:
+            try:
+                await self._delete_session()
+            finally:
+                await self._http.aclose()
+                self._http = None
             raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         if self._http is not None:
-            await self._http.aclose()
-            self._http = None
+            try:
+                await self._delete_session()
+            finally:
+                await self._http.aclose()
+                self._http = None
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -285,13 +434,47 @@ class DonsetchMCPClient:
             headers["MCP-Session-Id"] = self._session_id
         if self._protocol_version:
             headers["MCP-Protocol-Version"] = self._protocol_version
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    async def _post(self, message: dict[str, Any], *, notification: bool = False) -> dict[str, Any] | None:
+    async def _guarded_request(self, operation: Callable[[], Awaitable[Any]]) -> Any:
+        """Keep each MCP exchange bound to the live embedded config revision."""
+        if self._config_guard is None:
+            return await operation()
+        await self._config_guard()
+        task = asyncio.create_task(operation())
+        try:
+            while not task.done():
+                done, _pending = await asyncio.wait(
+                    {task}, timeout=_CONFIG_RECHECK_INTERVAL_SECONDS
+                )
+                if not done:
+                    await self._config_guard()
+            result = await task
+            # A short request can finish between polls after a settings change.
+            await self._config_guard()
+            return result
+        except BaseException:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    async def _post(
+        self, message: dict[str, Any], *, notification: bool = False
+    ) -> dict[str, Any] | None:
+        return await self._guarded_request(
+            lambda: self._post_request(message, notification=notification)
+        )
+
+    async def _post_request(
+        self, message: dict[str, Any], *, notification: bool = False
+    ) -> dict[str, Any] | None:
         if self._http is None:
             raise DonsetchError("Donsetch client is not connected")
         try:
-            async with asyncio.timeout(_MCP_CALL_TIMEOUT_SECONDS):
+            async with asyncio.timeout(self._call_timeout_seconds):
                 async with self._http.stream(
                     "POST", self.endpoint, headers=self._headers(), json=message
                 ) as response:
@@ -341,10 +524,30 @@ class DonsetchMCPClient:
                     except json.JSONDecodeError as exc:
                         raise DonsetchError("Donsetch returned invalid MCP JSON") from exc
                     return decoded if isinstance(decoded, dict) else None
-        except TimeoutError as exc:
-            raise DonsetchError("Donsetch MCP request timed out") from exc
-        except httpx.HTTPError as exc:
-            raise DonsetchError("Donsetch MCP request was unavailable") from exc
+        except TimeoutError:
+            raise DonsetchError("Donsetch MCP request timed out") from None
+        except httpx.HTTPError:
+            raise DonsetchError("Donsetch MCP request was unavailable") from None
+
+    async def _delete_session(self) -> None:
+        if self._http is None or self._session_id is None:
+            return
+
+        async def delete() -> None:
+            if self._http is None:
+                return
+            async with self._http.stream(
+                "DELETE", self.endpoint, headers=self._headers()
+            ):
+                return
+
+        try:
+            async with asyncio.timeout(2):
+                await self._guarded_request(delete)
+        except (DonsetchError, TimeoutError, httpx.HTTPError):
+            pass
+        finally:
+            self._session_id = None
 
     async def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self._request_id += 1
@@ -361,8 +564,7 @@ class DonsetchMCPClient:
             raise DonsetchError("Donsetch returned no matching MCP response")
         error = response.get("error")
         if isinstance(error, dict):
-            code = error.get("code")
-            raise DonsetchError(f"Donsetch MCP protocol error ({code})")
+            raise DonsetchError("Donsetch MCP protocol error")
         result = response.get("result")
         if not isinstance(result, dict):
             raise DonsetchError("Donsetch returned an invalid MCP result")
@@ -393,6 +595,19 @@ class DonsetchMCPClient:
         if result.get("isError") is True:
             raise DonsetchError(f"Donsetch {name} call failed")
         return result
+
+    async def check_tools(self) -> bool:
+        """Return whether the server publishes the two pinned read-only tools."""
+        result = await self._rpc("tools/list")
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return False
+        names = {
+            item.get("name")
+            for item in tools
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        return self._ALLOWED_TOOLS <= names
 
     async def search(self, query: str) -> list[SearchCandidate]:
         """Search public web results using one bounded, typed call."""
@@ -450,20 +665,152 @@ class DonsetchMCPClient:
         return FetchedPage(str(title)[:240], final_url, markdown[:_MAX_FETCH_CHARS])
 
 
+def _passage_chunks(text: str) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    current_size = 0
+
+    def add_piece(piece: str) -> None:
+        nonlocal current, current_size
+        if current and current_size + 2 + len(piece) > _MAX_PASSAGE_CHUNK_CHARS:
+            chunks.append("\n\n".join(current))
+            current = []
+            current_size = 0
+        current.append(piece)
+        current_size += (2 if len(current) > 1 else 0) + len(piece)
+
+    for paragraph in re.split(r"\n\s*\n", text.strip()):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if len(paragraph) <= _MAX_PASSAGE_CHUNK_CHARS:
+            add_piece(paragraph)
+            continue
+
+        for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+            remaining = sentence.strip()
+            while remaining:
+                if len(remaining) > _MAX_PASSAGE_CHUNK_CHARS:
+                    split_at = remaining.rfind(" ", 0, _MAX_PASSAGE_CHUNK_CHARS + 1)
+                    split_at = split_at if split_at > 0 else _MAX_PASSAGE_CHUNK_CHARS
+                    bounded_piece = remaining[:split_at].strip()
+                    remaining = remaining[split_at:].strip()
+                else:
+                    bounded_piece = remaining
+                    remaining = ""
+                if bounded_piece:
+                    add_piece(bounded_piece)
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _select_relevant_passage(
+    text: str, queries: list[str], *, max_chars: int = _ANSWER_PASSAGE_CHARS
+) -> str:
+    """Keep short pages intact and select relevant blocks with neighboring context."""
+
+    terms_by_query = [terms for query in queries if (terms := query_terms(query))]
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars or not terms_by_query:
+        return text[:max_chars]
+
+    chunks = _passage_chunks(text)
+    ranked: list[tuple[int, float, list[set[str]]]] = []
+    for index, chunk in enumerate(chunks):
+        chunk_terms = query_terms(chunk)
+        matched_by_query = [terms & chunk_terms for terms in terms_by_query]
+        coverages = [
+            len(matched) / len(terms)
+            for terms, matched in zip(terms_by_query, matched_by_query, strict=True)
+        ]
+        if any(matched_by_query):
+            relevance = 0.6 * (sum(coverages) / len(coverages)) + 0.4 * max(coverages)
+            ranked.append((index, relevance, matched_by_query))
+    if not ranked:
+        return text[:max_chars]
+
+    selected: set[int] = set()
+    covered_by_query = [set() for _ in terms_by_query]
+
+    def selected_size(indices: set[int]) -> int:
+        ordered = sorted(indices)
+        size = sum(len(chunks[index]) for index in ordered)
+        for previous, current in zip(ordered, ordered[1:]):
+            size += 2 if current == previous + 1 else 9
+        return size
+
+    while ranked and selected_size(selected) < max_chars:
+        best_index = 0
+        best_score = -1.0
+        for index, (_chunk_index, relevance, matched_by_query) in enumerate(ranked):
+            marginal_coverage = sum(
+                len(matched - covered) / len(terms)
+                for terms, matched, covered in zip(
+                    terms_by_query, matched_by_query, covered_by_query, strict=True
+                )
+            ) / len(terms_by_query)
+            score = 0.7 * marginal_coverage + 0.3 * relevance
+            if score > best_score:
+                best_index = index
+                best_score = score
+
+        chunk_index, _relevance, matched_by_query = ranked.pop(best_index)
+        context_indices = set(selected)
+        for index in (chunk_index, chunk_index + 1, chunk_index - 1):
+            if 0 <= index < len(chunks) and selected_size(
+                context_indices | {index}
+            ) <= max_chars:
+                context_indices.add(index)
+        if chunk_index not in context_indices:
+            continue
+        selected = context_indices
+        for covered, matched in zip(covered_by_query, matched_by_query, strict=True):
+            covered.update(matched)
+
+    passages: list[str] = []
+    selected_size = 0
+    previous_index: int | None = None
+    for index in sorted(selected):
+        chunk = chunks[index]
+        separator = (
+            "\n\n"
+            if previous_index is None or index == previous_index + 1
+            else "\n\n[...]\n\n"
+        )
+        separator_size = len(separator) if passages else 0
+        remaining = max_chars - selected_size - separator_size
+        if remaining <= 0:
+            break
+        passages.append(f"{separator}{chunk[:remaining]}" if passages else chunk[:remaining])
+        selected_size += separator_size + min(len(chunk), remaining)
+        previous_index = index
+    return "\n\n".join(passages) if passages else text[:max_chars]
+
+
 async def _fetch_candidates(
     client: DonsetchMCPClient,
     candidates: list[SearchCandidate],
     *,
-    focus: str,
+    queries: list[str],
     limit: int,
 ) -> tuple[list[tuple[SearchCandidate, FetchedPage]], bool]:
-    semaphore = asyncio.Semaphore(3)
+    semaphore = asyncio.Semaphore(2)
+    focus = "; ".join(queries[:3])
 
     async def fetch_one(
         candidate: SearchCandidate,
     ) -> tuple[SearchCandidate, FetchedPage | None]:
         async with semaphore:
-            return candidate, await client.fetch(candidate.url, focus=focus)
+            page = await client.fetch(candidate.url, focus=focus)
+            if page is not None:
+                page = FetchedPage(
+                    page.title,
+                    page.url,
+                    _select_relevant_passage(page.text, queries),
+                )
+            return candidate, page
 
     tasks = [asyncio.create_task(fetch_one(candidate)) for candidate in candidates[:limit]]
     pages: list[tuple[SearchCandidate, FetchedPage]] = []
@@ -472,6 +819,8 @@ async def _fetch_candidates(
         for task in asyncio.as_completed(tasks):
             try:
                 candidate, page = await task
+            except DonsetchConfigurationChanged:
+                raise
             except DonsetchError:
                 failed = True
                 continue
@@ -484,6 +833,12 @@ async def _fetch_candidates(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    candidate_order = {
+        candidate.url.rstrip("/").casefold(): index for index, candidate in enumerate(candidates)
+    }
+    pages.sort(
+        key=lambda item: candidate_order.get(item[0].url.rstrip("/").casefold(), len(candidates))
+    )
     return pages, failed
 
 
@@ -526,6 +881,8 @@ async def run_public_research(
     donsetch_url: str,
     queries: list[str],
     deep: bool,
+    api_key: str | None = None,
+    config_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run public search with only query strings and Donsetch evidence.
 
@@ -534,24 +891,36 @@ async def run_public_research(
     public evidence signals disagreement, searches contradictory evidence.
     """
 
-    initial_queries = [" ".join(query.split())[:256] for query in queries if query.strip()]
-    initial_queries = initial_queries[:8] if deep else initial_queries[:1]
+    normalized_queries = [" ".join(query.split())[:256] for query in queries if query.strip()]
+    if not deep and len(normalized_queries) > 2:
+        raise DonsetchError("Auto research accepts at most two queries")
+    initial_queries = normalized_queries[:8] if deep else normalized_queries[:1]
+    auto_followup_query = None
+    if not deep and len(normalized_queries) > 1:
+        candidate_followup = normalized_queries[1]
+        if candidate_followup.casefold() != normalized_queries[0].casefold():
+            auto_followup_query = candidate_followup
     if not initial_queries:
         yield {"type": "warning", "text": "No safe research query was available."}
         return
 
-    read_limit = 24 if deep else 5
-    initial_read_limit = min(18, read_limit) if deep else read_limit
+    read_limit = 24 if deep else 8
+    initial_read_limit = min(18, read_limit) if deep else 5
     source_id = 0
     pages: list[tuple[SearchCandidate, FetchedPage]] = []
+    seen_final_urls: set[str] = set()
     failed = False
     try:
-        async with DonsetchMCPClient(donsetch_url) as client:
+        async with DonsetchMCPClient(
+            donsetch_url, api_key=api_key, config_guard=config_guard
+        ) as client:
             candidates_by_url: dict[str, SearchCandidate] = {}
             for query in initial_queries:
                 yield {"type": "query", "text": query}
                 try:
                     candidates = await client.search(query)
+                except DonsetchConfigurationChanged:
+                    raise
                 except DonsetchError:
                     failed = True
                     continue
@@ -559,16 +928,23 @@ async def run_public_research(
                     key = candidate.url.rstrip("/").casefold()
                     candidates_by_url.setdefault(key, candidate)
 
-            initial_candidates = list(candidates_by_url.values())[:initial_read_limit]
+            initial_candidates = _select_candidates(
+                candidates_by_url.values(), initial_queries, initial_read_limit
+            )
             if initial_candidates:
                 fetched, fetch_failed = await _fetch_candidates(
                     client,
                     initial_candidates,
-                    focus="; ".join(initial_queries[:3]),
+                    queries=initial_queries,
                     limit=initial_read_limit,
                 )
                 failed = failed or fetch_failed
                 for candidate, page in fetched:
+                    if not deep:
+                        final_key = page.url.rstrip("/").casefold()
+                        if final_key in seen_final_urls:
+                            continue
+                        seen_final_urls.add(final_key)
                     pages.append((candidate, page))
                     source_id += 1
                     yield {
@@ -589,6 +965,8 @@ async def run_public_research(
                     yield {"type": "query", "text": query}
                     try:
                         candidates = await client.search(query)
+                    except DonsetchConfigurationChanged:
+                        raise
                     except DonsetchError:
                         failed = True
                         continue
@@ -599,8 +977,10 @@ async def run_public_research(
                 if followup_candidates and remaining_reads > 0:
                     fetched, fetch_failed = await _fetch_candidates(
                         client,
-                        list(followup_candidates.values())[:remaining_reads],
-                        focus="; ".join(followups[:3]),
+                        _select_candidates(
+                            followup_candidates.values(), followups, remaining_reads
+                        ),
+                        queries=followups,
                         limit=remaining_reads,
                     )
                     failed = failed or fetch_failed
@@ -614,6 +994,51 @@ async def run_public_research(
                             "url": page.url,
                             "passage": page.text,
                         }
+            elif auto_followup_query:
+                yield {"type": "query", "text": auto_followup_query}
+                try:
+                    candidates = await client.search(auto_followup_query)
+                except DonsetchConfigurationChanged:
+                    raise
+                except DonsetchError:
+                    failed = True
+                else:
+                    seen_candidate_urls = set(candidates_by_url)
+                    seen_candidate_urls.update(seen_final_urls)
+                    followup_candidates: dict[str, SearchCandidate] = {}
+                    for candidate in candidates:
+                        key = candidate.url.rstrip("/").casefold()
+                        if key not in seen_candidate_urls:
+                            followup_candidates.setdefault(key, candidate)
+                    followup_limit = min(3, read_limit - len(pages))
+                    if followup_candidates and followup_limit > 0:
+                        fetched, fetch_failed = await _fetch_candidates(
+                            client,
+                            _select_candidates(
+                                followup_candidates.values(),
+                                [auto_followup_query],
+                                followup_limit,
+                            ),
+                            queries=[auto_followup_query],
+                            limit=followup_limit,
+                        )
+                        failed = failed or fetch_failed
+                        for candidate, page in fetched:
+                            final_key = page.url.rstrip("/").casefold()
+                            if final_key in seen_final_urls:
+                                continue
+                            seen_final_urls.add(final_key)
+                            pages.append((candidate, page))
+                            source_id += 1
+                            yield {
+                                "type": "source",
+                                "id": source_id,
+                                "title": page.title,
+                                "url": page.url,
+                                "passage": page.text,
+                            }
+    except DonsetchConfigurationChanged:
+        raise
     except DonsetchError:
         failed = True
         yield {"type": "warning", "text": "Donsetch public research is unavailable."}
