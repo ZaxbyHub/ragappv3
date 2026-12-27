@@ -5,8 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,243 identities after #1525. Windows/Linux artifacts 17858279166/17856792052 agree.
-MEMBERSHIP = "b0b3506038e021f650cf5031ac846703657509ceac3be0402b3afa7c3df2f81c"
+# 4,284 identities for #1470. Windows/Linux artifacts 17967706942/17965338763
+# agree and both suites passed all cases before the prior membership check.
+MEMBERSHIP = "ba247ea2a013d96183442f69200fb658ceebde0dca0430817349b97949dec3bb"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

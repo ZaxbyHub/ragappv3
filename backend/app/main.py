@@ -8,7 +8,6 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from slowapi.middleware import SlowAPIMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import FileResponse
@@ -31,6 +30,7 @@ from app.api.routes.errors import router as errors_router
 from app.api.routes.eval import router as eval_router
 from app.api.routes.folders import router as folders_router
 from app.api.routes.general_access import router as general_access_router
+from app.api.routes.general_bridge import router as general_bridge_router
 from app.api.routes.groups import router as groups_router
 from app.api.routes.health import router as health_router
 from app.api.routes.kms import router as kms_router
@@ -54,6 +54,7 @@ from app.api.routes.vault_members import (
 from app.api.routes.vaults import router as vaults_router
 from app.api.routes.wiki import router as wiki_router
 from app.config import settings
+from app.frontend_assets import FrontendStaticFiles
 from app.lifespan import lifespan
 from app.limiter import limiter
 from app.middleware.logging import LoggingMiddleware
@@ -85,8 +86,7 @@ logger.info(
 # literal both REFUSE TO START, so nothing can be warned about at runtime
 # there. Under USERS_ENABLED=True the published literal is deliberately
 # permitted as the required bootstrap/first-admin credential (config.py
-# decision record, issue #1001 Item A) — that is the one reachable corner,
-# and the warning below targets exactly it.
+# decision record, issue #1001 Item A). Only that case warrants a warning.
 if settings.users_enabled and settings.admin_secret_token == "admin-secret-token":
     logger.warning(
         "SECURITY WARNING: admin_secret_token is still the published "
@@ -235,6 +235,7 @@ app.include_router(email_router, prefix="/api")
 app.include_router(eval_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(general_access_router, prefix="/api")
+app.include_router(general_bridge_router, prefix="/api")
 app.include_router(users_router, prefix="/api")
 app.include_router(vault_members_router, prefix="/api")
 app.include_router(vault_group_access_router, prefix="/api")
@@ -303,7 +304,7 @@ if static_dir.exists():
         # Mount assets only (without html=True to avoid catch-all behavior)
         app.mount(
             "/assets",
-            StaticFiles(directory=str(static_dir / "assets"), html=False),
+            FrontendStaticFiles(directory=str(static_dir / "assets"), html=False),
             name="assets",
         )
         logger.info(f"Static files mounted successfully from {static_dir}")

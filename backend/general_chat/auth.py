@@ -6,6 +6,12 @@ import socket
 from fastapi import HTTPException, Request
 
 from .config import settings
+from .readiness import embedded
+
+
+class AuthorizationUnavailable(HTTPException):
+    def __init__(self):
+        super().__init__(503, "Sign-in unavailable")
 
 
 def read_grant(digest: bytes):
@@ -23,17 +29,21 @@ def current_user(request: Request) -> str:
         raise HTTPException(401, "Open General Chat from Meridian")
     if not settings.configured():
         raise HTTPException(503, "General Chat is not configured")
+    digest = hashlib.sha256(token.encode("ascii")).digest()
     try:
-        row = read_grant(hashlib.sha256(token.encode()).digest())
+        row = read_grant(digest)
     except (OSError, ValueError) as exc:
-        raise HTTPException(503, "Sign-in unavailable") from exc
+        raise AuthorizationUnavailable() from exc
     if row is None:
         raise HTTPException(401, "Reopen General Chat from Meridian")
     if (not isinstance(row, list) or len(row) != 2
             or not all(isinstance(value, str) for value in row) or not row[0].strip()):
-        raise HTTPException(503, "Sign-in unavailable")
+        raise AuthorizationUnavailable()
     subject, endpoint = row
-    if endpoint and endpoint not in settings.endpoints:
+    # Embedded grants carry only an opaque settings revision. The worker
+    # matches it against live settings before accepting each research job.
+    if endpoint and not embedded() and endpoint not in settings.endpoints:
         raise HTTPException(503, "Research endpoint unavailable")
     request.state.donsetch_url = endpoint
+    request.state.grant_digest = digest.hex()
     return subject

@@ -66,5 +66,17 @@
   ["tests.test_skill_plan_consult_gate", "test_round_six_alone_is_not_yet_a_failure", "require-bash", "pytest.skip", "no POSIX bash available; the trace-check gate is a shell script"],
   ["tests.test_skill_review_contract_supplemental", "test_review_initializer_prints_a_posix_path_with_a_non_utf8_byte", "platform", "pytest.skip", "POSIX filenames can contain non-UTF-8 bytes"],
   ["tests.test_token_accounting.TestCountTokensSamples", "test_tiktoken_ratio_when_usable", "toolchain", "pytest.skip", "tiktoken not installed in this environment"],
-  ["tests.test_vault_group_access_routes.TestGrantVaultGroupAccessCrossOrg", "test_allows_null_org_id_group_assigned_to_any_vault", "strict-xfail", "pytest.xfail", "groups.org_id is NOT NULL in the production schema; a null-org-id group cannot be created"]
+  ["tests.test_vault_group_access_routes.TestGrantVaultGroupAccessCrossOrg", "test_allows_null_org_id_group_assigned_to_any_vault", "strict-xfail", "pytest.xfail", "groups.org_id is NOT NULL in the production schema; a null-org-id group cannot be created"],
+  ["tests.test_general_access", "test_private_socket_starts_and_stops_under_uvloop", "platform", "pytest.skip", "could not import 'uvloop': No module named 'uvloop'"],
+  ["tests.test_general_embedded", "test_failed_grant_monitor_does_not_skip_socket_cleanup", "platform", "pytest.skip", "Linux container sockets"],
+  ["tests.test_general_embedded", "test_private_worker_socket_tracks_live_settings", "platform", "pytest.skip", "Linux container sockets"],
+  ["tests.test_general_embedded_compose", "test_web_ready_uses_worker_socket_and_live_config_revision[empty-endpoint-discovers-config]", "platform", "pytest.skip", "Private config socket requires Unix-domain socket support"],
+  ["tests.test_general_embedded_compose", "test_web_ready_uses_worker_socket_and_live_config_revision[stale-revision]", "platform", "pytest.skip", "Private config socket requires Unix-domain socket support"],
+  ["tests.test_general_embedded_compose", "test_web_ready_uses_worker_socket_and_live_config_revision[matching-revision]", "platform", "pytest.skip", "Private config socket requires Unix-domain socket support"],
+  ["tests.test_general_model_roundtrip", "test_live_grant_to_existing_model_clients", "platform", "pytest.skip", "Linux container sockets"],
+  ["tests.test_general_model_roundtrip", "test_auto_followup_with_history_file_and_reasoning_budget[Instant]", "platform", "pytest.skip", "Linux container sockets"],
+  ["tests.test_general_model_roundtrip", "test_auto_followup_with_history_file_and_reasoning_budget[Thinking]", "platform", "pytest.skip", "Linux container sockets"],
+  ["tests.test_general_worker", "test_worker_test_checks_supported_tools_for_matching_revision", "platform", "pytest.skip", "Private config socket requires Unix-domain sockets"],
+  ["tests.test_general_worker", "test_worker_ready_reads_live_config_without_mcp_calls", "platform", "pytest.skip", "Private config socket requires Unix-domain sockets"],
+  ["tests.test_general_worker", "test_research_job_requires_revision_and_redacts_private_key", "platform", "pytest.skip", "Private config socket requires Unix-domain sockets"]
 ]

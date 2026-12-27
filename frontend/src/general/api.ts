@@ -12,6 +12,8 @@ export class GeneralChatApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
+    readonly path?: string,
   ) {
     super(message)
     this.name = 'GeneralChatApiError'
@@ -19,33 +21,40 @@ export class GeneralChatApiError extends Error {
 }
 
 export class GeneralChatApi implements GeneralChatClient {
-  constructor(private readonly token: string) {}
+  constructor(private readonly token: string, private readonly baseUrl = '/api/general') {}
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await fetch(`/api/general${path}`, {
+    const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
       headers: {
         Authorization: `Bearer ${this.token}`,
         ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
         ...init.headers,
       },
     })
-    if (!response.ok) throw await this.toApiError(response)
+    if (!response.ok) throw await this.toApiError(response, path)
     if (response.status === 204) return undefined as T
     return (await response.json()) as T
   }
 
-  private async toApiError(response: Response): Promise<GeneralChatApiError> {
+  private async toApiError(response: Response, path: string): Promise<GeneralChatApiError> {
     let message = `General Chat request failed (${response.status}).`
-    try {
-      const payload = (await response.json()) as { detail?: unknown; message?: unknown }
-      if (typeof payload.detail === 'string') message = payload.detail
-      else if (typeof payload.message === 'string') message = payload.message
-    } catch {
-      // Keep a bounded, useful message when the server returns a non-JSON error.
+    let code: string | undefined
+    const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? ''
+    if (contentType === 'application/json' || contentType.endsWith('+json')) {
+      try {
+        const payload = (await response.json()) as { code?: unknown; detail?: unknown; message?: unknown }
+        if (typeof payload.detail === 'string') message = payload.detail
+        else if (typeof payload.message === 'string') message = payload.message
+        if (typeof payload.code === 'string') code = payload.code
+      } catch {
+        // Keep a bounded, useful message when the server returns malformed JSON.
+      }
     }
-    return new GeneralChatApiError(message, response.status)
+    return new GeneralChatApiError(message, response.status, code, path)
   }
 
   getConfig(signal?: AbortSignal): Promise<GeneralConfig> {
@@ -66,6 +75,10 @@ export class GeneralChatApi implements GeneralChatClient {
 
   deleteThread(id: string, signal?: AbortSignal): Promise<void> {
     return this.request(`/threads/${encodeURIComponent(id)}`, { method: 'DELETE', signal })
+  }
+
+  setMode(id: string, mode: GeneralMode): Promise<{ mode: GeneralMode }> {
+    return this.request(`/threads/${encodeURIComponent(id)}/mode`, { method: 'POST', body: JSON.stringify({ mode }) })
   }
 
   async uploadFile(id: string, file: File): Promise<GeneralFile> {
@@ -94,9 +107,12 @@ export class GeneralChatApi implements GeneralChatClient {
     signal: AbortSignal,
     onEvent: (event: GeneralTurnEvent) => void,
   ): Promise<void> {
-    const response = await fetch(`/api/general/threads/${encodeURIComponent(id)}/turn`, {
+    const path = `/threads/${encodeURIComponent(id)}/turn`
+    const response = await fetch(`${this.baseUrl}${path}`, {
       method: 'POST',
       credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
       headers: {
         Authorization: `Bearer ${this.token}`,
         'Content-Type': 'application/json',
@@ -105,7 +121,7 @@ export class GeneralChatApi implements GeneralChatClient {
       body: JSON.stringify(input),
       signal,
     })
-    if (!response.ok) throw await this.toApiError(response)
+    if (!response.ok) throw await this.toApiError(response, path)
     if (!response.body) throw new GeneralChatApiError('The response stream is unavailable.', response.status)
 
     const reader = response.body.getReader()
@@ -147,4 +163,8 @@ export class GeneralChatApi implements GeneralChatClient {
       reader.releaseLock()
     }
   }
+}
+
+export function createGeneralChatClient(token: string, baseUrl = '/api/general'): GeneralChatClient {
+  return new GeneralChatApi(token, baseUrl.replace(/\/$/, ''))
 }
