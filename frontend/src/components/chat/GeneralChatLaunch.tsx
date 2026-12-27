@@ -12,8 +12,8 @@ export function GeneralChatLaunch() {
     const controller = new AbortController();
     async function check() {
       try {
-        const { data } = await apiClient.get("/general-chat/capabilities", { signal: controller.signal });
-        if (!controller.signal.aborted) setEnabled(data?.enabled === true);
+        const { data } = await apiClient.get("/general-chat/capabilities", { signal: controller.signal, params: { discovery: true } });
+        if (!controller.signal.aborted) setEnabled(data?.enabled === true && data?.embedded !== true);
       } catch {
         // Older or unavailable servers do not advertise this optional workspace.
       }

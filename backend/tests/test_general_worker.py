@@ -1,4 +1,5 @@
 """Cross-process research transport and isolation contract."""
+
 import ast
 import asyncio
 import json
@@ -7,12 +8,14 @@ from pathlib import Path
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from general_chat import research_client, worker
 from general_chat.research import FetchedPage
 
 ENDPOINT = "http://donsetch:8081/mcp"
+REVISION = "0123456789abcdef0123456789abcdef"
+OTHER_REVISION = "fedcba9876543210fedcba9876543210"
+API_KEY = "embedded-worker-secret"
 
 
 def test_isolated_service_never_imports_meridian():
@@ -24,19 +27,164 @@ def test_isolated_service_never_imports_meridian():
                 assert all(alias.name.split(".")[0] != "app" for alias in node.names), path
 
 
-def test_research_job_rejects_extra_fields_and_unapproved_destinations(monkeypatch):
+async def _serve_private_config(monkeypatch, tmp_path, config):
+    socket_path = tmp_path / "donsetch-config.sock"
+    reads = []
+
+    async def handle(_reader, writer):
+        reads.append(None)
+        writer.write(json.dumps(config).encode("utf-8") + b"\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_unix_server(handle, path=str(socket_path))
+    monkeypatch.setattr(worker, "PRIVATE_CONFIG_SOCKET", socket_path)
+    return server, socket_path, reads
+
+
+async def _post_worker(path, body):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker.app), base_url="http://worker"
+    ) as client:
+        return await client.post(path, json=body)
+
+
+@pytest.mark.asyncio
+async def test_research_job_rejects_extra_fields_and_unapproved_destinations(monkeypatch):
+    monkeypatch.delenv("GENERAL_CHAT_EMBEDDED", raising=False)
     monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", ENDPOINT)
     job = {"endpoint": ENDPOINT, "queries": ["laptop price"], "deep": False}
-    with TestClient(worker.app) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker.app), base_url="http://worker"
+    ) as client:
         for field in ("history", "files", "vault_id", "actions", "user_id"):
-            result = client.post("/research", json={**job, field: "private"})
+            result = await client.post("/research", json={**job, field: "private"})
             assert result.status_code == 422
-        result = client.post("/research", json={**job, "endpoint": "https://other.example/mcp"})
-        assert result.status_code == 403
+        result = await client.post(
+            "/research", json={**job, "endpoint": "https://other.example/mcp"}
+        )
+    assert result.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Private config socket requires Unix-domain sockets")
+async def test_worker_ready_reads_live_config_without_mcp_calls(monkeypatch, tmp_path):
+    config = {"endpoint": ENDPOINT, "api_key": API_KEY, "revision": REVISION}
+    server, socket_path, reads = await _serve_private_config(monkeypatch, tmp_path, config)
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+
+    async def no_mcp_calls(*_args, **_kwargs):
+        raise AssertionError("readiness must not call Donsetch")
+
+    monkeypatch.setattr(worker, "_probe_tools", no_mcp_calls)
+    try:
+        discovered = await _post_worker("/ready", {"endpoint": ""})
+        matching = await _post_worker("/ready", {"endpoint": REVISION})
+        stale = await _post_worker("/ready", {"endpoint": OTHER_REVISION})
+        config["revision"] = OTHER_REVISION
+        rotated = await _post_worker("/ready", {"endpoint": REVISION})
+    finally:
+        server.close()
+        await server.wait_closed()
+        socket_path.unlink(missing_ok=True)
+
+    assert [discovered.status_code, matching.status_code, stale.status_code, rotated.status_code] == [
+        204,
+        204,
+        503,
+        503,
+    ]
+    assert len(reads) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Private config socket requires Unix-domain sockets")
+async def test_worker_test_checks_supported_tools_for_matching_revision(monkeypatch, tmp_path):
+    config = {"endpoint": ENDPOINT, "api_key": API_KEY, "revision": REVISION}
+    server, socket_path, reads = await _serve_private_config(monkeypatch, tmp_path, config)
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    calls = []
+
+    async def supported_tools(current, *, embedded):
+        calls.append((current, embedded))
+        return True
+
+    monkeypatch.setattr(worker, "_probe_tools", supported_tools)
+    try:
+        matching = await _post_worker("/test", {"endpoint": REVISION})
+        actual_url = await _post_worker("/test", {"endpoint": ENDPOINT})
+        stale = await _post_worker("/test", {"endpoint": OTHER_REVISION})
+        empty = await _post_worker("/test", {"endpoint": ""})
+        assert matching.status_code == 204
+        assert actual_url.status_code == 503
+        assert stale.status_code == 503
+        assert empty.status_code == 422
+        assert calls == [(worker.PrivateConfig(ENDPOINT, API_KEY, REVISION), True)]
+        assert len(reads) == 3
+
+        async def unsupported_tools(_current, *, embedded):
+            return False
+
+        monkeypatch.setattr(worker, "_probe_tools", unsupported_tools)
+        unsupported = await _post_worker("/test", {"endpoint": REVISION})
+        assert unsupported.status_code == 503
+        assert API_KEY.encode() not in unsupported.content
+    finally:
+        server.close()
+        await server.wait_closed()
+        socket_path.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Private config socket requires Unix-domain sockets")
+async def test_research_job_requires_revision_and_redacts_private_key(monkeypatch, tmp_path):
+    config = {"endpoint": ENDPOINT, "api_key": API_KEY, "revision": REVISION}
+    server, socket_path, _reads = await _serve_private_config(monkeypatch, tmp_path, config)
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", "http://other.example/mcp")
+    monkeypatch.setenv("GENERAL_CHAT_APPROVED_MCP_ENDPOINT", "http://also-other.example/mcp")
+    seen = []
+
+    async def fake_research(**kwargs):
+        seen.append(kwargs)
+        page = FetchedPage("Report", "https://example.org/", API_KEY)
+        yield {"type": "source", "id": 1, "title": page.title, "url": page.url, "passage": page.text}
+
+    monkeypatch.setattr(worker, "run_public_research", fake_research)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=worker.app), base_url="http://worker"
+        ) as client:
+            job = {"endpoint": REVISION, "queries": ["public warranty"], "deep": False}
+            for field in ("history", "files", "vault_id", "actions", "user_id", "api_key"):
+                value = API_KEY if field == "api_key" else "private"
+                result = await client.post("/research", json={**job, field: value})
+                assert result.status_code == 422
+                assert API_KEY.encode() not in result.content
+            bad_revision = await client.post(
+                "/research", json={**job, "endpoint": ENDPOINT}
+            )
+            assert bad_revision.status_code == 403
+            result = await client.post("/research", json=job)
+    finally:
+        server.close()
+        await server.wait_closed()
+        socket_path.unlink(missing_ok=True)
+
+    assert result.status_code == 200
+    assert API_KEY.encode() not in result.content
+    assert b"[redacted]" in result.content
+    assert len(seen) == 1
+    assert seen[0]["donsetch_url"] == ENDPOINT
+    assert seen[0]["api_key"] == API_KEY
+    assert seen[0]["queries"] == ["public warranty"]
+    assert callable(seen[0]["config_guard"])
 
 
 @pytest.mark.asyncio
 async def test_worker_transport_round_trip(monkeypatch):
+    monkeypatch.delenv("GENERAL_CHAT_EMBEDDED", raising=False)
     monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", ENDPOINT)
     seen = []
 
@@ -56,12 +204,16 @@ async def test_worker_transport_round_trip(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kw: httpx.ASGITransport(app=worker.app))
     job = {"donsetch_url": ENDPOINT, "queries": ["laptop price"], "deep": False}
     events = [event async for event in research_client.run_public_research(**job)]
-    assert seen == [job]
+
+    assert seen[0]["donsetch_url"] == ENDPOINT
+    assert seen[0]["api_key"] == ""
+    assert seen[0]["config_guard"] is None
     assert events[1]["_page"].text == "Reviewed evidence"
 
 
 @pytest.mark.asyncio
 async def test_worker_transport_enforces_response_size_limit(monkeypatch):
+    monkeypatch.delenv("GENERAL_CHAT_EMBEDDED", raising=False)
     monkeypatch.setenv("GENERAL_CHAT_MCP_ENDPOINTS", ENDPOINT)
 
     async def oversized_research(**_kwargs):
@@ -120,7 +272,7 @@ async def test_research_client_uses_real_uds_and_maps_transport_errors(
         reason = "OK" if status == 200 else "Forbidden"
         response_headers = (
             f"HTTP/1.1 {status} {reason}\r\n"
-            f"Content-Type: application/x-ndjson\r\n"
+            "Content-Type: application/x-ndjson\r\n"
             f"Content-Length: {len(body)}\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii")

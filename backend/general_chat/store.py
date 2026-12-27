@@ -140,6 +140,15 @@ class GeneralStore:
         assert row is not None
         return self._thread_dict(row)
 
+    def set_mode(self, owner: str, thread_id: str, mode: str) -> bool:
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._expire_threads(conn, int(time.time()))
+            return conn.execute(
+                "UPDATE threads SET mode = ? WHERE owner = ? AND id = ?",
+                (mode, owner, thread_id),
+            ).rowcount == 1
+
     def get_thread(self, owner: str, thread_id: str) -> dict[str, Any] | None:
         now = int(time.time())
         with self._connection() as conn:

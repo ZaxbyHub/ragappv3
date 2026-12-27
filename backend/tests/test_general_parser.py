@@ -10,7 +10,7 @@ def test_pdf_worker_extracts_real_table_and_rejects_invalid_and_scanned_files():
     with TestClient(app) as client:
         url = "/extract?name=table.pdf"
         table = client.post(url, content=(fixtures / "sample_table.pdf").read_bytes())
-        assert table.status_code == 200
+        assert table.status_code == 200, table.json().get("detail")
         assert "Widget" in table.json()["text"]
         assert client.post(url, content=b"not a PDF").status_code == 415
         scanned = client.post(url, content=(fixtures / "scanned_page.pdf").read_bytes())
