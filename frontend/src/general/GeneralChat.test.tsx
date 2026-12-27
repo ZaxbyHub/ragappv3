@@ -86,6 +86,34 @@ describe('General Chat isolated workspace', () => {
     expect(screen.getByLabelText('Message General Chat')).toHaveValue('Research this topic')
   })
 
+  it('keeps an edited plan during temporary web unavailability', async () => {
+    const available = { models: ['local-llama'], web_available: true }
+    const getConfig = vi.fn().mockResolvedValue(available)
+    const api = makeClient({ getConfig })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'A space to think out loud' })
+    const mode = screen.getByLabelText('Web research mode')
+    fireEvent.change(mode, { target: { value: 'deep' } })
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'Research this topic' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    const plan = await screen.findByLabelText('Edit research plan')
+    fireEvent.change(plan, { target: { value: 'Search official sources only' } })
+
+    getConfig.mockResolvedValue({ ...available, web_available: false })
+    fireEvent(window, new Event('focus'))
+    const start = screen.getByRole('button', { name: 'Start research' })
+    await waitFor(() => expect(start).toBeDisabled())
+    expect(plan).toHaveValue('Search official sources only')
+    expect(mode).toHaveValue('deep')
+    expect(api.turn).not.toHaveBeenCalled()
+
+    getConfig.mockResolvedValue(available)
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => expect(start).toBeEnabled())
+    expect(plan).toHaveValue('Search official sources only')
+  })
+
   it('clears a transcript when the relay reports authorization unavailable', async () => {
     const reopen = vi.fn()
     const thread = makeThread()
@@ -119,7 +147,7 @@ describe('General Chat isolated workspace', () => {
 
     fireEvent.focus(window)
     await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Connection interrupted. Reconnecting'))
+    expect(await screen.findByText('Connection interrupted. Reconnecting…')).toHaveAttribute('role', 'status')
     fireEvent.focus(window)
     await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(3))
 
@@ -127,7 +155,7 @@ describe('General Chat isolated workspace', () => {
     expect(composer).toHaveValue('Research this carefully')
     expect(planEditor).toHaveValue('Keep this edited plan.')
     expect(screen.getByText('Saved conversation')).toBeVisible()
-    expect(screen.getByRole('status')).toHaveTextContent('Connection interrupted. Reconnecting')
+    expect(screen.getByText('Connection interrupted. Reconnecting…')).toHaveAttribute('role', 'status')
   })
 
   it('expires when the config endpoint is missing', async () => {
@@ -641,6 +669,7 @@ describe('General Chat isolated workspace', () => {
     height += 100
     act(() => emit({ type: 'delta', text: 'First part' }))
     expect(transcript).toHaveTextContent('First part')
+    expect(screen.queryByText('Response complete.')).not.toBeInTheDocument()
     expect(transcript.scrollTop).toBe(200)
     transcript.scrollTop = 780
     fireEvent.scroll(transcript)
@@ -653,6 +682,7 @@ describe('General Chat isolated workspace', () => {
       finish()
     })
     expect(status).not.toBeInTheDocument()
+    expect(screen.getByText('Response complete.')).toHaveAttribute('role', 'status')
   })
 
   it('returns focus to the composer after stopping a response', async () => {

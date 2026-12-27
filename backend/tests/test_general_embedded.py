@@ -1,5 +1,6 @@
 """Meridian's fixed, grant-only socket transport and embedded readiness gates."""
 import asyncio
+import hashlib
 import json
 from threading import Event as ThreadEvent
 from types import SimpleNamespace
@@ -465,6 +466,37 @@ def test_admin_probe_uses_only_saved_endpoint_and_sanitizes_failure(embedded, mo
         monkeypatch.setattr(settings, "donsetch_url", "")
         assert client.post(path).status_code == 409
         assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(asyncio, "start_unix_server"), reason="Linux container sockets")
+async def test_failed_grant_monitor_does_not_skip_socket_cleanup(embedded, monkeypatch, tmp_path):
+    from app import general_inference
+
+    monkeypatch.setattr(general_access, "DONSETCH_SOCKET", tmp_path / "config.sock")
+    grant_path = tmp_path / "grants.sock"
+    failed = asyncio.Event()
+    original_stop_inference = general_inference.stop_inference
+
+    async def stop_inference(server, path):
+        if not failed.is_set():
+            failed.set()
+            raise PermissionError("simulated monitor error")
+        await original_stop_inference(server, path)
+
+    monkeypatch.setattr(general_inference, "stop_inference", stop_inference)
+    with pytest.raises(PermissionError, match="simulated monitor error"):
+        async with general_access.serve_grants():
+            assert grant_path.is_socket()
+            token = general_access.issue(41, "", general_access.generation())
+            monkeypatch.setattr(settings, "general_chat_enabled", False)
+            await asyncio.wait_for(failed.wait(), 5)
+
+    assert not grant_path.exists()
+    assert not (tmp_path / "inference.sock").exists()
+    assert not (tmp_path / "config.sock").exists()
+    assert token is not None
+    assert general_access.resolve_grant(hashlib.sha256(token.encode()).digest()) is None
 
 
 @pytest.mark.asyncio

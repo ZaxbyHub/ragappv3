@@ -430,6 +430,10 @@ jobs:
               - docker-compose.general-chat.yml
               - docker-compose.general-chat-embedded.yml
               - backend/general_chat/**
+              - backend/app/general_access.py
+              - backend/app/general_inference.py
+              - backend/app/lifespan.py
+              - backend/app/main.py
               - frontend/general.html
               - frontend/src/general/**
               - .github/workflows/ci.yml

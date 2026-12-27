@@ -95,7 +95,8 @@ _ADDRESS_RE = re.compile(
     re.IGNORECASE,
 )
 _LOCAL_ONLY_RE = re.compile(
-    r"\b(?:web\s+off|(?:no|without)\s+(?:(?:the\s+)?web|(?:online\s+)?research)|"
+    r"\b(?:web\s+off|(?:no|without)\s+(?:(?:the\s+)?(?:web|internet)|(?:online\s+)?research)|"
+    r"keep\s+(?:this|it)\s+offline|(?:do\s+not|don['’]t)\s+look\s+online|"
     r"(?:do\s+not|don['’]t)\s+(?:search|research|browse|use\s+(?:the\s+)?web)|"
     r"only\s+(?:use|from|answer\s+from|rely\s+on)\s+(?:the\s+)?"
     r"(?:attached|supplied|provided|uploaded|these)\s+(?:files?|material|sources?)|"
@@ -116,8 +117,14 @@ _PUBLIC_LOOKUP_RE = re.compile(
 )
 
 
-def _explicit_public_lookup_requested(message: str) -> bool:
+def _explicit_public_lookup_requested(message: str, *, file_local: bool = False) -> bool:
     normalized = unicodedata.normalize("NFKC", message)
+    if file_local:
+        normalized = re.sub(
+            r"\b(?:cite|citations?|references?|current(?:ly)?|latest|most\s+recent|"
+            r"up[- ]to[- ]date|as\s+of\s+(?:today|now))\b",
+            "", normalized, flags=re.IGNORECASE,
+        )
     return bool(_PUBLIC_LOOKUP_RE.search(normalized)) and not bool(_LOCAL_ONLY_RE.search(normalized))
 
 _GREETING = re.compile(
@@ -888,9 +895,13 @@ async def run_turn(
         unicodedata.normalize("NFKC", message).strip().casefold()
     )
     local_only = bool(_LOCAL_ONLY_RE.search(unicodedata.normalize("NFKC", message)))
-    explicit_public_lookup = _explicit_public_lookup_requested(message)
+    file_local = bool(files) and bool(re.search(
+        r"\b(?:attachments?|attached|files?|documents?|uploaded|supplied|provided)\b",
+        message, re.IGNORECASE,
+    ))
+    explicit_public_lookup = _explicit_public_lookup_requested(message, file_local=file_local)
     verification_required = (
-        (explicit_public_lookup or normalized_mode == "deep")
+        explicit_public_lookup
         and normalized_mode != "off"
         and not greeting
         and not local_only
@@ -899,8 +910,7 @@ async def run_turn(
         should_research = False
     elif normalized_mode == "deep" and not plan.strip():
         yield {"type": "warning", "text": "A confirmed research plan is required; answering without web research."}
-        if verification_required:
-            research_failed = True
+        verification_required = False
     else:
         try:
             if plan.strip():
@@ -916,7 +926,10 @@ async def run_turn(
                     grant_digest=grant_digest,
                 )
             planned_research, raw_queries = _parse_plan(plan_text)
-            verification_required = verification_required or planned_research
+            verification_required = (
+                planned_research if normalized_mode == "deep"
+                else verification_required or planned_research
+            )
             should_research = planned_research
 
             def select(queries: list[str]) -> list[str]:
@@ -1114,9 +1127,14 @@ async def run_turn(
         # Remove it before checking evidence, and retain the final guard across
         # any joins created by the citation and grounding filters.
         pre_grounding = privacy.stream() if grounding else None
+        received_content = False
 
         def visible(text: str, *, final: bool = False) -> str:
+            nonlocal received_content
             text = think_filter.feed(text, final=final)
+            received_content = received_content or bool(text.strip())
+            if final and claims is not None and not received_content:
+                raise ValueError("local model returned an empty completion")
             if claims is not None:
                 text = claims.feed(text, final=final)
             text = citation_filter.feed(text, final=final)

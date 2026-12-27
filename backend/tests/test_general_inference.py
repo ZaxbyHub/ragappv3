@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import struct
 from contextlib import asynccontextmanager
 
 import pytest
@@ -56,6 +57,42 @@ class Writer:
 def request(op="answer", model="Thinking"):
     return {"op": op, "digest": "ab" * 32, "model": model,
             "messages": [{"role": "user", "content": "hello"}]}
+
+
+@pytest.mark.parametrize("peer", ["foreign", "missing", "error"])
+def test_private_sockets_reject_unverified_linux_peers(monkeypatch, peer):
+    from app.general_access import _donsetch_config
+
+    monkeypatch.setattr(inference.socket, "SO_PEERCRED", 17, raising=False)
+    monkeypatch.setattr(inference.os, "getuid", lambda: 1000, raising=False)
+
+    class PeerSocket:
+        def getsockopt(self, level, option, size):
+            assert (level, option, size) == (inference.socket.SOL_SOCKET, 17, 12)
+            if peer == "error":
+                raise OSError("peer credentials unavailable")
+            return struct.pack("3i", 42, 1001, 1001)
+
+    class UnverifiedWriter(Writer):
+        def get_extra_info(self, name):
+            assert name == "socket"
+            return None if peer == "missing" else PeerSocket()
+
+        def close(self):
+            self.closed = True
+
+    class UnreadableRequest:
+        async def readline(self):
+            pytest.fail("Unverified peers must be denied before request parsing")
+
+    async def check():
+        for handler in (inference.handle_inference, _donsetch_config):
+            writer = UnverifiedWriter()
+            assert not inference._peer_allowed(writer)
+            await handler(UnreadableRequest(), writer)
+            assert writer.closed and writer.frames == []
+
+    asyncio.run(check())
 
 
 async def invoke(payload):

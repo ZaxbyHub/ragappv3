@@ -193,6 +193,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [savingMode, setSavingMode] = useState(false)
   const [error, setError] = useState('')
   const [progress, setProgress] = useState('')
+  const [responseComplete, setResponseComplete] = useState(false)
   const [pendingPlan, setPendingPlan] = useState<PendingPlan | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [mobileViewport, setMobileViewport] = useState(false)
@@ -274,6 +275,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     setPendingPlan(null)
     setError('')
     setProgress('')
+    setResponseComplete(false)
     setSidebarOpen(false)
     setSending(false)
     setPlanning(false)
@@ -355,10 +357,6 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         if (!active) return
         setReconnecting(false)
         setConfig(next)
-        if (!next.web_available) {
-          setMode('off')
-          setPendingPlan(null)
-        }
       }).catch((error: unknown) => {
         if (!active) return
         if (isAuthorizationFailure(error)) expireSession()
@@ -543,6 +541,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     event.preventDefault()
     const message = draft.trim()
     if (!message || sending || planning || uploading || savingMode) return
+    if (!config?.web_available && mode !== 'off') {
+      setError('Web research is unavailable right now. Choose Web off or try again later.')
+      return
+    }
     if (prefersLocal(config) && mode !== 'off') {
       setMode('off')
       setPendingPlan(null)
@@ -583,6 +585,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
 
   async function runTurn(id: string, message: string, turnMode: GeneralMode, plan?: string) {
     if (sessionExpiredRef.current || sending || planning || savingMode) return
+    if (!config?.web_available && turnMode !== 'off') {
+      setError('Web research is unavailable right now. Choose Web off or try again later.')
+      return
+    }
     if (turnMode !== 'off' && prefersLocal(config)) {
       setMode('off')
       setPendingPlan(null)
@@ -593,6 +599,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const controller = new AbortController()
     streamController.current = controller
     restoreComposerFocus.current = true
+    setResponseComplete(false)
     setSending(true)
     setError('')
     setProgress(turnMode === 'off' ? 'Thinking through your message…' : 'Getting things ready…')
@@ -640,6 +647,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         setPendingPlan(pendingPlan)
         return
       }
+      setResponseComplete(true)
       try {
         const updatedThreads = await api.listThreads()
         if (!sessionExpiredRef.current) setThreads([...updatedThreads].sort((a, b) => b.updated_at - a.updated_at))
@@ -877,12 +885,13 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
             )}
           </section>
 
+          <div className="gc-visually-hidden" role="status" aria-live="polite">{responseComplete ? 'Response complete.' : ''}</div>
           <div className="gc-composer-zone">
             {pendingPlan && (
               <section ref={planPanel} className="gc-plan-panel" aria-label="Research plan" tabIndex={-1}>
                 <div className="gc-plan-heading"><div className="gc-plan-icon"><Search size={16} /></div><div><strong>Review the research plan</strong><span>Edit the scope before the search begins.</span></div><button className="gc-icon-button" type="button" aria-label="Discard plan" onClick={() => setPendingPlan(null)}><X size={17} /></button></div>
                 <textarea aria-label="Edit research plan" value={pendingPlan.plan} onChange={(event) => setPendingPlan({ ...pendingPlan, plan: event.target.value })} rows={4} />
-                <div className="gc-plan-actions"><span>Only focused search queries leave this workspace.</span><button type="button" className="gc-plan-start" onClick={() => {
+                <div className="gc-plan-actions"><span>Only focused search queries leave this workspace.</span><button type="button" className="gc-plan-start" disabled={!config?.web_available} onClick={() => {
                   void runTurn(pendingPlan.threadId, pendingPlan.message, 'deep', pendingPlan.plan)
                 }}><Search size={15} /> Start research</button></div>
               </section>

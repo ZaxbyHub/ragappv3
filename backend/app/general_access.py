@@ -7,7 +7,7 @@ import os
 import secrets
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -229,26 +229,35 @@ async def serve_grants():
 
     await sync_broker()
     task = asyncio.create_task(monitor())
+
+    async def close_grant_listener():
+        global _server
+        if _server is not None:
+            server, _server = _server, None
+            server.close()
+            await server.wait_closed()
+
     try:
         yield
     finally:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        revoke()
-        if donsetch_server is not None:
-            from app.general_inference import stop_private_socket
+        async with AsyncExitStack() as cleanup:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                # A failed monitor or socket close must not strand the other
+                # listeners or leave chat grants valid after shutdown begins.
+                if path is not None:
+                    cleanup.callback(path.unlink, missing_ok=True)
+                cleanup.push_async_callback(close_grant_listener)
+                if inference_server is not None:
+                    from app.general_inference import stop_inference
 
-            await stop_private_socket(donsetch_server, DONSETCH_SOCKET)
-        if inference_server is not None:
-            from app.general_inference import stop_inference
+                    cleanup.push_async_callback(stop_inference, inference_server, inference_path)
+                if donsetch_server is not None:
+                    from app.general_inference import stop_private_socket
 
-            await stop_inference(inference_server, inference_path)
-        if _server is not None:
-            _server.close()
-            await _server.wait_closed()
-            _server = None
-        if path is not None:
-            path.unlink(missing_ok=True)
+                    cleanup.push_async_callback(stop_private_socket, donsetch_server, DONSETCH_SOCKET)
+                revoke()

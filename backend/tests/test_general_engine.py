@@ -138,6 +138,68 @@ def test_public_lookup_intent_excludes_local_only_and_equation_checks():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phrase", ["don't look online", "keep this offline", "no internet"])
+async def test_offline_directives_override_public_words(monkeypatch, phrase):
+    async def forbidden(**_kwargs):
+        raise AssertionError("offline requests must not plan or search")
+        yield
+
+    monkeypatch.setattr(engine, "make_plan", forbidden)
+    monkeypatch.setattr(engine, "run_public_research", forbidden)
+    monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
+    events = await _collect_events(message=f"Latest public sources: {phrase}.")
+    assert any(event.get("text") == "Local answer." for event in events)
+
+
+@pytest.mark.asyncio
+async def test_file_local_current_and_citations_do_not_retry_declined_plan(monkeypatch):
+    plans = []
+
+    async def planner(**kwargs):
+        plans.append(kwargs)
+        return "Research: no"
+
+    async def forbidden(**_kwargs):
+        raise AssertionError("no public lookup should occur")
+        yield
+
+    monkeypatch.setattr(engine, "make_plan", planner)
+    monkeypatch.setattr(engine, "run_public_research", forbidden)
+    monkeypatch.setattr(engine, "_completion_deltas", _fake_answer)
+    events = await _collect_events(
+        message="Summarize the current status in the attached document and cite references.",
+        files=[{"name": "notes.txt", "text": "The status is ready."}],
+    )
+    assert len(plans) == 1
+    assert any(event.get("text") == "Local answer." for event in events)
+    assert engine._explicit_public_lookup_requested(
+        "Summarize the attached document.\nSearch online for current status.", file_local=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk", ["  ", "<think>private reasoning</think>"])
+async def test_empty_structured_stream_fails_instead_of_synthesizing_answer(monkeypatch, chunk):
+    async def planner(**_kwargs):
+        return "Research: yes\n- Voyager launch history"
+
+    async def worker(**_kwargs):
+        page = research.FetchedPage("Mission", "https://example.com", "Voyager launched in 1977.")
+        yield {"type": "source", "id": 1, "url": page.url, "title": page.title, "_page": page}
+
+    async def empty(**kwargs):
+        assert kwargs["structured"] is True
+        yield chunk
+
+    monkeypatch.setattr(engine, "make_plan", planner)
+    monkeypatch.setattr(engine, "run_public_research", worker)
+    monkeypatch.setattr(engine, "embedded", lambda: True)
+    monkeypatch.setattr(engine, "_completion_deltas", empty)
+    with pytest.raises(ValueError, match="could not complete"):
+        await _collect_events(message="Research Voyager launch history online.")
+
+
+@pytest.mark.asyncio
 async def test_empty_required_public_research_without_local_evidence_is_deterministic(monkeypatch):
     async def plan(**_kwargs):
         return "Research: yes\n- current Widget Q warranty terms"

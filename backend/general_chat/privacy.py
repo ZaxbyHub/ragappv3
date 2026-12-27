@@ -16,20 +16,26 @@ _DESIGNATION_RE = re.compile(
     r"""
     (?<!\w)
     (?P<designation>
-        (?:private|secret|confidential|sensitive|hidden)[\s_-]+
-        (?:label|marker|term|value|token|canary|code|phrase|name|filename|file[\s_-]*name)
-        (?:[\s_-]*\d+)?
-        |canar(?:y|ies)(?:[\s_-]*\d+)?
+        (?:private|secret|confidential|sensitive|hidden)[\s_-]++
+        (?:label|marker|term|value|token|canary|code|phrase|name|filename|file[\s_-]*+name)
+        (?:[\s_-]*+\d++)?
+        |canar(?:y|ies)(?:[\s_-]*+\d++)?
     )
     (?!\w)
-    \s*(?:->|[:=]|\bis\b)\s*
+    \s*+(?:->|[:=]|\bis\b)\s*+
     """,
     re.IGNORECASE | re.VERBOSE,
 )
 _STANDALONE_PRIVATE_MARKER_RE = re.compile(
     r"(?i)(?<![\w])PRIVATE[-_](?:CANARY|MARKER|LABEL)[-_][\w-]+"
 )
-_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
+_VALUE_BOUNDARY_RE = re.compile(r";|[.!?](?=\s|$)")
+_INSTRUCTION_BOUNDARY_RE = re.compile(
+    r"(?:[.!?;]|(?<!\s)\s++[\u2013\u2014])\s++"
+    r"(?=(?:please|do\b|don't\b|never\b|must\b|keep\b|remember\b|"
+    r"instruction\b|avoid\b|ensure\b)\s*)",
+    re.IGNORECASE,
+)
 _QUOTES = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
 _PRIVATE_WORDS = {"private", "secret", "confidential", "sensitive", "hidden"}
 _PRIVACY_FLAG_KEYS = {"private", "is_private", "sensitive", "is_sensitive", "secret", "is_secret"}
@@ -67,24 +73,24 @@ def _value_parts(raw: str, *, split_commas: bool) -> list[str]:
     if not value:
         return []
 
-    semicolon = value.find(";")
-    if semicolon >= 0:
-        value = value[:semicolon].rstrip()
-    em_dash = re.search(
-        r"\s+[\u2013\u2014]\s+(?=(?:please|do\b|don't\b|never\b|must\b|keep\b|remember\b|"
-        r"instruction\b|avoid\b|ensure\b)\s*)",
-        value,
-        re.IGNORECASE,
-    )
-    if em_dash is not None:
-        value = value[: em_dash.start()].rstrip()
-    boundary = _SENTENCE_END_RE.search(value)
+    boundary = _INSTRUCTION_BOUNDARY_RE.search(value)
     if boundary is not None:
         value = value[: boundary.start()].rstrip()
-    value = value.rstrip(" \t,;:!?\u2014\u2013-")
+    value = value.rstrip(" \t,;:.!?\u2014\u2013-")
     if not value:
         return []
 
+    # An unquoted value may include punctuation or be followed by ordinary
+    # prose. Preserve the shorter interpretation so a standalone mention is
+    # still redacted even when the rest of the line looks like a longer value.
+    end = _VALUE_BOUNDARY_RE.search(value)
+    prefix = value[:end.start()].rstrip() if end else ""
+    if prefix and not split_commas:
+        if len(value) > _MAX_PRIVATE_VALUE_CHARS or len(_normalized_alnum(value)[0]) > _MAX_PRIVATE_VALUE_CHARS:
+            return [prefix]
+        return [prefix, value]
+    if prefix:
+        value = prefix
     pieces = (
         [part.strip().strip("\"'`[](){}") for part in value.split(",")]
         if split_commas
@@ -172,6 +178,14 @@ def _field(record: Mapping[str, Any], names: set[str]) -> list[str]:
     ]
 
 
+def _unspaced_script(char: str) -> bool:
+    """Scripts whose text commonly has no spaces between words."""
+    name = unicodedata.name(char, "")
+    return name.startswith(
+        ("CJK ", "HIRAGANA ", "KATAKANA ", "HANGUL ", "THAI ", "LAO ", "KHMER ", "MYANMAR ")
+    )
+
+
 def _raw_matches(text: str, keys: tuple[str, ...]) -> list[tuple[int, int]]:
     if not keys:
         return []
@@ -179,7 +193,14 @@ def _raw_matches(text: str, keys: tuple[str, ...]) -> list[tuple[int, int]]:
     if not compact:
         return []
 
-    matches: list[tuple[int, int]] = []
+    # Prefix counts make the separator constraint constant-time for each hit.
+    large_gaps = [0]
+    for position in range(1, len(offsets)):
+        large_gaps.append(
+            large_gaps[-1] + (offsets[position] - offsets[position - 1] - 1 > _MAX_SEPARATOR_RUN)
+        )
+
+    matches_by_start: dict[int, int] = {}
     for key in keys:
         start = 0
         while True:
@@ -187,24 +208,31 @@ def _raw_matches(text: str, keys: tuple[str, ...]) -> list[tuple[int, int]]:
             if index < 0:
                 break
             after = index + len(key)
-            bounded_before = index == 0 or offsets[index] > offsets[index - 1] + 1
-            bounded_after = after == len(compact) or offsets[after] > offsets[after - 1] + 1
-            bounded = bounded_before and bounded_after
-            gaps_valid = all(
-                max(0, offsets[position + 1] - offsets[position] - 1) <= _MAX_SEPARATOR_RUN
-                for position in range(index, after - 1)
+            bounded_before = (
+                index == 0
+                or offsets[index] > offsets[index - 1] + 1
+                or (offsets[index] > offsets[index - 1] and _unspaced_script(text[offsets[index - 1]]))
             )
-            if bounded and gaps_valid:
-                matches.append((offsets[index], offsets[after - 1] + 1))
+            if not bounded_before:
+                start = index + 1
+                continue
+            bounded_after = (
+                after == len(compact)
+                or offsets[after] > offsets[after - 1] + 1
+                or (offsets[after] > offsets[after - 1] and _unspaced_script(text[offsets[after]]))
+            )
+            if bounded_after and large_gaps[after - 1] == large_gaps[index]:
+                source_start, source_end = offsets[index], offsets[after - 1] + 1
+                matches_by_start[source_start] = max(matches_by_start.get(source_start, 0), source_end)
             start = index + 1
 
-    if not matches:
-        return []
-    matches.sort()
-    merged: list[tuple[int, int]] = [matches[0]]
-    for start, end in matches[1:]:
-        previous_start, previous_end = merged[-1]
-        if start < previous_end:
+    merged: list[tuple[int, int]] = []
+    for start in range(len(text)):
+        end = matches_by_start.get(start)
+        if end is None:
+            continue
+        if merged and start < merged[-1][1]:
+            previous_start, previous_end = merged[-1]
             merged[-1] = (previous_start, max(previous_end, end))
         else:
             merged.append((start, end))
@@ -230,8 +258,8 @@ class PrivacyFilter:
 
     Matching folds Unicode compatibility/case differences and ignores up to
     eight non-alphanumeric separator characters between value characters.
-    Whole-word boundaries keep a private value from censoring ordinary larger
-    words that merely contain the same letters.
+    Word boundaries protect ordinary larger words in spaced scripts; text in
+    scripts commonly written without spaces can contain embedded matches.
     """
 
     def __init__(self, values: Any = ()) -> None:

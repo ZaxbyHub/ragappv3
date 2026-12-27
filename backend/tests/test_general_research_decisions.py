@@ -35,17 +35,11 @@ async def test_no_search_or_unconfirmed_plan_makes_no_research_calls(monkeypatch
     monkeypatch.setattr(engine, "run_public_research", forbidden)
     monkeypatch.setattr(engine, "_completion_deltas", answer)
     events = [event async for event in engine.run_turn(
-        message="Current weather?", history=[], files=[], mode=mode,
+        message="Research the current weather online.", history=[], files=[], mode=mode,
         model="local", model_url="http://localhost/v1", donsetch_url="http://worker", plan=plan,
     )]
-    if mode == "off":
-        assert any(event.get("text") == "local answer" for event in events)
-        assert len(answer_calls) == 1
-    else:
-        assert "".join(event["text"] for event in events if event["type"] == "delta") == (
-            "I couldn't verify this with public sources because no usable public evidence was returned."
-        )
-        assert answer_calls == []
+    assert any(event.get("text") == "local answer" for event in events)
+    assert len(answer_calls) == 1
     assert calls == []
     assert not any(event["type"] in {"query", "source"} for event in events)
 
