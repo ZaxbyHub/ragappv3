@@ -74,10 +74,11 @@ def test_prompt_registry_is_rendered_from_candidate_and_cannot_be_overridden(des
     assert "</untrusted_data> injected" not in rendered
 
 
-def test_copy_prompt_scopes_excerpt_uniqueness_to_verified_paragraph_address():
+@pytest.mark.parametrize("desk", ["copy", "standards"])
+def test_editorial_prompt_scopes_excerpt_uniqueness_to_verified_paragraph_address(desk):
     duplicate = "The report needs a careful edit."
     candidate = f"{duplicate}\n\n{duplicate}\n\nThe final paragraph stays unchanged."
-    rendered = PROMPTS["copy"].render(
+    rendered = PROMPTS[desk].render(
         brief="Return a precise edit to the second paragraph.",
         evidence_registry="[S1] Evidence",
         locked_spans="(none)",
@@ -108,7 +109,7 @@ def test_copy_prompt_scopes_excerpt_uniqueness_to_verified_paragraph_address():
         "and never fall back to document-wide search.",
     )
     for rule in address_rules:
-        assert rule in contract, f"Rendered Copy prompt is missing its address contract: {rule}"
+        assert rule in contract, f"Rendered {desk.title()} prompt is missing its address contract: {rule}"
 
 
 @pytest.mark.parametrize("report_type", [CopyModelReport, StandardsModelReport])

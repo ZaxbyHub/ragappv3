@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 # Bundle version
 # ---------------------------------------------------------------------------
 
-PROMPT_BUNDLE_VERSION = "2026.12.25-draft-prompts-6"
+PROMPT_BUNDLE_VERSION = "2026.12.27-draft-prompts-7"
 
 # ---------------------------------------------------------------------------
 # Shared enums / literals (SPEC §4.4, §11, §12.3, §13)
@@ -865,8 +865,14 @@ _STANDARDS_TEMPLATE = _frame(
         "semantic_change, affected_claim_ids[], affected_evidence_labels[], "
         "optional code (clarity|factuality), optional paragraph_id and "
         "paragraph_sha256), findings[] (legacy short strings or {{code, message}} "
-        "objects where code is clarity|factuality). The pipeline resolves each edit's "
-        "location and integrity pins from the excerpts itself."
+        "objects where code is clarity|factuality). Supply paragraph_id and "
+        "paragraph_sha256 together, copied from the server registry. With a valid "
+        "paragraph_id and matching paragraph_sha256, before_excerpt must occur "
+        "exactly once within that paragraph, even if it also occurs in another "
+        "paragraph. With both address fields omitted, legacy excerpt resolution "
+        "requires before_excerpt to occur exactly once in the candidate. Incomplete "
+        "or stale paragraph addresses are surfaced as findings, not applied, and "
+        "never fall back to document-wide search."
     ),
 )
 

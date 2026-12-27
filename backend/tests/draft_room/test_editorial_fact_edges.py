@@ -249,3 +249,84 @@ class TestEditorialFactEdges(Issue517PipelineBase):
                 self._fresh_draft()
             await self._compile_claim(text, claim_type="opinion", status="opinion")
             self.assertTrue(self._recommendation_findings(), text)
+
+    async def test_descriptive_action_nouns_keep_model_opinion_without_action_blocker(self):
+        cases = (
+            "Change in enrollment was 4% in 2024.",
+            "Increase in fees was 4% in 2024.",
+            "Cut of meat was 50 grams.",
+            "Change in enrollment is not a proposal.",
+            "Increase in fees was not unexpected.",
+            "Cut of meat is a descriptive noun phrase.",
+        )
+        for index, text in enumerate(cases):
+            if index:
+                self._fresh_draft()
+            with self.subTest(text=text):
+                revision = await self._compile_claim(
+                    text, claim_type="opinion", status="opinion",
+                )
+                self.assertFalse(self._recommendation_findings(), text)
+                claim = self._claims(revision["id"])[0]
+                self.assertEqual(claim["status"], "opinion")
+
+    async def test_protected_desk_refusals_report_protection_for_both_desks(self):
+        text = 'The chair said, "The review window remains open."'
+        report = json.dumps({
+            "edits": [{
+                "section_id": "sec-01", "before_excerpt": "review window",
+                "after_excerpt": "appeal period", "category": "precision",
+                "rationale": "Use clearer wording", "semantic_change": False,
+                "code": "clarity",
+            }],
+            "findings": [],
+        })
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            copy=[report], standards=[report],
+            fact=[fact_json(proposition="The chair said")],
+        ))
+        await self._run(model=model)
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        self.assertEqual(revision["content_md"], text)
+        for stage in ("copy", "standards"):
+            with self.subTest(stage=stage):
+                findings = self.conn.execute(
+                    "SELECT severity, message, original_text, suggestion "
+                    "FROM draft_findings WHERE revision_id = ? AND rule_id = ?",
+                    (revision["id"], f"{stage}.edit_invalidated"),
+                ).fetchall()
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0]["severity"], "warning")
+                self.assertIn("protected", findings[0]["message"])
+                self.assertNotIn("invalidated by an overlapping edit", findings[0]["message"])
+                self.assertEqual(findings[0]["original_text"], "review window")
+                self.assertEqual(findings[0]["suggestion"], "appeal period")
+
+    async def test_prepositional_imperatives_and_nominal_subject_modals_still_block(self):
+        cases = (
+            "Change the enrollment policy now.",
+            "Increase in stages.",
+            "Stop in the hallway.",
+            "Stop in the hallway if it is smoky.",
+            "Change in enrollment should increase participation.",
+        )
+        for index, text in enumerate(cases):
+            if index:
+                self._fresh_draft()
+            with self.subTest(text=text):
+                revision = await self._compile_claim(
+                    text, claim_type="opinion", status="opinion",
+                )
+                findings = self._recommendation_findings()
+                self.assertEqual(len(findings), 1, text)
+                self.assertEqual(findings[0]["severity"], "blocker")
+                persisted = self.conn.execute(
+                    "SELECT waivable FROM draft_findings "
+                    "WHERE revision_id = ? AND rule_id = ?",
+                    (revision["id"], "fact.untraceable_recommendation"),
+                ).fetchall()
+                self.assertEqual(len(persisted), 1)
+                self.assertEqual(persisted[0]["waivable"], 0)
+                self.assertEqual(self._claims(revision["id"])[0]["status"], "unsupported")

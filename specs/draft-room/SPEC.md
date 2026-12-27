@@ -1002,6 +1002,12 @@ legacy offset/unique-excerpt resolution, independently of severity code.
 Both desks and bounded lint rewrites protect locked spans, required outline
 spans, and complete quoted passages while `preserve_quotes` is enabled (the
 default). A rejected protected edit remains visible as an unapplied finding.
+Ordinary straight-double-quoted passages pair within one paragraph; soft line
+breaks remain inside the passage, while a blank paragraph ends an unmatched
+straight opener. Explicit Markdown quotation blocks (lines prefixed with `>`,
+including `>` on quoted blank lines) remain protected across paragraphs.
+Directional curly quotations retain their paired boundaries. Measurement marks
+do not open quotations or let unrelated prose inherit quotation protection.
 Deletion cleanup reduces only a blank-line run joined at the deletion point to
 at most two blank lines; unrelated whitespace remains unchanged.
 
@@ -1040,6 +1046,10 @@ retain, revise, stop, and suspend. Quoted historical material and factual
 `must`/`shall` obligations do not become recommendations merely because of a
 model label. An unquoted occurrence is checked even if the same text also
 appears in a quotation.
+An action word heading a descriptive `in`/`of` noun phrase with a copular
+predicate (for example, “Increase in fees was four percent”) is not an
+imperative. This exception ends before a subordinate clause and does not
+exempt an explicit subject-plus-modal recommendation later in the sentence.
 
 A detected recommendation must occur as a complete, contiguous normalized word
 sequence in explicit assignment text (`purpose`, `additional_instructions`, or

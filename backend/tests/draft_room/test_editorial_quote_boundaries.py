@@ -1,0 +1,250 @@
+"""Quote-boundary regressions for issue #1403; no live model required."""
+
+import unittest
+
+from app.services.draft_pipeline import _apply_edits, _protected_quote_spans
+from app.services.draft_prompts import CopyEdit
+from tests.draft_room.test_issue517_facts_acceptance import (
+    FakeModel,
+    FakeRetriever,
+    Issue517PipelineBase,
+    draft_section_json,
+    fact_json,
+    happy_responses,
+)
+
+ACTION = "The board should abolish the review window."
+INCH_MANUSCRIPT = (
+    'The 12" pipes failed.\n\n'
+    + ACTION
+    + '\n\nThe chair called it "historic."'
+)
+
+
+def editorial_edit(before, after):
+    return CopyEdit(
+        section_id="sec-01",
+        before_excerpt=before,
+        after_excerpt=after,
+        category="precision",
+        rationale="Correct the selected wording",
+        semantic_change=False,
+    )
+
+
+class TestQuoteBoundaryEdits(unittest.TestCase):
+    def test_inch_mark_does_not_protect_the_unquoted_recommendation(self):
+        result = _apply_edits(
+            INCH_MANUSCRIPT,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=_protected_quote_spans(INCH_MANUSCRIPT),
+        )
+        self.assertEqual(result.text, INCH_MANUSCRIPT.replace("abolish", "retain"))
+        self.assertEqual(len(result.applied_edits), 1)
+        self.assertFalse(result.unapplied_edits)
+
+    def test_dimension_and_hyphenated_inch_marks_do_not_close_a_quote(self):
+        for measurement in ('12" × 24"', '12"-wide', '12"–wide'):
+            with self.subTest(measurement=measurement):
+                text = 'Before. "The ' + measurement + ' panels failed.\nRepair remains necessary." After.'
+                result = _apply_edits(
+                    text,
+                    [editorial_edit("Repair", "Replacement")],
+                    protected_spans=_protected_quote_spans(text),
+                )
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_crlf_soft_breaks_remain_inside_both_quote_styles(self):
+        for opening, closing in (('"', '"'), ("“", "”")):
+            with self.subTest(opening=opening):
+                text = "Before. " + opening + "First line.\r\nSecond line." + closing + " After."
+                result = _apply_edits(
+                    text,
+                    [editorial_edit("Second", "Changed")],
+                    protected_spans=_protected_quote_spans(text),
+                )
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_inch_mark_does_not_unprotect_the_real_later_quote(self):
+        result = _apply_edits(
+            INCH_MANUSCRIPT,
+            [editorial_edit("historic", "ordinary")],
+            protected_spans=_protected_quote_spans(INCH_MANUSCRIPT),
+        )
+        self.assertEqual(result.text, INCH_MANUSCRIPT)
+        self.assertFalse(result.applied_edits)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_paired_straight_and_curly_single_newline_quotes_remain_protected(self):
+        for opening, closing in (('"', '"'), ("“", "”")):
+            with self.subTest(opening=opening):
+                quote = opening + 'One said \\"hello\\".\nSecond sentence.' + closing
+                text = "Before. " + quote + " After."
+                spans = _protected_quote_spans(text)
+                self.assertIn((text.index(opening), text.index(opening) + len(quote)), spans)
+                result = _apply_edits(
+                    text,
+                    [editorial_edit("hello", "goodbye"), editorial_edit("Second", "Changed")],
+                    protected_spans=spans,
+                )
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(result.unapplied_edits), 2)
+
+    def test_inch_mark_inside_a_legitimate_quote_does_not_close_it(self):
+        text = 'Before. "The 12" pipes failed.\nRepair remains necessary." After.'
+        result = _apply_edits(
+            text,
+            [editorial_edit("Repair", "Replacement")],
+            protected_spans=_protected_quote_spans(text),
+        )
+        self.assertEqual(result.text, text)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_preservation_disabled_allows_the_same_quoted_edit(self):
+        result = _apply_edits(
+            INCH_MANUSCRIPT,
+            [editorial_edit("historic", "ordinary")],
+            protected_spans=[],
+        )
+        self.assertEqual(result.text, INCH_MANUSCRIPT.replace("historic", "ordinary"))
+        self.assertEqual(len(result.applied_edits), 1)
+
+    def test_ordinary_straight_quotes_do_not_cross_a_blank_paragraph(self):
+        text = 'The chair said "Earlier words.\n\n' + ACTION + '\n\nLater words."'
+        result = _apply_edits(
+            text,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=_protected_quote_spans(text),
+        )
+        self.assertEqual(result.text, text.replace("abolish", "retain"))
+        self.assertEqual(len(result.applied_edits), 1)
+
+    def test_explicit_markdown_quote_block_stays_protected_across_quoted_blank_lines(self):
+        for indent in ("", "   "):
+            with self.subTest(indent=indent):
+                text = "\n".join(
+                    indent + line for line in (
+                        "> The chair said: Earlier words.",
+                        ">",
+                        "> " + ACTION,
+                        ">",
+                        "> Later words.",
+                    )
+                )
+                result = _apply_edits(
+                    text,
+                    [editorial_edit("abolish", "retain")],
+                    protected_spans=_protected_quote_spans(text),
+                )
+                self.assertEqual(result.text, text)
+                self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_numeric_word_before_a_real_closing_quote_does_not_open_an_inch_mark(self):
+        text = 'The chair said "It was 12" yesterday.'
+        start = text.index('"')
+        end = text.index('"', start + 1) + 1
+        self.assertIn((start, end), _protected_quote_spans(text))
+        result = _apply_edits(
+            text,
+            [editorial_edit("12", "13")],
+            protected_spans=_protected_quote_spans(text),
+        )
+        self.assertEqual(result.text, text)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_curly_outer_quote_contains_an_ascii_measurement_mark(self):
+        text = 'Before. “The 12" pipes failed.\nRepair remains necessary.” After.'
+        result = _apply_edits(
+            text,
+            [editorial_edit("Repair", "Replacement")],
+            protected_spans=_protected_quote_spans(text),
+        )
+        self.assertEqual(result.text, text)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+
+class TestQuoteBoundaryFacts(Issue517PipelineBase):
+    async def _assert_action_is_a_persisted_nonwaivable_blocker(self, text):
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(
+                proposition=ACTION, claim_type="opinion", status="opinion", labels=(),
+            )],
+        ))
+        await self._run(model=model, retriever=FakeRetriever(empty=True))
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        claim = self.conn.execute(
+            "SELECT id, status, severity, span_start, span_end "
+            "FROM draft_claims WHERE revision_id = ?", (revision["id"],),
+        ).fetchone()
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "unsupported")
+        self.assertEqual(claim["severity"], "blocker")
+        self.assertEqual(claim["span_start"], revision["content_md"].index(ACTION))
+        self.assertEqual(claim["span_end"], claim["span_start"] + len(ACTION))
+        findings = self.conn.execute(
+            "SELECT severity, waivable FROM draft_findings "
+            "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+            (revision["id"],),
+        ).fetchall()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "blocker")
+        self.assertEqual(findings[0]["waivable"], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM draft_claim_sources WHERE claim_id = ?",
+            (claim["id"],),
+        ).fetchone()[0], 0)
+        self.assertEqual(revision["fact_status"], "findings")
+
+    async def test_inch_mark_cannot_exempt_an_unassigned_action(self):
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(INCH_MANUSCRIPT)
+
+    async def test_unclosed_quote_cannot_exempt_a_later_unquoted_action(self):
+        # An unmatched mark is not a quoted proposition; no multiparagraph
+        # typography policy is asserted for a legitimately paired quotation.
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(
+            'The chair began "an unfinished note.\n\n' + ACTION,
+        )
+
+    async def test_mispaired_marks_cannot_exempt_an_unquoted_paragraph(self):
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(
+            'A note ended with an unmatched mark"\n\n'
+            + ACTION
+            + '\n\nA later note began "without a close.',
+        )
+
+    async def test_ordinary_straight_quote_paragraphs_do_not_exempt_the_action(self):
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(
+            'The chair said "Earlier words.\n\n' + ACTION + '\n\nLater words."',
+        )
+
+    async def test_explicit_markdown_quotation_is_historical_across_quoted_blank_lines(self):
+        text = '\n'.join((
+            '> The chair said: Earlier words.',
+            '>',
+            '> ' + ACTION,
+            '>',
+            '> Later words.',
+        ))
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(
+                proposition=ACTION, claim_type="opinion", status="opinion", labels=(),
+            )],
+        ))
+        await self._run(model=model, retriever=FakeRetriever(empty=True))
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        findings = self.conn.execute(
+            "SELECT id FROM draft_findings WHERE revision_id = ? "
+            "AND rule_id = 'fact.untraceable_recommendation'", (revision["id"],),
+        ).fetchall()
+        self.assertFalse(findings)
+        claim = self.conn.execute(
+            "SELECT status FROM draft_claims WHERE revision_id = ?", (revision["id"],),
+        ).fetchone()
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "opinion")

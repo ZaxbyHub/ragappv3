@@ -6,6 +6,12 @@
   preserved quotations remain intact, and deletion cleanup is local.
 - Unlocated Fact claims remain in the ledger as blockers. Explicit ungrounded
   recommendations also block review regardless of the model's claim type.
+- Straight quotations are paragraph-local and retain soft line breaks;
+  explicitly marked Markdown quotation blocks remain protected across paragraphs.
+  Inch marks cannot hide an unquoted recommendation. Descriptive action-noun
+  phrases do not become recommendations solely because of their first word.
+- Protected desk refusals retain their existing finding code and explain the
+  protection instead of incorrectly blaming an overlapping edit.
 - Historical string findings remain readable. The prompt bundle version changes
   to prevent reuse of editing artifacts under the previous contract; no database
   migration is required.

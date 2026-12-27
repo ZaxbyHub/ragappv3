@@ -314,7 +314,10 @@ matches; stale corrections stay visible for review.
 
 Automatic editing preserves locked text and complete quotations when quote
 preservation is enabled. Disabling quote preservation permits ordinary quote
-edits; factual quotation checks still apply. Deleting a paragraph cleans up
+edits; factual quotation checks still apply. Straight quotes pair within a
+paragraph, including soft line breaks. Use explicit Markdown `>` quotation
+blocks, with `>` on quoted blank lines, for quotations spanning paragraphs.
+Measurement marks do not open quotation spans. Deleting a paragraph cleans up
 excess blank lines at that deletion point without reformatting the rest of the
 document.
 
@@ -323,6 +326,8 @@ blocker and cannot count as supported. Explicit recommendations absent from
 both the assignment and the sources also prevent Ready, even when the model
 labels them as opinion. Correct the draft or its assignment and recompile;
 these Fact blockers cannot be waived to mark the revision Ready.
+Descriptive noun phrases such as “Change in enrollment was four percent” do
+not become recommendations solely because they start with an action word.
 
 ---
 

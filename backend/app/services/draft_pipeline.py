@@ -790,12 +790,13 @@ class _ClaimRow:
 class _UnappliedEdit:
     """A desk edit the pipeline declined to apply, and why.
 
-    Two structurally different causes share one ledger channel, so the reason
+    Structurally different causes share one ledger channel, so the reason
     is carried rather than flattened into prose: ``not_located`` means the
     desk's span could not be tied to a unique occurrence of its excerpt,
     ``invalidated`` means the span resolved but a higher-offset application
     (an overlap or a duplicate proposal) moved the bytes underneath it before
-    it could be applied. Operators triage the two differently.
+    it could be applied. ``protected`` means the proposed splice intersects
+    protected content. Operators triage these causes differently.
     """
 
     edit: CopyEdit
@@ -1077,7 +1078,26 @@ def _is_actionable_recommendation(proposition: str) -> bool:
         tokens = _proposition_tokens(sentence)
         if not tokens:
             continue
-        if tokens[0] in _RECOMMENDATION_ACTIONS and len(tokens) > 1:
+        # An action word can instead head a descriptive noun phrase, such as
+        # "Increase in fees was four percent". A copular predicate before any
+        # subordinate clause distinguishes this bounded form from imperatives
+        # such as "Increase in stages" or "Stop in the hall if it is smoky".
+        nominal_subject = False
+        if len(tokens) > 2 and tokens[1] in ("in", "of"):
+            for word in tokens[2:]:
+                if word in (
+                    "if", "when", "while", "because", "unless", "that",
+                    "which", "who", "where", "before", "after", "until",
+                ):
+                    break
+                if word in (
+                    "is", "are", "was", "were", "isn't", "aren't",
+                    "wasn't", "weren't", "isn’t", "aren’t", "wasn’t", "weren’t",
+                ):
+                    nominal_subject = True
+                    break
+        if (tokens[0] in _RECOMMENDATION_ACTIONS and len(tokens) > 1
+                and not nominal_subject):
             return True
         for index, word in enumerate(tokens):
             action = index + 1
@@ -1152,26 +1172,120 @@ def _unapplied_from_persisted(
 
 
 def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
-    """Delimiter-inclusive paired quotations, including multiline passages."""
+    """Paired quotations and explicitly marked Markdown quotation blocks.
+
+    Straight quotes pair within a paragraph, including soft line breaks.
+    A blank line ends an unmatched straight quotation. Explicit ``>`` lines
+    remain protected across quoted blank lines, independently of delimiters.
+    Directional boundaries keep measurement marks from opening quotations.
+    """
     spans: list[tuple[int, int]] = []
-    start: Optional[int] = None
-    closing = ""
+    boundaries: set[int] = set()
+    blocks: list[tuple[int, int]] = []
+    offset = 0
+    block_start: Optional[int] = None
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        indented = body.lstrip(" ")
+        marked = len(body) - len(indented) <= 3 and indented.startswith(">")
+        if marked and block_start is None:
+            block_start = offset
+        elif not marked and block_start is not None:
+            blocks.append((block_start, offset))
+            block_start = None
+        if not body.strip():
+            boundaries.add(offset)
+        offset += len(line)
+    if block_start is not None:
+        blocks.append((block_start, len(text)))
+    for begin, end in blocks:
+        boundaries.update((begin, end))
+    spans.extend(blocks)
+
+    # Record delimiter roles once. A reverse pass identifies the next decisive
+    # closer without repeatedly scanning the remainder for every inch mark.
+    tokens: list[tuple[int, str, int, bool, bool, bool]] = []
     escaped = False
+    paragraph = 0
+    block_index = 0
     for index, char in enumerate(text):
+        if index in boundaries:
+            paragraph += 1
+        while block_index < len(blocks) and blocks[block_index][1] <= index:
+            block_index += 1
+        if block_index < len(blocks) and blocks[block_index][0] <= index:
+            escaped = False
+            continue
         if escaped:
             escaped = False
             continue
         if char == "\\":
             escaped = True
             continue
+        if char not in ('"', "“", "”"):
+            continue
+        left = text[index - 1] if index else ""
+        right = text[index + 1] if index + 1 < len(text) else ""
+        opens = not left or left.isspace() or left in "([{<:;,=—–"
+        closes = not right or right.isspace() or right in ".,;:!?)]}>—–"
+        following = index + 1
+        while following < len(text) and text[following] in " \t":
+            following += 1
+        measurement = (
+            left.isdigit() and following < len(text)
+            and (
+                (right in (" ", "\t") and text[following].isalpha())
+                or text[following] in ("×", "-", "‑", "–")
+            )
+        )
+        tokens.append((index, char, paragraph, opens, closes, measurement))
+
+    future_closer: dict[int, bool] = {}
+    next_role = ""
+    next_paragraph = -1
+    for index, char, paragraph, opens, closes, measurement in reversed(tokens):
+        if paragraph != next_paragraph:
+            next_role = ""
+            next_paragraph = paragraph
+        if char != '"':
+            continue
+        future_closer[index] = next_role == "close"
+        if opens and not closes:
+            next_role = "open"
+        elif closes and not measurement:
+            next_role = "close"
+
+    start: Optional[int] = None
+    closing = ""
+    started_paragraph = -1
+    for index, char, paragraph, opens, closes, measurement in tokens:
+        if closing == '"' and paragraph != started_paragraph:
+            start = None
         if start is None:
-            if char in ('"', "“"):
+            if char == "“" or (char == '"' and opens):
                 start = index
-                closing = '"' if char == '"' else "”"
+                closing = "”" if char == "“" else '"'
+                started_paragraph = paragraph
         elif char == closing:
+            if char == '"':
+                if measurement and future_closer[index]:
+                    continue
+                if opens and not closes:
+                    start = index
+                    started_paragraph = paragraph
+                    continue
+                if not closes:
+                    continue
             spans.append((start, index + 1))
             start = None
-    return spans
+
+    merged: list[tuple[int, int]] = []
+    for begin, end in sorted(spans):
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((begin, end))
+    return merged
 
 
 def _deletion_span(text: str, start: int, end: int) -> tuple[int, int, str]:
@@ -1301,7 +1415,7 @@ def _apply_edits(
         if not replacement:
             start, end, replacement = _deletion_span(new_text, start, end)
         if any(start < stop and end > begin for begin, stop in protected):
-            unapplied.append(_UnappliedEdit(edit=pinned, reason="invalidated"))
+            unapplied.append(_UnappliedEdit(edit=pinned, reason="protected"))
             continue
         new_text = new_text[:start] + replacement + new_text[end:]
         delta = len(replacement) - (end - start)
@@ -3011,19 +3125,27 @@ class _CompileRun:
 
         Called AFTER ``_collect_desk_findings`` (which clears the stage's
         findings first) so convergence re-runs replace rather than duplicate;
-        each pass's findings reflect that pass's candidate. The two decline
-        reasons get distinct rule ids and messages: a hallucinated span
+        each pass's findings reflect that pass's candidate. Decline reasons
+        distinguish a hallucinated span
         (``not_located``) and a span invalidated by an overlapping or
         duplicate proposal (``invalidated``) are different operational
-        problems. The excerpts ride on ``original_text``/``suggestion`` so
+        problems. Protected refusals share the existing invalidated code but
+        explain their cause. Rehydrated records may no longer distinguish the
+        latter two causes, so their common message covers both. The excerpts
+        ride on ``original_text``/``suggestion`` so
         the review workflow can see exactly what was not applied.
         """
         for item in unapplied:
             edit = item.edit
-            if item.reason == "invalidated":
+            if item.reason in ("invalidated", "protected"):
                 rule = f"{stage}.edit_invalidated"
+                cause = (
+                    "intersects protected content"
+                    if item.reason == "protected"
+                    else "is protected or no longer matches after another edit"
+                )
                 message = (
-                    "a desk edit's span was invalidated by an overlapping edit "
+                    f"a desk edit's span {cause} "
                     f"and was not applied ({edit.category}: {edit.rationale})"
                 )
             else:
