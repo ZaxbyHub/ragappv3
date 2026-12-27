@@ -60,10 +60,10 @@ export function PageShell({ children, activeItem, onItemSelect, healthStatus }: 
   }, []);
 
   // Chat pages get edge-to-edge layout (no horizontal padding, no page scroll).
-  // Only /chat and /chat/:sessionId stay full-bleed: the canvas route
+  // General Chat and /chat with an optional session ID stay full-bleed. The canvas route
   // (/chat/:sessionId/canvas/:artifactUid) is a regular scrolling page, so the
   // match is anchored to at most one trailing segment (issue #776/UI-R4-05).
-  const isChat = /^\/chat(\/[^/]+)?\/*$/.test(location.pathname);
+  const isChat = activeItem === "generalChat" || /^\/chat(\/[^/]+)?\/*$/.test(location.pathname);
 
   // Suppress translate when user prefers reduced motion; keep a brief opacity
   // cross-fade so the page transition still has perceptible feedback.
@@ -109,7 +109,7 @@ export function PageShell({ children, activeItem, onItemSelect, healthStatus }: 
         tabIndex={-1}
         className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden"
       >
-        {chatConfigured === false && (
+        {activeItem !== "generalChat" && chatConfigured === false && (
           <UnconfiguredChatBanner chatConfigured={false} />
         )}
         {/* Issue #782: server-driven first-run checklist — visible wherever
