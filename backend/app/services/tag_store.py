@@ -182,15 +182,23 @@ class TagStore:
             return 0
         now = datetime.utcnow().isoformat()
         created = 0
-        for fid in valid_files:
-            for tid in valid_tags:
-                cur = self._db.execute(
-                    """INSERT OR IGNORE INTO document_tags (file_id, tag_id, created_at)
-                       VALUES (?, ?, ?)""",
-                    (fid, tid, now),
-                )
-                created += cur.rowcount
-        self._db.commit()
+        try:
+            for fid in valid_files:
+                for tid in valid_tags:
+                    cur = self._db.execute(
+                        """INSERT OR IGNORE INTO document_tags (file_id, tag_id, created_at)
+                           VALUES (?, ?, ?)""",
+                        (fid, tid, now),
+                    )
+                    created += cur.rowcount
+            self._db.commit()
+        except Exception:
+            # A rejected or failed batch must never leave a partial write:
+            # roll back the whole transaction and let the caller/route
+            # answer with its own error. The route rejects over-limit
+            # requests before this point, so nothing is persisted.
+            self._db.rollback()
+            raise
         return created
 
     def unassign_tag(self, vault_id: int, file_id: int, tag_id: int) -> bool:
@@ -231,7 +239,9 @@ class TagStore:
         # vault. Assignment already enforces this, but the extra join guards
         # against any future path that links a cross-vault tag (F-005).
         rows = self._db.execute(
-            """SELECT t.*, 0 AS document_count
+            """SELECT t.*,
+                      (SELECT COUNT(*) FROM document_tags dt WHERE dt.tag_id = t.id)
+                          AS document_count
                FROM tags t
                JOIN document_tags dt ON dt.tag_id = t.id
                JOIN files f ON f.id = dt.file_id
@@ -249,13 +259,24 @@ class TagStore:
         if not file_ids:
             return result
         placeholders = ",".join("?" * len(file_ids))
-        # See get_tags_for_document: scope each file's tags to its own vault.
+        # Scope selected tags to the file's vault and count each tag once.
         rows = self._db.execute(
-            f"""SELECT dt.file_id AS _fid, t.*, 0 AS document_count
-                FROM tags t
-                JOIN document_tags dt ON dt.tag_id = t.id
-                JOIN files f ON f.id = dt.file_id
-                WHERE dt.file_id IN ({placeholders}) AND t.vault_id = f.vault_id
+            f"""WITH selected_tags AS (
+                    SELECT dt.file_id, dt.tag_id
+                    FROM document_tags dt
+                    JOIN tags t ON t.id = dt.tag_id
+                    JOIN files f ON f.id = dt.file_id
+                    WHERE dt.file_id IN ({placeholders}) AND t.vault_id = f.vault_id
+                ), tag_counts AS (
+                    SELECT tag_id, COUNT(*) AS document_count
+                    FROM document_tags
+                    WHERE tag_id IN (SELECT tag_id FROM selected_tags)
+                    GROUP BY tag_id
+                )
+                SELECT st.file_id AS _fid, t.*, tc.document_count
+                FROM selected_tags st
+                JOIN tags t ON t.id = st.tag_id
+                JOIN tag_counts tc ON tc.tag_id = st.tag_id
                 ORDER BY t.name COLLATE NOCASE ASC""",
             tuple(file_ids),
         ).fetchall()
