@@ -1009,6 +1009,10 @@ including `>` on quoted blank lines) remain protected across paragraphs.
 Directional curly quotations may continue across paragraphs only when each
 following paragraph begins with an opening curly mark. An unmarked paragraph
 ends an unmatched curly opener. Soft line breaks retain paired boundaries.
+Complete nested curly pairs remain protected; an unmatched outer opener does
+not protect text outside a complete inner pair. Complete straight quotations
+keep curly marks in their bodies literal, so a stray opener of either style
+cannot consume a complete quotation of the other style.
 Measurement marks do not open quotations or let unrelated prose inherit
 quotation protection.
 Deletion cleanup reduces only a blank-line run joined at the deletion point to

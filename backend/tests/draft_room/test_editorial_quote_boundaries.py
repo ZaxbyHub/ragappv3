@@ -137,6 +137,86 @@ class TestQuoteBoundaryEdits(unittest.TestCase):
         self.assertEqual(len(result.applied_edits), 1)
         self.assertFalse(result.unapplied_edits)
 
+    def test_same_paragraph_stray_curly_opener_does_not_protect_later_text(self):
+        text = 'She said “unfinished. ' + ACTION + ' She said “done.”'
+        later_open = text.rindex("“")
+        closing = text.rindex("”") + 1
+        spans = _protected_quote_spans(text)
+        self.assertEqual(spans, [(later_open, closing)])
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=spans,
+        )
+        self.assertEqual(result.text, text.replace("abolish", "retain"))
+        self.assertEqual(len(result.applied_edits), 1)
+        self.assertFalse(result.unapplied_edits)
+
+    def test_same_rune_nested_curly_quote_protects_its_full_outer_span(self):
+        text = 'She said “The chair called it “historic.” ' + ACTION + '”'
+        opening = text.index("“")
+        closing = text.rindex("”") + 1
+        spans = _protected_quote_spans(text)
+        self.assertEqual(spans, [(opening, closing)])
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=spans,
+        )
+        self.assertEqual(result.text, text)
+        self.assertFalse(result.applied_edits)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_stray_curly_opener_does_not_consume_a_complete_ascii_quote(self):
+        text = 'She said “unfinished. The chair said "historic."'
+        opening = text.index('"')
+        closing = text.rindex('"') + 1
+        spans = _protected_quote_spans(text)
+        self.assertEqual(spans, [(opening, closing)])
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("historic", "ordinary")],
+            protected_spans=spans,
+        )
+        self.assertEqual(result.text, text)
+        self.assertFalse(result.applied_edits)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_stray_ascii_opener_does_not_consume_a_complete_curly_quote(self):
+        text = 'She said "unfinished. The chair said “historic.”'
+        opening = text.index("“")
+        closing = text.rindex("”") + 1
+        spans = _protected_quote_spans(text)
+        self.assertEqual(spans, [(opening, closing)])
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("historic", "ordinary")],
+            protected_spans=spans,
+        )
+        self.assertEqual(result.text, text)
+        self.assertFalse(result.applied_edits)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_ascii_quote_curly_opener_is_literal_inside_complete_curly_quote(self):
+        text = 'She said “The label was "a literal “ marker." ' + ACTION + '”'
+        opening = text.index("“")
+        closing = text.rindex("”") + 1
+        spans = _protected_quote_spans(text)
+        self.assertEqual(spans, [(opening, closing)])
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=spans,
+        )
+        self.assertEqual(result.text, text)
+        self.assertFalse(result.applied_edits)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
     def test_each_curly_continuation_paragraph_stays_protected(self):
         text = (
             'The chair said “The recommendation started in the room.\n\n'
@@ -248,6 +328,17 @@ class TestQuoteBoundaryFacts(Issue517PipelineBase):
             'She said “unfinished.\n\n' + ACTION + '\n\nShe said “done.”',
         )
 
+    async def test_same_paragraph_stray_curly_opener_cannot_exempt_an_action(self):
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(
+            'She said “unfinished. ' + ACTION + ' She said “done.”',
+        )
+
+    async def test_curly_closer_inside_ascii_quote_cannot_exempt_an_action(self):
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(
+            'She said “unfinished. ' + ACTION
+            + ' The label was "a closing ” marker."',
+        )
+
     async def test_mispaired_marks_cannot_exempt_an_unquoted_paragraph(self):
         await self._assert_action_is_a_persisted_nonwaivable_blocker(
             'A note ended with an unmatched mark"\n\n'
@@ -314,6 +405,28 @@ class TestQuoteBoundaryFacts(Issue517PipelineBase):
         self.assertIsNotNone(claim)
         self.assertEqual(claim["status"], "opinion")
 
+    async def test_same_rune_nested_curly_quote_keeps_its_tail_historical(self):
+        text = 'She said “The chair called it “historic.” ' + ACTION + '”'
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(
+                proposition=ACTION, claim_type="opinion", status="opinion",
+            )],
+        ))
+        await self._run(model=model, retriever=FakeRetriever(empty=True))
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        findings = self.conn.execute(
+            "SELECT id FROM draft_findings WHERE revision_id = ? "
+            "AND rule_id = 'fact.untraceable_recommendation'", (revision["id"],),
+        ).fetchall()
+        self.assertFalse(findings)
+        claim = self.conn.execute(
+            "SELECT status FROM draft_claims WHERE revision_id = ?", (revision["id"],),
+        ).fetchone()
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "opinion")
+
 
 class TestQuoteBoundaryDeskEdits(Issue517PipelineBase):
     async def _assert_desk_can_edit_an_unquoted_middle_paragraph(self, stage):
@@ -348,3 +461,44 @@ class TestQuoteBoundaryDeskEdits(Issue517PipelineBase):
 
     async def test_standards_can_edit_an_unquoted_middle_paragraph(self):
         await self._assert_desk_can_edit_an_unquoted_middle_paragraph("standards")
+
+    async def _assert_desk_can_edit_same_paragraph_text_after_stray_curly_opener(
+        self, stage,
+    ):
+        text = 'She said “unfinished. ' + ACTION + ' She said “done.”'
+        edit = {
+            "section_id": "sec-01",
+            "before_excerpt": "abolish",
+            "after_excerpt": "retain",
+            "category": "precision",
+            "rationale": "Use the requested wording",
+            "semantic_change": False,
+        }
+        report = json.dumps({"edits": [edit], "findings": []})
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(
+                proposition="unfinished", claim_type="opinion", status="opinion",
+            )],
+            **{stage: [report]},
+        ))
+        await self._run(model=model, retriever=FakeRetriever(empty=True))
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        self.assertEqual(
+            revision["content_md"],
+            text.replace("abolish", "retain"),
+            f"{stage}: text after the stray opener remains editable",
+        )
+
+    async def test_copy_can_edit_same_paragraph_text_after_stray_curly_opener(self):
+        await self._assert_desk_can_edit_same_paragraph_text_after_stray_curly_opener(
+            "copy",
+        )
+
+    async def test_standards_can_edit_same_paragraph_text_after_stray_curly_opener(
+        self,
+    ):
+        await self._assert_desk_can_edit_same_paragraph_text_after_stray_curly_opener(
+            "standards",
+        )

@@ -1227,7 +1227,8 @@ def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
     A blank line ends an unmatched straight quotation. Curly continuations
     repeat ``“`` at each new paragraph; unmarked paragraphs end an opener.
     Explicit ``>`` lines remain protected across quoted blank lines,
-    independently of delimiters.
+    independently of delimiters. Complete nested curly pairs stay protected;
+    unmatched outer openers do not absorb the surrounding prose.
     Directional boundaries keep measurement marks from opening quotations.
     """
     spans: list[tuple[int, int]] = []
@@ -1319,32 +1320,56 @@ def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
         elif closes and not measurement:
             next_role = "close"
 
+    # Complete straight quotations make curly glyphs in their body literal.
+    # Parse those first so an unmatched opener of either style cannot hide a
+    # later complete quotation of the other style.
+    straight_spans: list[tuple[int, int]] = []
     start: Optional[int] = None
-    closing = ""
     started_paragraph = -1
-    started_curly_epoch = -1
-    for index, char, paragraph, opens, closes, measurement, curly_epoch in tokens:
-        if ((closing == '"' and paragraph != started_paragraph)
-                or (closing == "”" and curly_epoch != started_curly_epoch)):
+    for index, char, paragraph, opens, closes, measurement, _ in tokens:
+        if char != '"':
+            continue
+        if paragraph != started_paragraph:
             start = None
         if start is None:
-            if char == "“" or (char == '"' and opens):
+            if opens:
                 start = index
-                closing = "”" if char == "“" else '"'
                 started_paragraph = paragraph
-                started_curly_epoch = curly_epoch
-        elif char == closing:
-            if char == '"':
-                if measurement and future_closer[index]:
-                    continue
-                if opens and not closes:
-                    start = index
-                    started_paragraph = paragraph
-                    continue
-                if not closes:
-                    continue
-            spans.append((start, index + 1))
+        elif measurement and future_closer[index]:
+            continue
+        elif opens and not closes:
+            start = index
+            started_paragraph = paragraph
+        elif closes:
+            straight_spans.append((start, index + 1))
             start = None
+    spans.extend(straight_spans)
+
+    # A complete inner pair remains a quotation even if an outer opener is
+    # unmatched. Repeated openers are continuation markers only at a new,
+    # explicitly marked paragraph; within a paragraph they nest.
+    curly_starts: list[int] = []
+    curly_paragraph = -1
+    started_curly_epoch = -1
+    straight_index = 0
+    for index, char, paragraph, _, _, _, curly_epoch in tokens:
+        if char not in ("“", "”"):
+            continue
+        while (straight_index < len(straight_spans)
+               and straight_spans[straight_index][1] <= index):
+            straight_index += 1
+        if (straight_index < len(straight_spans)
+                and straight_spans[straight_index][0] <= index):
+            continue
+        if curly_epoch != started_curly_epoch:
+            curly_starts.clear()
+            started_curly_epoch = curly_epoch
+        if char == "“":
+            if not curly_starts or paragraph == curly_paragraph:
+                curly_starts.append(index)
+            curly_paragraph = paragraph
+        elif curly_starts:
+            spans.append((curly_starts.pop(), index + 1))
 
     merged: list[tuple[int, int]] = []
     for begin, end in sorted(spans):

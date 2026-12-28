@@ -9,8 +9,9 @@
 - Straight quotations are paragraph-local and retain soft line breaks;
   explicitly marked Markdown quotation blocks remain protected across paragraphs.
   Curly quotations continue across paragraphs only with an opening mark on
-  each continued paragraph. Inch marks and stray curly openers cannot hide an
-  unquoted recommendation. A bounded nominal-subject rule recognizes
+  each continued paragraph. Complete nested and mixed-style quotations retain
+  their protection; stray openers cannot consume later complete quotations or
+  hide an unquoted recommendation. A bounded nominal-subject rule recognizes
   declarative clauses with explicit finite predicates; relative clauses and
   explicit modal recommendations remain subject to provenance checks.
 - Protected desk refusals retain their existing finding code and explain the
