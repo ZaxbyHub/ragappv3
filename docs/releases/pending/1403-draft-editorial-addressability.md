@@ -11,11 +11,13 @@
   Curly quotations continue across paragraphs only with an opening mark on
   each continued paragraph. Complete nested and mixed-style quotations retain
   their protection; stray openers cannot consume later complete quotations or
-  hide an unquoted recommendation. A bounded nominal-subject rule recognizes
-  declarative clauses with explicit finite predicates, including single-word
-  copula subjects; time and place modifiers cannot masquerade as direct
-  objects. Relative clauses and
-  explicit modal recommendations remain subject to provenance checks.
+  hide an unquoted recommendation. A conservative closed grammar requires
+  positive nominal-subject and finite-predicate/object patterns before exempting
+  action-leading descriptions, including single-word copula subjects. Unknown
+  or ambiguous patterns remain directives, accepting extra false-positive
+  blockers rather than guessing that a suffix or modifier is a direct object.
+  Leading immediately/promptly/now also retain the action check. Explicit modal
+  recommendations remain subject to provenance checks.
 - Protected desk refusals retain their existing finding code and explain the
   protection instead of incorrectly blaming an overlapping edit.
 - Historical string findings remain readable. The prompt bundle version changes

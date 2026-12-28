@@ -1053,25 +1053,47 @@ retain, revise, stop, and suspend. Quoted historical material and factual
 `must`/`shall` obligations do not become recommendations merely because of a
 model label. An unquoted occurrence is checked even if the same text also
 appears in a quotation.
-The initial-action rule has a bounded declarative-subject exception: a short
-nominal subject must reach a finite copula or a past-tense predicate with a
-recognized direct-object frame. Recognized subject shapes include `in`/`of`
-phrases, proper-name tokens, plural forms and common noun suffixes; the scan
-is limited to the first ten tokens. Past predicates use regular `-ed` forms
-and a closed irregular list, with noun-shaped or determiner-led objects,
-plus the `saw` + gerund and `took effect` frames. This recognizes examples such
-as “Lower Manhattan saw flooding”, “Stop signs were installed”, and
-“Change in leadership followed the vote”; it is not general English parsing.
-A single-word action noun followed immediately by a finite copula also
-qualifies, such as “Change was slow” or “Increase is expected”. Function words
-do not acquire noun shape from capitalization or a trailing `s`. Recognized
-time/calendar expressions and the adverbs `indoors`, `outdoors` and `afterwards`
-do not establish a direct-object frame, so “workers hired Monday” remains
-subject to the directive rule. A real object followed by a time adjunct,
-such as “Fund managers reported gains years earlier”, still qualifies.
-Determiner-led action objects, relative clauses, conditional clauses and
-prepositional complements do not establish this exception. An explicit
-subject-plus-modal recommendation is still checked independently.
+The initial-action rule uses a conservative positive declarative exception.
+An action word immediately followed by a finite copula (`is`, `are`, `was`,
+`were`, including their contracted negatives) and a nonempty complement is
+descriptive, preserving “Change was slow” and “Increase is expected”.
+Other subject forms use a closed nominal-leading vocabulary: ban, change, cut,
+fund, increase, launch, lower, reject, and stop. These must be followed by a
+listed subject noun (management, leadership, fee/fees, sign/signs,
+manager/managers), directly or through `in`/`of` and an optional a/an/the.
+The predicate must occur immediately at that subject boundary; an unknown
+participle or relative clause is not skipped to find a later predicate.
+
+At those listed noun-subject boundaries, a finite copula with a complement
+qualifies. The reported/followed/saw frames allow optional a/an/the before a
+listed event object; took effect is an exact idiom:
+
+| Predicate | Event objects | Tail |
+|---|---|---|
+| reported | gain/gains, loss/losses, profit/profits, revenue/revenues, growth, decline/declines, progress, improvement | empty or the bounded relative-time tail below |
+| followed | vote, election, decision, review, meeting | empty or the bounded relative-time tail below |
+| saw | flooding, growth, decline, gains, losses | empty or the bounded relative-time tail below |
+| took | effect | empty, or `in` followed by a decimal year |
+
+The relative-time tail is a duration unit (day/days, week/weeks, month/months,
+year/years, decade/decades, century/centuries) followed by ago, earlier, later,
+before, prior, or back. It may have one preceding decimal quantity or one of
+one through ten, several, many, or few. This preserves “Fund managers reported
+gains years earlier” without accepting a time or place word as the object.
+The separate proper-name form is `lower` plus one capitalized non-function-word
+name, and only the `saw` event-object frame; it preserves “Lower Manhattan saw
+flooding”. A one-word nominal is not sufficient for these past-predicate frames,
+so “Fund reported gains” remains a directive.
+
+There is no generic plural, noun-suffix, regular-past, capitalization, or
+determiner-led object inference. An unrecognized action-leading form remains
+a directive. This conservative policy may produce false-positive blockers for
+unfamiliar factual descriptions. “Retain workers hired overseas”, “Replace
+pipes installed upstairs”, and relative/conditional complements do not acquire
+a declarative exemption. This is a closed grammar, not general English parsing.
+One or more leading immediately/promptly/now markers may precede a bare action;
+the same positive declarative exception applies after those markers.
+An explicit subject-plus-modal recommendation is still checked independently.
 
 A detected recommendation must occur as a complete, contiguous normalized word
 sequence in explicit assignment text (`purpose`, `additional_instructions`, or

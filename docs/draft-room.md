@@ -326,14 +326,17 @@ blocker and cannot count as supported. Explicit recommendations absent from
 both the assignment and the sources also prevent Ready, even when the model
 labels them as opinion. Correct the draft or its assignment and recompile;
 these Fact blockers cannot be waived to mark the revision Ready.
-Recognized descriptive clauses such as “Change management is a priority”
-and “Increase in fees took effect in 2024” are excluded by a bounded
-nominal-subject rule. Single-word copula clauses such as “Change was slow”
-remain descriptive; time or place modifiers such as “hired Monday” or
-“installed outdoors” do not masquerade as direct objects.
-This rule does not parse arbitrary English: relative
-or conditional wording alone does not exempt an action, and explicit
-recommendations such as “The board should adopt a levy” still need provenance.
+A conservative, closed grammar recognizes descriptive clauses such as
+“Change management is a priority”, “Fund managers reported gains”, and
+“Increase in fees took effect in 2024”. Single-word copula clauses such as
+“Change was slow” also remain descriptive. An action-leading phrase outside
+these positive subject and predicate/object patterns is treated as a directive;
+capitalization, a plural suffix, or a past participle alone does not exempt it.
+This intentionally permits extra false-positive blockers for unfamiliar factual
+wording. Leading “immediately”, “promptly”, and “now” do not hide a bare action.
+The rule does not parse arbitrary English; quoted historical material keeps its
+existing protection, and explicit recommendations such as “The board should
+adopt a levy” still need provenance.
 
 ---
 

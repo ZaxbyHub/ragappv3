@@ -1061,117 +1061,87 @@ def _contains_proposition(proposition: str, passage: str) -> bool:
 
 
 def _has_declarative_action_subject(words: Sequence[str]) -> bool:
-    """Recognize bounded nominal subjects without parsing relative clauses.
+    """Require a closed nominal subject and positive finite-predicate evidence.
 
-    Bare action words stay directive unless a noun-shaped subject reaches an
-    explicit finite predicate. Reduced relatives and prepositional/conditional
-    complements are deliberately outside this exception.
+    Unknown action-leading forms remain directives. A suffix, capitalization,
+    or an arbitrary past participle cannot establish a direct object.
     """
-    tokens = [word.casefold() for word in words]
-    if len(tokens) < 3 or tokens[1] in (
-        "a", "an", "the", "this", "that", "these", "those", "my", "your",
-        "our", "their", "his", "her", "its", "with", "without", "for", "to",
-        "from", "as", "by", "at", "on", "under", "over", "into", "onto",
-    ):
+    tokens = tuple(word.casefold() for word in words)
+    if len(tokens) < 3 or tokens[0] not in _RECOMMENDATION_ACTIONS:
         return False
-    copulas = (
+    copulas = {
         "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
         "isn’t", "aren’t", "wasn’t", "weren’t",
-    )
+    }
     if tokens[1] in copulas:
         return True
-    prepositional = tokens[1] in ("in", "of")
+    nominal_heads = {"ban", "change", "cut", "fund", "increase", "launch", "lower", "reject", "stop"}
+    subject_nouns = {
+        "management", "leadership", "fee", "fees", "sign", "signs",
+        "manager", "managers",
+    }
+    if tokens[0] not in nominal_heads:
+        return False
+    proper_name = False
+    if tokens[1] in subject_nouns:
+        end = 2
+    elif tokens[1] in {"in", "of"}:
+        end = 2
+        if tokens[end] in {"a", "an", "the"}:
+            end += 1
+        if end >= len(tokens) or tokens[end] not in subject_nouns:
+            return False
+        end += 1
+    elif (tokens[0] == "lower" and words[1][:1].isupper()
+            and tokens[1] not in {"a", "an", "the", "this", "that", "these", "those"}):
+        end = 2
+        proper_name = True
+    else:
+        return False
+    if end + 1 >= len(tokens):
+        return False
+    predicate, complement = tokens[end], tokens[end + 1:]
+    if proper_name and predicate != "saw":
+        return False
+    if predicate in copulas:
+        return True
 
-    def noun_shape(index: int) -> bool:
-        word = tokens[index]
-        if word in copulas or word in (
-            "has", "have", "had", "this", "that", "these", "those",
-            "indoors", "outdoors", "afterwards",
+    def time_tail(tail: Sequence[str]) -> bool:
+        if not tail:
+            return True
+        if len(tail) not in (2, 3):
+            return False
+        if len(tail) == 3 and not (
+            tail[0].isdecimal() or tail[0] in {
+                "one", "two", "three", "four", "five", "six", "seven",
+                "eight", "nine", "ten", "several", "many", "few",
+            }
         ):
             return False
-        return (
-            words[index][:1].isupper()
-            or (word.endswith("s") and not word.endswith(("ss", "us", "ous")))
-            or word.endswith(("ment", "tion", "sion", "ness", "ity", "ship", "ance", "ence"))
-        )
+        return tail[-2] in {
+            "day", "days", "week", "weeks", "month", "months", "year", "years",
+            "decade", "decades", "century", "centuries",
+        } and tail[-1] in {"ago", "earlier", "later", "before", "prior", "back"}
 
-    def temporal_measure(index: int) -> bool:
-        # A duration is an adjunct, not the finite verb's direct object.
-        # Keep a real object followed by a duration ("reported gains years
-        # earlier") distinct from "workers hired years earlier".
-        calendar_words = {
-            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
-            "sunday", "january", "february", "march", "april", "may", "june",
-            "july", "august", "september", "october", "november", "december",
-        }
-        if tokens[index] in calendar_words:
-            return all(
-                word.isdecimal() or word in calendar_words or word in {
-                    "morning", "afternoon", "evening", "night", "ago",
-                    "earlier", "later", "at", "in", "on", "of", "the",
-                    "last", "next", "previous", "prior",
-                }
-                for word in tokens[index + 1:]
-            )
-        modifiers = {
-            "a", "an", "the", "this", "that", "last", "previous", "prior",
-            "next", "following", "one", "two", "three", "four", "five",
-            "six", "seven", "eight", "nine", "ten", "several", "many", "few",
-        }
-        while index < len(tokens) and (
-            tokens[index] in modifiers or tokens[index].isdecimal()
-        ):
-            index += 1
-        return (
-            index < len(tokens)
-            and tokens[index] in {
-                "second", "seconds", "minute", "minutes", "hour", "hours",
-                "day", "days", "week", "weeks", "month", "months", "year",
-                "years", "decade", "decades", "century", "centuries",
-            }
-            and (
-                index + 1 == len(tokens)
-                or (index + 2 == len(tokens)
-                    and tokens[index + 1] in {"ago", "earlier", "later"})
-            )
+    event_objects = {
+        "reported": {
+            "gain", "gains", "loss", "losses", "profit", "profits", "revenue",
+            "revenues", "growth", "decline", "declines", "progress", "improvement",
+        },
+        "followed": {"vote", "election", "decision", "review", "meeting"},
+        "saw": {"flooding", "growth", "decline", "gains", "losses"},
+    }
+    if predicate in event_objects:
+        if complement[0] in {"a", "an", "the"}:
+            complement = complement[1:]
+        return bool(
+            complement and complement[0] in event_objects[predicate]
+            and time_tail(complement[1:])
         )
-
-    for index in range(2, min(len(tokens), 10)):
-        word = tokens[index]
-        if word in (
-            "if", "when", "while", "because", "unless", "that", "which",
-            "who", "where", "before", "after", "until", "so", "and", "or",
-            "with", "without", "for", "from", "as", "by", "at", "to",
-            "should", "ought", "need", "needs",
-        ):
-            break
-        if not (prepositional or noun_shape(index - 1)):
-            continue
-        if word in copulas:
-            return True
-        past = (len(word) > 3 and word.endswith("ed")) or word in (
-            "saw", "took", "became", "began", "brought", "fell", "found",
-            "gave", "grew", "had", "held", "kept", "made", "met", "paid",
-            "ran", "rose", "said", "sent", "sold", "spent", "stood", "told",
-            "thought", "went", "won", "wrote",
+    if predicate == "took" and complement[0] == "effect":
+        return len(complement) == 1 or (
+            len(complement) == 3 and complement[1] == "in" and complement[2].isdecimal()
         )
-        if not past or index + 1 >= len(tokens):
-            continue
-        # A direct-object frame distinguishes "reported gains" from the
-        # reduced-relative "reported as needy". No suffix alone is a verb.
-        following = tokens[index + 1]
-        if temporal_measure(index + 1):
-            continue
-        if following in ("as", "by", "for", "with", "without", "to", "from", "in", "on", "at"):
-            continue
-        if following in ("a", "an", "the", "this", "these", "those"):
-            return index + 2 < len(tokens)
-        if noun_shape(index + 1):
-            return True
-        if word == "saw" and following.endswith("ing"):
-            return True
-        if word == "took" and following == "effect":
-            return True
     return False
 
 
@@ -1193,11 +1163,16 @@ def _is_actionable_recommendation(proposition: str) -> bool:
         tokens = _proposition_tokens(sentence)
         if not tokens:
             continue
+        action_start = 0
+        while action_start < len(tokens) and tokens[action_start] in (
+            "immediately", "promptly", "now",
+        ):
+            action_start += 1
         nominal_subject = _has_declarative_action_subject(
-            re.findall(r"\w+(?:['’]\w+)?", sentence),
+            re.findall(r"\w+(?:['’]\w+)?", sentence)[action_start:],
         )
-        if (tokens[0] in _RECOMMENDATION_ACTIONS and len(tokens) > 1
-                and not nominal_subject):
+        if (action_start < len(tokens) and tokens[action_start] in _RECOMMENDATION_ACTIONS
+                and len(tokens) > 1 and not nominal_subject):
             return True
         for index, word in enumerate(tokens):
             action = index + 1

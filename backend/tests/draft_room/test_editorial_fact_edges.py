@@ -533,3 +533,73 @@ class TestEditorialFactEdges(Issue517PipelineBase):
                 self.assertEqual(len(persisted), 1)
                 self.assertEqual(persisted[0]["waivable"], 0)
                 self.assertEqual(self._claims(revision["id"])[0]["status"], "unsupported")
+
+
+    async def test_ambiguous_reduced_relative_imperatives_block_both_model_classifications(self):
+        cases = (
+            "Retain workers hired overseas.",
+            "Retain workers hired weeks before.",
+            "Replace pipes installed upstairs.",
+            "Retain workers hired Mondays.",
+            "Retain workers hired before the merger.",
+            "Retain workers hired prior to 2020.",
+            "Replace pipes installed back in 1998.",
+            "Retain workers hired during winter.",
+            "Retain workers hired a month ago.",
+            "Replace pipes installed in Springfield.",
+            "Retain workers hired the previous summer.",
+            "Replace pipes installed last winter.",
+            "Retain workers hired Overseas.",
+            "Fund reported gains.",
+            "Retain managers reported gains.",
+            "Retain Managers saw flooding.",
+        )
+        classifications = (("opinion", "opinion"), ("factual", "supported"))
+        run_index = 0
+        for text in cases:
+            for claim_type, status in classifications:
+                if run_index:
+                    self._fresh_draft()
+                run_index += 1
+                with self.subTest(text=text, claim_type=claim_type, status=status):
+                    revision = await self._compile_claim(
+                        text, claim_type=claim_type, status=status,
+                    )
+                    rows = self.conn.execute(
+                        "SELECT rule_id, severity, waivable FROM draft_findings "
+                        "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+                        (revision["id"],),
+                    ).fetchall()
+                    self.assertEqual(len(rows), 1, text)
+                    self.assertEqual(rows[0]["rule_id"], "fact.untraceable_recommendation")
+                    self.assertEqual(rows[0]["severity"], "blocker")
+                    self.assertEqual(rows[0]["waivable"], 0)
+                    self.assertEqual(self._claims(revision["id"])[0]["status"], "unsupported")
+
+    async def test_leading_time_adverbs_before_bare_actions_block_both_model_classifications(self):
+        cases = (
+            "Immediately replace pipes.",
+            "Promptly retain workers.",
+            "Now replace pipes.",
+        )
+        classifications = (("opinion", "opinion"), ("factual", "supported"))
+        run_index = 0
+        for text in cases:
+            for claim_type, status in classifications:
+                if run_index:
+                    self._fresh_draft()
+                run_index += 1
+                with self.subTest(text=text, claim_type=claim_type, status=status):
+                    revision = await self._compile_claim(
+                        text, claim_type=claim_type, status=status,
+                    )
+                    rows = self.conn.execute(
+                        "SELECT rule_id, severity, waivable FROM draft_findings "
+                        "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+                        (revision["id"],),
+                    ).fetchall()
+                    self.assertEqual(len(rows), 1, text)
+                    self.assertEqual(rows[0]["rule_id"], "fact.untraceable_recommendation")
+                    self.assertEqual(rows[0]["severity"], "blocker")
+                    self.assertEqual(rows[0]["waivable"], 0)
+                    self.assertEqual(self._claims(revision["id"])[0]["status"], "unsupported")
