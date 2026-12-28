@@ -31,4 +31,4 @@ rapidfuzz>=3.14.7,<4.0
 Pillow>=13.0.0,<14.0
 pytesseract>=0.3.10,<1.0
 lancedb>=0.42.1,<1.0
-pyarrow>=26.0.1,<27.0
+pyarrow>=27.0.0,<28.0
