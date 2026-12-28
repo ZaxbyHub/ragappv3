@@ -109,7 +109,12 @@ class TestEditorialFactEdges(Issue517PipelineBase):
         )
         findings = self._recommendation_findings()
         self.assertEqual(len(findings), 1)
-        finding = findings[0]
+        finding = self.conn.execute(
+            "SELECT id, severity, waivable FROM draft_findings "
+            "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+            (revision["id"],),
+        ).fetchone()
+        self.assertIsNotNone(finding)
         self.assertEqual(finding["severity"], "blocker")
         self.assertEqual(finding["waivable"], 0)
         with self.assertRaisesRegex(DraftValidationError, "not waivable"):

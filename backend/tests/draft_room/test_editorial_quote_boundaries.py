@@ -316,7 +316,7 @@ class TestQuoteBoundaryFacts(Issue517PipelineBase):
 
 
 class TestQuoteBoundaryDeskEdits(Issue517PipelineBase):
-    async def test_copy_and_standards_can_edit_an_unquoted_middle_paragraph(self):
+    async def _assert_desk_can_edit_an_unquoted_middle_paragraph(self, stage):
         text = 'She said “unfinished.\n\n' + ACTION + '\n\nShe said “done.”'
         edit = {
             "section_id": "sec-01",
@@ -327,23 +327,24 @@ class TestQuoteBoundaryDeskEdits(Issue517PipelineBase):
             "semantic_change": False,
         }
         report = json.dumps({"edits": [edit], "findings": []})
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(
+                proposition="unfinished", claim_type="opinion", status="opinion",
+            )],
+            **{stage: [report]},
+        ))
+        await self._run(model=model, retriever=FakeRetriever(empty=True))
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        self.assertEqual(
+            revision["content_md"],
+            text.replace("abolish", "retain"),
+            f"{stage}: the unquoted middle paragraph remains editable",
+        )
 
-        for index, stage in enumerate(("copy", "standards")):
-            if index:
-                self.draft_id, self.input_id = self._make_draft_with_input()
-                self.job_id = self._make_compile_job()
-            model = FakeModel(happy_responses(
-                draft=[draft_section_json(markdown=text)],
-                fact=[fact_json(
-                    proposition="unfinished", claim_type="opinion", status="opinion",
-                )],
-                **{stage: [report]},
-            ))
-            await self._run(model=model, retriever=FakeRetriever(empty=True))
-            revision = self._current_revision()
-            self.assertIsNotNone(revision, dict(self._job_row()))
-            self.assertEqual(
-                revision["content_md"],
-                text.replace("abolish", "retain"),
-                f"{stage}: the unquoted middle paragraph remains editable",
-            )
+    async def test_copy_can_edit_an_unquoted_middle_paragraph(self):
+        await self._assert_desk_can_edit_an_unquoted_middle_paragraph("copy")
+
+    async def test_standards_can_edit_an_unquoted_middle_paragraph(self):
+        await self._assert_desk_can_edit_an_unquoted_middle_paragraph("standards")
