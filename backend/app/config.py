@@ -947,6 +947,8 @@ class Settings(BaseSettings):
     """Permit authenticated launches of the separate General Chat service."""
     donsetch_url: str = ""
     """Allowlisted Streamable HTTP MCP endpoint, or empty for offline chat."""
+    donsetch_api_key: str = Field(default="", repr=False)
+    """Optional bearer credential for the configured Donsetch endpoint."""
 
     # ── Draft Room configuration (issue #435, SPEC.md section 15) ────────
     # PR 1 subset. Compile/model-routing limits below this block (issue #436)

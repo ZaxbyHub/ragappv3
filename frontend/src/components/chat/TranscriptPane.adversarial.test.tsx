@@ -1061,13 +1061,7 @@ describe("TranscriptPane ADVERSARIAL TESTS", () => {
   // ADDITIONAL ADVERSARIAL CASES
   // ===========================================================================
   describe("Additional edge cases", () => {
-    // BUG DISCOVERED: The component crashes when messages is undefined
-    // Error: TypeError: Cannot read properties of undefined (reading 'length')
-    // This is documented below as a failing test that reveals the bug
-    it.skip("should handle undefined messages array - SKIPPED: reveals component bug", async () => {
-      // BUG: Component tries to access messages.length without checking if messages exists
-      // Expected behavior: Should handle undefined gracefully, maybe default to []
-      // Actual behavior: Crashes with TypeError
+    it("should handle undefined messages array", async () => {
       mockChatState.messageIds = undefined as any;
       mockChatState.messagesById = undefined as any;
 

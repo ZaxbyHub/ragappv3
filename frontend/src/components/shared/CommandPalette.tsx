@@ -205,7 +205,7 @@ export function CommandPalette({ draftRoomVisible: draftRoomOverride }: CommandP
       context.role === currentIdentity.role &&
       context.vaultId === currentIdentity.vaultId &&
       (!command ||
-        navItems.filter((item) => isNavItemVisible(item, currentIdentity.isAdmin, currentIdentity.draftRoomVisible)).some(
+        navItems.filter((item) => item.id !== "generalChat" && isNavItemVisible(item, currentIdentity.isAdmin, currentIdentity.draftRoomVisible)).some(
           (item) => item.id === command.id && item.to === command.to
         ))
     );
@@ -402,7 +402,7 @@ export function CommandPalette({ draftRoomVisible: draftRoomOverride }: CommandP
 
   const visibleCommands = useMemo<Command[]>(
     () =>
-      navItems.filter((item) => isNavItemVisible(item, isAdmin, draftRoomVisible)).map((item) => ({
+      navItems.filter((item) => item.id !== "generalChat" && isNavItemVisible(item, isAdmin, draftRoomVisible)).map((item) => ({
         id: item.id,
         label: `Go to ${item.label}`,
         to: item.to,

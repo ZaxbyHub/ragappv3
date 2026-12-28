@@ -15,6 +15,7 @@ import { useNavigate } from "react-router-dom";
 import type { NavItemId } from "./navigationTypes";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
 import { DRAFT_ROOM_NAV_LABEL } from "@/components/draft-room/labels";
+import { useGeneralChatVisible } from "@/hooks/useGeneralChatVisible";
 
 interface MobileBottomNavProps {
   // null = no item active (unmapped routes like /search; issue #779/UI-R1-08).
@@ -31,6 +32,7 @@ const primaryNavItems = [
 
 // Secondary items shown in "More" drawer
 const moreNavItems: { id: NavItemId; label: string; icon: React.ComponentType<{ className?: string }>; adminOnly?: boolean; capabilityGated?: boolean }[] = [
+  { id: "generalChat", label: "General Chat", icon: MessageSquare },
   { id: "wiki", label: "Wiki", icon: BookOpen },
   { id: "kms" as const, label: "KMS", icon: Library },
   { id: "reviewQueue" as const, label: "Review", icon: BookCheck },
@@ -55,6 +57,7 @@ export function MobileBottomNav({ activeItem, onItemSelect }: MobileBottomNavPro
   const logout = useAuthStore((state) => state.logout);
   const isAdmin = userRole === "admin" || userRole === "superadmin";
   const draftRoomVisible = useDraftRoomVisible();
+  const generalChatVisible = useGeneralChatVisible();
 
   const handleLogout = () => {
     setMoreOpen(false);
@@ -165,7 +168,7 @@ export function MobileBottomNav({ activeItem, onItemSelect }: MobileBottomNavPro
 
             <div className="grid flex-1 grid-cols-2 content-start gap-3 overflow-y-auto">
               {moreNavItems
-                .filter((item) => (!item.adminOnly || isAdmin) && (!item.capabilityGated || draftRoomVisible))
+                .filter((item) => (!item.adminOnly || isAdmin) && (!item.capabilityGated || draftRoomVisible) && (item.id !== "generalChat" || generalChatVisible))
                 .map((item) => {
                 const Icon = item.icon;
                 const isActive = activeItem === item.id;
