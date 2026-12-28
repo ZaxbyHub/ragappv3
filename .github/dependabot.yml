@@ -69,6 +69,10 @@ updates:
     ignore:
       - dependency-name: "oxc-transform-react"
         versions: [">=0.157.0"]
+      # The canonical package provides the classic typescript-eslint API.
+      # The compiler CLI uses the separate ragapp-typescript-native alias.
+      - dependency-name: "typescript"
+        versions: [">=6.1.0"]
     groups:
       npm-minor-patch:
         update-types:

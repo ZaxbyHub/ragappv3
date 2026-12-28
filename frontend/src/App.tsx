@@ -28,6 +28,7 @@ const TEST_MODE = import.meta.env.DEV && import.meta.env.VITE_TEST_MODE === "tru
 
 // H-16 fix: Lazy-load all page components for code splitting
 const ChatShell = lazy(() => import("@/pages/ChatShell"));
+const GeneralChatPage = lazy(() => import("@/pages/GeneralChatPage"));
 const DocumentsPage = lazy(() => import("@/pages/DocumentsPage"));
 const DocumentDetailPage = lazy(() => import("@/pages/DocumentDetailPage"));
 const MemoryPage = lazy(() => import("@/pages/MemoryPage"));
@@ -160,6 +161,7 @@ function MainAppShell({ children, testMode = false }: { children: React.ReactNod
   // bottom nav then marks nothing aria-current, matching the desktop rail's
   // own null-returning mapper (issue #779 / UI-R1-08).
   const getActiveItemFromPath = (pathname: string): NavItemId | null => {
+    if (pathname.startsWith("/general-chat")) return "generalChat";
     if (pathname.startsWith("/chat")) return "chat";
     if (pathname.startsWith("/documents")) return "documents";
     if (pathname.startsWith("/memory")) return "memory";
@@ -188,6 +190,9 @@ function MainAppShell({ children, testMode = false }: { children: React.ReactNod
     switch (id) {
       case "chat":
         navigate("/chat");
+        break;
+      case "generalChat":
+        navigate("/general-chat");
         break;
       case "chatNew":
         navigate("/chat");
@@ -353,6 +358,7 @@ function App() {
                 }
               />
               {/* /chat/redesign removed — redirect to canonical /chat */}
+              <Route path="/general-chat" element={<ProtectedRoute testMode={TEST_MODE}><MainAppShell testMode={TEST_MODE}><GeneralChatPage /></MainAppShell></ProtectedRoute>} />
               <Route path="/chat/redesign" element={<ProtectedRoute testMode={TEST_MODE}><Navigate to="/chat" replace /></ProtectedRoute>} />
               {/* Versioned code/document canvas opened from a chat answer
                   (issue #509). Same PageShell/protected wrapper as the chat

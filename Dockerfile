@@ -81,7 +81,7 @@ PY
 RUN pip install --no-cache-dir --require-hashes -r general.lock && pip check
 COPY backend/general_chat ./general_chat
 COPY --from=frontend-builder /app/frontend/dist ./static
-RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser && chown -R appuser:appuser /app
+RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser /app/general-api /app/general-donsetch && chown -R appuser:appuser /app
 USER appuser
 
 # Stage 3: Backend with Unstructured dependencies
@@ -144,13 +144,15 @@ RUN python -m nltk.downloader -d /usr/local/nltk_data punkt punkt_tab \
 
 # Copy backend code
 COPY backend/app ./app
+# The inference broker uses the same fixed response schema as the isolated chat.
+COPY backend/general_chat/claims.py ./general_chat/claims.py
 
 # Copy built frontend
 COPY --from=frontend-builder /app/frontend/dist ./static
 
 # Create the data directory the compose stack pins (DATA_DIR=/app/data; the
 # host bind ${HOST_DATA_DIR:-./data} mounts here)
-RUN mkdir -p /app/data /app/grants
+RUN mkdir -p /app/data /app/grants /app/general-api /app/general-donsetch /app/research
 
 # Create non-root runtime user
 RUN adduser --disabled-password --gecos '' appuser
