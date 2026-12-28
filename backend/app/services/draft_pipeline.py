@@ -1060,6 +1060,70 @@ def _contains_proposition(proposition: str, passage: str) -> bool:
     return f" {' '.join(wanted)} " in f" {' '.join(_proposition_tokens(passage))} "
 
 
+def _has_declarative_action_subject(words: Sequence[str]) -> bool:
+    """Recognize bounded nominal subjects without parsing relative clauses.
+
+    Bare action words stay directive unless a noun-shaped subject reaches an
+    explicit finite predicate. Reduced relatives and prepositional/conditional
+    complements are deliberately outside this exception.
+    """
+    tokens = [word.casefold() for word in words]
+    if len(tokens) < 3 or tokens[1] in (
+        "a", "an", "the", "this", "that", "these", "those", "my", "your",
+        "our", "their", "his", "her", "its", "with", "without", "for", "to",
+        "from", "as", "by", "at", "on", "under", "over", "into", "onto",
+    ):
+        return False
+    prepositional = tokens[1] in ("in", "of")
+
+    def noun_shape(index: int) -> bool:
+        word = tokens[index]
+        return (
+            words[index][:1].isupper()
+            or (word.endswith("s") and not word.endswith(("ss", "us", "ous")))
+            or word.endswith(("ment", "tion", "sion", "ness", "ity", "ship", "ance", "ence"))
+        )
+
+    for index in range(2, min(len(tokens), 10)):
+        word = tokens[index]
+        if word in (
+            "if", "when", "while", "because", "unless", "that", "which",
+            "who", "where", "before", "after", "until", "so", "and", "or",
+            "with", "without", "for", "from", "as", "by", "at", "to",
+            "should", "ought", "need", "needs",
+        ):
+            break
+        if not (prepositional or noun_shape(index - 1)):
+            continue
+        if word in (
+            "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
+            "isn’t", "aren’t", "wasn’t", "weren’t",
+        ):
+            return True
+        past = (len(word) > 3 and word.endswith("ed")) or word in (
+            "saw", "took", "became", "began", "brought", "fell", "found",
+            "gave", "grew", "had", "held", "kept", "made", "met", "paid",
+            "ran", "rose", "said", "sent", "sold", "spent", "stood", "told",
+            "thought", "went", "won", "wrote",
+        )
+        if not past or index + 1 >= len(tokens):
+            continue
+        # A direct-object frame distinguishes "reported gains" from the
+        # reduced-relative "reported as needy". No suffix alone is a verb.
+        following = tokens[index + 1]
+        if following in ("as", "by", "for", "with", "without", "to", "from", "in", "on", "at"):
+            continue
+        if following in ("a", "an", "the", "this", "these", "those"):
+            return index + 2 < len(tokens)
+        if noun_shape(index + 1):
+            return True
+        if word == "saw" and following.endswith("ing"):
+            return True
+        if word == "took" and following == "effect":
+            return True
+    return False
+
+
 def _is_actionable_recommendation(proposition: str) -> bool:
     """Recognize a closed directive grammar without trusting model labels.
 
@@ -1078,24 +1142,9 @@ def _is_actionable_recommendation(proposition: str) -> bool:
         tokens = _proposition_tokens(sentence)
         if not tokens:
             continue
-        # An action word can instead head a descriptive noun phrase, such as
-        # "Increase in fees was four percent". A copular predicate before any
-        # subordinate clause distinguishes this bounded form from imperatives
-        # such as "Increase in stages" or "Stop in the hall if it is smoky".
-        nominal_subject = False
-        if len(tokens) > 2 and tokens[1] in ("in", "of"):
-            for word in tokens[2:]:
-                if word in (
-                    "if", "when", "while", "because", "unless", "that",
-                    "which", "who", "where", "before", "after", "until",
-                ):
-                    break
-                if word in (
-                    "is", "are", "was", "were", "isn't", "aren't",
-                    "wasn't", "weren't", "isn’t", "aren’t", "wasn’t", "weren’t",
-                ):
-                    nominal_subject = True
-                    break
+        nominal_subject = _has_declarative_action_subject(
+            re.findall(r"\w+(?:['’]\w+)?", sentence),
+        )
         if (tokens[0] in _RECOMMENDATION_ACTIONS and len(tokens) > 1
                 and not nominal_subject):
             return True
@@ -1175,12 +1224,16 @@ def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
     """Paired quotations and explicitly marked Markdown quotation blocks.
 
     Straight quotes pair within a paragraph, including soft line breaks.
-    A blank line ends an unmatched straight quotation. Explicit ``>`` lines
-    remain protected across quoted blank lines, independently of delimiters.
+    A blank line ends an unmatched straight quotation. Curly continuations
+    repeat ``“`` at each new paragraph; unmarked paragraphs end an opener.
+    Explicit ``>`` lines remain protected across quoted blank lines,
+    independently of delimiters.
     Directional boundaries keep measurement marks from opening quotations.
     """
     spans: list[tuple[int, int]] = []
     boundaries: set[int] = set()
+    curly_breaks: set[int] = set()
+    after_blank = False
     blocks: list[tuple[int, int]] = []
     offset = 0
     block_start: Optional[int] = None
@@ -1195,22 +1248,33 @@ def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
             block_start = None
         if not body.strip():
             boundaries.add(offset)
+            after_blank = True
+        elif after_blank:
+            # A continued curly quotation repeats its opening mark at every
+            # paragraph. Unmarked prose must not inherit a stray opener.
+            if not body.lstrip().startswith("“"):
+                curly_breaks.add(offset)
+            after_blank = False
         offset += len(line)
     if block_start is not None:
         blocks.append((block_start, len(text)))
     for begin, end in blocks:
         boundaries.update((begin, end))
+        curly_breaks.update((begin, end))
     spans.extend(blocks)
 
     # Record delimiter roles once. A reverse pass identifies the next decisive
     # closer without repeatedly scanning the remainder for every inch mark.
-    tokens: list[tuple[int, str, int, bool, bool, bool]] = []
+    tokens: list[tuple[int, str, int, bool, bool, bool, int]] = []
     escaped = False
     paragraph = 0
+    curly_epoch = 0
     block_index = 0
     for index, char in enumerate(text):
         if index in boundaries:
             paragraph += 1
+        if index in curly_breaks:
+            curly_epoch += 1
         while block_index < len(blocks) and blocks[block_index][1] <= index:
             block_index += 1
         if block_index < len(blocks) and blocks[block_index][0] <= index:
@@ -1238,12 +1302,12 @@ def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
                 or text[following] in ("×", "-", "‑", "–")
             )
         )
-        tokens.append((index, char, paragraph, opens, closes, measurement))
+        tokens.append((index, char, paragraph, opens, closes, measurement, curly_epoch))
 
     future_closer: dict[int, bool] = {}
     next_role = ""
     next_paragraph = -1
-    for index, char, paragraph, opens, closes, measurement in reversed(tokens):
+    for index, char, paragraph, opens, closes, measurement, _ in reversed(tokens):
         if paragraph != next_paragraph:
             next_role = ""
             next_paragraph = paragraph
@@ -1258,14 +1322,17 @@ def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
     start: Optional[int] = None
     closing = ""
     started_paragraph = -1
-    for index, char, paragraph, opens, closes, measurement in tokens:
-        if closing == '"' and paragraph != started_paragraph:
+    started_curly_epoch = -1
+    for index, char, paragraph, opens, closes, measurement, curly_epoch in tokens:
+        if ((closing == '"' and paragraph != started_paragraph)
+                or (closing == "”" and curly_epoch != started_curly_epoch)):
             start = None
         if start is None:
             if char == "“" or (char == '"' and opens):
                 start = index
                 closing = "”" if char == "“" else '"'
                 started_paragraph = paragraph
+                started_curly_epoch = curly_epoch
         elif char == closing:
             if char == '"':
                 if measurement and future_closer[index]:

@@ -8,8 +8,11 @@
   recommendations also block review regardless of the model's claim type.
 - Straight quotations are paragraph-local and retain soft line breaks;
   explicitly marked Markdown quotation blocks remain protected across paragraphs.
-  Inch marks cannot hide an unquoted recommendation. Descriptive action-noun
-  phrases do not become recommendations solely because of their first word.
+  Curly quotations continue across paragraphs only with an opening mark on
+  each continued paragraph. Inch marks and stray curly openers cannot hide an
+  unquoted recommendation. A bounded nominal-subject rule recognizes
+  declarative clauses with explicit finite predicates; relative clauses and
+  explicit modal recommendations remain subject to provenance checks.
 - Protected desk refusals retain their existing finding code and explain the
   protection instead of incorrectly blaming an overlapping edit.
 - Historical string findings remain readable. The prompt bundle version changes

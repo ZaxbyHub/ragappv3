@@ -101,6 +101,61 @@ class TestEditorialFactEdges(Issue517PipelineBase):
             self.assertEqual(self._claims(self._current_revision()["id"])[0]["status"],
                              "unsupported")
 
+    async def test_unassigned_action_blocker_cannot_be_waived_or_marked_ready(self):
+        from app.api.routes.draft_room import DraftRoomHTTPError, _sync_mark_ready
+
+        revision = await self._compile_claim(
+            self.RECOMMENDATION, claim_type="opinion", status="opinion",
+        )
+        findings = self._recommendation_findings()
+        self.assertEqual(len(findings), 1)
+        finding = findings[0]
+        self.assertEqual(finding["severity"], "blocker")
+        self.assertEqual(finding["waivable"], 0)
+        with self.assertRaisesRegex(DraftValidationError, "not waivable"):
+            self.store.waive_finding(
+                draft_id=self.draft_id,
+                finding_id=finding["id"],
+                resolved_by=OWNER_ID,
+                resolution_note="Reviewed the recommendation provenance",
+                waiver_rule_version=PROMPT_BUNDLE_VERSION,
+            )
+
+        lock_version = self.conn.execute(
+            "SELECT lock_version FROM drafts WHERE id = ?", (self.draft_id,),
+        ).fetchone()[0]
+        with self.assertRaises(DraftRoomHTTPError) as caught:
+            _sync_mark_ready(
+                self.conn,
+                draft_id=self.draft_id,
+                owner_id=OWNER_ID,
+                revision_id=revision["id"],
+                lock_version=lock_version,
+                acknowledge_source_only=True,
+            )
+        self.assertEqual(caught.exception.code, "non_waivable_blocker")
+
+        # Controlled positive boundary: change only this fixture row after
+        # proving that the real recommendation blocker cannot be waived.
+        self.conn.execute(
+            "UPDATE draft_findings SET waivable = 1 WHERE id = ?",
+            (finding["id"],),
+        )
+        self.conn.commit()
+        self.store.waive_finding(
+            draft_id=self.draft_id,
+            finding_id=finding["id"],
+            resolved_by=OWNER_ID,
+            resolution_note="Controlled test-only waivable boundary",
+            waiver_rule_version=PROMPT_BUNDLE_VERSION,
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM draft_findings WHERE id = ?", (finding["id"],),
+            ).fetchone()[0],
+            "waived",
+        )
+
     async def test_unanchored_adverse_verdicts_keep_their_distinctions(self):
         for index, status in enumerate((
             "contradicted", "ambiguous", "stale", "unsupported",
@@ -270,6 +325,72 @@ class TestEditorialFactEdges(Issue517PipelineBase):
                 claim = self._claims(revision["id"])[0]
                 self.assertEqual(claim["status"], "opinion")
 
+    async def test_nominal_action_words_do_not_block_or_demote_claims(self):
+        cases = (
+            (
+                "Lower Manhattan saw flooding.",
+                "The flood affected the lower part of Manhattan.",
+            ),
+            (
+                "Stop signs were installed.",
+                "Installation of stop signs was completed.",
+            ),
+            (
+                "Fund managers reported gains.",
+                "Managers of the fund disclosed gains.",
+            ),
+            (
+                "Change management is a priority.",
+                "The priority is management of change.",
+            ),
+            (
+                "Change in leadership followed the vote.",
+                "Following the vote, leadership changed.",
+            ),
+            (
+                "Increase in fees took effect in 2024.",
+                "Fees went up starting in 2024.",
+            ),
+        )
+        classifications = (
+            ("opinion", "opinion", None),
+            ("factual", "supported", "source"),
+        )
+        run_index = 0
+        for text, source_passage in cases:
+            for claim_type, status, source_mode in classifications:
+                if run_index:
+                    self._fresh_draft()
+                run_index += 1
+                with self.subTest(
+                    text=text, claim_type=claim_type, status=status,
+                ):
+                    retriever = FakeRetriever(empty=True)
+                    if source_mode:
+                        source = replace(
+                            DOC_SOURCE,
+                            passage=source_passage,
+                            content_sha256=sha256_text(source_passage),
+                        )
+                        self.conn.execute(
+                            "UPDATE files SET file_hash = ? WHERE id = ?",
+                            (source.content_sha256, source.file_id),
+                        )
+                        self.conn.commit()
+                        retriever = FakeRetriever(sources=(source,))
+                    model = FakeModel(happy_responses(
+                        draft=[draft_section_json(markdown=text)],
+                        fact=[fact_json(
+                            proposition=text, claim_type=claim_type, status=status,
+                        )],
+                    ))
+                    await self._run(model=model, retriever=retriever)
+                    revision = self._current_revision()
+                    self.assertIsNotNone(revision, dict(self._job_row()))
+                    self.assertFalse(self._recommendation_findings(), text)
+                    claim = self._claims(revision["id"])[0]
+                    self.assertEqual(claim["status"], status)
+
     async def test_protected_desk_refusals_report_protection_for_both_desks(self):
         text = 'The chair said, "The review window remains open."'
         report = json.dumps({
@@ -311,6 +432,13 @@ class TestEditorialFactEdges(Issue517PipelineBase):
             "Stop in the hallway.",
             "Stop in the hallway if it is smoky.",
             "Change in enrollment should increase participation.",
+            "Stop the heated debate.",
+            "Fund managers who reported losses.",
+            "Fund managers reported as needy.",
+            "Change management so it is effective.",
+            "Change management should increase participation.",
+            "Stop signs painted red.",
+            "Fund managers with reported gains.",
         )
         for index, text in enumerate(cases):
             if index:

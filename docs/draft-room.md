@@ -326,8 +326,11 @@ blocker and cannot count as supported. Explicit recommendations absent from
 both the assignment and the sources also prevent Ready, even when the model
 labels them as opinion. Correct the draft or its assignment and recompile;
 these Fact blockers cannot be waived to mark the revision Ready.
-Descriptive noun phrases such as “Change in enrollment was four percent” do
-not become recommendations solely because they start with an action word.
+Recognized descriptive clauses such as “Change management is a priority”
+and “Increase in fees took effect in 2024” are excluded by a bounded
+nominal-subject rule. This rule does not parse arbitrary English: relative
+or conditional wording alone does not exempt an action, and explicit
+recommendations such as “The board should adopt a levy” still need provenance.
 
 ---
 

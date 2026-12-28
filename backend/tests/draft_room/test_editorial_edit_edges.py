@@ -89,3 +89,31 @@ class TestEditorialEditBoundaries(unittest.TestCase):
         result = _apply_edits(text, [edit("Remove.", "")], protected_spans=[(6, 8)])
         self.assertEqual(result.text, text)
         self.assertEqual(len(result.unapplied_edits), 1)
+
+    def test_crlf_and_cr_deletion_cleanup_preserves_remote_whitespace(self):
+        for newline in ("\r\n", "\r"):
+            with self.subTest(newline=repr(newline)):
+                text = (
+                    "First.  " + newline + newline + "Remove." + newline * 3
+                    + "    Last." + newline * 4 + "Remote."
+                )
+                expected = (
+                    "First.  " + newline * 3 + "    Last." + newline * 4
+                    + "Remote."
+                )
+                result = _apply_edits(text, [edit("Remove.", "")])
+                self.assertEqual(result.text, expected)
+                self.assertEqual(len(result.applied_edits), 1)
+                self.assertFalse(result.unapplied_edits)
+                self.assertEqual(
+                    result.text.split("Last.", 1)[1], newline * 4 + "Remote."
+                )
+
+                start = text.index("Remove.")
+                protected = (start - len(newline), start)
+                refused = _apply_edits(
+                    text, [edit("Remove.", "")], protected_spans=[protected]
+                )
+                self.assertEqual(refused.text, text)
+                self.assertFalse(refused.applied_edits)
+                self.assertEqual(len(refused.unapplied_edits), 1)

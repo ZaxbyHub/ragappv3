@@ -1,5 +1,6 @@
 """Quote-boundary regressions for issue #1403; no live model required."""
 
+import json
 import unittest
 
 from app.services.draft_pipeline import _apply_edits, _protected_quote_spans
@@ -121,6 +122,40 @@ class TestQuoteBoundaryEdits(unittest.TestCase):
         self.assertEqual(result.text, text.replace("abolish", "retain"))
         self.assertEqual(len(result.applied_edits), 1)
 
+    def test_unclosed_curly_quote_does_not_protect_a_later_unquoted_paragraph(self):
+        text = 'She said “unfinished.\n\n' + ACTION + '\n\nShe said “done.”'
+        spans = _protected_quote_spans(text)
+        later_open = text.rindex("“")
+        self.assertEqual(spans, [(later_open, len(text))])
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=spans,
+        )
+        self.assertEqual(result.text, text.replace("abolish", "retain"))
+        self.assertEqual(len(result.applied_edits), 1)
+        self.assertFalse(result.unapplied_edits)
+
+    def test_each_curly_continuation_paragraph_stays_protected(self):
+        text = (
+            'The chair said “The recommendation started in the room.\n\n'
+            '“' + ACTION + '\n\n'
+            '“The final paragraph ended the quotation.”'
+        )
+        opening = text.index("“")
+        closing = text.rindex("”") + 1
+        self.assertIn((opening, closing), _protected_quote_spans(text))
+
+        result = _apply_edits(
+            text,
+            [editorial_edit("abolish", "retain")],
+            protected_spans=_protected_quote_spans(text),
+        )
+        self.assertEqual(result.text, text)
+        self.assertFalse(result.applied_edits)
+        self.assertEqual(len(result.unapplied_edits), 1)
+
     def test_explicit_markdown_quote_block_stays_protected_across_quoted_blank_lines(self):
         for indent in ("", "   "):
             with self.subTest(indent=indent):
@@ -203,10 +238,14 @@ class TestQuoteBoundaryFacts(Issue517PipelineBase):
         await self._assert_action_is_a_persisted_nonwaivable_blocker(INCH_MANUSCRIPT)
 
     async def test_unclosed_quote_cannot_exempt_a_later_unquoted_action(self):
-        # An unmatched mark is not a quoted proposition; no multiparagraph
-        # typography policy is asserted for a legitimately paired quotation.
+        # An unmatched straight mark cannot protect a later paragraph.
         await self._assert_action_is_a_persisted_nonwaivable_blocker(
             'The chair began "an unfinished note.\n\n' + ACTION,
+        )
+
+    async def test_unclosed_curly_quote_cannot_exempt_a_later_unquoted_action(self):
+        await self._assert_action_is_a_persisted_nonwaivable_blocker(
+            'She said “unfinished.\n\n' + ACTION + '\n\nShe said “done.”',
         )
 
     async def test_mispaired_marks_cannot_exempt_an_unquoted_paragraph(self):
@@ -248,3 +287,63 @@ class TestQuoteBoundaryFacts(Issue517PipelineBase):
         ).fetchone()
         self.assertIsNotNone(claim)
         self.assertEqual(claim["status"], "opinion")
+
+    async def test_explicit_curly_continuation_keeps_a_recommendation_quoted(self):
+        text = (
+            'She said “The discussion began earlier.\n\n'
+            '“' + ACTION + '\n\n'
+            '“The discussion ended here.”'
+        )
+        model = FakeModel(happy_responses(
+            draft=[draft_section_json(markdown=text)],
+            fact=[fact_json(
+                proposition=ACTION, claim_type="opinion", status="opinion",
+            )],
+        ))
+        await self._run(model=model, retriever=FakeRetriever(empty=True))
+        revision = self._current_revision()
+        self.assertIsNotNone(revision, dict(self._job_row()))
+        findings = self.conn.execute(
+            "SELECT id FROM draft_findings WHERE revision_id = ? "
+            "AND rule_id = 'fact.untraceable_recommendation'", (revision["id"],),
+        ).fetchall()
+        self.assertFalse(findings)
+        claim = self.conn.execute(
+            "SELECT status FROM draft_claims WHERE revision_id = ?", (revision["id"],),
+        ).fetchone()
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "opinion")
+
+
+class TestQuoteBoundaryDeskEdits(Issue517PipelineBase):
+    async def test_copy_and_standards_can_edit_an_unquoted_middle_paragraph(self):
+        text = 'She said “unfinished.\n\n' + ACTION + '\n\nShe said “done.”'
+        edit = {
+            "section_id": "sec-01",
+            "before_excerpt": "abolish",
+            "after_excerpt": "retain",
+            "category": "precision",
+            "rationale": "Use the requested wording",
+            "semantic_change": False,
+        }
+        report = json.dumps({"edits": [edit], "findings": []})
+
+        for index, stage in enumerate(("copy", "standards")):
+            if index:
+                self.draft_id, self.input_id = self._make_draft_with_input()
+                self.job_id = self._make_compile_job()
+            model = FakeModel(happy_responses(
+                draft=[draft_section_json(markdown=text)],
+                fact=[fact_json(
+                    proposition="unfinished", claim_type="opinion", status="opinion",
+                )],
+                **{stage: [report]},
+            ))
+            await self._run(model=model, retriever=FakeRetriever(empty=True))
+            revision = self._current_revision()
+            self.assertIsNotNone(revision, dict(self._job_row()))
+            self.assertEqual(
+                revision["content_md"],
+                text.replace("abolish", "retain"),
+                f"{stage}: the unquoted middle paragraph remains editable",
+            )

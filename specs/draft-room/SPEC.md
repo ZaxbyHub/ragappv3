@@ -1006,8 +1006,11 @@ Ordinary straight-double-quoted passages pair within one paragraph; soft line
 breaks remain inside the passage, while a blank paragraph ends an unmatched
 straight opener. Explicit Markdown quotation blocks (lines prefixed with `>`,
 including `>` on quoted blank lines) remain protected across paragraphs.
-Directional curly quotations retain their paired boundaries. Measurement marks
-do not open quotations or let unrelated prose inherit quotation protection.
+Directional curly quotations may continue across paragraphs only when each
+following paragraph begins with an opening curly mark. An unmarked paragraph
+ends an unmatched curly opener. Soft line breaks retain paired boundaries.
+Measurement marks do not open quotations or let unrelated prose inherit
+quotation protection.
 Deletion cleanup reduces only a blank-line run joined at the deletion point to
 at most two blank lines; unrelated whitespace remains unchanged.
 
@@ -1046,10 +1049,18 @@ retain, revise, stop, and suspend. Quoted historical material and factual
 `must`/`shall` obligations do not become recommendations merely because of a
 model label. An unquoted occurrence is checked even if the same text also
 appears in a quotation.
-An action word heading a descriptive `in`/`of` noun phrase with a copular
-predicate (for example, “Increase in fees was four percent”) is not an
-imperative. This exception ends before a subordinate clause and does not
-exempt an explicit subject-plus-modal recommendation later in the sentence.
+The initial-action rule has a bounded declarative-subject exception: a short
+nominal subject must reach a finite copula or a past-tense predicate with a
+recognized direct-object frame. Recognized subject shapes include `in`/`of`
+phrases, proper-name tokens, plural forms and common noun suffixes; the scan
+is limited to the first ten tokens. Past predicates use regular `-ed` forms
+and a closed irregular list, with noun-shaped or determiner-led objects,
+plus the `saw` + gerund and `took effect` frames. This recognizes examples such
+as “Lower Manhattan saw flooding”, “Stop signs were installed”, and
+“Change in leadership followed the vote”; it is not general English parsing.
+Determiner-led action objects, relative clauses, conditional clauses and
+prepositional complements do not establish this exception. An explicit
+subject-plus-modal recommendation is still checked independently.
 
 A detected recommendation must occur as a complete, contiguous normalized word
 sequence in explicit assignment text (`purpose`, `additional_instructions`, or
