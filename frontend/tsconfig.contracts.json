@@ -7,8 +7,6 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "ignoreDeprecations": "6.0",
-    "baseUrl": ".",
     "paths": { "@/*": ["./src/*"] }
   },
   "include": ["src/vite-env.d.ts", "src/contracts/interfaces.contracts.ts"]
