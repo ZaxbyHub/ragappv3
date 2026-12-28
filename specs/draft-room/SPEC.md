@@ -1061,6 +1061,10 @@ Other subject forms use a closed nominal-leading vocabulary: ban, change, cut,
 fund, increase, launch, lower, reject, and stop. These must be followed by a
 listed subject noun (management, leadership, fee/fees, sign/signs,
 manager/managers), directly or through `in`/`of` and an optional a/an/the.
+A short prepositional subject also permits any single word before an immediate
+finite copula and nonempty complement, preserving “Change in enrollment was
+4% in 2024” and “Cut of meat was 50 grams”. This does not admit unknown subject
+words into the separate event-object frames below.
 The predicate must occur immediately at that subject boundary; an unknown
 participle or relative clause is not skipped to find a later predicate.
 

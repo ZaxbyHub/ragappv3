@@ -13,7 +13,8 @@
   their protection; stray openers cannot consume later complete quotations or
   hide an unquoted recommendation. A conservative closed grammar requires
   positive nominal-subject and finite-predicate/object patterns before exempting
-  action-leading descriptions, including single-word copula subjects. Unknown
+  action-leading descriptions, including single-word copula subjects and short
+  prepositional subjects with an immediate copula and complement. Unknown
   or ambiguous patterns remain directives, accepting extra false-positive
   blockers rather than guessing that a suffix or modifier is a direct object.
   Leading immediately/promptly/now also retain the action check. Explicit modal

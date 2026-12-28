@@ -1089,7 +1089,14 @@ def _has_declarative_action_subject(words: Sequence[str]) -> bool:
         end = 2
         if tokens[end] in {"a", "an", "the"}:
             end += 1
-        if end >= len(tokens) or tokens[end] not in subject_nouns:
+        if end >= len(tokens):
+            return False
+        # A short prepositional subject has positive declarative evidence when
+        # its next word is a finite copula with a complement. Do not scan past
+        # modifiers or allow unknown nouns into the separate event frames.
+        if (end + 2 < len(tokens) and tokens[end + 1] in copulas):
+            return True
+        if tokens[end] not in subject_nouns:
             return False
         end += 1
     elif (tokens[0] == "lower" and words[1][:1].isupper()

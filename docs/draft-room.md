@@ -329,7 +329,10 @@ these Fact blockers cannot be waived to mark the revision Ready.
 A conservative, closed grammar recognizes descriptive clauses such as
 “Change management is a priority”, “Fund managers reported gains”, and
 “Increase in fees took effect in 2024”. Single-word copula clauses such as
-“Change was slow” also remain descriptive. An action-leading phrase outside
+“Change was slow” also remain descriptive. Short `in`/`of` subjects followed
+immediately by a finite copula, such as “Change in enrollment was 4% in 2024”
+and “Cut of meat was 50 grams”, retain that descriptive treatment.
+An action-leading phrase outside
 these positive subject and predicate/object patterns is treated as a directive;
 capitalization, a plural suffix, or a past participle alone does not exempt it.
 This intentionally permits extra false-positive blockers for unfamiliar factual
