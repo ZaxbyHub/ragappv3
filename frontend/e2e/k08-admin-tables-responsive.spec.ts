@@ -178,6 +178,59 @@ test.describe("k08 admin tables responsive (issue #771)", () => {
     ).toBe(0);
   });
 
+  test("admin groups sort the loaded page and navigate server pages on desktop", async ({ page }) => {
+    await seed(page);
+    const now = new Date().toISOString();
+    const group = (id: number, name: string) => ({
+      id, name, description: "fixture group", created_at: now, org_id: null, organization_name: null,
+    });
+    const firstPageNames = Array.from({ length: 20 }, (_, i) => `Team ${20 - i}`);
+    const secondPageNames = ["Zulu Team", "Alpha Second Page", "Mike Team"];
+    const requestedPages: string[] = [];
+    await page.route(/\/api\/groups(?:\?.*)?$/, async (route) => {
+      const url = new URL(route.request().url());
+      const requestedPage = url.searchParams.get("page") ?? "1";
+      requestedPages.push(requestedPage);
+      const names = requestedPage === "2" ? secondPageNames : firstPageNames;
+      await route.fulfill({
+        json: {
+          groups: names.map((name, i) => group((requestedPage === "2" ? 21 : 1) + i, name)),
+          total: 23,
+          page: Number(requestedPage),
+          per_page: 20,
+        },
+      });
+    });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await login(page);
+    await page.goto("/admin/groups");
+
+    const names = page.locator("table tbody tr td:first-child");
+    const sortByName = page.getByRole("button", { name: "Sort by Group Name" });
+    const sortByDescription = page.getByRole("button", { name: "Sort by Description" });
+    const nameHeader = page.getByRole("columnheader").filter({ has: sortByName });
+    const descriptionHeader = page.getByRole("columnheader").filter({ has: sortByDescription });
+    await expect(names).toHaveText(firstPageNames, { timeout: 20_000 });
+    await expect(nameHeader).not.toHaveAttribute("aria-sort", /.+/);
+    await expect(descriptionHeader).not.toHaveAttribute("aria-sort", /.+/);
+
+    await sortByName.click();
+    await expect(names).toHaveText([...firstPageNames].reverse());
+    await expect(nameHeader).toHaveAttribute("aria-sort", "ascending");
+    await expect(descriptionHeader).not.toHaveAttribute("aria-sort", /.+/);
+
+    await sortByName.click();
+    await expect(names).toHaveText(firstPageNames);
+    await expect(nameHeader).toHaveAttribute("aria-sort", "descending");
+    await expect(descriptionHeader).not.toHaveAttribute("aria-sort", /.+/);
+
+    await page.getByRole("button", { name: "Next page" }).click();
+    await expect(names).toHaveText([...secondPageNames].sort().reverse());
+    expect(requestedPages).toContain("2");
+    await page.getByRole("button", { name: "Previous page" }).click();
+    await expect(names).toHaveText(firstPageNames);
+  });
+
   // AC3 — #771: WHEN an organization is expanded on /admin/organizations at
   // 390x844 THE SYSTEM SHALL show the first member's role control and
   // Remove action inside the viewport, without horizontal scrolling.
