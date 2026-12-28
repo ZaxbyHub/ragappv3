@@ -204,20 +204,22 @@ class TestProcessImageReal:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    _PIL_AVAILABLE and _pytesseract_AVAILABLE,
-    reason="Both Pillow and pytesseract are installed — degradation test not applicable",
-)
 class TestProcessImageGracefulDegradation:
     """Tests for graceful behaviour when optional libraries are missing."""
 
     @pytest.mark.asyncio
-    async def test_no_pil_no_tesseract_error_message(self) -> None:
+    async def test_no_pil_no_tesseract_error_message(self, monkeypatch) -> None:
         """When neither library is installed, error message guides the user."""
-        if _PIL_AVAILABLE or _pytesseract_AVAILABLE:
-            pytest.skip("At least one library is available — degradation test not applicable")
+        import runpy
 
-        result = await process_image("any_file.png")
+        # Exercise the real ImportError handlers without reloading the shared module.
+        with monkeypatch.context() as isolated:
+            isolated.setitem(sys.modules, "PIL", None)
+            isolated.setitem(sys.modules, "pytesseract", None)
+            module = runpy.run_path(image_processor.__file__)
+        assert not module["_PIL_AVAILABLE"] and not module["_pytesseract_AVAILABLE"]
+        result = await module["process_image"]("any_file.png")
+        assert result.error_code == "missing_library"
         assert result.success is False
         assert "Pillow" in result.error or "pytesseract" in result.error
         assert "not installed" in result.error

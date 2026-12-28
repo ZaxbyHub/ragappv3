@@ -11,9 +11,12 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\npm-cache | Out-Null;
 RUN $containerPath = 'C:\Tools\node;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
-COPY frontend/package.json frontend/package-lock.json ./
+COPY backend/app/models/database.py backend/app/models/
+COPY .github/workflows/ci.yml .github/workflows/
 # The SSE contract test walks up to the repo root for the shared backend fixture.
 COPY backend/tests/fixtures/evidence_candidates_sse_line.txt backend/tests/fixtures/
+WORKDIR C:\src\frontend
+COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --engine-strict --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY frontend/ .
 RUN icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C | Out-Null; `

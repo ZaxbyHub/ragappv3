@@ -510,9 +510,13 @@ def alive(pid: int) -> bool:
         return stat is not None and stat[0] != "Z"
     try:  # Windows: OpenProcess existence probe
         import ctypes
+        from ctypes import wintypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         if handle:
             kernel32.CloseHandle(handle)
@@ -520,6 +524,61 @@ def alive(pid: int) -> bool:
         return False
     except Exception:
         return False
+
+
+def windows_descendants(root_pid: int) -> list[tuple[int, int]]:
+    """Snapshot the Windows process tree without shelling out to WMI."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessEntry(ctypes.Structure):
+        _fields_ = [
+            ('size', wintypes.DWORD), ('usage', wintypes.DWORD),
+            ('pid', wintypes.DWORD), ('heap', ctypes.c_size_t),
+            ('module', wintypes.DWORD), ('threads', wintypes.DWORD),
+            ('parent', wintypes.DWORD), ('priority', wintypes.LONG),
+            ('flags', wintypes.DWORD), ('exe', wintypes.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    snapshot = kernel.CreateToolhelp32Snapshot
+    snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    snapshot.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    first, following = kernel.Process32FirstW, kernel.Process32NextW
+    for read in (first, following):
+        read.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
+        read.restype = wintypes.BOOL
+    handle = snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    parents = {}
+    entry = ProcessEntry()
+    entry.size = ctypes.sizeof(entry)
+    try:
+        present = first(handle, ctypes.byref(entry))
+        while present:
+            parents[entry.pid] = entry.parent
+            present = following(handle, ctypes.byref(entry))
+        if ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        close(handle)
+    if root_pid not in parents:
+        return []
+    children = {}
+    for pid, parent in parents.items():
+        if pid > 0 and pid != parent:
+            children.setdefault(parent, []).append(pid)
+    seen = {root_pid}
+    result = [(root_pid, 0)]
+    for pid, depth in result:
+        for descendant in children.get(pid, ()):
+            if descendant not in seen:
+                seen.add(descendant)
+                result.append((descendant, depth + 1))
+    return sorted(result, key=lambda item: (-item[1], item[0]))
 
 
 def try_py_spy(pid: int, budget_s: float) -> bool:
@@ -537,6 +596,8 @@ def try_py_spy(pid: int, budget_s: float) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     if proc.returncode != 0 or not proc.stdout:
+        if not IS_POSIX:
+            eprint(f"py-spy could not capture pid {pid}: exit {proc.returncode}")
         return False
     sys.stdout.write(f"\n--- py-spy dump pid {pid} ---\n")
     sys.stdout.write(proc.stdout.decode("utf-8", errors="replace"))
@@ -574,7 +635,11 @@ def capture_stacks(child_pid: int, budget_s: float) -> None:
     if IS_POSIX:
         pids = descendants_of(child_pid)
     else:
-        pids = [(child_pid, 0)]
+        try:
+            pids = windows_descendants(child_pid)
+        except OSError as exc:
+            eprint(f"Windows process tree snapshot failed: {exc}")
+            pids = [(child_pid, 0)]
     dump_dir = _dump_dir()
     for pid, depth in pids:
         if time.monotonic() - started > budget_s:
