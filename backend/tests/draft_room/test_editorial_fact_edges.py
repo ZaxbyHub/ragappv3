@@ -396,6 +396,76 @@ class TestEditorialFactEdges(Issue517PipelineBase):
                     claim = self._claims(revision["id"])[0]
                     self.assertEqual(claim["status"], status)
 
+    async def test_factual_single_word_subjects_keep_claim_classification(self):
+        cases = (
+            ("Change was slow.", "The transition took time."),
+            ("Increase is expected.", "Growth was anticipated."),
+            ("Change is inevitable.", "The transition cannot be avoided."),
+            ("Ban was upheld.", "The prohibition remained in force after review."),
+            ("Fund managers reported gains years earlier.",
+             "The fund staff disclosed profits long before now."),
+        )
+        classifications = (("opinion", "opinion", None), ("factual", "supported", "source"))
+        run_index = 0
+        for text, source_passage in cases:
+            for claim_type, status, source_mode in classifications:
+                if run_index:
+                    self._fresh_draft()
+                run_index += 1
+                with self.subTest(text=text, claim_type=claim_type):
+                    retriever = FakeRetriever(empty=True)
+                    if source_mode:
+                        source = replace(DOC_SOURCE, passage=source_passage,
+                                         content_sha256=sha256_text(source_passage))
+                        self.conn.execute("UPDATE files SET file_hash = ? WHERE id = ?",
+                                          (source.content_sha256, source.file_id))
+                        self.conn.commit()
+                        retriever = FakeRetriever(sources=(source,))
+                    model = FakeModel(happy_responses(
+                        draft=[draft_section_json(markdown=text)],
+                        fact=[fact_json(proposition=text, claim_type=claim_type, status=status)],
+                    ))
+                    await self._run(model=model, retriever=retriever)
+                    revision = self._current_revision()
+                    self.assertIsNotNone(revision, dict(self._job_row()))
+                    finding = self.conn.execute(
+                        "SELECT rule_id, severity, waivable FROM draft_findings "
+                        "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+                        (revision["id"],),
+                    ).fetchall()
+                    self.assertEqual(finding, [])
+                    claim = self._claims(revision["id"])[0]
+                    self.assertEqual(claim["status"], status)
+
+    async def test_reduced_relative_imperatives_block_both_model_classifications(self):
+        cases = (
+            "Replace pipes installed decades ago.",
+            "Retain workers hired months earlier.",
+            "Fund workers hired years earlier.",
+            "Replace pipes installed the previous year.",
+            "Retain workers hired Monday.",
+            "Replace pipes installed outdoors.",
+        )
+        classifications = (("opinion", "opinion"), ("factual", "supported"))
+        run_index = 0
+        for text in cases:
+            for claim_type, status in classifications:
+                if run_index:
+                    self._fresh_draft()
+                run_index += 1
+                with self.subTest(text=text, claim_type=claim_type):
+                    revision = await self._compile_claim(text, claim_type=claim_type, status=status)
+                    rows = self.conn.execute(
+                        "SELECT rule_id, severity, waivable FROM draft_findings "
+                        "WHERE revision_id = ? AND rule_id = 'fact.untraceable_recommendation'",
+                        (revision["id"],),
+                    ).fetchall()
+                    self.assertEqual(len(rows), 1, text)
+                    self.assertEqual(rows[0]["severity"], "blocker")
+                    self.assertEqual(rows[0]["waivable"], 0)
+                    claim = self._claims(revision["id"])[0]
+                    self.assertEqual(claim["status"], "unsupported")
+
     async def test_protected_desk_refusals_report_protection_for_both_desks(self):
         text = 'The chair said, "The review window remains open."'
         report = json.dumps({

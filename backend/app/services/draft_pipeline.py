@@ -1074,14 +1074,66 @@ def _has_declarative_action_subject(words: Sequence[str]) -> bool:
         "from", "as", "by", "at", "on", "under", "over", "into", "onto",
     ):
         return False
+    copulas = (
+        "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
+        "isn’t", "aren’t", "wasn’t", "weren’t",
+    )
+    if tokens[1] in copulas:
+        return True
     prepositional = tokens[1] in ("in", "of")
 
     def noun_shape(index: int) -> bool:
         word = tokens[index]
+        if word in copulas or word in (
+            "has", "have", "had", "this", "that", "these", "those",
+            "indoors", "outdoors", "afterwards",
+        ):
+            return False
         return (
             words[index][:1].isupper()
             or (word.endswith("s") and not word.endswith(("ss", "us", "ous")))
             or word.endswith(("ment", "tion", "sion", "ness", "ity", "ship", "ance", "ence"))
+        )
+
+    def temporal_measure(index: int) -> bool:
+        # A duration is an adjunct, not the finite verb's direct object.
+        # Keep a real object followed by a duration ("reported gains years
+        # earlier") distinct from "workers hired years earlier".
+        calendar_words = {
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+            "sunday", "january", "february", "march", "april", "may", "june",
+            "july", "august", "september", "october", "november", "december",
+        }
+        if tokens[index] in calendar_words:
+            return all(
+                word.isdecimal() or word in calendar_words or word in {
+                    "morning", "afternoon", "evening", "night", "ago",
+                    "earlier", "later", "at", "in", "on", "of", "the",
+                    "last", "next", "previous", "prior",
+                }
+                for word in tokens[index + 1:]
+            )
+        modifiers = {
+            "a", "an", "the", "this", "that", "last", "previous", "prior",
+            "next", "following", "one", "two", "three", "four", "five",
+            "six", "seven", "eight", "nine", "ten", "several", "many", "few",
+        }
+        while index < len(tokens) and (
+            tokens[index] in modifiers or tokens[index].isdecimal()
+        ):
+            index += 1
+        return (
+            index < len(tokens)
+            and tokens[index] in {
+                "second", "seconds", "minute", "minutes", "hour", "hours",
+                "day", "days", "week", "weeks", "month", "months", "year",
+                "years", "decade", "decades", "century", "centuries",
+            }
+            and (
+                index + 1 == len(tokens)
+                or (index + 2 == len(tokens)
+                    and tokens[index + 1] in {"ago", "earlier", "later"})
+            )
         )
 
     for index in range(2, min(len(tokens), 10)):
@@ -1095,10 +1147,7 @@ def _has_declarative_action_subject(words: Sequence[str]) -> bool:
             break
         if not (prepositional or noun_shape(index - 1)):
             continue
-        if word in (
-            "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
-            "isn’t", "aren’t", "wasn’t", "weren’t",
-        ):
+        if word in copulas:
             return True
         past = (len(word) > 3 and word.endswith("ed")) or word in (
             "saw", "took", "became", "began", "brought", "fell", "found",
@@ -1111,6 +1160,8 @@ def _has_declarative_action_subject(words: Sequence[str]) -> bool:
         # A direct-object frame distinguishes "reported gains" from the
         # reduced-relative "reported as needy". No suffix alone is a verb.
         following = tokens[index + 1]
+        if temporal_measure(index + 1):
+            continue
         if following in ("as", "by", "for", "with", "without", "to", "from", "in", "on", "at"):
             continue
         if following in ("a", "an", "the", "this", "these", "those"):

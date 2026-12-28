@@ -12,7 +12,9 @@
   each continued paragraph. Complete nested and mixed-style quotations retain
   their protection; stray openers cannot consume later complete quotations or
   hide an unquoted recommendation. A bounded nominal-subject rule recognizes
-  declarative clauses with explicit finite predicates; relative clauses and
+  declarative clauses with explicit finite predicates, including single-word
+  copula subjects; time and place modifiers cannot masquerade as direct
+  objects. Relative clauses and
   explicit modal recommendations remain subject to provenance checks.
 - Protected desk refusals retain their existing finding code and explain the
   protection instead of incorrectly blaming an overlapping edit.

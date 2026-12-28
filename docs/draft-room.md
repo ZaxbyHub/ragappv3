@@ -328,7 +328,10 @@ labels them as opinion. Correct the draft or its assignment and recompile;
 these Fact blockers cannot be waived to mark the revision Ready.
 Recognized descriptive clauses such as “Change management is a priority”
 and “Increase in fees took effect in 2024” are excluded by a bounded
-nominal-subject rule. This rule does not parse arbitrary English: relative
+nominal-subject rule. Single-word copula clauses such as “Change was slow”
+remain descriptive; time or place modifiers such as “hired Monday” or
+“installed outdoors” do not masquerade as direct objects.
+This rule does not parse arbitrary English: relative
 or conditional wording alone does not exempt an action, and explicit
 recommendations such as “The board should adopt a levy” still need provenance.
 

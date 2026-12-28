@@ -1062,6 +1062,13 @@ and a closed irregular list, with noun-shaped or determiner-led objects,
 plus the `saw` + gerund and `took effect` frames. This recognizes examples such
 as “Lower Manhattan saw flooding”, “Stop signs were installed”, and
 “Change in leadership followed the vote”; it is not general English parsing.
+A single-word action noun followed immediately by a finite copula also
+qualifies, such as “Change was slow” or “Increase is expected”. Function words
+do not acquire noun shape from capitalization or a trailing `s`. Recognized
+time/calendar expressions and the adverbs `indoors`, `outdoors` and `afterwards`
+do not establish a direct-object frame, so “workers hired Monday” remains
+subject to the directive rule. A real object followed by a time adjunct,
+such as “Fund managers reported gains years earlier”, still qualifies.
 Determiner-led action objects, relative clauses, conditional clauses and
 prepositional complements do not establish this exception. An explicit
 subject-plus-modal recommendation is still checked independently.
