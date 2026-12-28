@@ -201,6 +201,11 @@ test.describe("k08 admin tables responsive (issue #771)", () => {
         },
       });
     });
+    // Use ActivityTray's versioned collapsed preference so the floating tray stays off the pagination controls.
+    await page.addInitScript(() => {
+      localStorage.setItem("activity-tray-pref-version", "2");
+      localStorage.setItem("activity-tray-collapsed", "true");
+    });
     await page.setViewportSize({ width: 1280, height: 900 });
     await login(page);
     await page.goto("/admin/groups");
@@ -211,6 +216,9 @@ test.describe("k08 admin tables responsive (issue #771)", () => {
     const nameHeader = page.getByRole("columnheader").filter({ has: sortByName });
     const descriptionHeader = page.getByRole("columnheader").filter({ has: sortByDescription });
     await expect(names).toHaveText(firstPageNames, { timeout: 20_000 });
+    await expect(
+      page.getByRole("region", { name: "Activity" }).locator("button[aria-expanded]")
+    ).toHaveAttribute("aria-expanded", "false");
     await expect(nameHeader).not.toHaveAttribute("aria-sort", /.+/);
     await expect(descriptionHeader).not.toHaveAttribute("aria-sort", /.+/);
 
