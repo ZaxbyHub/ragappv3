@@ -94,7 +94,7 @@ ALLOWED_RUNTIME: dict[str, dict[str, str]] = {
     # contract asserts the same minor across ci.yml setup-node, package.json
     # engines (>=22.22.0), Dockerfile FROM tags, and CONTRIBUTING.md.
     "node": {"major": "22", "minor": "22"},
-    "python": {"version": "3.11"},
+    "python": {"version": "3.11", "pair": "3.11.9"},
 }
 
 # Dockerfiles whose FROM lines pin a tracked runtime. backend/embedding_server
@@ -328,12 +328,26 @@ def check_ci_versions(failures: list[str]) -> None:
             ok, why = _node_version_ok(version)
             if not ok:
                 failures.append(f"{rel}: setup-node node-version {version!r} is {why}")
+        if wf_path.name == "windows-container-ci.yml":
+            # Fail closed on missing, duplicated, computed or drifting companion pins.
+            blocks = re.findall(
+                r"(?ms)^  backend-linux-pair:[ \t]*\n(.*?)(?=^  [\w-]+:|\Z)", wf_text
+            )
+            pins = [line.strip() for block in blocks for line in block.splitlines()
+                    if re.match(r"^\s*python-version(?:-file)?\s*:", line)]
+            if len(blocks) != 1 or pins != [f'python-version: "{ALLOWED_RUNTIME["python"]["pair"]}"']:
+                failures.append(f"{rel}: expected one literal backend-linux-pair Python pin")
         for match in CI_PYTHON_VERSION_RE.finditer(wf_text):
             version = match.group(1)
-            if version != ALLOWED_RUNTIME["python"]["version"]:
+            required = ALLOWED_RUNTIME["python"]["version"]
+            if wf_path.name == "windows-container-ci.yml":
+                jobs = re.findall(r"(?m)^  ([\w-]+):[ \t]*$", wf_text[:match.start()])
+                if jobs and jobs[-1] == "backend-linux-pair":
+                    required = ALLOWED_RUNTIME["python"]["pair"]
+            if version != required:
                 failures.append(
                     f"{rel}: setup-python python-version {version!r} "
-                    f"contract requires {ALLOWED_RUNTIME['python']['version']!r}"
+                    f"contract requires {required!r}"
                 )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -12,16 +13,20 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .auth import current_user
+from . import readiness as _readiness
+from .auth import AuthorizationUnavailable, current_user
 from .boundary import ChatBoundary
 from .config import settings
 from .engine import make_plan, run_turn
 from .files import save_attachment
+from .inference_client import InferenceUnauthorized, InferenceUnavailable
+from .readiness import chat_ready, embedded, web_ready
 from .store import ChatLimitError, GeneralStore
 
 logger = logging.getLogger(__name__)
@@ -120,6 +125,11 @@ class PlanRequest(BaseModel):
     mode: Literal["deep"]
 
 
+class ModeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["auto", "off", "deep"]
+
+
 class TurnRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -137,6 +147,27 @@ def _validated_model(model: str) -> str:
     if model not in settings.models:
         raise HTTPException(status_code=400, detail="unsupported model")
     return model
+
+
+async def _validated_request_model(model: str) -> str:
+    if not embedded():
+        return _validated_model(model)
+    try:
+        models = await _readiness.list_embedded_models()
+    except InferenceUnauthorized as exc:
+        raise HTTPException(status_code=401, detail="Reopen General Chat from Meridian") from exc
+    except InferenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Chat unavailable") from exc
+    if model not in models:
+        raise HTTPException(status_code=400, detail="unsupported model")
+    return model
+
+
+def _grant_digest(request: Request) -> str:
+    digest = getattr(request.state, "grant_digest", "")
+    if not isinstance(digest, str):
+        return ""
+    return digest
 
 
 def _donsetch_url(request: Request) -> str:
@@ -163,9 +194,15 @@ async def get_config(
     request: Request,
     _owner: str = Depends(current_user),
 ) -> dict[str, Any]:
+    endpoint = _donsetch_url(request)
+    try:
+        models = await _readiness.list_embedded_models() if embedded() else list(settings.models)
+    except (InferenceUnauthorized, InferenceUnavailable) as exc:
+        raise HTTPException(status_code=503, detail="Chat unavailable") from exc
     return {
-        "models": list(settings.models),
-        "web_available": bool(_donsetch_url(request)),
+        "models": models,
+        "web_available": bool(endpoint) and (not embedded() or await web_ready(endpoint)),
+        "preference_key": hashlib.sha256(f"general-mode:{_owner}".encode()).hexdigest(),
     }
 
 
@@ -196,6 +233,15 @@ async def get_thread(
         raise HTTPException(status_code=404, detail="thread not found")
     thread.pop("_file_context", None)
     return thread
+
+
+@router.post("/threads/{thread_id}/mode")
+async def update_mode(
+    thread_id: str, body: ModeRequest, owner: str = Depends(current_user),
+) -> dict[str, str]:
+    if not await asyncio.to_thread(_store().set_mode, owner, thread_id, body.mode):
+        raise HTTPException(404, "thread not found")
+    return {"mode": body.mode}
 
 
 @router.delete("/threads/{thread_id}")
@@ -244,10 +290,12 @@ async def delete_file(
 async def plan_thread(
     thread_id: str,
     body: PlanRequest,
+    request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, str]:
     message = _nonblank_message(body.message)
-    model = _validated_model(body.model)
+    model = await _validated_request_model(body.model)
+    grant_digest = _grant_digest(request)
     key = (owner, thread_id)
 
     async def generate():
@@ -259,6 +307,7 @@ async def plan_thread(
             files=thread["_file_context"],
             model=model,
             model_url=settings.model_url,
+            grant_digest=grant_digest,
         )
 
     async with _active_turns_lock:
@@ -272,12 +321,17 @@ async def plan_thread(
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled")
         return {"plan": str(plan)}
+    except InferenceUnauthorized as exc:
+        raise HTTPException(status_code=401, detail="Reopen General Chat from Meridian") from exc
+    except (ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(502, "The planner could not complete the plan") from exc
     except asyncio.CancelledError:
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled") from None
         raise
     finally:
-        _active_turns.pop(key, None)
+        if _active_turns.get(key) is session:
+            _active_turns.pop(key, None)
 
 
 def _event_line(event: dict[str, Any]) -> bytes:
@@ -328,40 +382,31 @@ async def _produce_turn(
 
 
 async def _queued_events(
-    key: tuple[str, str],
     session: _TurnSession,
     queue: asyncio.Queue[bytes],
     task: asyncio.Task[None],
 ) -> AsyncIterator[bytes]:
-    try:
-        while not session.cancelled:
-            if not queue.empty():
-                event = queue.get_nowait()
-            elif task.done():
-                break
-            else:
-                get_event = asyncio.create_task(queue.get())
-                try:
-                    done, _pending = await asyncio.wait(
-                        {get_event, task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if get_event in done:
-                        event = get_event.result()
-                    else:
-                        continue
-                finally:
-                    if not get_event.done():
-                        get_event.cancel()
-                    await asyncio.gather(get_event, return_exceptions=True)
-            if not session.cancelled:
-                yield event
-    finally:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        async with _active_turns_lock:
-            if _active_turns.get(key) is session:
-                _active_turns.pop(key, None)
+    while not session.cancelled:
+        if not queue.empty():
+            event = queue.get_nowait()
+        elif task.done():
+            break
+        else:
+            get_event = asyncio.create_task(queue.get())
+            try:
+                done, _pending = await asyncio.wait(
+                    {get_event, task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if get_event in done:
+                    event = get_event.result()
+                else:
+                    continue
+            finally:
+                if not get_event.done():
+                    get_event.cancel()
+                await asyncio.gather(get_event, return_exceptions=True)
+        if not session.cancelled:
+            yield event
 
 
 async def _turn_events(
@@ -376,6 +421,7 @@ async def _turn_events(
     history: list[dict[str, Any]],
     files: list[dict[str, str]],
     donsetch_url: str,
+    grant_digest: str = "",
 ) -> AsyncIterator[bytes]:
     answer_parts: list[str] = []
     sources: list[dict[str, Any]] = []
@@ -389,6 +435,7 @@ async def _turn_events(
         model=model,
         model_url=settings.model_url,
         donsetch_url="" if mode == "off" else donsetch_url,
+        grant_digest=grant_digest,
         plan=plan,
     )
     try:
@@ -457,6 +504,8 @@ async def _turn_events(
         yield _event_line({"type": "done"})
     except asyncio.CancelledError:
         raise
+    except InferenceUnauthorized:
+        yield _event_line({"type": "error", "code": "access_revoked", "text": "Sign-in required."})
     except Exception:
         logger.error("general chat turn failed")
         yield _event_line({"type": "error", "text": "The response could not be completed."})
@@ -464,6 +513,32 @@ async def _turn_events(
         close = getattr(iterator, "aclose", None)
         if close is not None:
             await close()
+
+
+class _TurnResponse(StreamingResponse):
+    def __init__(self, key, session, queue, task):
+        self._key = key
+        self._session = session
+        self._producer = task
+        super().__init__(
+            _queued_events(session, queue, task),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            async with aclosing(self.body_iterator):
+                await super().__call__(scope, receive, send)
+        finally:
+            # A blocked response.start can be cancelled before the first
+            # iteration. Closing an unstarted generator runs no finally block.
+            if not self._producer.done():
+                self._producer.cancel()
+            await asyncio.gather(self._producer, return_exceptions=True)
+            async with _active_turns_lock:
+                if _active_turns.get(self._key) is self._session:
+                    _active_turns.pop(self._key, None)
 
 
 @router.post("/threads/{thread_id}/turn")
@@ -474,7 +549,7 @@ async def turn_thread(
     owner: str = Depends(current_user),
 ) -> StreamingResponse:
     message = _nonblank_message(body.message)
-    model = _validated_model(body.model)
+    model = await _validated_request_model(body.model)
     store = _store()
     thread = await asyncio.to_thread(_store().get_thread, owner, thread_id)
     if thread is None:
@@ -514,6 +589,7 @@ async def turn_thread(
             "history": messages[:-1],
             "files": files,
             "donsetch_url": _donsetch_url(request),
+            "grant_digest": _grant_digest(request),
         }
         task = asyncio.create_task(_produce_turn(key, session, queue, kwargs))
         session.task = task
@@ -522,11 +598,7 @@ async def turn_thread(
             if _active_turns.get(key) is session:
                 _active_turns.pop(key, None)
         raise
-    return StreamingResponse(
-        _queued_events(key, session, queue, task),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-    )
+    return _TurnResponse(key, session, queue, task)
 
 
 async def _expire_threads_loop() -> None:
@@ -559,12 +631,28 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(ChatBoundary)
+
+
+@app.exception_handler(AuthorizationUnavailable)
+async def authorization_unavailable(_request: Request, _exc: AuthorizationUnavailable):
+    return JSONResponse({"detail": "Sign-in unavailable", "code": "authorization_unavailable"}, 503)
+
+
 app.include_router(router)
 app.mount(
     "/assets",
     StaticFiles(directory=Path(settings.static_dir) / "assets", check_dir=False),
     name="general-assets",
 )
+
+
+@app.get("/ready", include_in_schema=False)
+async def readiness():
+    from fastapi.responses import PlainTextResponse
+
+    if not embedded() or not await chat_ready():
+        raise HTTPException(503, "Chat unavailable")
+    return PlainTextResponse("1" if await web_ready() else "0")
 
 
 @app.get("/", include_in_schema=False)

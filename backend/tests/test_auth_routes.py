@@ -490,6 +490,70 @@ class TestAuthRoutes(unittest.TestCase):
         response = self.client.post("/api/auth/refresh/logout")
         self.assertEqual(response.status_code, 403)
 
+    def test_prefixed_member_can_launch_embedded_chat_and_logout_revokes_grant(self):
+        import hashlib
+        from unittest.mock import patch
+
+        import httpx
+        from fastapi import FastAPI
+
+        from app.api.routes import general_access, general_bridge
+        from app.general_access import resolve_grant, revoke
+
+        settings.app_root_path = "/meridian"
+        wrapper = FastAPI()
+        wrapper.mount("/meridian", self.app)
+        self.addCleanup(revoke)
+        prefix = "/meridian/api"
+        member = {"username": "ordinary", "password": "Password123"}
+        self.client.post("/api/auth/register", json={**member, "username": "owner"})
+        self.client.post("/api/auth/register", json=member)
+        with (
+            patch.dict(os.environ, {"GENERAL_CHAT_EMBEDDED": "1", "GENERAL_CHAT_GRANTS": self.temp_dir}),
+            patch.object(settings, "general_chat_enabled", True),
+            patch.object(settings, "donsetch_url", ""),
+            patch.object(general_access, "readiness", return_value=(True, False)),
+            patch.object(general_access, "broker_available", return_value=True),
+            patch.object(general_bridge, "broker_available", return_value=True),
+            TestClient(wrapper) as browser,
+        ):
+            launch = prefix + "/general-chat/launch"
+            self.assertEqual(browser.post(launch).status_code, 401)
+            signed = browser.post(prefix + "/auth/login", json=member).json()
+            self.assertEqual(signed["user"]["role"], "member")
+            headers = {"Authorization": "Bearer " + signed["access_token"]}
+            info = browser.get(prefix + "/general-chat/capabilities", headers=headers)
+            self.assertEqual(info.json(), {
+                "enabled": True, "embedded": True, "ready": True, "web_ready": False,
+            })
+            issued = browser.post(launch, headers=headers)
+            self.assertEqual(issued.status_code, 200, issued.text)
+            self.assertEqual(issued.json()["origin"], "")
+            grant = issued.json()["token"]
+            digest = hashlib.sha256(grant.encode()).digest()
+            self.assertEqual(resolve_grant(digest), (str(signed["user"]["id"]), ""))
+            data_url = prefix + "/general/threads"
+            self.assertEqual(browser.get(data_url, headers=headers).status_code, 401)
+            scoped = {"Authorization": "Bearer " + grant}
+            self.assertEqual(browser.get(prefix + "/auth/me", headers=scoped).status_code, 401)
+
+            def upstream(request):
+                self.assertEqual(request.url.path, "/api/general/threads")
+                self.assertEqual(request.headers["authorization"], "Bearer " + grant)
+                self.assertNotIn("cookie", request.headers)
+                return httpx.Response(200, json=[] if request.method == "GET" else {"mode": "off"})
+
+            def chat_client():
+                return httpx.AsyncClient(transport=httpx.MockTransport(upstream), base_url="http://chat")
+
+            with patch.object(general_bridge, "_client", chat_client):
+                self.assertEqual(browser.get(data_url, headers=scoped).json(), [])
+                self.assertEqual(browser.post(data_url, headers=scoped, json={}).json(), {"mode": "off"})
+            result = browser.post(prefix + "/auth/refresh/logout", headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertIsNone(resolve_grant(digest))
+            self.assertEqual(browser.get(data_url, headers=scoped).status_code, 401)
+
     def test_prefixed_browser_logout_uses_scoped_cookie(self):
         import hashlib
 

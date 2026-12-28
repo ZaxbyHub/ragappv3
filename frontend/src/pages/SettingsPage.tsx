@@ -160,6 +160,9 @@ function SettingsPageContent({
   const activeVaultId = useVaultStore((s) => s.activeVaultId);
   const queryClient = useQueryClient();
   const [reindexDialogOpen, setReindexDialogOpen] = useState(false);
+  // Donsetch's write-only credential is transient page state: it never enters
+  // the settings store, the response shape, or browser persistence.
+  const [donsetchApiKeyDraft, setDonsetchApiKeyDraft] = useState<string | null>(null);
   // Retry counter for the initial-load error card: incrementing it re-runs
   // the load effect (state-driven retry). The effect body does not read
   // the value — the dependency alone re-triggers the fetch.
@@ -189,7 +192,10 @@ function SettingsPageContent({
           // and returns false, so the settings object keeps the newer save
           // too (feedback F-003, Stage B R1).
           const applied = initializeFormAfterLoad(data, loadedSnapshot);
-          if (applied) setSettings(data);
+          if (applied) {
+            setSettings(data);
+            setDonsetchApiKeyDraft(null);
+          }
         }
       })
       .catch((err) => {
@@ -223,7 +229,8 @@ function SettingsPageContent({
   if (formData.llm_topology === "unified") {
     UNIFIED_HIDDEN_FIELDS.forEach((f) => dirtySet.delete(f));
   }
-  const dirtyCount = dirtySet.size;
+  const hasDonsetchApiKeyDraft = donsetchApiKeyDraft !== null;
+  const dirtyCount = dirtySet.size + (hasDonsetchApiKeyDraft ? 1 : 0);
   // Derived from the filtered set so the Models dot agrees with the guard.
   const tabDots: Record<SettingsTab, number> = {
     overview: 0,
@@ -237,6 +244,7 @@ function SettingsPageContent({
     const tab = FIELD_TAB[f];
     if (tab) tabDots[tab] += 1;
   });
+  if (hasDonsetchApiKeyDraft) tabDots.maintenance += 1;
   const errorsByTab = useMemo(() => {
     const byTab: Partial<Record<SettingsTab, boolean>> = {};
     (Object.keys(errors) as Array<keyof SettingsFormData>).forEach((field) => {
@@ -322,7 +330,14 @@ function SettingsPageContent({
       // moves on from this snapshot while the request is in flight are
       // post-submit edits that must survive the post-save re-init.
       const submitSnapshot: SettingsFormData = { ...formData };
+      const submittedDonsetchApiKey = donsetchApiKeyDraft;
       const payload = pickDirtyPayload(formData, loadedFormData);
+      if (submittedDonsetchApiKey !== null && submitSnapshot.donsetch_url) {
+        // Credentials are sent only on an explicit replacement, together
+        // with the endpoint they belong to. They are never stored in Zustand.
+        payload.donsetch_url = submitSnapshot.donsetch_url;
+        payload.donsetch_api_key = submittedDonsetchApiKey;
+      }
       const updated = await updateSettings(payload);
       setSettings(updated);
       // Re-initialize so the snapshot reflects the new persisted state
@@ -330,6 +345,9 @@ function SettingsPageContent({
       // user made while the save was in flight so they are not silently
       // dropped and stay dirty (UI-031).
       initializeFormAfterSave(updated, submitSnapshot);
+      setDonsetchApiKeyDraft((current) =>
+        current === submittedDonsetchApiKey ? null : current,
+      );
       // The sidebar nav gate (useDraftRoomVisible) reads capabilities via a
       // 5-minute-staleTime query — invalidate it so a saved toggle takes
       // effect immediately instead of waiting out the cache.
@@ -421,6 +439,7 @@ function SettingsPageContent({
     // confirmation must describe that action, not leaving (feedback F-006).
     if (!window.confirm(DISCARD_SETTINGS_WARNING)) return;
     discard();
+    setDonsetchApiKeyDraft(null);
     toast.info("Discarded unsaved changes");
   };
 
@@ -594,7 +613,27 @@ function SettingsPageContent({
         </TabsContent>
 
         <TabsContent value="maintenance" className="space-y-4">
-          <GeneralChatSettings formData={formData} onChange={updateFormField} />
+          <GeneralChatSettings
+            formData={formData}
+            onChange={updateFormField}
+            embeddedMode={settings?.general_chat_embedded === true}
+            donsetchApiKeyDraft={donsetchApiKeyDraft}
+            onDonsetchApiKeyDraftChange={setDonsetchApiKeyDraft}
+            hasSavedDonsetchApiKey={
+              settings?.general_chat_embedded === true &&
+              settings.donsetch_api_key_set === true &&
+              formData.donsetch_url === settings.donsetch_url
+            }
+            canTestSavedConnection={
+              settings?.general_chat_embedded === true &&
+              settings.general_chat_enabled === true &&
+              formData.general_chat_enabled &&
+              Boolean(formData.donsetch_url.trim()) &&
+              formData.donsetch_url === settings.donsetch_url &&
+              donsetchApiKeyDraft === null
+            }
+            saving={saving}
+          />
           <DraftRoomSettings
             formData={formData}
             onChange={(f, v) =>

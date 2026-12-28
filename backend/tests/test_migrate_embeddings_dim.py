@@ -209,15 +209,13 @@ class TestDetectStoredDim(unittest.TestCase):
         self.assertIsNone(script._detect_stored_dim(tmp / "lancedb"))
 
     def test_corrupt_index_returns_none_when_real_lancedb_unavailable(self):
-        """In the CI stub environment neither the lancedb API path nor the
-        raw pyarrow fallback can read the layout — detection must return
-        None (never a guess)."""
-        if _REAL_LANCEDB is not None:
-            self.skipTest("real lancedb installed: covered by the real-engine tests")
-        tmp = Path(tempfile.mkdtemp(prefix="dimdetect_corrupt_"))
-        lance = tmp / "lancedb"
-        _make_corrupt_index(lance)
-        self.assertIsNone(script._detect_stored_dim(lance))
+        """Without LanceDB, the raw fallback must never guess a dimension."""
+        with tempfile.TemporaryDirectory(prefix="dimdetect_corrupt_") as tmp:
+            lance = Path(tmp) / "lancedb"
+            _make_corrupt_index(lance)
+            # Block only the optional import; leave the pyarrow fallback intact.
+            with patch.dict(sys.modules, {"lancedb": None}):
+                self.assertIsNone(script._detect_stored_dim(lance))
 
     def test_real_lancedb_table_dim_is_read_via_installed_api(self):
         """Primary path: a REAL lancedb table with embedding dim 1024 is

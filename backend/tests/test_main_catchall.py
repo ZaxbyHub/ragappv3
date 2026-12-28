@@ -137,7 +137,9 @@ class TestMainCatchAllStructural(unittest.TestCase):
         content = _read_main_py()
         self.assertIn("app.mount(", content)
         self.assertIn('"/assets"', content)
-        self.assertIn('StaticFiles(directory=str(static_dir / "assets")', content)
+        self.assertIn(
+            'FrontendStaticFiles(directory=str(static_dir / "assets")', content
+        )
 
     def test_httpexception_import_present(self):
         """HTTPException must be imported for 404 responses."""
