@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 root = Path(__file__).resolve().parents[3]
 workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8").splitlines()

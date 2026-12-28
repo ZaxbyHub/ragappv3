@@ -127,14 +127,24 @@ vi.mock("@/stores/useChatShellStore", () => {
   return { __esModule: true, default: hook, useChatShellStore: hook };
 });
 
-// Issue #507 (UI-001): override ONLY getChatSession so a test can hold a
-// transcript fetch pending; everything else in the api barrel stays real.
+// Issue #507 (UI-001): keep transcript responses controllable. The layout
+// tests do not need a live session list request at mount.
 const chatShellGetChatSession = vi.hoisted(() =>
   vi.fn(async () => ({ messages: [] }))
 );
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
-  return { ...actual, getSettings: async () => ({ chat_message_max_chars: 20000 }), getChatSession: chatShellGetChatSession };
+  return {
+    ...actual,
+    getSettings: async () => ({ chat_message_max_chars: 20000 }),
+    getChatSession: chatShellGetChatSession,
+    listChatSessions: async () => ({ sessions: [] }),
+  };
+});
+
+afterEach(async () => {
+  // Let the already-resolved API fixtures finish their React updates.
+  await act(async () => {});
 });
 
 describe("ChatShell Mobile Layout", () => {

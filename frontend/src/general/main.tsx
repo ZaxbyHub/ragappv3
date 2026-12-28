@@ -4,6 +4,7 @@ import { GeneralChat } from './GeneralChat'
 import { GeneralChatApi } from './api'
 import { captureGeneralChatToken } from './auth'
 import './general.css'
+import './standalone.css'
 
 const token = captureGeneralChatToken()
 const root = document.getElementById('root')
