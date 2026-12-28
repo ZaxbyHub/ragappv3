@@ -3251,13 +3251,12 @@ class _CompileRun:
         Called AFTER ``_collect_desk_findings`` (which clears the stage's
         findings first) so convergence re-runs replace rather than duplicate;
         each pass's findings reflect that pass's candidate. Decline reasons
-        distinguish a hallucinated span
-        (``not_located``) and a span invalidated by an overlapping or
-        duplicate proposal (``invalidated``) are different operational
-        problems. Protected refusals share the existing invalidated code but
-        explain their cause. Rehydrated records may no longer distinguish the
-        latter two causes, so their common message covers both. The excerpts
-        ride on ``original_text``/``suggestion`` so
+        distinguish a hallucinated span (``not_located``) from a span invalidated
+        by an overlapping or duplicate proposal (``invalidated``). These are
+        different operational problems. Protected refusals share the existing
+        invalidated code but explain their cause. Rehydrated records may no
+        longer distinguish the latter two causes, so their common message
+        covers both. The excerpts ride on ``original_text``/``suggestion`` so
         the review workflow can see exactly what was not applied.
         """
         for item in unapplied:
