@@ -56,6 +56,8 @@ def test_never_accept_incomplete_or_self_reported_success(raw):
 def test_host_command_has_no_dynamic_paths_or_network_and_no_inherited_handles():
     argv = qemu._argv()
     assert argv[0] == "/usr/bin/qemu-system-x86_64"
+    assert argv[argv.index("-kernel") + 1] == "/var/lib/meridian-guest-images/vmlinuz"
+    assert argv[argv.index("-initrd") + 1] == "/var/lib/meridian-guest-images/initramfs"
     assert "-nodefaults" in argv and "-no-user-config" in argv and "-no-reboot" in argv
     assert argv[argv.index("-nic") + 1] == "none"
     assert "spawn=deny" in argv[argv.index("-sandbox") + 1]

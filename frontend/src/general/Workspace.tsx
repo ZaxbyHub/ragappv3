@@ -5,6 +5,7 @@ import {
   type ProjectFile, type ProjectRevision, type ProjectSnapshot, type ProjectSummary,
   type SelectionContext, type WorkspaceDiffResult, type WorkspaceTransport,
 } from './workspaceApi'
+import type { WorkspaceQuotas } from './types'
 import './workspace.css'
 
 export interface WorkspaceHandle {
@@ -23,21 +24,14 @@ export interface WorkspaceProps {
   onSnapshot(snapshot: ProjectSnapshot | null): void
   onSessionError(error: unknown): void
   onUseSelection(selection: SelectionContext): void
-  limits?: WorkspaceLimits
+  workspaceQuotas?: WorkspaceQuotas
   renderTools?(snapshot: ProjectSnapshot, activePath: string | null, onRevisionChanged: (id: string) => Promise<void>): ReactNode
   railContainer?: HTMLElement | null
 }
 
-export interface WorkspaceLimits {
-  projects: number
-  files_per_project: number
-  project_bytes: number
-  revisions_per_project: number
-}
-
 interface Draft { base: string; files: ProjectFile[]; instructions: string; selected: string[] }
 
-const DEFAULT_LIMITS: WorkspaceLimits = {
+const DEFAULT_QUOTAS: WorkspaceQuotas = {
   projects: 20,
   files_per_project: 100,
   project_bytes: 20 * 1024 * 1024,
@@ -50,18 +44,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
-function QuotaSummary({ projectCount, fileCount, projectBytes, revisionCount, limits }: {
+function QuotaSummary({ projectCount, fileCount, projectBytes, revisionCount, quotas }: {
   projectCount: number
   fileCount: number
   projectBytes: number
   revisionCount: number
-  limits: WorkspaceLimits
+  quotas: WorkspaceQuotas
 }) {
   return <p className="workspace-quota" aria-label="Project storage limits">
-    <span>Projects {projectCount}/{limits.projects}</span>
-    <span>Files {fileCount}/{limits.files_per_project}</span>
-    <span>Version {formatBytes(projectBytes)} / {formatBytes(limits.project_bytes)}</span>
-    <span>Revisions {revisionCount}/{limits.revisions_per_project}</span>
+    <span>Projects {projectCount}/{quotas.projects}</span>
+    <span>Files {fileCount}/{quotas.files_per_project}</span>
+    <span>Version {formatBytes(projectBytes)} / {formatBytes(quotas.project_bytes)}</span>
+    <span>Revisions {revisionCount}/{quotas.revisions_per_project}</span>
   </p>
 }
 
@@ -119,7 +113,7 @@ function downloadBytes(bytes: Uint8Array, name: string) {
 
 export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Workspace({
   transport, open, onOpenChange, projectId, onProjectChange, onProjectDeleted, onSnapshot, onSessionError,
-  onUseSelection, limits = DEFAULT_LIMITS, renderTools, railContainer,
+  onUseSelection, workspaceQuotas = DEFAULT_QUOTAS, renderTools, railContainer,
 }, ref) {
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null)
@@ -237,7 +231,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
     }
     const file = fileFromText(path.trim(), content)
     const currentBytes = draft.files.reduce((total, item) => total + item.size, 0)
-    if (draft.files.length >= limits.files_per_project || currentBytes + file.size > limits.project_bytes) {
+    if (draft.files.length >= workspaceQuotas.files_per_project || currentBytes + file.size > workspaceQuotas.project_bytes) {
       setPendingAnswer({ text: content, path })
       setMessage('The answer does not fit within this project’s file or storage limit. Remove a file or choose a different project.')
       return
@@ -245,7 +239,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
     updateDraft((current) => ({ ...current, files: [...current.files, file] }))
     setActivePath(file.path); setPendingAnswer(null); onOpenChange(true)
     setMessage('Answer added to the draft. Save changes to create a version.')
-  }, [busy, draft, limits.files_per_project, limits.project_bytes, onOpenChange, projectId, restoreCandidate, updateDraft])
+  }, [busy, draft, workspaceQuotas.files_per_project, workspaceQuotas.project_bytes, onOpenChange, projectId, restoreCandidate, updateDraft])
 
   const reload = useCallback(async () => {
     const targetProject = projectId
@@ -308,12 +302,12 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
     if (!projectId || !draft) return
     const targetProject = projectId
     const totalBytes = draft.files.reduce((total, file) => total + file.size, 0)
-    if (draft.files.length > limits.files_per_project || totalBytes > limits.project_bytes) {
+    if (draft.files.length > workspaceQuotas.files_per_project || totalBytes > workspaceQuotas.project_bytes) {
       setMessage('This draft is over the project quota. Remove files until it fits before saving.')
       return
     }
-    if (revisions.length >= limits.revisions_per_project) {
-      setMessage(`This project has reached its ${limits.revisions_per_project} revision limit. Export or delete the project before saving another version.`)
+    if (revisions.length >= workspaceQuotas.revisions_per_project) {
+      setMessage(`This project has reached its ${workspaceQuotas.revisions_per_project} revision limit. Export or delete the project before saving another version.`)
       return
     }
     const body = { expected_head: draft.base, instructions: draft.instructions, selected_paths: draft.selected,
@@ -415,7 +409,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
       if (!projectId || !draft || draftOwner.current !== projectId) throw new Error('Choose a project first.')
       if (busy || restoreCandidate !== null) throw new Error('Wait for the current project update to finish before adding a file.')
       const targetProject = projectId
-      if (blob.size > limits.project_bytes) throw new Error('This file exceeds the project size limit.')
+      if (blob.size > workspaceQuotas.project_bytes) throw new Error('This file exceeds the project size limit.')
       const encoded = bytesToBase64(new Uint8Array(await blob.arrayBuffer()))
       if (draftOwner.current !== targetProject || currentProject.current !== targetProject) return
       const dot = path.lastIndexOf('.')
@@ -423,7 +417,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
       const extension = dot > 0 ? path.slice(dot) : ''
       const currentFiles = drafts.current.get(targetProject)?.files ?? draft.files
       const currentBytes = currentFiles.reduce((total, item) => total + item.size, 0)
-      if (currentFiles.length >= limits.files_per_project || currentBytes + blob.size > limits.project_bytes) {
+      if (currentFiles.length >= workspaceQuotas.files_per_project || currentBytes + blob.size > workspaceQuotas.project_bytes) {
         throw new Error('This file would exceed the project file or storage limit.')
       }
       let name = path
@@ -471,12 +465,12 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
         setMessage('Attachment added to the project. Changes made while it was loading are still in your draft.')
       } catch (error) { if (currentProject.current === targetProject) report(error) } finally { setBusy(false) }
     },
-  }), [addText, busy, dirty, draft, limits.files_per_project, limits.project_bytes, onOpenChange, projectId, reload, report, restoreCandidate, snapshot, transport, updateDraft])
+  }), [addText, busy, dirty, draft, workspaceQuotas.files_per_project, workspaceQuotas.project_bytes, onOpenChange, projectId, reload, report, restoreCandidate, snapshot, transport, updateDraft])
 
   const createProject = async () => {
     if (!newProject.trim()) return
-    if (projects.length >= limits.projects) {
-      setMessage(`Project limit reached (${limits.projects}). Delete a project or export its work before creating another.`)
+    if (projects.length >= workspaceQuotas.projects) {
+      setMessage(`Project limit reached (${workspaceQuotas.projects}). Delete a project or export its work before creating another.`)
       return
     }
     const startingProject = currentProject.current
@@ -496,8 +490,8 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
       setMessage('Choose a project and wait for it to load before importing a file.')
       return
     }
-    if (file.size > limits.project_bytes) {
-      setMessage(`File exceeds the ${formatBytes(limits.project_bytes)} project limit.`)
+    if (file.size > workspaceQuotas.project_bytes) {
+      setMessage(`File exceeds the ${formatBytes(workspaceQuotas.project_bytes)} project limit.`)
       return
     }
     try {
@@ -508,12 +502,12 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
         setMessage('A file with this name already exists.')
         return
       }
-      if (currentFiles.length >= limits.files_per_project) {
-        setMessage(`This project already has ${limits.files_per_project} files.`)
+      if (currentFiles.length >= workspaceQuotas.files_per_project) {
+        setMessage(`This project already has ${workspaceQuotas.files_per_project} files.`)
         return
       }
       const currentBytes = currentFiles.reduce((total, item) => total + item.size, 0)
-      if (currentBytes + file.size > limits.project_bytes) {
+      if (currentBytes + file.size > workspaceQuotas.project_bytes) {
         setMessage('This file would exceed the project version size limit. Export or remove another file first.')
         return
       }
@@ -563,7 +557,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
     <section className="workspace-rail" aria-label="Projects">
       <div className="workspace-rail-title">
         <span>Projects</span>
-        <span className="workspace-count">{projects.length}/{limits.projects}</span>
+        <span className="workspace-count">{projects.length}/{workspaceQuotas.projects}</span>
       </div>
       <p>Keep related files and instructions together.</p>
       <label className="workspace-sr" htmlFor="workspace-project">Choose a project</label>
@@ -582,13 +576,13 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
         fileCount={currentDraft?.files.length ?? 0}
         projectBytes={projectBytes}
         revisionCount={revisions.length}
-        limits={limits}
+        quotas={workspaceQuotas}
       />
       <div className="workspace-inline">
         <label className="workspace-sr" htmlFor="workspace-new-project">New project name</label>
         <input
           id="workspace-new-project"
-          disabled={busy || projects.length >= limits.projects}
+          disabled={busy || projects.length >= workspaceQuotas.projects}
           value={newProject}
           onChange={(event) => setNewProject(event.target.value)}
           placeholder="New project name"
@@ -596,7 +590,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
         />
         <button
           type="button"
-          disabled={busy || projects.length >= limits.projects || !newProject.trim()}
+          disabled={busy || projects.length >= workspaceQuotas.projects || !newProject.trim()}
           onClick={() => void createProject()}
         >Create</button>
       </div>
@@ -651,7 +645,7 @@ export const Workspace = forwardRef<WorkspaceHandle, WorkspaceProps>(function Wo
           <div className="workspace-inline">
             <button
               type="button"
-              disabled={busy || restoreCandidate !== null || draft.files.length >= limits.files_per_project}
+              disabled={busy || restoreCandidate !== null || draft.files.length >= workspaceQuotas.files_per_project}
               onClick={() => {
                 const path = newPath.trim()
                 if (!path || draft.files.some((file) => file.path.toLowerCase() === path.toLowerCase())) {

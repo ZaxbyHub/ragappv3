@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import math
@@ -798,11 +799,19 @@ def _render_pdf(spec: OfficeAuthoringSpec, pdf_font_dir: str | None) -> tuple[by
     warnings: list[str] = []
     font_name = "Helvetica"
     if regular.is_file():
-        font_name = "GeneralChatDejaVu"
         try:
+            # ReportLab keeps the first TrueType face registered under a name
+            # for the life of the process. Reuse a family only for the same
+            # configured fonts, independent of the document or directory name.
+            has_bold = bold.is_file()
+            family = hashlib.sha256()
+            for path in ((regular, bold) if has_bold else (regular,)):
+                with path.open("rb") as font:
+                    family.update(hashlib.file_digest(font, "sha256").digest())
+            font_name = "GeneralChatDejaVu" + family.hexdigest()[:24]
             pdfmetrics.registerFont(TTFont(font_name, str(regular)))
             bold_name = font_name
-            if bold.is_file():
+            if has_bold:
                 bold_name = font_name + "Bold"
                 pdfmetrics.registerFont(TTFont(bold_name, str(bold)))
             pdfmetrics.registerFontFamily(font_name, normal=font_name, bold=bold_name, italic=font_name, boldItalic=bold_name)

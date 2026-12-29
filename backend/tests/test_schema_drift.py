@@ -60,7 +60,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # 75 -> 76: issue #1353 adds file_ingest_attempts for recoverable upload history.
 # 76 -> 77: PR #1522 (#1500/#1501) adds vector_generation_cleanup_pending for
 # deferred stale-generation cleanup.
-EXPECTED_BASE_TABLE_COUNT = 77
+# 77 -> 79: General Chat adds installation namespace and account identities.
+EXPECTED_BASE_TABLE_COUNT = 79
 
 # Curated set of critical application tables that must always exist. If any of
 # these disappears, the drift test fails with a clear message naming the table.
@@ -71,6 +72,8 @@ CRITICAL_TABLES = {
     "user_sessions",
     "files",
     "file_ingest_attempts",
+    "general_chat_installation",
+    "general_chat_identities",
     "vaults",
     "vault_members",
     "memories",

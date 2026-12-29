@@ -7,16 +7,26 @@ export interface GeneralConfig {
   web_available: boolean
   preference_key?: string
   web_off?: boolean
-  limits?: {
-    threads: number
-    messages: number
-    attachments: number
-    attachment_bytes: number
-    projects: number
-    files_per_project: number
-    project_bytes: number
-    revisions_per_project: number
-  }
+  limits?: GeneralChatQuotas & WorkspaceQuotas
+}
+
+export interface GeneralChatQuotas {
+  threads: number
+  messages: number
+  attachments: number
+  attachment_bytes: number
+}
+
+export interface WorkspaceQuotas {
+  projects: number
+  files_per_project: number
+  project_bytes: number
+  revisions_per_project: number
+}
+
+export type GeneralChatConfigView = Omit<GeneralConfig, 'limits'> & {
+  chatQuotas?: GeneralChatQuotas
+  workspaceQuotas?: WorkspaceQuotas
 }
 
 export interface GeneralThread {

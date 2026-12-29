@@ -387,6 +387,16 @@ test.describe("General Chat member workflows", () => {
     await page.goto(`${site}/general-chat`);
 
     await expect(page.getByLabel("Message General Chat")).toBeEnabled();
+    // Exercise the chat and project quotas from the same /general/config reply.
+    const chatQuota = page.getByText("1 of 40 chats", { exact: true });
+    await chatQuota.click();
+    await expect(page.getByText(/Each chat holds 80 messages and 12 attachments of up to 8 MiB each/)).toBeVisible();
+    await chatQuota.click();
+    const storage = page.getByLabel("Project storage limits");
+    await expect(storage.getByText("Projects 0/12")).toBeVisible();
+    await expect(storage.getByText("Files 0/80")).toBeVisible();
+    await expect(storage.getByText("Version 0 B / 32.0 MiB")).toBeVisible();
+    await expect(storage.getByText("Revisions 0/60")).toBeVisible();
     await page.getByLabel("New project name").fill(project.name);
     await page.getByRole("button", { name: "Create", exact: true }).click();
     const canvas = page.getByRole("region", { name: "Project files, checks, and preview" });

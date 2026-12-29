@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import shutil
 import sys
 from pathlib import Path
 
@@ -229,18 +230,26 @@ def test_pdf_rejects_a_lost_title_even_if_repeated_in_the_body(monkeypatch: pyte
         author_office(spec)
 
 
-def test_unicode_pdf_with_unicode_font_reopens_with_text() -> None:
-    pytest.importorskip("reportlab")
+def test_unicode_pdf_with_unicode_font_reopens_with_text(tmp_path: Path) -> None:
+    reportlab = pytest.importorskip("reportlab")
     pytest.importorskip("pypdf")
+    bundled = Path(reportlab.__file__).parent / "fonts"
     font_dir = Path("/usr/share/fonts/truetype/dejavu")
+    symbols = "\u2603"
     if not (font_dir / "DejaVuSans.ttf").is_file():
-        pytest.skip("DejaVu Sans is installed in the isolated parser image")
+        # Use the pinned ReportLab wheel's fonts on hosts without system fonts.
+        # The author reads fixed filenames. Vera covers pi and infinity but has
+        # no snowman glyph. The parser image also tests DejaVu and the snowman.
+        font_dir = tmp_path
+        shutil.copyfile(bundled / "Vera.ttf", font_dir / "DejaVuSans.ttf")
+        shutil.copyfile(bundled / "VeraBd.ttf", font_dir / "DejaVuSans-Bold.ttf")
+        symbols = "\u03c0 \u221e"
     spec = OfficeAuthoringSpec.model_validate(
         {
             "format": "pdf",
             "title": "Brief caf\u00e9",
             "blocks": [
-                {"type": "paragraph", "text": "Unicode text: caf\u00e9 and \u2603. Wrapped across lines."},
+                {"type": "paragraph", "text": f"Unicode text: caf\u00e9 and {symbols}. Wrapped across lines."},
                 {
                     "type": "table",
                     "columns": ["Item", "Amount"],
@@ -259,4 +268,22 @@ def test_unicode_pdf_with_unicode_font_reopens_with_text() -> None:
     text = "\n".join(page.extract_text() or "" for page in reopened.pages)
     assert len(reopened.pages) >= 1
     assert "caf\u00e9" in text
-    assert "\u2603" in text
+    assert symbols in text
+
+    # A later render in the same process must use the configured face, even
+    # when an earlier face could also have represented the requested text.
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    shutil.copyfile(bundled / "VeraIt.ttf", alternate / "DejaVuSans.ttf")
+    second = OfficeAuthoringSpec.model_validate({
+        "format": "pdf", "title": "Second rendering",
+        "blocks": [{"type": "paragraph", "text": "Another caf\u00e9."}],
+    })
+    data = author_office(second, pdf_font_dir=str(alternate)).data
+    page = PdfReader(io.BytesIO(data)).pages[0]
+    assert "Another caf\u00e9." in page.extract_text()
+    fonts = page["/Resources"]["/Font"]
+    assert any(
+        str(font.get_object()["/BaseFont"]).endswith("BitstreamVeraSans-Oblique")
+        for font in fonts.values()
+    )

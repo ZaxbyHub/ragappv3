@@ -133,7 +133,7 @@ def _argv(action: Path, unit: str) -> list[str]:
         ])
     return [
         "/usr/bin/systemd-run", "--quiet", "--no-ask-password", "--wait", "--pipe", "--collect",
-        "--service-type=exec", "--unit=" + unit, *("--property=" + p for p in properties), "--", str(action),
+        "--service-type=exec", "--unit=" + unit, *("--property=" + p for p in properties), "--", action.as_posix(),
     ]
 
 

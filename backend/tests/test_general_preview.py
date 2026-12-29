@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import sys
 import threading
 import time
 
@@ -199,7 +198,6 @@ def test_restart_reconciles_persisted_preview(tmp_path):
     recovered.db.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Unix socket supervisor")
 def test_dispatch_requires_exact_preview_fields(tmp_path):
     from general_runner.__main__ import dispatch
 

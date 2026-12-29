@@ -207,15 +207,17 @@ def _empty() -> bool:
 
 
 def _argv() -> list[str]:
+    # These arguments always describe the Linux runner, including when its
+    # command is inspected from a different operating system.
     return [
-        str(QEMU), "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2", "-m", "2048",
+        QEMU.as_posix(), "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2", "-m", "2048",
         "-no-user-config", "-nodefaults", "-no-reboot", "-display", "none", "-monitor", "none",
         "-serial", "none", "-parallel", "none", "-nic", "none",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-device", "virtio-serial-pci",
         "-chardev", "stdio,id=wire,signal=off,mux=off",
         "-device", "virtserialport,chardev=wire,name=org.meridian.run.1",
-        "-kernel", str(BOOT / "vmlinuz"), "-initrd", str(BOOT / "initramfs"),
+        "-kernel", (BOOT / "vmlinuz").as_posix(), "-initrd", (BOOT / "initramfs").as_posix(),
         "-append", "rdinit=/init quiet panic=1",
     ]
 

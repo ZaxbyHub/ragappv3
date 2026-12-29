@@ -24,6 +24,7 @@ import {
 import type {
   ChatContext,
   GeneralChatClient,
+  GeneralChatConfigView,
   GeneralConfig,
   GeneralFile,
   GeneralMessage,
@@ -100,6 +101,28 @@ function prefersLocal(config: GeneralConfig | null): boolean {
   }
 }
 
+function toGeneralChatConfigView(config: GeneralConfig): GeneralChatConfigView {
+  const { limits: wireQuotas, ...settings } = config
+  if (!wireQuotas) return settings
+
+  const {
+    threads,
+    messages,
+    attachments,
+    attachment_bytes,
+    projects,
+    files_per_project,
+    project_bytes,
+    revisions_per_project,
+  } = wireQuotas
+
+  return {
+    ...settings,
+    chatQuotas: { threads, messages, attachments, attachment_bytes },
+    workspaceQuotas: { projects, files_per_project, project_bytes, revisions_per_project },
+  }
+}
+
 function byRecency(a: GeneralThread, b: GeneralThread) {
   return Number(!!b.pinned) - Number(!!a.pinned) || b.updated_at - a.updated_at
 }
@@ -173,7 +196,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [branching, setBranching] = useState(false)
   const workspace = useRef<WorkspaceHandle>(null)
   const planController = useRef<AbortController | null>(null)
-  const [config, setConfig] = useState<GeneralConfig | null>(null)
+  const [config, setConfig] = useState<GeneralChatConfigView | null>(null)
   const [threads, setThreads] = useState<GeneralThread[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<GeneralThreadDetails | null>(null)
@@ -383,7 +406,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       .then(async ([loadedConfig, loadedThreads]) => {
         if (controller.signal.aborted || sessionExpiredRef.current || threadLoadSequence.current !== requestId) return
         const sorted = [...loadedThreads].sort(byRecency)
-        setConfig(loadedConfig)
+        setConfig(toGeneralChatConfigView(loadedConfig))
         const preferOff = prefersLocal(loadedConfig)
         setModel((current) => current || loadedConfig.models[0] || '')
         setThreads(sorted)
@@ -422,7 +445,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       void api.getConfig().then((next) => {
         if (!active) return
         setReconnecting(false)
-        setConfig(next)
+        setConfig(toGeneralChatConfigView(next))
         if (next.web_off) {
           setMode('off')
           setPendingPlan(null)
@@ -1022,10 +1045,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         <button type="button" onClick={() => void createConversation(true)} disabled={!config || busy}>Start temporary chat</button>
       </details>}
       {transport && <div className="gc-project-slot" ref={setRail} hidden={detail?.temporary} />}
-      {config?.limits && !detail?.temporary && <details className="gc-temp-option">
-        <summary>{threads.length} of {config.limits.threads} chats</summary>
-        <p>Each chat holds {config.limits.messages} messages and {config.limits.attachments} attachments
-          of up to {config.limits.attachment_bytes / 1024 ** 2} MiB each. Export work before deleting it.</p>
+      {config?.chatQuotas && !detail?.temporary && <details className="gc-temp-option">
+        <summary>{threads.length} of {config.chatQuotas.threads} chats</summary>
+        <p>Each chat holds {config.chatQuotas.messages} messages and {config.chatQuotas.attachments} attachments
+          of up to {config.chatQuotas.attachment_bytes / 1024 ** 2} MiB each. Export work before deleting it.</p>
       </details>}
 
       <label className="gc-search-field">
@@ -1217,9 +1240,9 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
 
           <div className="gc-visually-hidden" role="status" aria-live="polite">{responseComplete ? 'Response complete.' : ''}</div>
           <div className="gc-composer-zone">
-            {config?.limits && messages.length >= config.limits.messages - 10 && (
+            {config?.chatQuotas && messages.length >= config.chatQuotas.messages - 10 && (
               <div className="gc-context-line" role="status">
-                {Math.max(0, Math.floor((config.limits.messages - messages.length) / 2))} replies left in this chat.
+                {Math.max(0, Math.floor((config.chatQuotas.messages - messages.length) / 2))} replies left in this chat.
                 Start a new conversation to continue.
               </div>
             )}
@@ -1326,7 +1349,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
           </div>
         </div>
       </Main>
-        {transport && config && rail && <Workspace ref={workspace} transport={transport} railContainer={rail} limits={config.limits}
+        {transport && config && rail && <Workspace ref={workspace} transport={transport} railContainer={rail} workspaceQuotas={config.workspaceQuotas}
         open={canvasOpen && !detail?.temporary} onOpenChange={toggleCanvas} projectId={projectId}
         onProjectChange={(id) => {
           setProjectId(id)

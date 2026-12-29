@@ -302,7 +302,6 @@ def test_no_supervisor_needed_until_an_intent_exists(monkeypatch, tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Unix supervisor socket")
 def test_isolated_socket_profiles_and_invalid_response(monkeypatch, tmp_path):
     async def scenario():
         path = str(tmp_path / "runner.sock")
@@ -319,9 +318,60 @@ def test_isolated_socket_profiles_and_invalid_response(monkeypatch, tmp_path):
             writer.close()
             await writer.wait_closed()
 
-        server = await asyncio.start_unix_server(serve, path=path)
-        os.chmod(path, 0o600)
         monkeypatch.setattr(run_client, "SOCKET", path)
+        server = None
+        if sys.platform == "linux":
+            server = await asyncio.start_unix_server(serve, path=path)
+            os.chmod(path, 0o600)
+        else:
+            import struct
+            from types import SimpleNamespace
+
+            with open(path, "wb"):
+                pass
+
+            class Reader:
+                async def readline(self):
+                    return json.dumps(next(responses)).encode() + b"\n"
+
+            class Peer:
+                def getsockopt(self, *_args):
+                    return struct.pack("3i", 0, os.lstat(path).st_uid, 0)
+
+            class Writer:
+                def get_extra_info(self, name):
+                    return Peer() if name == "socket" else None
+
+                def write(self, payload):
+                    request = json.loads(payload)
+                    assert request["operation"] in {"profiles", "start"}
+
+                async def drain(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                async def wait_closed(self):
+                    pass
+
+            async def open_unix_connection(sock_path, *, limit):
+                assert sock_path == path
+                assert limit == run_client.MAX_RESPONSE + 1
+                return Reader(), Writer()
+
+            monkeypatch.setattr(run_client, "_trusted_socket", lambda _info: True)
+            monkeypatch.setattr(run_client, "socket", SimpleNamespace(SO_PEERCRED=1, SOL_SOCKET=1))
+            monkeypatch.setattr(
+                run_client,
+                "asyncio",
+                SimpleNamespace(
+                    open_unix_connection=open_unix_connection,
+                    wait_for=asyncio.wait_for,
+                    TimeoutError=asyncio.TimeoutError,
+                    LimitOverrunError=asyncio.LimitOverrunError,
+                ),
+            )
         try:
             assert await run_client.profiles() == [PROFILE]
             for operation, expected in (
@@ -333,7 +383,8 @@ def test_isolated_socket_profiles_and_invalid_response(monkeypatch, tmp_path):
                     await run_client.call(operation)
                 assert type(error.value) is expected
         finally:
-            server.close()
-            await server.wait_closed()
+            if server is not None:
+                server.close()
+                await server.wait_closed()
 
     asyncio.run(scenario())

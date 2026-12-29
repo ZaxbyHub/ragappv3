@@ -173,7 +173,7 @@ describe('Workspace', () => {
       onSnapshot={vi.fn()}
       onSessionError={vi.fn()}
       onUseSelection={vi.fn()}
-      limits={{ projects: 3, files_per_project: 7, project_bytes: 2048, revisions_per_project: 9 }}
+      workspaceQuotas={{ projects: 3, files_per_project: 7, project_bytes: 2048, revisions_per_project: 9 }}
     />)
 
     expect(await screen.findByText('Projects 1/3')).toBeTruthy()
