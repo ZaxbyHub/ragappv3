@@ -9,11 +9,13 @@ const {
   mockUpdateSettings,
   mockTestConnections,
   mockTestDonsetchConnection,
+  mockProbeDonsetchPublicAccess,
 } = vi.hoisted(() => ({
   mockGetSettings: vi.fn(),
   mockUpdateSettings: vi.fn(),
   mockTestConnections: vi.fn(),
   mockTestDonsetchConnection: vi.fn(),
+  mockProbeDonsetchPublicAccess: vi.fn(),
 }));
 
 vi.mock("@/lib/api", async (importOriginal) => {
@@ -24,6 +26,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     updateSettings: mockUpdateSettings,
     testConnections: mockTestConnections,
     testDonsetchConnection: mockTestDonsetchConnection,
+    probeDonsetchPublicAccess: mockProbeDonsetchPublicAccess,
   };
 });
 
@@ -126,6 +129,7 @@ describe("SettingsPage Donsetch settings", () => {
     mockUpdateSettings.mockReset().mockResolvedValue(embeddedSettings());
     mockTestConnections.mockReset().mockResolvedValue({});
     mockTestDonsetchConnection.mockReset().mockResolvedValue({ ok: true });
+    mockProbeDonsetchPublicAccess.mockReset().mockResolvedValue({ ok: true });
   });
 
   afterEach(() => {
@@ -149,7 +153,8 @@ describe("SettingsPage Donsetch settings", () => {
     fireEvent.change(key, { target: { value: "donsetch-secret" } });
 
     expect(useSettingsStore.getState().formData).not.toHaveProperty("donsetch_api_key");
-    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Check saved connection" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Check public search and page read" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => {
@@ -158,13 +163,13 @@ describe("SettingsPage Donsetch settings", () => {
         donsetch_api_key: "donsetch-secret",
       });
     });
-    const testButton = screen.getByRole("button", { name: "Test connection" });
+    const testButton = screen.getByRole("button", { name: "Check saved connection" });
     await waitFor(() => expect(testButton).toBeEnabled());
     fireEvent.click(testButton);
 
     await waitFor(() => {
       expect(mockTestDonsetchConnection).toHaveBeenCalledTimes(1);
-      expect(screen.getByText("Saved connection succeeded.")).toBeInTheDocument();
+      expect(screen.getByText("Saved endpoint connection succeeded.")).toBeInTheDocument();
     });
   });
 
@@ -229,7 +234,8 @@ describe("SettingsPage Donsetch settings", () => {
     await openMaintenanceTab();
 
     expect(screen.queryByLabelText("Bearer API key (optional)")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check saved connection" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check public search and page read" })).not.toBeInTheDocument();
   });
 
   it("does not enable the test unless General Chat is saved and enabled", async () => {
@@ -239,7 +245,8 @@ describe("SettingsPage Donsetch settings", () => {
     renderSettingsPage();
     await openMaintenanceTab();
 
-    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Check saved connection" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Check public search and page read" })).toBeDisabled();
   });
 
   it("shows a generic test error without exposing response details", async () => {
@@ -249,7 +256,7 @@ describe("SettingsPage Donsetch settings", () => {
     renderSettingsPage();
     await openMaintenanceTab();
 
-    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check saved connection" }));
 
     await waitFor(() => {
       expect(
@@ -257,5 +264,22 @@ describe("SettingsPage Donsetch settings", () => {
       ).toBeInTheDocument();
     });
     expect(screen.queryByText("raw service response details")).not.toBeInTheDocument();
+  });
+
+  it("runs the explicit public search and read probe separately against saved settings", async () => {
+    renderSettingsPage();
+    await openMaintenanceTab();
+
+    expect(screen.getByText(/Thinking and Instant modes configured in Settings/)).toBeInTheDocument();
+    expect(screen.getByText(/Only local model endpoints are supported/)).toBeInTheDocument();
+    expect(screen.getByText(/It does not search or read public pages/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check public search and page read" }));
+
+    await waitFor(() => {
+      expect(mockProbeDonsetchPublicAccess).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Public search and page read succeeded.")).toBeInTheDocument();
+    });
+    expect(mockTestDonsetchConnection).not.toHaveBeenCalled();
+    expect(screen.queryByText("Saved endpoint connection succeeded.")).not.toBeInTheDocument();
   });
 });

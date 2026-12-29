@@ -377,6 +377,26 @@ describe('General Chat isolated workspace', () => {
     expect(screen.getByLabelText('Web research mode')).toHaveValue('auto')
   })
 
+  it('offers general conversation and creation without changing the selected web mode or a draft', async () => {
+    const api = makeClient()
+    render(<GeneralChat api={api} />)
+    const composer = await screen.findByLabelText('Message General Chat')
+    await waitFor(() => expect(composer).toBeEnabled())
+    expect(screen.getByRole('option', { name: 'Web · Auto' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Talk something through' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Create something' }))
+    expect(composer).toHaveValue('Help me create ')
+    expect(composer).toHaveFocus()
+    fireEvent.change(composer, { target: { value: 'Keep my draft' } })
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'off' } })
+    expect(screen.queryByText(/check the web when fresh/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Check the latest' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Explain an idea' }))
+    expect(composer).toHaveValue('Keep my draft')
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('off')
+    expect(api.turn).not.toHaveBeenCalled()
+  })
+
   it('uses the preferred Meridian mode and sends the selected mode on a new thread', async () => {
     const turn = vi.fn().mockResolvedValue(undefined)
     const api = makeClient({
@@ -413,18 +433,28 @@ describe('General Chat isolated workspace', () => {
     }))
     try {
       const view = render(<GeneralChat api={makeClient()} />)
-      const notice = await screen.findByText('Web searches may include details from messages and files.')
+      const notice = await screen.findByText('Public searches can use topics from this chat and its files. Files stay local.')
       expect(notice).toBeVisible()
       const drawer = screen.getByRole('complementary', { hidden: true })
+      const modal = drawer.closest('dialog')!
+      const showModal = vi.fn(() => { modal.open = true })
+      // The browser suite checks native modality and the background focus boundary.
+      Object.defineProperties(modal, {
+        showModal: { value: showModal },
+        close: { value: () => { modal.open = false } },
+      })
       expect(drawer).toHaveAttribute('aria-hidden', 'true')
       expect(drawer.inert).toBe(true)
       const open = screen.getByRole('button', { name: 'Open conversation list' })
       fireEvent.click(open)
+      expect(showModal).toHaveBeenCalledOnce()
+      expect(screen.getByRole('dialog', { name: 'Conversations' })).toBeVisible()
       const close = within(drawer).getByRole('button', { name: 'Close conversation list' })
       expect(close).toHaveFocus()
       expect(drawer.inert).toBe(false)
       fireEvent.click(close)
       await waitFor(() => expect(open).toHaveFocus())
+      expect(modal.open).toBe(false)
       expect(drawer.inert).toBe(true)
       expect(notice).toBeVisible()
       view.unmount()
@@ -638,6 +668,42 @@ describe('General Chat isolated workspace', () => {
     },
   )
 
+  it('keeps the latest response visible on dock resize unless reading earlier messages', async ({ onTestFinished }) => {
+    const observers = new Map<Element, () => void>()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private notify: () => void) {}
+      observe(target: Element) { observers.set(target, this.notify) }
+      disconnect() {
+        for (const [target, callback] of observers) if (callback === this.notify) observers.delete(target)
+      }
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const thread = makeThread()
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({
+        ...thread, messages: [{ role: 'assistant', content: 'Latest response.', sources: [], queries: [] }], files: [],
+      }),
+    })
+    const view = render(<GeneralChat api={api} />)
+    await screen.findByText('Latest response.')
+    const transcript = screen.getByRole('region', { name: 'Conversation' })
+    Object.defineProperties(transcript, {
+      scrollHeight: { value: 1200 },
+      clientHeight: { value: 300 },
+      scrollTop: { value: 600, writable: true },
+    })
+    act(() => observers.get(transcript)?.())
+    expect(transcript.scrollTop).toBe(1200)
+    transcript.scrollTop = 200
+    fireEvent.scroll(transcript)
+    expect(observers.has(transcript)).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Jump to latest message' }))
+    expect(observers.has(transcript)).toBe(true)
+    view.unmount()
+    expect(observers.has(transcript)).toBe(false)
+  })
+
   it('announces progress separately and follows new text only while near the bottom', async () => {
     let emit!: (event: GeneralTurnEvent) => void
     let finish!: () => void
@@ -671,6 +737,10 @@ describe('General Chat isolated workspace', () => {
     expect(transcript).toHaveTextContent('First part')
     expect(screen.queryByText('Response complete.')).not.toBeInTheDocument()
     expect(transcript.scrollTop).toBe(200)
+    fireEvent.click(screen.getByRole('button', { name: 'Jump to latest message' }))
+    expect(transcript.scrollTop).toBe(height)
+    expect(transcript).toHaveFocus()
+    expect(screen.queryByRole('button', { name: 'Jump to latest message' })).not.toBeInTheDocument()
     transcript.scrollTop = 780
     fireEvent.scroll(transcript)
     height += 100

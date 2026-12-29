@@ -53,7 +53,11 @@ async def test_planner_options_are_opt_in_and_sent_only_to_planner(monkeypatch):
         return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "Research: no"}}]})
 
     client_class = httpx.AsyncClient
-    monkeypatch.setattr(engine.httpx, "AsyncClient", lambda **kwargs: client_class(transport=httpx.MockTransport(handler), **kwargs))
+    def client_factory(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return client_class(**kwargs)
+
+    monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
     monkeypatch.setattr(engine.settings, "planner_reasoning_effort", None)
     monkeypatch.setattr(engine.settings, "planner_enable_thinking", None)
     kwargs = dict(message="hello", history=[], files=[], model="local", model_url="http://localhost/v1")

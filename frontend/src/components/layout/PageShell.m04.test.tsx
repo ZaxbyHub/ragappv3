@@ -18,8 +18,8 @@
 // Expected pre-fix (base) verdict:
 //   C1 RED with "expected +0 to be 1" (no /activity/i region is rendered).
 
-import type { HTMLAttributes, ReactNode } from "react";
-import { render, screen } from "@testing-library/react";
+import type { HTMLAttributes, ReactElement, ReactNode } from "react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PageShell } from "./PageShell";
@@ -89,12 +89,18 @@ const healthStatus = {
 beforeEach(() => {
   mockGetSettings.mockResolvedValue({ chat_configured: true });
   sessionStorage.removeItem("unconfigured-chat-banner-dismissed");
+  localStorage.removeItem("activity-tray-collapsed");
 });
 
+function renderShell(ui: ReactElement) {
+  // Both settings and onboarding resolve after the first shell render.
+  return act(async () => render(ui));
+}
+
 describe("PageShell m04 (issue-trace 784-activity-tray-shell-job-center)", () => {
-  it("shell mounts the Activity tray on every route", () => {
+  it("shell mounts the Activity tray on every route", async () => {
     // First route: /documents.
-    const documentsView = render(
+    const documentsView = await renderShell(
       <MemoryRouter initialEntries={["/documents"]}>
         <PageShell activeItem="documents" onItemSelect={vi.fn()} healthStatus={healthStatus}>
           <button type="button">Page content</button>
@@ -102,12 +108,13 @@ describe("PageShell m04 (issue-trace 784-activity-tray-shell-job-center)", () =>
       </MemoryRouter>
     );
     expect(screen.queryAllByRole("region", { name: /activity/i }).length).toBe(1);
+    expect(screen.getByRole("region", { name: /activity/i })).toHaveClass("fixed");
 
     // Unmount between routes: the second render must stand on its own.
     documentsView.unmount();
 
     // Second route: /chat (edge-to-edge layout branch of the shell).
-    render(
+    await renderShell(
       <MemoryRouter initialEntries={["/chat"]}>
         <PageShell activeItem="chat" onItemSelect={vi.fn()} healthStatus={healthStatus}>
           <button type="button">Page content</button>
@@ -115,5 +122,34 @@ describe("PageShell m04 (issue-trace 784-activity-tray-shell-job-center)", () =>
       </MemoryRouter>
     );
     expect(screen.queryAllByRole("region", { name: /activity/i }).length).toBe(1);
+    expect(screen.getByRole("region", { name: /activity/i })).toHaveClass("fixed");
+  });
+
+  it("docks the single Activity region in the General Chat shell flow", async () => {
+    localStorage.setItem("activity-tray-collapsed", "false");
+    await renderShell(
+      <MemoryRouter initialEntries={["/general-chat"]}>
+        <PageShell activeItem="generalChat" onItemSelect={vi.fn()} healthStatus={healthStatus}>
+          <div data-testid="general-chat-content">General Chat content</div>
+        </PageShell>
+      </MemoryRouter>
+    );
+
+    const main = screen.getByRole("main");
+    const activity = screen.getByRole("region", { name: /activity/i });
+
+    expect(screen.getAllByRole("region", { name: /activity/i })).toHaveLength(1);
+    expect(activity.parentElement).toBe(main);
+    expect(activity).toHaveClass("relative", "w-full", "min-w-0");
+    expect(activity).not.toHaveClass("fixed");
+    expect(main.lastElementChild).toBe(activity);
+    const toggle = screen.getByRole("button", { name: /activity/i });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const hide = screen.getByRole("button", { name: "Hide" });
+    hide.focus();
+    fireEvent.click(hide);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
+    expect(main.lastElementChild).toBe(activity);
   });
 });

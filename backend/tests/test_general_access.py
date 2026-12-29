@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -148,7 +149,26 @@ def bearer(token):
 
 def launch(response, epoch, user, csrf):
     request = Request({"type": "http", "headers": []})
-    return asyncio.run(launch_route(response, request, epoch, user, csrf, None))
+    with closing(_identity_database(user["id"])) as db:
+        return asyncio.run(launch_route(response, request, epoch, user, csrf, db))
+
+
+def _identity_database(user_id):
+    from app.models.database import (
+        _GENERAL_IDENTITY_DDL,
+        migrate_add_general_chat_identities,
+    )
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.executescript("""
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE users(id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                           is_active INTEGER DEFAULT 1);
+    """)
+    conn.execute("INSERT INTO users (id) VALUES (?)", (user_id,))
+    conn.executescript(_GENERAL_IDENTITY_DDL)
+    migrate_add_general_chat_identities(conn)
+    return conn
 
 
 def test_isolated_grant_scope_and_revocation(deployment):
@@ -157,10 +177,13 @@ def test_isolated_grant_scope_and_revocation(deployment):
     assert response.headers["cache-control"] == "no-store"
     assert set(grant) == {"origin", "token"}
     request = bearer(grant["token"])
-    assert current_user(request) == "42"
+    # Durable chat grants bind to an installation and a user incarnation.
+    subject = current_user(request)
+    assert len(subject) == 65 and subject[32] == "."
+    assert request.state.legacy_identity[0] == "42"
     assert request.state.donsetch_url == ENDPOINT
     revoke(99)
-    assert current_user(request) == "42"
+    assert current_user(request) == subject
     revoke(42)
     with pytest.raises(HTTPException) as expired:
         current_user(request)
@@ -508,11 +531,33 @@ def test_revocation_during_authentication_prevents_late_issue(deployment):
     app.include_router(router)
     app.dependency_overrides[get_current_active_user] = concurrent_logout
     app.dependency_overrides[csrf_protect] = lambda: "csrf"
-    app.dependency_overrides[get_db] = lambda: None
-    with TestClient(app) as client:
+    with closing(_identity_database(42)) as db, TestClient(app) as client:
+        app.dependency_overrides[get_db] = lambda: db
         result = client.post("/general-chat/launch")
     assert result.status_code == 409
     assert "token" not in result.json()
+
+
+def test_durable_owner_binding_is_stable_and_never_recovers_a_reused_id():
+    from app.general_access import chat_identity
+    from app.models.database import migrate_add_general_chat_identities
+
+    with closing(_identity_database(42)) as db, closing(_identity_database(42)) as other:
+        original = chat_identity(db, 42)
+        assert original.legacy_since is not None
+        assert chat_identity(other, 42).owner != original.owner
+        migrate_add_general_chat_identities(db)
+        assert chat_identity(db, 42) == original
+        db.execute("DELETE FROM users WHERE id=42")
+        assert chat_identity(db, 42) is None
+        db.execute("INSERT INTO users (id) VALUES (42)")
+        db.commit()
+        migrate_add_general_chat_identities(db)
+        new = chat_identity(db, 42)
+        assert new.owner != original.owner
+        assert new.legacy_since is None
+        db.execute("UPDATE users SET is_active=0")
+        assert chat_identity(db, 42) is None
 
 
 def test_invalidation_clears_active_state_before_advancing_grant_epoch(monkeypatch):

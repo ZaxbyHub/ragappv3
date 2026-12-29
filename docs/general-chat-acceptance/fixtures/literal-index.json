@@ -1,0 +1,33 @@
+{
+  "warning": "Synthetic byte-preservation samples only. Compare payload bytes independently of surrounding prose.",
+  "samples": [
+    {
+      "file": "literals/python.txt",
+      "language": "python",
+      "size_bytes": 139,
+      "sha256": "f02e7e51fe737b2569caa1d4ec1beeb9e48a88400cb512973012cc8da57d2c1f",
+      "byte_boundaries": 138
+    },
+    {
+      "file": "literals/javascript.txt",
+      "language": "javascript",
+      "size_bytes": 98,
+      "sha256": "596d2e8d991358f405012c1139c357c627c248782f3def2bb4de8fbd31111b4e",
+      "byte_boundaries": 97
+    },
+    {
+      "file": "literals/powershell.txt",
+      "language": "powershell",
+      "size_bytes": 61,
+      "sha256": "8b8364b2891f91af8089a98aa559faacaf451a3538b0dd22baa4c34b5f51d6e5",
+      "byte_boundaries": 60
+    },
+    {
+      "file": "literals/markdown.txt",
+      "language": "markdown",
+      "size_bytes": 85,
+      "sha256": "c5a1aa845794b07074b9085fc78bba0df0981d7c79057aa0b549629c84dbcbce",
+      "byte_boundaries": 84
+    }
+  ]
+}

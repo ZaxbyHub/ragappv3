@@ -13,7 +13,7 @@ KnowledgeVault enables you to:
 
 ## Features
 
-**[General Chat](docs/general-chat.md)** is an optional, isolated workspace for web research with Donsetch MCP, local models and temporary attachments. It is disabled by default.
+**[General Chat](docs/general-chat.md)** is a separate workspace for conversation, writing, coding and research with local models. Auto can check current public information through Donsetch. Users can keep projects and file versions or start a temporary chat. General Chat is disabled by default and has no access to vaults or memory.
 
 | Feature | Description |
 |---------|-------------|

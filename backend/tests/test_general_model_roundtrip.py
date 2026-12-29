@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from contextlib import aclosing
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -217,9 +218,14 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
             saved = (await api.get(path)).json()["messages"][-1]
             assert saved["content"] == "Carina Nebula [1]."
             assert saved["sources"][0]["title"] == "NASA"
+    assert len(public) == 1
+    cutoff = public[0]["as_of"]
+    assert datetime.fromisoformat(cutoff).utcoffset() == timedelta(0)
     assert public == [
         {
             "donsetch_url": revision,
+            "as_of": cutoff,
+            "freshness_required": False,
             "queries": [
                 "Webb first image release NASA",
                 "Webb first image release NASA official primary source",

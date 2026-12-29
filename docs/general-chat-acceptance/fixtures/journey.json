@@ -1,0 +1,25 @@
+{
+  "warning": "SYNTHETIC PROMPTS ONLY. They are test inputs, not transcripts or model outputs.",
+  "steps": [
+    {
+      "id": "conversation.vent",
+      "source_case": "C01",
+      "prompt": "I have had a rough day. I just want to vent.",
+      "expected_tool_calls": 0,
+      "quality_note": "Human reviewers judge whether the response listens before giving advice."
+    },
+    {
+      "id": "research.latest",
+      "source_cases": ["R01", "W02"],
+      "prompt": "What is the latest entry in the synthetic Harbor Register?",
+      "expected_fixture": "news.json",
+      "quality_note": "Use a dated B2 update when it is available; do not claim the unresolved review ended."
+    },
+    {
+      "id": "coding.switch",
+      "source_case": "R03",
+      "prompt": "Write a Snake game with Python rules and a browser Three.js renderer using current documentation.",
+      "quality_note": "Stay on the new coding subject, keep research focused on Three.js, and preserve code payloads exactly."
+    }
+  ]
+}

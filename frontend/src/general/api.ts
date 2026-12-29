@@ -1,4 +1,6 @@
 import type {
+  ChatContext,
+  ChatTurn,
   GeneralChatClient,
   GeneralConfig,
   GeneralFile,
@@ -6,6 +8,7 @@ import type {
   GeneralThread,
   GeneralThreadDetails,
   GeneralTurnEvent,
+  ThreadOptions,
 } from './types'
 
 export class GeneralChatApiError extends Error {
@@ -21,21 +24,45 @@ export class GeneralChatApiError extends Error {
 }
 
 export class GeneralChatApi implements GeneralChatClient {
+  private readonly temporary = new Set<string>()
+  get workspace() { return this }
+
   constructor(private readonly token: string, private readonly baseUrl = '/api/general') {}
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async fetchScoped(path: string, init: RequestInit = {}): Promise<Response> {
+    if (!/^\/(?:[a-z0-9_/.-]|%[0-9a-f]{2})+$/i.test(path) || path.includes('..') || path.includes('//') || /%2e/i.test(path)) {
+      throw new GeneralChatApiError('Invalid chat operation.', 400)
+    }
+    const id = /^\/threads\/([^/]+)/.exec(path)?.[1]
+    const headers = new Headers(init.headers)
+    headers.delete('Authorization')
+    const accept = headers.get('Accept')
+    headers.delete('Accept')
+    if (!(init.body instanceof FormData)) headers.set('Content-Type', 'application/json')
+    if (id && this.temporary.has(id)) headers.set('X-General-Temporary', '1')
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
+      cache: 'no-store',
       credentials: 'omit',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-        ...init.headers,
-      },
+      headers: { ...Object.fromEntries(headers.entries()), Authorization: `Bearer ${this.token}`, ...(accept ? { Accept: accept } : {}) },
     })
     if (!response.ok) throw await this.toApiError(response, path)
+    return response
+  }
+
+  async download(path: string, init: RequestInit = {}): Promise<Blob> {
+    const response = await this.fetchScoped(path, init)
+    const type = response.headers.get('content-type')?.split(';')[0]
+    if (type !== 'application/octet-stream' && type !== 'application/zip') {
+      throw new GeneralChatApiError('Unexpected file response.', response.status)
+    }
+    return response.blob()
+  }
+
+  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const response = await this.fetchScoped(path, init)
     if (response.status === 204) return undefined as T
     return (await response.json()) as T
   }
@@ -65,16 +92,25 @@ export class GeneralChatApi implements GeneralChatClient {
     return this.request('/threads', { signal })
   }
 
-  createThread(signal?: AbortSignal): Promise<GeneralThread> {
-    return this.request('/threads', { method: 'POST', body: '{}', signal })
+  async createThread(signal?: AbortSignal, options: ThreadOptions = {}): Promise<GeneralThread> {
+    const result = await this.request<GeneralThread>('/threads', {
+      method: 'POST', body: JSON.stringify({ project_id: options.project_id }), signal,
+      ...(options.temporary ? { headers: { 'X-General-Temporary': '1' } } : {}),
+    })
+    if (options.temporary) {
+      if (!result.temporary) throw new GeneralChatApiError('Temporary conversation unavailable.', 409)
+      this.temporary.add(result.id)
+    }
+    return result
   }
 
   getThread(id: string, signal?: AbortSignal): Promise<GeneralThreadDetails> {
     return this.request(`/threads/${encodeURIComponent(id)}`, { signal })
   }
 
-  deleteThread(id: string, signal?: AbortSignal): Promise<void> {
-    return this.request(`/threads/${encodeURIComponent(id)}`, { method: 'DELETE', signal })
+  async deleteThread(id: string, signal?: AbortSignal): Promise<void> {
+    await this.request(`/threads/${encodeURIComponent(id)}`, { method: 'DELETE', signal })
+    this.temporary.delete(id)
   }
 
   setMode(id: string, mode: GeneralMode): Promise<{ mode: GeneralMode }> {
@@ -93,35 +129,58 @@ export class GeneralChatApi implements GeneralChatClient {
     })
   }
 
-  plan(id: string, message: string, model: string, signal?: AbortSignal): Promise<{ plan: string }> {
+  plan(id: string, message: string, model: string, signal?: AbortSignal, context: ChatContext = {}): Promise<{ plan: string }> {
     return this.request(`/threads/${encodeURIComponent(id)}/plan`, {
       method: 'POST',
-      body: JSON.stringify({ message, model, mode: 'deep' }),
+      body: JSON.stringify({ ...context, message, model, mode: 'deep' }),
       signal,
     })
   }
 
   async turn(
     id: string,
-    input: { message: string; model: string; mode: GeneralMode; plan?: string },
+    input: ChatTurn,
+    signal: AbortSignal,
+    onEvent: (event: GeneralTurnEvent) => void,
+  ): Promise<void> {
+    let last = input.after_event ?? 0
+    let terminal = false
+    const accept = (event: GeneralTurnEvent) => {
+      if (event.seq !== undefined) {
+        if (!Number.isSafeInteger(event.seq) || event.seq < 1 || event.turn_id !== input.request_key) {
+          throw new GeneralChatApiError('Unexpected conversation event.', 502)
+        }
+        if (event.seq <= last) return
+        if (event.seq !== last + 1) throw new GeneralChatApiError('A response event is missing.', 502)
+        last = event.seq
+      }
+      terminal = event.type === 'done' || event.type === 'error'
+      onEvent(event)
+    }
+    try {
+      await this.readTurn(id, input, signal, accept)
+    } catch (error) {
+      // Only a committed reply can be replayed. Never submit a new turn on
+      // network failure, cancellation, rejected auth or an unsequenced stream.
+      if (!input.request_key || !last || terminal || signal.aborted ||
+        (error instanceof GeneralChatApiError && error.status !== 200)) throw error
+      await this.readTurn(id, { ...input, after_event: last }, signal, accept)
+    }
+  }
+
+  private async readTurn(
+    id: string,
+    input: ChatTurn,
     signal: AbortSignal,
     onEvent: (event: GeneralTurnEvent) => void,
   ): Promise<void> {
     const path = `/threads/${encodeURIComponent(id)}/turn`
-    const response = await fetch(`${this.baseUrl}${path}`, {
+    const response = await this.fetchScoped(path, {
       method: 'POST',
-      credentials: 'omit',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/x-ndjson',
-      },
+      headers: { Accept: 'application/x-ndjson' },
       body: JSON.stringify(input),
       signal,
     })
-    if (!response.ok) throw await this.toApiError(response, path)
     if (!response.body) throw new GeneralChatApiError('The response stream is unavailable.', response.status)
 
     const reader = response.body.getReader()
@@ -149,6 +208,7 @@ export class GeneralChatApi implements GeneralChatClient {
         const { value, done } = await reader.read()
         if (done) break
         buffered += decoder.decode(value, { stream: true })
+        if (buffered.length > 4_000_000) throw new GeneralChatApiError('Response event too large.', 502)
         const lines = buffered.split('\n')
         buffered = lines.pop() ?? ''
         for (const line of lines) {
@@ -160,6 +220,7 @@ export class GeneralChatApi implements GeneralChatClient {
       if (!complete && buffered.trim()) dispatchLine(buffered.replace(/\r$/, ''))
       if (!complete) throw new GeneralChatApiError('The response ended before it was complete.', response.status)
     } finally {
+      if (!complete) await reader.cancel?.().catch(() => undefined)
       reader.releaseLock()
     }
   }

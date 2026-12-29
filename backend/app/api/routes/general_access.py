@@ -10,6 +10,7 @@ from app.config import settings, settings_publication_lock
 from app.general_access import (
     approved_endpoint,
     broker_available,
+    chat_identity,
     generation,
     grant_file,
     issue,
@@ -17,6 +18,7 @@ from app.general_access import (
     research_revision,
 )
 from app.limiter import limiter
+from app.models.db_lease import to_thread_on_connection
 from app.security import csrf_protect
 from app.services.security_audit import safe_record_security_event
 from app.services.task_drain import drain_audit, drained_unit
@@ -46,16 +48,32 @@ async def check_donsetch(
     _admin: dict = Depends(require_admin_role),
     _csrf_token: str = Depends(csrf_protect),
 ):
-    """Probe only the saved endpoint, from the isolated research worker."""
+    """Verify the saved endpoint without performing public research."""
+    return await _probe_donsetch(public=False)
+
+
+@router.post("/probe-donsetch")
+@limiter.limit(settings.admin_rate_limit)
+async def probe_donsetch(
+    request: Request,
+    _admin: dict = Depends(require_admin_role),
+    _csrf_token: str = Depends(csrf_protect),
+):
+    """Run one fixed public lookup and read only after an explicit admin action."""
+    return await _probe_donsetch(public=True)
+
+
+async def _probe_donsetch(*, public: bool):
     with settings_publication_lock:
         if not embedded() or not _available() or not (revision := _research_target()):
             raise HTTPException(409, "Enable General Chat and save a Donsetch endpoint first.")
     try:
-        async with asyncio.timeout(25), httpx.AsyncClient(
+        operation = "probe" if public else "test"
+        async with asyncio.timeout(55 if public else 25), httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds="/app/research/worker.sock", trust_env=False),
-            trust_env=False, follow_redirects=False, timeout=24,
+            trust_env=False, follow_redirects=False, timeout=54 if public else 24,
         ) as client:
-            async with client.stream("POST", "http://worker/test", json={"endpoint": revision}) as result:
+            async with client.stream("POST", f"http://worker/{operation}", json={"endpoint": revision}) as result:
                 if result.status_code == 204 and research_revision() == revision:
                     return {"ok": True}
     except (httpx.HTTPError, TimeoutError, OSError):
@@ -86,6 +104,11 @@ async def launch(
     _csrf_token: str = Depends(csrf_protect),
     db=Depends(get_db),
 ):
+    if not _available():
+        raise HTTPException(404, "General Chat unavailable")
+    identity = await to_thread_on_connection(db, chat_identity, db, user["id"])
+    if identity is None:
+        raise HTTPException(409, "Sign-in state changed. Reopen General Chat.")
     with settings_publication_lock:
         path = grant_file()
         if not _available() or path is None:
@@ -93,7 +116,7 @@ async def launch(
         if not broker_available():
             raise HTTPException(503, "General Chat grant broker unavailable")
         response.headers["Cache-Control"] = "no-store"
-        token = issue(user["id"], _research_target(), epoch)
+        token = issue(user["id"], _research_target(), epoch, identity=identity)
         if token is None:
             raise HTTPException(409, "Sign-in state changed. Reopen General Chat.")
         origin = "" if embedded() else launch_origin()

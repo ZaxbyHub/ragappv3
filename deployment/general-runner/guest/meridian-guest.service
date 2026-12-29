@@ -1,0 +1,18 @@
+[Unit]
+Description=Run one offline General Chat fixture batch inside a disposable guest
+Requires=dev-vport0p1.device
+After=dev-vport0p1.device local-fs.target
+SuccessAction=poweroff-force
+FailureAction=poweroff-force
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/meridian/agent.py
+TimeoutStartSec=55
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

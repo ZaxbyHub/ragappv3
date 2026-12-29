@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import {
   ArrowDown,
   ArrowUp,
+  Blocks,
   Check,
   ChevronDown,
   FileText,
+  GitBranch,
   Globe2,
   Menu,
   MessageSquarePlus,
   Paperclip,
   PanelLeftClose,
+  Pin,
+  PenLine,
   Search,
   ShieldCheck,
   Sparkles,
@@ -20,6 +22,7 @@ import {
   X,
 } from 'lucide-react'
 import type {
+  ChatContext,
   GeneralChatClient,
   GeneralConfig,
   GeneralFile,
@@ -32,7 +35,14 @@ import type {
 } from './types'
 import { GeneralChatApiError } from './api'
 import { clearGeneralChatToken } from './auth'
+import { ChatContent, validWebUrl } from './ChatContent'
+import { Workspace, type WorkspaceHandle } from './Workspace'
+import { post, type ProjectSnapshot, type SelectionContext } from './workspaceApi'
+import { RunPanel } from './RunPanel'
+import { AnswerTools, AttachmentViewer, MediaComposer, type MediaCapabilities } from './MediaTools'
+import { ConversationActions } from './ConversationActions'
 import './general.css'
+import './chatTools.css'
 
 interface ChatMessage extends GeneralMessage {
   key: string
@@ -46,6 +56,7 @@ interface PendingPlan {
   message: string
   model: string
   plan: string
+  context?: ChatContext
 }
 
 interface GeneralChatProps {
@@ -55,23 +66,14 @@ interface GeneralChatProps {
 }
 
 const STARTERS = [
-  { title: 'Understand a new topic', prompt: 'Give me a clear introduction to a topic I’m curious about.' },
-  { title: 'Compare a few options', prompt: 'Help me compare a few options and explain the tradeoffs.' },
-  { title: 'Find the latest answer', prompt: 'Research the latest reliable information about ' },
+  { title: 'Talk something through', prompt: 'I just want to talk through ' },
+  { title: 'Create something', prompt: 'Help me create ' },
 ]
+const RESEARCH_STARTER = { title: 'Check the latest', prompt: 'What’s the latest on ' }
+const EXPLAIN_STARTER = { title: 'Explain an idea', prompt: 'Help me understand ' }
 
 function toChatMessages(messages: GeneralMessage[]): ChatMessage[] {
   return messages.map((message, index) => ({ ...message, key: `saved-${index}` }))
-}
-
-function validWebUrl(value: string): string | null {
-  try {
-    const url = new URL(value)
-    return (url.protocol === 'https:' || url.protocol === 'http:') &&
-      !url.username && !url.password && url.hostname !== window.location.hostname ? url.href : null
-  } catch {
-    return null
-  }
 }
 
 function displayDate(unixSeconds: number): string {
@@ -88,7 +90,7 @@ function normalizeMode(value: string): GeneralMode {
 }
 
 function prefersLocal(config: GeneralConfig | null): boolean {
-  if (!config?.web_available) return true
+  if (!config?.web_available || config.web_off) return true
   if (!config.preference_key) return false
   try {
     return localStorage.getItem(`gc-web-off:${config.preference_key}`) === '1'
@@ -96,6 +98,10 @@ function prefersLocal(config: GeneralConfig | null): boolean {
     // A denied storage read must never silently re-enable web research.
     return true
   }
+}
+
+function byRecency(a: GeneralThread, b: GeneralThread) {
+  return Number(!!b.pinned) - Number(!!a.pinned) || b.updated_at - a.updated_at
 }
 
 function isAuthorizationFailure(error: unknown): error is GeneralChatApiError {
@@ -132,6 +138,17 @@ function MessageSources({ sources }: { sources: GeneralSource[] }) {
                     <ArrowDown size={12} aria-hidden="true" />
                   </a>
                 ) : <span className="gc-source-unavailable">Link unavailable</span>}
+                {source.publisher && <div className="gc-source-attribution">{source.publisher}</div>}
+                <div className="gc-source-dates">
+                  {source.published_at && <span>Published {source.published_at}</span>}
+                  {source.updated_at && <span>Updated {source.updated_at}</span>}
+                  {source.event_date && <span>Event {source.event_date}</span>}
+                  {source.retrieved_at && <span>Read {source.retrieved_at}</span>}
+                </div>
+                {source.passage && <details className="gc-source-passage">
+                  <summary>Read supporting passage {source.location && `· ${source.location}`}</summary>
+                  <blockquote>{source.passage}</blockquote>
+                </details>}
               </div>
             </div>
           )
@@ -141,42 +158,21 @@ function MessageSources({ sources }: { sources: GeneralSource[] }) {
   )
 }
 
-function citationMarkdown(content: string, sources: GeneralSource[]): string {
-  const links = new Map<number, string>()
-  for (const source of sources) {
-    const href = validWebUrl(source.url)
-    if (href) links.set(source.id, href)
-  }
-  return content.replace(/\[(\d+)\](?!\()/g, (marker, rawId: string) => {
-    const id = Number(rawId)
-    const href = links.get(id)
-    return href ? `[${marker.slice(1, -1)}](<${href}>)` : marker
-  })
-}
-
-function ChatContent({ content, sources }: { content: string; sources: GeneralSource[] }) {
-  const verifiedUrls = new Set(sources.map((source) => validWebUrl(source.url)).filter((url): url is string => Boolean(url)))
-  return (
-    <div className="gc-markdown">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          a: ({ href, children }) => {
-            const safeHref = href ? validWebUrl(href) : null
-            return safeHref && verifiedUrls.has(safeHref)
-              ? <a href={safeHref} target="_blank" rel="noreferrer noopener">{children}</a>
-              : <>{children}</>
-          },
-          img: ({ alt }) => <span className="gc-image-omitted">{alt ? `[Image omitted: ${alt}]` : '[Image omitted]'}</span>,
-        }}
-      >
-        {citationMarkdown(content, sources)}
-      </ReactMarkdown>
-    </div>
-  )
-}
 
 export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProps) {
+  const transport = api.workspace
+  const [rail, setRail] = useState<HTMLDivElement | null>(null)
+  const [canvasOpen, setCanvasOpen] = useState(false)
+  const [projectId, setProjectId] = useState<string | null>(null)
+  const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null)
+  const [selection, setSelection] = useState<SelectionContext | null>(null)
+  const [capabilities, setCapabilities] = useState<MediaCapabilities | null>(null)
+  const [inspecting, setInspecting] = useState<GeneralFile | null>(null)
+  const [failedUploads, setFailedUploads] = useState<File[]>([])
+  const [uploadStatus, setUploadStatus] = useState('')
+  const [branching, setBranching] = useState(false)
+  const workspace = useRef<WorkspaceHandle>(null)
+  const planController = useRef<AbortController | null>(null)
   const [config, setConfig] = useState<GeneralConfig | null>(null)
   const [threads, setThreads] = useState<GeneralThread[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -196,6 +192,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [responseComplete, setResponseComplete] = useState(false)
   const [pendingPlan, setPendingPlan] = useState<PendingPlan | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [desktopCollapsed, setDesktopCollapsed] = useState(false)
   const [mobileViewport, setMobileViewport] = useState(false)
   const [sessionExpired, setSessionExpired] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
@@ -205,8 +202,11 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const fileInput = useRef<HTMLInputElement | null>(null)
   const transcript = useRef<HTMLDivElement | null>(null)
   const sidebar = useRef<HTMLElement | null>(null)
+  const drawer = useRef<HTMLDialogElement | null>(null)
   const sidebarCloseButton = useRef<HTMLButtonElement | null>(null)
-  const mobileMenuButton = useRef<HTMLButtonElement | null>(null)
+  const menuButton = useRef<HTMLButtonElement | null>(null)
+  const desktopSearch = useRef<HTMLInputElement | null>(null)
+  const restoreNavigationFocus = useRef(false)
   const newChatButton = useRef<HTMLButtonElement | null>(null)
   const composer = useRef<HTMLTextAreaElement | null>(null)
   const stopButton = useRef<HTMLButtonElement | null>(null)
@@ -214,14 +214,22 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const sessionExpiredHeading = useRef<HTMLHeadingElement | null>(null)
   const threadButtons = useRef(new Map<string, HTMLButtonElement>())
   const restoreComposerFocus = useRef(false)
-  const shouldFollowTranscript = useRef(true)
-  const sidebarInert = mobileViewport && !sidebarOpen
+  const [readingEarlier, setReadingEarlier] = useState<string | null>(null)
+  const sidebarInert = mobileViewport ? !sidebarOpen : desktopCollapsed
   const planFocusKey = pendingPlan ? `${pendingPlan.threadId}\u0000${pendingPlan.message}` : ''
 
   useLayoutEffect(() => {
     if (typeof window.matchMedia !== 'function') return
     const query = window.matchMedia('(max-width: 760px)')
-    const update = () => setMobileViewport(query.matches)
+    const update = (change?: MediaQueryListEvent) => {
+      // Capture ownership before the current navigation subtree is replaced.
+      const active = document.activeElement
+      restoreNavigationFocus.current = Boolean(change && active && (
+        sidebar.current?.contains(active) || active === menuButton.current
+      ))
+      setMobileViewport(query.matches)
+      if (!query.matches) setSidebarOpen(false)
+    }
     update()
     query.addEventListener('change', update)
     return () => query.removeEventListener('change', update)
@@ -232,8 +240,40 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   }, [sidebarInert])
 
   useLayoutEffect(() => {
-    if (mobileViewport && sidebarOpen) sidebarCloseButton.current?.focus()
+    const dialog = drawer.current
+    if (!dialog) return
+    if (mobileViewport && sidebarOpen) {
+      if (!dialog.open) dialog.showModal()
+      sidebarCloseButton.current?.focus()
+    } else if (dialog.open) dialog.close()
   }, [mobileViewport, sidebarOpen])
+
+  useLayoutEffect(() => {
+    if (!restoreNavigationFocus.current) return
+    restoreNavigationFocus.current = false
+    if (mobileViewport || desktopCollapsed) menuButton.current?.focus()
+    else desktopSearch.current?.focus()
+  }, [mobileViewport, desktopCollapsed])
+
+  const closeSidebar = useCallback(() => {
+    if (mobileViewport) {
+      setSidebarOpen(false)
+      requestAnimationFrame(() => menuButton.current?.focus())
+    } else {
+      restoreNavigationFocus.current = true
+      setDesktopCollapsed(true)
+    }
+  }, [mobileViewport])
+
+  useLayoutEffect(() => {
+    const dialog = drawer.current
+    if (!dialog || !sidebarOpen) return
+    const dismissBackdrop = (event: MouseEvent) => {
+      if (event.target === dialog) closeSidebar()
+    }
+    dialog.addEventListener('click', dismissBackdrop)
+    return () => dialog.removeEventListener('click', dismissBackdrop)
+  }, [closeSidebar, sidebarOpen])
 
   useLayoutEffect(() => {
     if (sending) {
@@ -264,6 +304,15 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     if (!embedded) clearGeneralChatToken()
     streamController.current?.abort()
     streamController.current = null
+    planController.current?.abort()
+    setCanvasOpen(false)
+    setProjectId(null)
+    setSnapshot(null)
+    setSelection(null)
+    setInspecting(null)
+    setFailedUploads([])
+    setUploadStatus('')
+    setCapabilities(null)
     setSessionExpired(true)
     setReconnecting(false)
     setConfig(null)
@@ -290,11 +339,25 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     setError(errorMessage(apiError, fallback))
   }, [expireSession])
 
+  const handleToolError = useCallback((error: unknown) => {
+    if (isAuthorizationFailure(error)) expireSession()
+  }, [expireSession])
+
+  useEffect(() => {
+    if (!transport || sessionExpired) return
+    const controller = new AbortController()
+    void transport.request<MediaCapabilities>('/tools', { signal: controller.signal })
+      .then((tools) => { if (!controller.signal.aborted && !sessionExpiredRef.current) setCapabilities(tools) })
+      .catch(handleToolError)
+    return () => controller.abort()
+  }, [handleToolError, sessionExpired, transport])
+
   useEffect(() => {
     sessionExpiredRef.current = false
     return () => {
       sessionExpiredRef.current = true
       streamController.current?.abort()
+      planController.current?.abort()
     }
   }, [])
 
@@ -302,6 +365,8 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const key = config?.preference_key ? `gc-web-off:${config.preference_key}` : null
     const changed = (event: StorageEvent) => {
       if (key && event.key === key && event.newValue === '1') {
+        streamController.current?.abort()
+        planController.current?.abort()
         setMode('off')
         setPendingPlan(null)
       }
@@ -317,7 +382,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     Promise.all([api.getConfig(controller.signal), api.listThreads(controller.signal)])
       .then(async ([loadedConfig, loadedThreads]) => {
         if (controller.signal.aborted || sessionExpiredRef.current || threadLoadSequence.current !== requestId) return
-        const sorted = [...loadedThreads].sort((a, b) => b.updated_at - a.updated_at)
+        const sorted = [...loadedThreads].sort(byRecency)
         setConfig(loadedConfig)
         const preferOff = prefersLocal(loadedConfig)
         setModel((current) => current || loadedConfig.models[0] || '')
@@ -331,6 +396,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
             const loadedDetail = await api.getThread(sorted[0].id, controller.signal)
             if (threadLoadSequence.current === requestId && !sessionExpiredRef.current) {
               setDetail({ ...loadedDetail, messages: toChatMessages(loadedDetail.messages) })
+              setProjectId(loadedDetail.project_id ?? null)
             }
           } finally {
             if (threadLoadSequence.current === requestId) setLoadingThread(false)
@@ -357,6 +423,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         if (!active) return
         setReconnecting(false)
         setConfig(next)
+        if (next.web_off) {
+          setMode('off')
+          setPendingPlan(null)
+        }
       }).catch((error: unknown) => {
         if (!active) return
         if (isAuthorizationFailure(error)) expireSession()
@@ -380,35 +450,76 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   }, [api, expireSession, sessionExpired])
 
   const lastContent = detail?.messages[detail.messages.length - 1]?.content
-  useLayoutEffect(() => {
-    shouldFollowTranscript.current = true
-  }, [selectedId])
+  const following = !selectedId || readingEarlier !== selectedId
+  const followResizes = following && !!detail?.messages.length
   useLayoutEffect(() => {
     const node = transcript.current
-    if (node && shouldFollowTranscript.current) node.scrollTop = node.scrollHeight
-  }, [selectedId, detail?.messages.length, lastContent, progress])
+    if (node && following) node.scrollTop = detail?.messages.length ? node.scrollHeight : 0
+  }, [selectedId, detail?.messages.length, lastContent, progress, following])
+
+  useLayoutEffect(() => {
+    // The dock and multiline composer resize the reading area independently
+    // of the response stream. Keep the last line visible only when following.
+    const node = transcript.current
+    if (!node || !followResizes || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => { node.scrollTop = node.scrollHeight })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [followResizes, selectedId])
 
   function trackTranscriptScroll() {
     const node = transcript.current
-    if (node) shouldFollowTranscript.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64
+    if (node) setReadingEarlier(node.scrollHeight - node.scrollTop - node.clientHeight >= 64 ? selectedId : null)
   }
 
   const filteredThreads = threads.filter((thread) => thread.title.toLowerCase().includes(search.trim().toLowerCase()))
   const messages = (detail?.id === selectedId ? detail.messages : []) as ChatMessage[]
-  const currentThread = threads.find((thread) => thread.id === selectedId)
+  const currentThread = detail?.id === selectedId && detail.temporary ? detail : threads.find((thread) => thread.id === selectedId)
+  const linked = detail?.project_id ?? null
+  const project = snapshot?.project_id === projectId ? snapshot : null
+  const busy = sending || planning || uploading || loadingThread || savingMode || branching
 
-  function updateThreadList(thread: GeneralThread) {
-    setThreads((previous) => [thread, ...previous.filter((item) => item.id !== thread.id)].sort((a, b) => b.updated_at - a.updated_at))
+  function clearThreadTools() {
+    setInspecting(null)
+    setSelection(null)
+    setFailedUploads([])
+    setUploadStatus('')
   }
 
-  async function selectThread(thread: GeneralThread) {
+  async function endTemporary() {
+    if (!detail?.temporary) return true
+    if (!window.confirm('End this temporary chat and delete its messages and attachments?')) return false
+    try {
+      await api.deleteThread(detail.id)
+      clearThreadTools()
+      setSelectedId(null)
+      setDetail(null)
+      setDraft('')
+      setPendingPlan(null)
+      return !sessionExpiredRef.current
+    } catch (failure) {
+      reportApiError(failure, 'The temporary conversation could not be closed.')
+      return false
+    }
+  }
+
+  function updateThreadList(thread: GeneralThread) {
+    if (thread.temporary) return
+    setThreads((previous) => [thread, ...previous.filter((item) => item.id !== thread.id)].sort(byRecency))
+  }
+
+  async function selectThread(thread: GeneralThread, initialDraft = '') {
     if (sending || planning || uploading) return
+    if (detail?.temporary && !await endTemporary()) return
     const requestId = ++threadLoadSequence.current
+    clearThreadTools()
+    setProjectId(thread.project_id ?? null)
     setSidebarOpen(false)
+    setReadingEarlier(null)
     setSelectedId(thread.id)
     setMode(prefersLocal(config) ? 'off' : normalizeMode(thread.mode))
     setPendingPlan(null)
-    setDraft('')
+    setDraft(initialDraft)
     setDetail(null)
     setError('')
     setLoadingThread(true)
@@ -416,6 +527,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       const loaded = await api.getThread(thread.id)
       if (threadLoadSequence.current === requestId && !sessionExpiredRef.current) {
         setDetail({ ...loaded, messages: toChatMessages(loaded.messages) })
+        setProjectId(loaded.project_id ?? null)
       }
     } catch (loadError: unknown) {
       if (threadLoadSequence.current === requestId) reportApiError(loadError, 'That conversation could not be opened.')
@@ -427,8 +539,9 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     }
   }
 
-  async function createConversation() {
-    if (sending || planning || uploading) return
+  async function createConversation(temporary = false) {
+    if (busy || (detail?.temporary && !await endTemporary())) return
+    clearThreadTools()
     const requestId = ++threadLoadSequence.current
     setError('')
     setSelectedId(null)
@@ -437,10 +550,12 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     setPendingPlan(null)
     setLoadingThread(true)
     try {
-      const thread = await api.createThread()
+      const thread = temporary ? await api.createThread(undefined, { temporary: true })
+        : projectId ? await api.createThread(undefined, { project_id: projectId }) : await api.createThread()
       if (sessionExpiredRef.current) return
       updateThreadList(thread)
       if (threadLoadSequence.current !== requestId) return
+      if (temporary) { setCanvasOpen(false); setProjectId(null); setSnapshot(null) }
       setSelectedId(thread.id)
       setMode(prefersLocal(config) ? 'off' : normalizeMode(thread.mode))
       setDetail({ ...thread, messages: [], files: [] })
@@ -460,7 +575,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const requestId = ++threadLoadSequence.current
     const requestedMode = mode
     try {
-      const thread = await api.createThread()
+      const thread = projectId ? await api.createThread(undefined, { project_id: projectId }) : await api.createThread()
       if (threadLoadSequence.current !== requestId || sessionExpiredRef.current) return null
       const created = { ...thread, mode: requestedMode }
       updateThreadList(created)
@@ -483,13 +598,16 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       if (sessionExpiredRef.current) return
       const deletedIndex = threads.findIndex((item) => item.id === thread.id)
       const next = threads.filter((item) => item.id !== thread.id)
-      const nextByRecent = [...next].sort((a, b) => b.updated_at - a.updated_at)
+      const nextByRecent = [...next].sort(byRecency)
       const nextFocusThread = selectedId === thread.id
         ? nextByRecent[0]
         : next[Math.min(deletedIndex, next.length - 1)] ?? next[deletedIndex - 1]
       setThreads(next)
       if (selectedId === thread.id) {
         const nextThread = nextByRecent[0]
+        clearThreadTools()
+        setDraft('')
+        setPendingPlan(null)
         setSelectedId(nextThread?.id ?? null)
         setDetail(null)
         if (nextThread) await selectThread(nextThread)
@@ -504,21 +622,43 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     }
   }
 
-  async function addFiles(files: FileList | null) {
-    if (!files?.length) return
-    const id = await ensureThread()
-    if (!id) return
+  function addToDraft(text: string) {
+    if (sessionExpiredRef.current) return
+    setDraft((value) => value ? value + '\n' + text : text)
+    setPendingPlan(null)
+    requestAnimationFrame(() => composer.current?.focus())
+  }
+
+  function addAttachment(id: string, uploaded: GeneralFile) {
+    if (sessionExpiredRef.current) return
+    setDetail((previous) => previous?.id === id && !previous.files.some((item) => item.id === uploaded.id)
+      ? { ...previous, files: [...previous.files, uploaded] } : previous)
+    setPendingPlan(null)
+  }
+
+  async function addFiles(files: FileList | File[] | null) {
+    if (!files?.length || busy || !config) return
+    const queue = Array.from(files)
     setUploading(true)
     setError('')
     try {
-      for (const file of Array.from(files)) {
-        const uploaded = await api.uploadFile(id, file)
-        if (sessionExpiredRef.current) return
-        setDetail((previous) => previous?.id === id ? { ...previous, files: [...previous.files, uploaded] } : previous)
+      const id = await ensureThread()
+      if (!id) return
+      for (const [index, file] of queue.entries()) {
+        setUploadStatus(`Reading ${file.name} · ${index + 1} of ${queue.length}`)
+        try {
+          const uploaded = await api.uploadFile(id, file)
+          if (sessionExpiredRef.current) return
+          addAttachment(id, uploaded)
+          setFailedUploads((current) => current.filter((item) => item !== file))
+        } catch (uploadError: unknown) {
+          reportApiError(uploadError, 'The file could not be attached.')
+          if (isAuthorizationFailure(uploadError) || sessionExpiredRef.current) return
+          setFailedUploads((current) => current.includes(file) ? current : [...current, file].slice(-8))
+        }
       }
-    } catch (uploadError: unknown) {
-      reportApiError(uploadError, 'The file could not be attached.')
     } finally {
+      setUploadStatus('')
       setUploading(false)
       if (fileInput.current) fileInput.current.value = ''
     }
@@ -529,6 +669,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     try {
       await api.deleteFile(selectedId, file.id)
       if (sessionExpiredRef.current) return
+      setPendingPlan(null)
       setDetail((previous) => previous?.id === selectedId
         ? { ...previous, files: previous.files.filter((item) => item.id !== file.id) }
         : previous)
@@ -537,10 +678,95 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     }
   }
 
+  async function branchFrom(index: number, edit: boolean) {
+    if (!transport || busy || !detail?.saved || detail.temporary) return
+    const through = edit ? index - 1 : index
+    setBranching(true)
+    try {
+      let prior = through < 0 ? 0 : messages[through].id
+      if (through >= 0 && !prior) {
+        // Interrupted output is visible locally but was never saved. Never
+        // substitute a different server message at the same array position.
+        const saved = await api.getThread(detail.id)
+        const samePrefix = messages.slice(0, through + 1).every((item, position) => {
+          const other = saved.messages[position]
+          return other?.role === item.role && other.content === item.content
+        })
+        if (samePrefix) prior = saved.messages[through]?.id
+      }
+      if (through >= 0 && !prior) throw new Error('Reopen this conversation to branch from a saved message.')
+      if (sessionExpiredRef.current) return
+      const result = await transport.request<GeneralThread>(`/threads/${detail.id}/branch`,
+        post({ through_message_id: prior, request_key: crypto.randomUUID() }))
+      if (sessionExpiredRef.current) return
+      const next = { ...result, saved: true, project_id: linked }
+      updateThreadList(next)
+      await selectThread(next, edit ? messages[index].content : '')
+      requestAnimationFrame(() => composer.current?.focus())
+    } catch (failure) {
+      reportApiError(failure, 'Could not branch from this message.')
+    } finally {
+      setBranching(false)
+    }
+  }
+
+  function chatContext(): ChatContext {
+    const usingProject = linked || (!selectedId && projectId)
+    return {
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      ...(usingProject && project?.project_id === usingProject ? {
+        project_revision: project.revision_id, selected_paths: project.selected_paths,
+        ...(selection ? { selection } : {}),
+      } : {}),
+    }
+  }
+
+  async function changeMode(next: GeneralMode) {
+    if (!config || savingMode || ((sending || planning) && next !== 'off')) return
+    if (next === 'off') {
+      streamController.current?.abort()
+      planController.current?.abort()
+    }
+    setPendingPlan(null)
+    setMode(next)
+    const key = config.preference_key ? `gc-web-off:${config.preference_key}` : null
+    if (key) {
+      try {
+        localStorage.setItem(key, next === 'off' ? '1' : '0')
+      } catch {
+        setMode('off')
+        setError('Browser storage is unavailable. Web research remains off.')
+        if (next !== 'off') return
+      }
+    }
+    setSavingMode(true)
+    try {
+      if (transport) {
+        await transport.request('/preferences', post({ web_off: next === 'off' }))
+        if (sessionExpiredRef.current) return
+        setConfig((current) => current ? { ...current, web_off: next === 'off' } : current)
+      }
+      if (selectedId && api.setMode) {
+        await api.setMode(selectedId, next)
+        setThreads((items) => items.map((item) => item.id === selectedId ? { ...item, mode: next } : item))
+      }
+    } catch (reason) {
+      setMode('off')
+      if (key) try { localStorage.setItem(key, '1') } catch { /* The current tab remains local. */ }
+      reportApiError(reason, 'Could not save research mode. Web remains off in this tab.')
+    } finally {
+      setSavingMode(false)
+    }
+  }
+
   async function submitMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const message = draft.trim()
-    if (!message || sending || planning || uploading || savingMode) return
+    const message = draft
+    if (!message.trim() || busy) return
+    if ((linked && project?.project_id !== linked) || (!selectedId && projectId && !project)) {
+      setError('Open the linked project or unlink it before sending. No project files were sent.')
+      return
+    }
     if (!config?.web_available && mode !== 'off') {
       setError('Web research is unavailable right now. Choose Web off or try again later.')
       return
@@ -569,15 +795,19 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const id = await ensureThread()
     if (!id) return
     setPlanning(true)
+    const controller = new AbortController()
+    planController.current = controller
     setError('')
     setProgress('Building a research plan…')
     try {
-      const result = await api.plan(id, message, model)
-      if (sessionExpiredRef.current) return
-      setPendingPlan({ threadId: id, message, model, plan: result.plan })
+      const context = transport ? chatContext() : undefined
+      const result = transport ? await api.plan(id, message, model, controller.signal, context) : await api.plan(id, message, model)
+      if (sessionExpiredRef.current || controller.signal.aborted) return
+      setPendingPlan({ threadId: id, message, model, plan: result.plan, context })
     } catch (planError: unknown) {
-      reportApiError(planError, 'A research plan could not be created.')
+      if (!controller.signal.aborted) reportApiError(planError, 'A research plan could not be created.')
     } finally {
+      if (planController.current === controller) planController.current = null
       setPlanning(false)
       setProgress('')
     }
@@ -626,8 +856,11 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       ? { ...previous, messages: [...(previous.messages as ChatMessage[]), userMessage, answer] }
       : { ...(threads.find((thread) => thread.id === id) ?? { id, title: 'New conversation', mode: turnMode, updated_at: Date.now() / 1000 }), messages: [userMessage, answer], files: [] })
     try {
-      await api.turn(id, { message, model: pendingPlan?.model ?? model, mode: turnMode, ...(plan ? { plan } : {}) }, controller.signal, (event) => {
-        if (sessionExpiredRef.current) return
+      await api.turn(id, {
+        message, model: pendingPlan?.model ?? model, mode: turnMode, ...(plan ? { plan } : {}),
+        ...(transport ? { ...(pendingPlan?.context ?? chatContext()), request_key: crypto.randomUUID() } : {}),
+      }, controller.signal, (event) => {
+        if (sessionExpiredRef.current || controller.signal.aborted) return
         receivedTurnEvent = true
         if (event.type === 'error') {
           if (event.code === 'access_revoked' || event.code === 'authorization_unavailable') {
@@ -648,9 +881,11 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         return
       }
       setResponseComplete(true)
+      setSelection(null)
+      if (detail?.temporary) return
       try {
         const updatedThreads = await api.listThreads()
-        if (!sessionExpiredRef.current) setThreads([...updatedThreads].sort((a, b) => b.updated_at - a.updated_at))
+        if (!sessionExpiredRef.current) setThreads([...updatedThreads].sort(byRecency))
       } catch (refreshError: unknown) {
         if (isAuthorizationFailure(refreshError)) expireSession()
         // The completed answer remains available even if history refresh fails.
@@ -705,12 +940,16 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       if (event.type === 'delta') return { ...current, content: current.content + event.text }
       if (event.type === 'query') return { ...current, queries: current.queries.includes(event.text) ? current.queries : [...current.queries, event.text] }
       if (event.type === 'source') {
-        const source = { id: event.id, title: event.title, url: event.url }
+        const source: GeneralSource = { ...event }
         return { ...current, sources: current.sources.some((item) => item.id === source.id) ? current.sources : [...current.sources, source] }
       }
       if (event.type === 'warning') return { ...current, warnings: [...(current.warnings ?? []), event.text] }
       if (event.type === 'error') return { ...current, status: 'error', failureMessage: event.text || 'The response could not be completed.' }
-      if (event.type === 'done') return { ...current, status: current.status === 'error' ? 'error' : 'complete' }
+      if (event.type === 'done') return {
+        ...current,
+        ...(event.segments ? { segments: event.segments } : {}),
+        status: current.status === 'error' ? 'error' : 'complete',
+      }
       return current
     }) : previous)
   }
@@ -720,9 +959,31 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     streamController.current?.abort()
   }
 
-  function closeSidebar() {
-    setSidebarOpen(false)
-    if (mobileViewport) requestAnimationFrame(() => mobileMenuButton.current?.focus())
+  function toggleCanvas(open: boolean) {
+    setCanvasOpen(open)
+    if (open) setSidebarOpen(false)
+    if (!open) requestAnimationFrame(() => composer.current?.focus())
+  }
+
+  function openInCanvas(value: string, name = 'answer.md') {
+    if (detail?.temporary) return
+    void workspace.current?.addAnswerAsFile(value, name)
+    if (!projectId) {
+      if (mobileViewport) setSidebarOpen(true)
+      else setDesktopCollapsed(false)
+      requestAnimationFrame(() => sidebar.current?.querySelector<HTMLInputElement>('#workspace-new-project')?.focus())
+    } else toggleCanvas(true)
+  }
+
+  function updateCurrentThread(update: Partial<GeneralThread>) {
+    if (!currentThread || sessionExpiredRef.current) return
+    updateThreadList({ ...currentThread, ...update })
+    setDetail((current) => current?.id === currentThread.id ? { ...current, ...update } : current)
+    if ('project_id' in update) {
+      setSelection(null)
+      setPendingPlan(null)
+      if (update.project_id) setProjectId(update.project_id)
+    }
   }
 
   const files = detail?.id === selectedId ? detail.files : []
@@ -739,81 +1000,126 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     )
   }
 
-  return (
-    <div className={`gc-app${embedded ? ' gc-embedded' : ''}${sidebarOpen ? ' gc-sidebar-open' : ''}`}>
-      <aside ref={sidebar} className="gc-sidebar" aria-label="General Chat navigation" aria-hidden={sidebarInert}>
-        <div className="gc-brand-row">
-          <div className="gc-brand-mark" aria-hidden="true"><Sparkles size={18} strokeWidth={2.1} /></div>
-          <span className="gc-brand-name">Meridian</span>
-          <span className="gc-brand-product">GENERAL</span>
-          <button ref={sidebarCloseButton} className="gc-icon-button gc-sidebar-collapse" type="button" onClick={closeSidebar} aria-label="Close conversation list">
-            <PanelLeftClose size={17} />
-          </button>
-        </div>
-
-        <button ref={newChatButton} className="gc-new-chat" type="button" onClick={() => void createConversation()} disabled={!config || loading || loadingThread || sending || planning || uploading}>
-          <MessageSquarePlus size={17} />
-          <span>New conversation</span>
+  const navigation = (
+    <aside ref={sidebar} className="gc-sidebar" aria-label="General Chat navigation"
+      hidden={!mobileViewport && desktopCollapsed} aria-hidden={sidebarInert}>
+      <div className="gc-brand-row">
+        <div className="gc-brand-mark" aria-hidden="true"><Sparkles size={18} strokeWidth={2.1} /></div>
+        <span className="gc-brand-name">Meridian</span>
+        <span className="gc-brand-product">GENERAL</span>
+        <button ref={sidebarCloseButton} className="gc-icon-button gc-sidebar-collapse" type="button" onClick={closeSidebar} aria-label="Close conversation list">
+          <PanelLeftClose size={17} />
         </button>
+      </div>
 
-        <label className="gc-search-field">
-          <Search size={16} aria-hidden="true" />
-          <span className="gc-visually-hidden">Search conversations</span>
-          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search conversations" />
-          {search && <button type="button" aria-label="Clear search" onClick={() => setSearch('')}><X size={14} /></button>}
-        </label>
+      <button ref={newChatButton} className="gc-new-chat" type="button" onClick={() => void createConversation()} disabled={!config || loading || busy}>
+        <MessageSquarePlus size={17} />
+        <span>{projectId ? 'New chat in project' : 'New conversation'}</span>
+      </button>
+      {transport && !detail?.temporary && <details className="gc-temp-option">
+        <summary>Temporary chat</summary>
+        <p>Kept in memory only. Ends when you close the chat, sign out, or the session expires. Maximum 24 hours.</p>
+        <button type="button" onClick={() => void createConversation(true)} disabled={!config || busy}>Start temporary chat</button>
+      </details>}
+      {transport && <div className="gc-project-slot" ref={setRail} hidden={detail?.temporary} />}
+      {config?.limits && !detail?.temporary && <details className="gc-temp-option">
+        <summary>{threads.length} of {config.limits.threads} chats</summary>
+        <p>Each chat holds {config.limits.messages} messages and {config.limits.attachments} attachments
+          of up to {config.limits.attachment_bytes / 1024 ** 2} MiB each. Export work before deleting it.</p>
+      </details>}
 
-        <div className="gc-history-heading">YOUR HISTORY <span>{filteredThreads.length.toString().padStart(2, '0')}</span></div>
-        <nav className="gc-thread-list" aria-label="Your conversations">
-          {loading && <div className="gc-history-loading">Loading conversations…</div>}
-          {!loading && filteredThreads.length === 0 && (
-            <div className="gc-history-empty">{search ? 'No matching conversations' : 'Your conversations will appear here'}</div>
-          )}
-          {filteredThreads.map((thread) => (
-            <div className={`gc-thread-row${thread.id === selectedId ? ' is-active' : ''}`} key={thread.id}>
-              <button
-                ref={(node) => {
-                  if (node) threadButtons.current.set(thread.id, node)
-                  else threadButtons.current.delete(thread.id)
-                }}
-                type="button"
-                className="gc-thread-select"
-                onClick={() => void selectThread(thread)}
-                disabled={sending || planning || uploading}
-                aria-current={thread.id === selectedId ? 'page' : undefined}
-              >
-                <span className="gc-thread-icon"><MessageSquarePlus size={15} /></span>
-                <span className="gc-thread-text"><span>{thread.title || 'New conversation'}</span><small>{displayDate(thread.updated_at)}</small></span>
-              </button>
-              <button className="gc-thread-delete" type="button" onClick={() => void removeThread(thread)} disabled={sending || planning || uploading} aria-label={`Delete ${thread.title || 'conversation'}`}>
-                <Trash2 size={14} />
-              </button>
-            </div>
-          ))}
-        </nav>
+      <label className="gc-search-field">
+        <Search size={16} aria-hidden="true" />
+        <span className="gc-visually-hidden">Search conversations</span>
+        <input ref={desktopSearch} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search conversations" />
+        {search && <button type="button" aria-label="Clear search" onClick={() => setSearch('')}><X size={14} /></button>}
+      </label>
 
-        <div className="gc-sidebar-bottom">
-          <div className="gc-privacy-card">
-            <div className="gc-privacy-icon"><ShieldCheck size={16} /></div>
-            <div><strong>Separate by design</strong><span>No vaults or memory, ever.</span></div>
-            <Check className="gc-privacy-check" size={14} />
+      <div className="gc-history-heading">YOUR HISTORY <span>{filteredThreads.length.toString().padStart(2, '0')}</span></div>
+      <nav className="gc-thread-list" aria-label="Your conversations">
+        {loading && <div className="gc-history-loading">Loading conversations…</div>}
+        {!loading && filteredThreads.length === 0 && (
+          <div className="gc-history-empty">{search ? 'No matching conversations' : 'Your conversations will appear here'}</div>
+        )}
+        {filteredThreads.map((thread) => (
+          <div className={`gc-thread-row${thread.id === selectedId ? ' is-active' : ''}`} key={thread.id}>
+            <button
+              ref={(node) => {
+                if (node) threadButtons.current.set(thread.id, node)
+                else threadButtons.current.delete(thread.id)
+              }}
+              type="button"
+              className="gc-thread-select"
+              onClick={() => void selectThread(thread)}
+              disabled={sending || planning || uploading || branching}
+              aria-current={thread.id === selectedId ? 'page' : undefined}
+            >
+              <span className="gc-thread-icon">{thread.pinned ? <Pin size={15} aria-label="Pinned" /> : <MessageSquarePlus size={15} />}</span>
+              <span className="gc-thread-text"><span>{thread.title || 'New conversation'}</span><small>{displayDate(thread.updated_at)}{thread.project_id && ' · Project'}{thread.saved === false && ' · Expires'}</small></span>
+            </button>
+            <button className="gc-thread-delete" type="button" onClick={() => void removeThread(thread)} disabled={sending || planning || uploading} aria-label={`Delete ${thread.title || 'conversation'}`}>
+              <Trash2 size={14} />
+            </button>
           </div>
-          <div className="gc-sidebar-footer"><span className="gc-status-dot" /> Private workspace <span className="gc-footer-separator">·</span> v1.0</div>
-        </div>
-      </aside>
+        ))}
+      </nav>
 
-      <Main className="gc-main">
+      <div className="gc-sidebar-bottom">
+        <div className="gc-privacy-card">
+          <div className="gc-privacy-icon"><ShieldCheck size={16} /></div>
+          <div><strong>Separate by design</strong><span>No vaults or memory, ever.</span></div>
+          <Check className="gc-privacy-check" size={14} />
+        </div>
+        <div className="gc-sidebar-footer"><span className="gc-status-dot" /> Private workspace <span className="gc-footer-separator">·</span> v1.0</div>
+      </div>
+    </aside>
+  )
+
+  return (
+    <div className={`gc-app${embedded ? ' gc-embedded' : ''}${canvasOpen ? ' gc-canvas-open' : ''}${transport ? ' gc-has-tools' : ''}`}>
+      {mobileViewport ? (
+        <dialog ref={drawer} className="gc-navigation-dialog" aria-label="Conversations"
+          onCancel={(event) => { event.preventDefault(); closeSidebar() }}>
+          {navigation}
+        </dialog>
+      ) : navigation}
+      <Main className="gc-main" onDragOver={(event) => {
+        if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+      }} onDrop={(event) => {
+        if (event.dataTransfer.files?.length) {
+          event.preventDefault()
+          void addFiles(event.dataTransfer.files)
+        }
+      }}>
         <header className="gc-topbar">
           <div className="gc-topbar-left">
-            <button ref={mobileMenuButton} className="gc-icon-button gc-mobile-menu" type="button" onClick={() => setSidebarOpen((open) => !open)} aria-label="Open conversation list" aria-expanded={sidebarOpen}>
-              <Menu size={19} />
-            </button>
+            {(mobileViewport || desktopCollapsed) && (
+              <button ref={menuButton} className="gc-icon-button gc-mobile-menu" type="button"
+                aria-label="Open conversation list" aria-expanded={!sidebarInert}
+                onClick={() => {
+                  if (mobileViewport) setSidebarOpen(true)
+                  else {
+                    restoreNavigationFocus.current = true
+                    setDesktopCollapsed(false)
+                  }
+                }}>
+                <Menu size={19} />
+              </button>
+            )}
             <div className="gc-title-block">
               <div className="gc-eyebrow"><span className="gc-eyebrow-dot" /> GENERAL CHAT</div>
               <div className="gc-title-line"><h1>{currentThread?.title || 'A space to think out loud'}</h1><span className="gc-private-pill"><ShieldCheck size={13} /> No vaults or memory</span></div>
             </div>
           </div>
           <div className="gc-topbar-right">
+            {transport && currentThread && <ConversationActions key={currentThread.id} thread={currentThread}
+              transport={transport} projectId={projectId} disabled={busy} onError={handleToolError}
+              onCloseTemporary={async () => { await endTemporary() }} onUpdated={updateCurrentThread} />}
+            {transport && projectId && !detail?.temporary && (
+              <button type="button" className="gc-project-tools-button" aria-label={canvasOpen ? 'Close project checks and preview' : 'Open project checks and preview'}
+                aria-expanded={canvasOpen} aria-controls="gc-project-canvas" title="Project files, checks, and preview"
+                onClick={() => toggleCanvas(!canvasOpen)}><Blocks size={16} /><span>Checks &amp; preview</span></button>
+            )}
             <span className="gc-local-model"><ShieldCheck size={13} /> {embedded ? 'Meridian model' : 'Local model'}</span>
             <div className="gc-model-select-wrap">
               <span className="gc-model-caption">MODEL</span>
@@ -823,33 +1129,40 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
               </select>
               <ChevronDown size={14} aria-hidden="true" />
             </div>
-            <span className="gc-topbar-divider" />
-            <div className={`gc-web-indicator${mode === 'off' || !config?.web_available ? ' is-off' : ''}`} title={mode === 'off' ? 'Web research is off for this conversation' : 'Web research is available'}>
-              <span className="gc-status-dot" />
-              {mode === 'off' || !config?.web_available ? 'Web off' : 'Web on'}
-            </div>
+            {!following && messages.length > 0 && (
+              <button className="gc-jump-latest" type="button" aria-label="Jump to latest message" onClick={() => {
+                setReadingEarlier(null)
+                transcript.current?.focus({ preventScroll: true })
+              }}>
+                <ArrowDown size={16} aria-hidden="true" /><span>Latest</span>
+              </button>
+            )}
           </div>
         </header>
 
         <div className="gc-content-shell">
           {reconnecting && <div className="gc-reconnect-status" role="status" aria-live="polite">Connection interrupted. Reconnecting…</div>}
           {error && <div className="gc-error-banner" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></button></div>}
-          <section className={`gc-transcript${messages.length === 0 ? ' is-empty' : ''}`} ref={transcript} onScroll={trackTranscriptScroll} aria-label="Conversation">
+          <section className={`gc-transcript${messages.length === 0 ? ' is-empty' : ''}`} ref={transcript} onScroll={trackTranscriptScroll} aria-label="Conversation" tabIndex={-1}>
             {loadingThread ? (
               <div className="gc-loading-state"><span className="gc-loader" /> Opening conversation…</div>
             ) : messages.length === 0 ? (
               <div className="gc-welcome">
                 <div className="gc-welcome-orbit"><div className="gc-welcome-core"><Sparkles size={28} /></div><span className="gc-orbit-dot gc-orbit-dot-one" /><span className="gc-orbit-dot gc-orbit-dot-two" /><span className="gc-orbit-dot gc-orbit-dot-three" /></div>
-                <span className="gc-welcome-kicker">YOUR OPEN WORKSPACE</span>
-                <h2>What would you like<br className="gc-desktop-break" /> to explore?</h2>
-                <p>Bring a question, a file, or a half-formed idea. We’ll work it through together.</p>
+                <h2>What’s on your mind?</h2>
+                <p>
+                  {mode === 'auto' && 'Start a conversation, write, or build something. I’ll check the web when fresh information would help.'}
+                  {mode === 'off' && 'We can talk, write, or work through a problem together. Web search is off.'}
+                  {mode === 'deep' && 'Ask a research question. You’ll be able to review the plan before I search.'}
+                </p>
                 <div className="gc-starter-grid">
-                  {STARTERS.map((starter, index) => (
+                  {[...STARTERS, mode === 'off' ? EXPLAIN_STARTER : RESEARCH_STARTER].map((starter, index) => (
                     <button key={starter.title} className="gc-starter-card" type="button" onClick={() => {
-                      setDraft(starter.prompt)
+                      setDraft((current) => current.trim() ? current : starter.prompt)
                       setPendingPlan(null)
+                      composer.current?.focus()
                     }}>
-                      <span className={`gc-starter-icon starter-${index}`} aria-hidden="true">{index === 0 ? <Sparkles size={17} /> : index === 1 ? <ArrowDown size={17} /> : <Globe2 size={17} />}</span>
+                      <span className={`gc-starter-icon starter-${index}`} aria-hidden="true">{index === 0 ? <Sparkles size={17} /> : index === 1 ? <PenLine size={17} /> : mode === 'off' ? <FileText size={17} /> : <Globe2 size={17} />}</span>
                       <span>{starter.title}</span>
                       <ArrowUp className="gc-starter-arrow" size={14} />
                     </button>
@@ -858,15 +1171,19 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
               </div>
             ) : (
               <div className="gc-message-list">
-                {messages.map((message) => message.role === 'user' ? (
+                {messages.map((message, index) => message.role === 'user' ? (
                   <article className="gc-user-message" key={message.key}>
                     <div className="gc-user-bubble">{message.content}</div>
+                    {transport && detail?.saved && <button type="button" className="gc-inline-button"
+                      disabled={busy} onClick={() => void branchFrom(index, true)}><PenLine size={12} /> Edit in a new chat</button>}
                   </article>
                 ) : (
                   <article className="gc-assistant-message" key={message.key}>
                     <div className="gc-assistant-mark"><Sparkles size={16} /></div>
                     <div className="gc-assistant-body">
-                      {message.content ? <ChatContent content={message.content} sources={message.sources} /> : message.status === 'streaming' ? (
+                      {message.content ? <ChatContent content={message.content} sources={message.sources} segments={message.segments} streaming={message.status === 'streaming'}
+                        onOpenCode={transport && !detail?.temporary && (!message.status || message.status === 'complete') ? openInCanvas : undefined}
+                      /> : message.status === 'streaming' ? (
                         <div className="gc-thinking"><span /><span /><span /> <span className="gc-thinking-label">Thinking</span></div>
                       ) : null}
                       {message.status === 'streaming' && progress && <div className="gc-progress-line" role="status" aria-live="polite"><span className="gc-progress-pulse" />{progress}</div>}
@@ -878,6 +1195,19 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
                         <div className="gc-query-list">{message.queries.map((query, index) => <div className="gc-query-row" key={`${query}-${index}`}><Search size={13} /><span>{query}</span></div>)}</div>
                       </details>}
                       <MessageSources sources={message.sources} />
+                      {transport && selectedId && message.content && (!message.status || message.status === 'complete') && (
+                        <div className="gc-answer-actions">
+                          <AnswerTools key={selectedId} transport={transport} threadId={selectedId} message={message}
+                            capabilities={capabilities} disabled={busy} onError={handleToolError}
+                            onSaveArtifact={project && !detail?.temporary ? async (name, blob) => {
+                              await workspace.current?.addArtifact(name, blob)
+                            } : undefined} />
+                          {!detail?.temporary && <button className="gc-inline-button" type="button" disabled={busy}
+                            onClick={() => openInCanvas(message.content)}><Blocks size={13} /> Canvas</button>}
+                          {detail?.saved && <button className="gc-inline-button" type="button" disabled={busy}
+                            onClick={() => void branchFrom(index, false)}><GitBranch size={13} /> Branch</button>}
+                        </div>
+                      )}
                     </div>
                   </article>
                 ))}
@@ -887,6 +1217,38 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
 
           <div className="gc-visually-hidden" role="status" aria-live="polite">{responseComplete ? 'Response complete.' : ''}</div>
           <div className="gc-composer-zone">
+            {config?.limits && messages.length >= config.limits.messages - 10 && (
+              <div className="gc-context-line" role="status">
+                {Math.max(0, Math.floor((config.limits.messages - messages.length) / 2))} replies left in this chat.
+                Start a new conversation to continue.
+              </div>
+            )}
+            {detail?.temporary && <div className="gc-context-line" role="status">Temporary · No saved history · Ends with this session</div>}
+            {currentThread?.saved === false && !currentThread.temporary && <div className="gc-context-line">
+              {currentThread.expires_at
+                ? `Expires ${new Date(currentThread.expires_at * 1000).toLocaleString()}.`
+                : 'This older chat has a 24-hour limit.'} Save it in conversation options to keep it.
+            </div>}
+            {linked && project?.project_id !== linked && <div className="gc-context-line">
+              <button type="button" onClick={() => setProjectId(linked)}>Return to linked project</button>
+            </div>}
+            {project && !detail?.temporary && <div className="gc-context-line">
+              {(linked === projectId || !selectedId) ? <>
+                <button type="button" onClick={() => toggleCanvas(true)} title={project.selected_paths.join(', ')}>
+                  Project · {project.selected_paths.length} selected {project.selected_paths.length === 1 ? 'file' : 'files'}
+                  {project.instructions && ' + instructions'} · {project.revision_id.slice(0, 8)}
+                </button>
+                {selection && <button type="button" onClick={() => setSelection(null)}>
+                  {selection.path} · lines {selection.startLine}–{selection.endLine} <X size={13} aria-label="Remove selection" />
+                </button>}
+              </> : <span>Project files stay out of this chat until you link it in conversation options.</span>}
+            </div>}
+            {uploadStatus && <div role="status" className="gc-context-line">{uploadStatus}</div>}
+            {failedUploads.map((file, index) => <div key={index} className="gc-context-line">
+              <span>Couldn’t read {file.name}</span>
+              <button type="button" disabled={busy} onClick={() => void addFiles([file])}>Retry</button>
+              <button type="button" onClick={() => setFailedUploads((items) => items.filter((item) => item !== file))}>Dismiss</button>
+            </div>)}
             {pendingPlan && (
               <section ref={planPanel} className="gc-plan-panel" aria-label="Research plan" tabIndex={-1}>
                 <div className="gc-plan-heading"><div className="gc-plan-icon"><Search size={16} /></div><div><strong>Review the research plan</strong><span>Edit the scope before the search begins.</span></div><button className="gc-icon-button" type="button" aria-label="Discard plan" onClick={() => setPendingPlan(null)}><X size={17} /></button></div>
@@ -898,7 +1260,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
             )}
 
             {files.length > 0 && <div className="gc-file-tray" aria-label="Attachments">
-              {files.map((file) => <div className="gc-file-chip" key={file.id}><FileText size={14} /><span title={file.name}>{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} onClick={() => void removeFile(file)} disabled={sending || uploading}><X size={13} /></button></div>)}
+              {files.map((file) => <div className="gc-file-chip" key={file.id}><FileText size={14} />
+                {transport ? <button className="gc-inspect-file" type="button" title={file.name} onClick={() => setInspecting(file)}>{file.name}</button>
+                  : <span title={file.name}>{file.name}</span>}
+                <button type="button" aria-label={`Remove ${file.name}`} onClick={() => void removeFile(file)} disabled={busy}><X size={13} /></button></div>)}
             </div>}
 
             <form className={`gc-composer${sending ? ' is-sending' : ''}`} onSubmit={(event) => void submitMessage(event)}>
@@ -908,6 +1273,12 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
                 aria-label="Message General Chat"
                 placeholder={pendingPlan ? 'Ready to start the research…' : 'Ask anything, or attach a file to start…'}
                 value={draft}
+                onPaste={(event) => {
+                  if (event.clipboardData.files.length) {
+                    event.preventDefault()
+                    void addFiles(event.clipboardData.files)
+                  }
+                }}
                 onChange={(event) => {
                   setDraft(event.target.value)
                   setPendingPlan(null)
@@ -927,32 +1298,16 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
                   <button className="gc-tool-button" type="button" onClick={() => fileInput.current?.click()} disabled={uploading || sending || planning || !config} aria-label="Attach files">
                     {uploading ? <span className="gc-mini-loader" /> : <Paperclip size={16} />}<span>{uploading ? 'Adding…' : 'Attach files'}</span>
                   </button>
+                  {transport && <MediaComposer transport={transport} capabilities={capabilities} disabled={!config || busy}
+                    threadId={selectedId} ensureThread={ensureThread} onDraft={addToDraft}
+                    onFile={addAttachment} onError={handleToolError} />}
                   <span className="gc-tool-divider" />
                   <label className="gc-mode-control"><Globe2 size={15} aria-hidden="true" /><span className="gc-visually-hidden">Web research mode</span>
-                    <select aria-label="Web research mode" value={mode} onChange={(event) => {
-                      const next = event.target.value as GeneralMode
-                      setMode(next)
-                      if (config?.preference_key) {
-                        try {
-                          localStorage.setItem(`gc-web-off:${config.preference_key}`, next === 'off' ? '1' : '0')
-                        } catch {
-                          setMode('off')
-                          setPendingPlan(null)
-                          setError('Browser storage is unavailable. Web research remains off.')
-                          if (next !== 'off') return
-                        }
-                      }
-                      if (selectedId && api.setMode) {
-                        setSavingMode(true)
-                        void api.setMode(selectedId, next).then(() => {
-                          setThreads((items) => items.map((item) => item.id === selectedId ? { ...item, mode: next } : item))
-                        }).catch((error: unknown) => reportApiError(error, 'Could not save research mode.')).finally(() => setSavingMode(false))
-                      }
-                      setPendingPlan(null)
-                    }} disabled={!config || loading || loadingThread || sending || planning || savingMode}>
-                      <option value="auto" disabled={!config?.web_available}>Web research on</option>
+                    <select aria-label="Web research mode" value={mode} onChange={(event) => void changeMode(event.target.value as GeneralMode)}
+                      disabled={!config || loading || loadingThread || savingMode || ((sending || planning) && mode === 'off')}>
+                      <option value="auto" disabled={!config?.web_available || sending || planning}>Web · Auto</option>
                       <option value="off">Web off</option>
-                      <option value="deep" disabled={!config?.web_available}>Deep research</option>
+                      <option value="deep" disabled={!config?.web_available || sending || planning}>Deep research</option>
                     </select><ChevronDown size={13} aria-hidden="true" />
                   </label>
                 </div>
@@ -964,14 +1319,61 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
               </div>
             </form>
             <div className="gc-composer-footnote">
-              <span>{config?.web_available && mode !== 'off' ? 'Web searches may include details from messages and files.' : embedded ? 'The model receives messages and file excerpts even with Web off.' : 'Your attachments stay in this conversation.'}</span>
+              <span>{config?.web_available && mode !== 'off' ? 'Public searches can use topics from this chat and its files. Files stay local.' : embedded ? 'The local model receives messages and selected files.' : 'Your attachments stay in this conversation.'}</span>
               <span className="gc-footnote-dot">·</span><span>General Chat has no access to vaults or memory.</span>
             </div>
             {config && !config.web_available && <div className="gc-web-unavailable"><Globe2 size={14} /> Web research is currently unavailable.</div>}
           </div>
         </div>
       </Main>
-      {sidebarOpen && <button className="gc-sidebar-backdrop" type="button" aria-label="Close conversation list" onClick={closeSidebar} />}
+        {transport && config && rail && <Workspace ref={workspace} transport={transport} railContainer={rail} limits={config.limits}
+        open={canvasOpen && !detail?.temporary} onOpenChange={toggleCanvas} projectId={projectId}
+        onProjectChange={(id) => {
+          setProjectId(id)
+          setSelection(null)
+          setPendingPlan(null)
+          if (!id) setCanvasOpen(false)
+        }}
+        onProjectDeleted={(deletedId) => {
+          if (sessionExpiredRef.current) return
+          setThreads((items) => items.map((item) => item.project_id === deletedId
+            ? { ...item, project_id: null } : item))
+          setDetail((current) => current?.project_id === deletedId
+            ? { ...current, project_id: null } : current)
+          setSnapshot((current) => current?.project_id === deletedId ? null : current)
+        }}
+        onSnapshot={setSnapshot} onSessionError={handleToolError}
+        onUseSelection={(item) => {
+          if (detail?.temporary || (selectedId && linked !== projectId)) {
+            setError('Link this chat to the project in conversation options or start a new chat in the project.')
+            return
+          }
+          setSelection(item)
+          setPendingPlan(null)
+          if (mobileViewport) toggleCanvas(false)
+          requestAnimationFrame(() => composer.current?.focus())
+        }}
+        renderTools={(saved, activePath, onRevisionChanged) => (
+          <RunPanel key={saved.project_id} transport={transport} snapshot={saved} activePath={activePath}
+            model={model} onRevisionChanged={onRevisionChanged}
+            onSessionError={handleToolError} onRepair={(prompt) => {
+              if (selectedId && linked !== saved.project_id) {
+                setError('Link this conversation to the project before requesting a repair.')
+                return
+              }
+              void changeMode('off')
+              addToDraft(prompt)
+              if (mobileViewport) toggleCanvas(false)
+            }} />
+        )} />}
+      {transport && inspecting && selectedId && <AttachmentViewer key={`${selectedId}-${inspecting.id}`}
+        transport={transport} threadId={selectedId} file={inspecting} capabilities={capabilities}
+        disabled={busy} onError={handleToolError} onClose={() => setInspecting(null)} onFile={addAttachment}
+        onDraft={(text) => { void changeMode('off'); addToDraft(text) }}
+        onImport={project && !detail?.temporary ? async (path) => {
+          await workspace.current?.importAttachment(selectedId, inspecting.id, path)
+          setInspecting(null)
+        } : undefined} />}
     </div>
   )
 }

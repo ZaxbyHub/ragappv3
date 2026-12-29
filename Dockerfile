@@ -55,6 +55,9 @@ RUN npm run build
 # Digest pin (issue #404 / #391); dependabot (docker, "/") maintains updates.
 FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534 AS general-chat
 WORKDIR /app
+# Resolve local-day research cutoffs using the user's IANA zone.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/*
 COPY backend/requirements-lock.txt .
 # Select complete hashed entries from the production lock. pip still resolves
 # dependencies and fails if any transitive requirement is absent or unpinned.
@@ -81,7 +84,40 @@ PY
 RUN pip install --no-cache-dir --require-hashes -r general.lock && pip check
 COPY backend/general_chat ./general_chat
 COPY --from=frontend-builder /app/frontend/dist ./static
-RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/research /app/parser /app/general-api /app/general-donsetch && chown -R appuser:appuser /app
+RUN adduser --disabled-password --gecos '' appuser && mkdir -p /app/grants /app/general-data /app/general-deletions /app/research /app/parser /app/general-api /app/general-donsetch /app/general-runner /app/general-media && chown -R appuser:appuser /app
+USER appuser
+
+# The networkless parser alone needs rendering libraries and native decoders.
+FROM python:3.11-slim@sha256:9534e5a8e315485d4061ed659af0fd78a284c015f9b73661b41d6bab25604534 AS general-parser
+WORKDIR /app
+COPY --from=general-chat /app/general.lock /app/requirements-lock.txt ./
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    fonts-dejavu-core tesseract-ocr ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+RUN python - <<'PY'
+import pathlib
+packages = set("""
+charset-normalizer defusedxml et-xmlfile lxml openpyxl pillow pypdfium2
+python-docx python-pptx reportlab xlsxwriter
+""".split())
+with open("parser.lock", "w") as selected:
+    keep = False
+    for line in pathlib.Path("requirements-lock.txt").read_text().splitlines():
+        if not line.startswith(" "):
+            name = line.split("==")[0].split("[")[0]
+            keep = name in packages
+            packages.discard(name)
+        if keep:
+            print(line, file=selected)
+if packages:
+    raise SystemExit(f"Missing locked dependencies: {sorted(packages)}")
+PY
+RUN pip install --no-cache-dir --require-hashes -r general.lock -r parser.lock && pip check
+COPY backend/general_chat ./general_chat
+RUN adduser --disabled-password --gecos '' appuser \
+    && mkdir -p /app/parser /app/general-media \
+    && chown appuser:appuser /app/parser /app/general-media
+ENV OMP_THREAD_LIMIT=1
 USER appuser
 
 # Stage 3: Backend with Unstructured dependencies
@@ -146,6 +182,7 @@ RUN python -m nltk.downloader -d /usr/local/nltk_data punkt punkt_tab \
 COPY backend/app ./app
 # The inference broker uses the same fixed response schema as the isolated chat.
 COPY backend/general_chat/claims.py ./general_chat/claims.py
+COPY backend/general_chat/protocol.py backend/general_chat/local_model.py ./general_chat/
 
 # Copy built frontend
 COPY --from=frontend-builder /app/frontend/dist ./static

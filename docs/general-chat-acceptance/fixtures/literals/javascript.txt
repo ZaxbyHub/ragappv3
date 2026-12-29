@@ -1,0 +1,3 @@
+const row = grid[0][1];
+const score = points[99] + delta[1];
+const tags = ['[0]', '[1]', '[99]'];

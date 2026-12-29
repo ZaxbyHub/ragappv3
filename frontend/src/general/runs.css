@@ -1,0 +1,7 @@
+.gc-runs { display: grid; gap: .5rem; padding: 1rem; }
+.gc-runs label { display: flex; gap: .5rem; align-items: center; }
+.gc-runs .gc-preview { display: block; width: min(100%, 640px); border: 0; padding: 0; cursor: crosshair; }
+.gc-runs .gc-preview img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }
+.gc-runs ul { max-height: 10rem; overflow: auto; }
+.gc-auto-repair { display: grid; gap: .5rem; border: 1px solid currentColor; border-radius: .375rem; padding: .75rem; }
+.gc-auto-repair h4, .gc-auto-repair p { margin: 0; }
