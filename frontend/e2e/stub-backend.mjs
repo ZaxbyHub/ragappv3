@@ -1294,11 +1294,15 @@ const handleRequest = async (req, res) => {
       // Normal exchange: mode -> content chunks -> evidence -> sources -> done.
       sseFrame(res, { type: "mode", mode: "thinking" });
       await sleep(50);
-      const chunks = [
-        "Here is the streamed answer ",
-        "with a citation [S1]. ",
-        "The manual states the coolant interval is 500 hours.",
-      ];
+      const chunks = /MERMAID/i.test(userText)
+        ? [
+            "Here is the diagram:\n\n```mermaid\nflowchart TD\n  inventory[Inventory Ready] --> archive[Archive Stored]\n```",
+          ]
+        : [
+            "Here is the streamed answer ",
+            "with a citation [S1]. ",
+            "The manual states the coolant interval is 500 hours.",
+          ];
       for (const chunk of chunks) {
         sseFrame(res, { type: "content", content: chunk });
         await sleep(40);

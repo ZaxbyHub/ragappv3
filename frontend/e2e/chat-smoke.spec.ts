@@ -98,6 +98,24 @@ test.describe("chat smoke (issue #573 AC7 / C7)", () => {
     ).toBeVisible({ timeout: 10_000 });
   });
 
+  test("mermaid: a streamed Mermaid fence renders a labeled SVG in the assistant answer", async ({ page }) => {
+    await login(page);
+
+    await sendQuestion(page, "MERMAID: show the inventory flow");
+
+    const assistant = page
+      .getByRole("log", { name: "Chat messages" })
+      .getByRole("article")
+      .filter({ hasText: /Here is the diagram/i });
+    await expect(assistant).toBeVisible({ timeout: 20_000 });
+
+    const diagram = assistant.getByTestId("mermaid-diagram");
+    await expect(diagram).toBeVisible({ timeout: 20_000 });
+    await expect(diagram.locator("svg")).toHaveCount(1);
+    await expect(diagram).toContainText("Inventory Ready");
+    await expect(diagram).toContainText("Archive Stored");
+  });
+
   test("stop: interrupting a slow stream persists the turn as interrupted", async ({ page }) => {
     await login(page);
 
