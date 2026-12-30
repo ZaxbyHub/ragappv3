@@ -4646,7 +4646,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "6927         # Create a deterministic seed from the text\n6928         seed_value = int(hashlib.md5(text.encode(\"utf-8\")).hexdigest(), 16) % (2**32)\n6929         random.seed(seed_value)\n",
+      "code": "6934         # Create a deterministic seed from the text\n6935         seed_value = int(hashlib.md5(text.encode(\"utf-8\")).hexdigest(), 16) % (2**32)\n6936         random.seed(seed_value)\n",
       "col_offset": 25,
       "end_col_offset": 58,
       "filename": "backend/app/services/vector_store.py",
@@ -4657,9 +4657,9 @@
       },
       "issue_severity": "HIGH",
       "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 6928,
+      "line_number": 6935,
       "line_range": [
-        6928
+        6935
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
       "test_id": "B324",
