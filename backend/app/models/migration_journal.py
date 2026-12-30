@@ -40,6 +40,38 @@ from typing import Optional
 # reverse import would cycle).
 MIGRATION_CONNECT_TIMEOUT_SECONDS = 30.0
 
+# Runtime-contract floor for the bundled SQLite library (issue #1393,
+# superseding #1178): the job-lease claim path relies on
+# ``RETURNING`` (app.services.job_lease), which needs SQLite >= 3.35.
+# The CPython 3.11 runtime the repo ships bundles SQLite 3.45.1; anything
+# below the floor must fail loudly at startup instead of surfacing as a
+# mid-migration syntax error.
+SQLITE_RUNTIME_FLOOR = (3, 35, 0)
+
+
+def assert_sqlite_runtime_floor(
+    version_info: tuple[int, ...] | None = None,
+) -> tuple[int, int, int]:
+    """Return the running SQLite version, failing loudly below the floor.
+
+    ``version_info`` is injectable so CI and image smoke checks can prove
+    an incompatible runtime is rejected without downgrading the real
+    library. The error names both the actual and the floor versions.
+    """
+    actual = (
+        tuple(sqlite3.sqlite_version_info)
+        if version_info is None
+        else tuple(version_info)
+    )
+    if actual < SQLITE_RUNTIME_FLOOR:
+        raise RuntimeError(
+            f"SQLite runtime {'.'.join(map(str, actual))} is below the "
+            f"required floor {'.'.join(map(str, SQLITE_RUNTIME_FLOOR))} "
+            "(RETURNING support, issue #559/#1393); refusing to start "
+            "on an incompatible SQLite library"
+        )
+    return actual  # type: ignore[return-value]
+
 logger = logging.getLogger(__name__)
 
 # Bumped whenever the SCHEMA constant in app.models.database changes shape.

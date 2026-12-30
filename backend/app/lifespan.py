@@ -24,7 +24,11 @@ from app.config import Settings, canonicalize_vector_metric, settings
 from app.middleware.logging import SensitiveFieldFilter
 from app.models.database import SQLiteConnectionPool, get_pool, run_migrations
 from app.models.db_lease import rearm_lease_executor, shutdown_lease_executor
-from app.models.migration_journal import MIGRATION_CONNECT_TIMEOUT_SECONDS
+from app.models.migration_journal import (
+    MIGRATION_CONNECT_TIMEOUT_SECONDS,
+    SQLITE_RUNTIME_FLOOR,
+    assert_sqlite_runtime_floor,
+)
 from app.security import CSRFManager
 from app.services.audit_redaction import run_startup_audit_redaction
 from app.services.background_tasks import get_background_processor
@@ -925,6 +929,16 @@ async def lifespan(app: FastAPI):
             "(sudo chown -R 1000:1000, quoting the host path if it contains\n"
             "spaces) — see the README first-run steps — then re-run."
         )
+    # SQLite runtime floor (issue #1393): fail loudly at startup, before
+    # any migration connect, when the bundled SQLite library predates the
+    # RETURNING support the job-lease path requires. Reports the actual
+    # version on both the CI and built-image paths.
+    _sqlite_version = assert_sqlite_runtime_floor()
+    logger.info(
+        "SQLite runtime version: %s (floor %s)",
+        ".".join(map(str, _sqlite_version)),
+        ".".join(map(str, SQLITE_RUNTIME_FLOOR)),
+    )
     try:
         run_migrations(str(settings.sqlite_path))
     except Exception as e:
