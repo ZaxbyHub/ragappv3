@@ -28,6 +28,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
@@ -68,22 +69,6 @@ def _iter_dependency_calls(dependant):
         yield from _iter_dependency_calls(dep)
 
 
-def _iter_flattened_routes(routes):
-    """Yield concrete routes, expanding lazy router includes (FastAPI >= 0.139).
-
-    ``app.routes`` holds ``_IncludedRouter`` placeholders whose
-    ``effective_candidates()`` materialize the prefixed routes; older FastAPI
-    versions already list concrete routes. Positive control: this walker
-    finds ``csrf_protect`` on POST /api/admin/maintenance at base.
-    """
-    for route in routes:
-        candidates = getattr(route, "effective_candidates", None)
-        if callable(candidates):
-            yield from _iter_flattened_routes(candidates())
-        else:
-            yield route
-
-
 def _route_invokes_csrf_protect(app: FastAPI, path: str) -> bool:
     """True when the POST route at ``path`` runs ``app.security.csrf_protect``.
 
@@ -91,16 +76,10 @@ def _route_invokes_csrf_protect(app: FastAPI, path: str) -> bool:
     included) so a fix that wires CSRF directly or via a wrapper dependency
     both count as invoking the real validator.
     """
-    for route in _iter_flattened_routes(app.routes):
-        if getattr(route, "path", None) != path:
-            continue
-        if "POST" not in (getattr(route, "methods", None) or set()):
+    for route in iter_route_contexts(app.routes):
+        if route.path != path or "POST" not in (route.methods or ()):
             continue
         dependant = getattr(route, "dependant", None)
-        if dependant is None:
-            dependant = getattr(
-                getattr(route, "original_route", None), "dependant", None
-            )
         if dependant is None:
             continue
         for call in _iter_dependency_calls(dependant):
