@@ -15,7 +15,7 @@ from pathlib import Path
 
 # 15,736 worker identities for #1538. Add the five B1222 cases observed in
 # artifact 17891412794 to the paired base artifacts 17976984173/17972772789.
-MEMBERSHIP = "907c434eaa26f0348f4f73890d9038e1b915bd78d37b749e5a0499bc47701984"
+MEMBERSHIP = "e7a6115a4e92b78ade1e5ee21b3c25f42d7ed192e14b77a87df771818bcaff75"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",

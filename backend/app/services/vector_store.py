@@ -1826,7 +1826,10 @@ class VectorStore:
                 query = query.distance_type(settings.vector_metric)
             if bypass_vector_index and hasattr(query, "bypass_vector_index"):
                 query = query.bypass_vector_index()
-            elif hasattr(query, "refine_factor"):
+            elif hasattr(type(query), "refine_factor"):
+                # Class-level check (not hasattr(query, ...)): MagicMock
+                # test doubles auto-create instance attributes, which
+                # would trip an instance-level check.
                 # Re-score IvfPq candidates against full vectors so
                 # neighbours and distances are true (issue #1516).
                 query = query.refine_factor(settings.vector_refine_factor)
@@ -2120,7 +2123,11 @@ class VectorStore:
                     query = query.distance_type(settings.vector_metric)
                 if bypass_vector_index and hasattr(query, "bypass_vector_index"):
                     query = query.bypass_vector_index()
-                elif hasattr(query, "refine_factor"):
+                elif hasattr(type(query), "refine_factor"):
+                    # Class-level check (not hasattr(query, ...)):
+                    # MagicMock test doubles auto-create instance
+                    # attributes, which would trip an instance-level
+                    # check.
                     # Re-score IvfPq candidates against full vectors so
                     # neighbours and distances are true (issue #1516).
                     query = query.refine_factor(settings.vector_refine_factor)
