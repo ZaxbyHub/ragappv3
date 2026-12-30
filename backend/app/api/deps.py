@@ -670,7 +670,37 @@ async def _resolve_active_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    return dict(user)
+    # Issue #1447: a session-bound access token is only valid while its session
+    # row exists. Tokens without sid skip this (backward compatible, same pattern
+    # as the jti/fpt checks). Session ids are fetched conditionally and cached
+    # alongside the user; they are stripped from the returned principal below.
+    session_id = payload.get("sid")
+    if isinstance(session_id, int):
+        session_ids = user.get("session_ids")
+        if session_ids is None:
+            rows = await to_thread_on_connection(
+                conn,
+                lambda: conn.execute(
+                    "SELECT id FROM user_sessions WHERE user_id = ?", (user_id,)
+                ).fetchall(),
+            )
+            session_ids = frozenset(row[0] for row in rows)
+            user["session_ids"] = session_ids
+            if ttl > 0:
+                with _ACTIVE_USER_CACHE_LOCK:
+                    cached_entry = _ACTIVE_USER_CACHE.get(cache_key)
+                    if cached_entry is not None and cached_entry[0] is user:
+                        _ACTIVE_USER_CACHE[cache_key] = (user, cached_entry[1])
+        if session_id not in session_ids:
+            raise HTTPException(
+                status_code=401,
+                detail="session_revoked",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    result = dict(user)
+    result.pop("session_ids", None)
+    return result
 
 
 async def get_current_active_user(

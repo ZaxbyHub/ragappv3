@@ -113,7 +113,7 @@ def _rotate_refresh_token_block(
     new_refresh_token_hash: str,
     new_expires_at: datetime,
     request: Request = None,
-) -> None:
+) -> int:
     """Execute the exclusive-lock block for refresh token rotation.
 
     Raises HTTPException on auth failure, re-raises other exceptions.
@@ -174,7 +174,11 @@ def _rotate_refresh_token_block(
         )
         # Delete old session
         db.execute("DELETE FROM user_sessions WHERE id = ?", (session_id,))
+        new_session_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
         db.execute("COMMIT")
+        from app.api.deps import invalidate_active_user_cache
+        invalidate_active_user_cache(user_id, revoke_grants=False)
+        return new_session_id
     except sqlite3.IntegrityError:
         # FR-003: refresh-token reuse detected — revoke entire family + emit audit event
         try:
@@ -365,12 +369,13 @@ async def register(
                     # F-2.3: session INSERT in the SAME transaction as the user
                     # INSERT so a crash between cannot leave a registered user
                     # with no login session.
-                    db.execute(
+                    session_id = db.execute(
                         "INSERT INTO user_sessions (user_id, refresh_token_hash, expires_at, ip_address, user_agent) VALUES (?, ?, ?, ?, ?)",
                         (user_id, refresh_token_hash, expires_at.isoformat(), ip_address, user_agent),
-                    )
+                    ).lastrowid
                     db.commit()
-                    return user_id, role
+                    invalidate_active_user_cache(user_id, revoke_grants=False)
+                    return user_id, role, session_id
                 except HTTPException:
                     raise
                 except Exception:
@@ -380,7 +385,7 @@ async def register(
                         pass
                     raise
 
-            user_id, role = await to_thread_on_connection(db, _register_db)
+            user_id, role, session_id = await to_thread_on_connection(db, _register_db)
         except HTTPException:
             # F-2.1: let the 409 from _register_db propagate unchanged. Without
             # this branch the broad `except Exception` below would convert the
@@ -392,7 +397,8 @@ async def register(
 
         # Create access token for auto-login (depends on user_id/role from above).
         access_token = create_access_token(
-            user_id, body.username, role, client_fingerprint=compute_client_fingerprint(user_agent)
+            user_id, body.username, role, client_fingerprint=compute_client_fingerprint(user_agent),
+            session_id=session_id,
         )
 
         # Set refresh token cookie
@@ -559,9 +565,8 @@ async def login(
 
     # Create tokens
     user_agent = request.headers.get("user-agent", "")
-    access_token = create_access_token(
-        user_id, db_username, role, client_fingerprint=compute_client_fingerprint(user_agent)
-    )
+    access_token = None
+    session_id = None
     refresh_token_raw, refresh_token_hash = create_refresh_token()
 
     # Store refresh token session
@@ -576,10 +581,12 @@ async def login(
     # verbatim INSIDE the unit (errors keep their current translation /
     # best-effort semantics).
     async def _unit() -> None:
+        nonlocal access_token
         try:
             def _login_create_session():
+                nonlocal session_id
                 try:
-                    db.execute(
+                    session_id = db.execute(
                         "INSERT INTO user_sessions (user_id, refresh_token_hash, expires_at, ip_address, user_agent) VALUES (?, ?, ?, ?, ?)",
                         (
                             user_id,
@@ -588,7 +595,7 @@ async def login(
                             ip_address,
                             user_agent,
                         ),
-                    )
+                    ).lastrowid
                     # Opportunistic expiry purge, mirroring the access-token
                     # denylist's purge-on-use: remove THIS user's already-expired
                     # session rows without their cookies ever being presented
@@ -608,6 +615,7 @@ async def login(
                             (datetime.now(timezone.utc).isoformat(), user_id),
                         )
                     db.commit()
+                    invalidate_active_user_cache(user_id, revoke_grants=False)
                 except Exception:
                     try:
                         db.rollback()
@@ -620,6 +628,11 @@ async def login(
             logger.error("Failed to create session", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
 
+        access_token = create_access_token(
+            user_id, db_username, role,
+            client_fingerprint=compute_client_fingerprint(user_agent),
+            session_id=session_id,
+        )
         # Set httpOnly refresh cookie
         response.set_cookie(
             key=REFRESH_TOKEN_COOKIE_NAME,
@@ -698,7 +711,13 @@ async def refresh(
     # Check expiry
     expires_at = datetime.fromisoformat(expires_at_str)
     if expires_at < datetime.now(timezone.utc):
-        await to_thread_on_connection(db, _delete_expired_session_db, db, session_id)
+        # Issue #1447: the expired-session delete and its cache invalidation
+        # form ONE drained unit, so a cancellation delivered at the commit await
+        # cannot leave the deleted session cached (PC-7).
+        async def _expiry_unit() -> None:
+            await to_thread_on_connection(db, _delete_expired_session_db, db, session_id)
+            invalidate_active_user_cache(user_id, revoke_grants=False)
+        await drained_unit(_expiry_unit())
         raise HTTPException(status_code=401, detail="Refresh token expired", headers={"WWW-Authenticate": "Bearer"})
 
     if not is_active:
@@ -712,7 +731,7 @@ async def refresh(
 
     try:
         # Wrap entire exclusive-lock block in a single to_thread call
-        await to_thread_on_connection(db, lambda: _rotate_refresh_token_block(
+        new_session_id = await to_thread_on_connection(db, lambda: _rotate_refresh_token_block(
             db, session_id, token_hash, user_id, new_refresh_token_hash, new_expires_at, request
         ))
     except HTTPException:
@@ -724,7 +743,8 @@ async def refresh(
     # Bind new access token to same client fingerprint as the refresh request
     user_agent = request.headers.get("user-agent", "")
     access_token = create_access_token(
-        user_id, username, role, client_fingerprint=compute_client_fingerprint(user_agent)
+        user_id, username, role, client_fingerprint=compute_client_fingerprint(user_agent),
+        session_id=new_session_id,
     )
 
     response.set_cookie(
@@ -822,6 +842,8 @@ async def logout(
                         raise
 
                 await to_thread_on_connection(db, _logout_db, db, token_hash)
+                if row:
+                    invalidate_active_user_cache(row[0], revoke_grants=False)
             except Exception:
                 logger.error("Failed to delete session during logout", exc_info=True)
         await drain_audit(safe_record_security_event(
@@ -985,9 +1007,13 @@ async def change_password(
     # written, then re-raised. The worker's exception translation stays
     # verbatim INSIDE the unit, while an invalidate_active_user_cache failure
     # keeps its original propagation and skips the audit.
+    new_session_id = None
+
     async def _unit() -> None:
+        nonlocal new_session_id
         try:
             def _change_password_db():
+                nonlocal new_session_id
                 try:
                     db.execute(
                         "UPDATE users SET hashed_password = ?, must_change_password = 0, password_changed_at = ? WHERE id = ?",
@@ -1003,10 +1029,10 @@ async def change_password(
                     # session (old sessions deleted, new one never committed).
                     # Include ip_address/user_agent for audit-trail parity with
                     # the register and login session INSERTs (PRR-005).
-                    db.execute(
+                    new_session_id = db.execute(
                         "INSERT INTO user_sessions (user_id, refresh_token_hash, expires_at, ip_address, user_agent) VALUES (?, ?, ?, ?, ?)",
                         (user_id, refresh_token_hash, expires_at.isoformat(), ip_address, user_agent),
-                    )
+                    ).lastrowid
                     db.commit()
                 except HTTPException:
                     raise
@@ -1043,7 +1069,8 @@ async def change_password(
 
     # Generate new access token (username/role/user_id already in scope).
     access_token = create_access_token(
-        user_id, username, role, client_fingerprint=compute_client_fingerprint(user_agent)
+        user_id, username, role, client_fingerprint=compute_client_fingerprint(user_agent),
+        session_id=new_session_id,
     )
 
     # Set httpOnly refresh cookie
@@ -1160,6 +1187,7 @@ async def revoke_session(
                     raise
 
             await to_thread_on_connection(db, _revoke_session_db)
+            invalidate_active_user_cache(user["id"])
             revoke_general_grants(user["id"])
         except Exception:
             logger.error("Failed to revoke session", exc_info=True)
@@ -1262,6 +1290,7 @@ async def revoke_all_sessions(
                     raise
 
             await to_thread_on_connection(db, _revoke_all_sessions_db)
+            invalidate_active_user_cache(user["id"])
             revoke_general_grants(user["id"])
         except Exception:
             logger.error("Failed to revoke all sessions", exc_info=True)
@@ -1271,6 +1300,7 @@ async def revoke_all_sessions(
         access_token = create_access_token(
             user["id"], user["username"], user["role"],
             client_fingerprint=compute_client_fingerprint(user_agent),
+            session_id=current_session_id,
         )
         await drain_audit(safe_record_security_event(
             db,

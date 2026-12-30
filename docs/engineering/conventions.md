@@ -69,7 +69,7 @@ update this doc when a convention genuinely changes.
 - `get_current_active_user` caches user-row lookups in a process-local `dict` (`_ACTIVE_USER_CACHE`) keyed by `user_id`, with a configurable TTL via `settings.active_user_cache_ttl_seconds` (default 30 s, range 5–300 s).
 - Cache validity is checked with `time.monotonic()` so clock adjustments do not extend or shorten lifetimes unexpectedly.
 - Cache is thread-safe: `_ACTIVE_USER_CACHE_LOCK` (`threading.Lock`) guards all reads and writes.
-- **Cache invalidation**: `invalidate_active_user_cache(user_id)` removes the cached entry. All user-mutation endpoints (`update_me`, `change_password`, `update_user`, `admin_reset_password`, `update_user_role`, `update_user_active`, `delete_user`) call this after successful writes so the next `get_current_active_user` call fetches fresh data.
+- **Cache invalidation**: `invalidate_active_user_cache(user_id)` removes the cached entry. All user-mutation endpoints (`update_me`, `change_password`, `update_user`, `admin_reset_password`, `update_user_role`, `update_user_active`, `delete_user`) call this after successful writes so the next `get_current_active_user` call fetches fresh data. Every mutation to `user_sessions` must also invalidate the user's cache after commit, so cached session IDs cannot delay access-token revocation or reject a newly issued session-bound token.
 
 ### Config, logging, naming
 - Config via `app/config.py` `Settings` (UPPER_SNAKE env vars → snake_case attrs); `SecretStr` for secrets; insecure defaults rejected at startup. Keep `.env.example` in sync (the `config-env-contract-check` skill audits this).
