@@ -1,8 +1,11 @@
 """Issue #1516: dense search refines IvfPq candidates against full vectors.
 
 AC1/AC2 run against a REAL fully-indexed LanceDB store with grouped
-vectors (real neighbours, not random noise). AC3/AC4 pin the query
-builder wiring for the single-scale path and the bypass control.
+vectors (real neighbours, not random noise). The recording-table tests
+pin the query-builder wiring on both dense paths and the bypass
+control — they fail if the refine call is removed. AC5 (real-vault
+threshold replay) is non-executable without an embedding model and is
+not claimed here.
 """
 
 from __future__ import annotations
@@ -16,14 +19,17 @@ from app.config import settings
 from app.services.vector_store import VectorStore
 
 
-def _grouped_vectors(rng: random.Random, dim: int = 32, groups: int = 10, per_group: int = 32):
+def _grouped_vectors(rng: random.Random, dim: int = 128, groups: int = 16, per_group: int = 64):
     centroids = [
         [rng.gauss(0.0, 1.0) for _ in range(dim)] for _ in range(groups)
     ]
     rows = []
     for group, centroid in enumerate(centroids):
         for member in range(per_group):
-            vector = [c + rng.gauss(0.0, 0.05) for c in centroid]
+            # Loose clusters (sigma 0.35): tight clusters make PQ
+            # approximation look free, so the tests would pass even
+            # without refinement.
+            vector = [c + rng.gauss(0.0, 0.35) for c in centroid]
             rows.append(
                 {
                     "id": f"chunk-{group}-{member}",
@@ -41,12 +47,12 @@ def _grouped_vectors(rng: random.Random, dim: int = 32, groups: int = 10, per_gr
 
 
 async def _seeded_store(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(settings, "embedding_dim", 32)
+    monkeypatch.setattr(settings, "embedding_dim", 128)
     rng = random.Random(1516)
     centroids, rows = _grouped_vectors(rng)
     store = VectorStore(db_path=tmp_path / "lance")
     await store.connect()
-    await store.init_table(32)
+    await store.init_table(128)
     await store.add_chunks(rows)
     # A search triggers index creation; then the store must be fully
     # indexed before any overlap claim means anything.
@@ -69,7 +75,7 @@ def _query_vectors(rng: random.Random, centroids, count: int = 40):
     queries = []
     for i in range(count):
         centroid = centroids[i % len(centroids)]
-        queries.append([c + rng.gauss(0.0, 0.05) for c in centroid])
+        queries.append([c + rng.gauss(0.0, 0.35) for c in centroid])
     return queries
 
 
@@ -164,11 +170,24 @@ def _make_store():
 
 
 @pytest.mark.asyncio
+async def test_unscaled_fallback_refines(monkeypatch):
+    """The unscaled dense path (multi-scale disabled) refines too."""
+    monkeypatch.setattr(settings, "multi_scale_indexing_enabled", False)
+    store = _make_store()
+    results = await store.search([0.1] * 128, limit=5, hybrid=False)
+    assert results
+    refine_calls = [e for e in store.table.events if e[0] == "refine_factor"]
+    assert refine_calls, f"refine_factor never called: {store.table.events}"
+    assert all(e[1] == settings.vector_refine_factor for e in refine_calls)
+    assert not any(e[0] == "bypass_vector_index" for e in store.table.events)
+
+
+@pytest.mark.asyncio
 async def test_multi_scale_search_refines(monkeypatch):
     monkeypatch.setattr(settings, "multi_scale_indexing_enabled", True)
     monkeypatch.setattr(settings, "multi_scale_chunk_sizes", "512,1024")
     store = _make_store()
-    results = await store.search([0.1] * 32, limit=5, hybrid=False)
+    results = await store.search([0.1] * 128, limit=5, hybrid=False)
     assert results
     refine_calls = [e for e in store.table.events if e[0] == "refine_factor"]
     assert refine_calls, f"refine_factor never called: {store.table.events}"
@@ -180,7 +199,7 @@ async def test_multi_scale_search_refines(monkeypatch):
 async def test_bypass_unchanged():
     store = _make_store()
     results = await store.search(
-        [0.1] * 32, limit=5, hybrid=False, bypass_vector_index=True
+        [0.1] * 128, limit=5, hybrid=False, bypass_vector_index=True
     )
     assert results
     assert any(e[0] == "bypass_vector_index" for e in store.table.events)
