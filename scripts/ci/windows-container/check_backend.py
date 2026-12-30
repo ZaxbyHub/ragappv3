@@ -33,7 +33,7 @@ def check(xml, log):
     rows = json.loads(data.read_text(encoding="utf-8"))
     baseline = {(c, t): (group, typ, msg) for c, t, group, typ, msg in rows}
     bash = {k for k, v in baseline.items() if v[0] == "require-bash"}
-    require(len(bash) == 17 and len(rows) == len(baseline) == 80, "incomplete contract")
+    require(len(bash) == 17 and len(rows) == len(baseline) == 81, "incomplete contract")
     root = ET.parse(xml).getroot()
     require(
         root.tag == "testsuites" and len(root) == 1 and root[0].tag == "testsuite",
