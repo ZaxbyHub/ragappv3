@@ -135,6 +135,24 @@ class RuntimePairTests(unittest.TestCase):
         self.assertEqual(
             inventory("linux", [banner, row], floor=1), ["tests/test_a.py::test_b"]
         )
+        warned = (
+            row
+            + " /opt/hostedtoolcache/Python/3.11.9/x64/lib/python3.11/"
+            "site-packages/_pytest/unraisableexception.py:63: "
+            "PytestUnraisableExceptionWarning: Exception ignored in: "
+            "<coroutine object AsyncMockMixin._execute_mock_call at 0x7f3cb4b50140>"
+        )
+        self.assertEqual(
+            inventory("linux", [banner, warned], floor=1), ["tests/test_a.py::test_b"]
+        )
+        spaced = (
+            "[gw1] [ 50%] PASSED tests/test_b.py::"
+            "test_c[Dear Jordan, the approver is Avery Chen]"
+        )
+        self.assertEqual(
+            inventory("linux", [banner, spaced], floor=1),
+            ["tests/test_b.py::test_c[Dear Jordan, the approver is Avery Chen]"],
+        )
         for lines in (
             [row],
             [banner, banner, row],

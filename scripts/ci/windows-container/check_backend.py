@@ -28,6 +28,16 @@ def require(ok, detail):
         raise SystemExit(f"REJECT Windows backend: {detail}")
 
 
+# pytest-xdist can append a warning to the PASSED line when a test emits
+# PytestUnraisableExceptionWarning during teardown:
+# " <path>.py:<line>: <WarningClass>: <message>". A node id never has this shape.
+_WARNING_SUFFIX = re.compile(r" (?=\S*\.py:\d+: \S*Warning: )")
+
+
+def _strip_warning_suffix(text):
+    return _WARNING_SUFFIX.split(text, maxsplit=1)[0]
+
+
 def check(xml, log):
     data = Path(__file__).with_name("backend-contract.json")
     rows = json.loads(data.read_text(encoding="utf-8"))
@@ -127,6 +137,7 @@ def check(xml, log):
             subtests.extend(re.findall(r"(\d+) subtests passed in ", line))
             continue
         status, module, name = m.groups()
+        name = _strip_warning_suffix(name)
         cls = module.replace("/", ".")
         if "::" in name.partition("[")[0]:
             extra, name = name.split("::", 1)
