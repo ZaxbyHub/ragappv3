@@ -946,9 +946,11 @@ class VectorStore:
         try:
             table_names = await _list_table_names(self.db)
             if "chunks" not in table_names and DIMENSION_REBUILD_TABLE in table_names:
+                logger.info("Recovering vector table from retained dimension staging")
                 await self._reconcile_dimension_rebuild_state(
                     migration_name="table initialization"
                 )
+                logger.info("Finished retained dimension staging reconciliation")
                 table_names = await _list_table_names(self.db)
             if "chunks" in table_names:
                 try:
@@ -3271,12 +3273,14 @@ class VectorStore:
     def _arrow_proof(self, arrow: pa.Table, table_version: int) -> dict:
         digest = hashlib.sha256()
         digest.update(self._canonical_schema_digest(arrow.schema).encode("ascii"))
-        for row in arrow.to_pylist():
-            encoded = json.dumps(
-                row, sort_keys=True, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-            digest.update(len(encoded).to_bytes(8, "big"))
-            digest.update(encoded)
+        # Limit Python row materialization even when Arrow has one large chunk.
+        for batch in arrow.to_reader(max_chunksize=32):
+            for row in batch.to_pylist():
+                encoded = json.dumps(
+                    row, sort_keys=True, separators=(",", ":"), allow_nan=False
+                ).encode("utf-8")
+                digest.update(len(encoded).to_bytes(8, "big"))
+                digest.update(encoded)
         return {
             "row_count": arrow.num_rows,
             "schema": base64.b64encode(arrow.schema.serialize().to_pybytes()).decode("ascii"),
@@ -3287,7 +3291,9 @@ class VectorStore:
 
     async def _table_proof(self, table) -> tuple[dict, pa.Table]:
         arrow = await table.to_arrow()
-        return self._arrow_proof(arrow, int(await table.version())), arrow
+        table_version = int(await table.version())
+        proof = await asyncio.to_thread(self._arrow_proof, arrow, table_version)
+        return proof, arrow
 
     @staticmethod
     async def _swap_artifact_id(table) -> str | None:
@@ -4603,8 +4609,8 @@ class VectorStore:
             raise
         finally:
             conn.close()
-        canonical_names = await _list_table_names(self.db)
-        if "chunks" in canonical_names:
+        has_canonical = "chunks" in await _list_table_names(self.db)
+        if has_canonical:
             canonical = await self.db.open_table("chunks")
             canonical_proof, _ = await self._table_proof(canonical)
             current_identity = self._read_embedding_identity_binding()
@@ -4658,6 +4664,10 @@ class VectorStore:
                     claim, marker, migration_name=migration_name
                 )
                 return
+
+        # Prepare replacement data before rechecking ownership and dropping chunks.
+        frame = await asyncio.to_thread(pinned_arrow.to_pandas)
+        if has_canonical:
             conn = self._swap_db_connection()
             try:
                 conn.execute("BEGIN")
@@ -4677,7 +4687,6 @@ class VectorStore:
             finally:
                 conn.close()
             await self.db.drop_table("chunks")
-        frame = pinned_arrow.to_pandas()
         schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(descriptor["schema"])))
         self.table = await self.db.create_table("chunks", data=frame, schema=schema)
         if await self.table.count_rows() != descriptor["row_count"]:

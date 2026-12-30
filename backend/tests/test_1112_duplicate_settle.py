@@ -21,7 +21,9 @@ from app.config import settings
 from app.models.database import SQLiteConnectionPool, run_migrations
 from app.services.background_tasks import BackgroundProcessor, TaskItem
 from app.services.document_processor import (
+    INGEST_ERROR_CSV_COLUMN_MISMATCH,
     INGEST_ERROR_DUPLICATE_FILE,
+    CSVColumnMismatchError,
     DocumentProcessor,
     DuplicateFileError,
     classify_ingest_error,
@@ -274,8 +276,15 @@ async def test_guard_bytes_changed_row_keeps_indexed_restore(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_legacy_transport_duplicate_settles_first_attempt(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "error_type, stable_code",
+    [
+        (DuplicateFileError, INGEST_ERROR_DUPLICATE_FILE),
+        (CSVColumnMismatchError, INGEST_ERROR_CSV_COLUMN_MISMATCH),
+    ],
+)
+async def test_legacy_transport_deterministic_refusal_settles_first_attempt(
+    tmp_path, monkeypatch, error_type, stable_code
 ):
     db_path, conn = _seed(tmp_path, "legacy.db")
     pool = SQLiteConnectionPool(db_path, max_size=4)
@@ -300,7 +309,7 @@ async def test_legacy_transport_duplicate_settles_first_attempt(
         )
         await processor._handle_failure(  # noqa: SLF001
             task,
-            DuplicateFileError("file with hash h already indexed in vault 1"),
+            error_type("input refused deterministically"),
         )
         requeued = []
         try:
@@ -315,8 +324,8 @@ async def test_legacy_transport_duplicate_settles_first_attempt(
         except asyncio.QueueEmpty:
             pass
         assert requeued == [], (
-            "a duplicate is deterministic — the legacy ladder must NOT "
-            f"requeue it; got {[t.attempt for t in requeued]!r}"
+            "a deterministic refusal must not be requeued; "
+            f"got attempts {[t.attempt for t in requeued]!r}"
         )
         assert len(permanent_calls) == 1
         row = conn.execute(
@@ -324,14 +333,23 @@ async def test_legacy_transport_duplicate_settles_first_attempt(
             (file_id,),
         ).fetchone()
         assert row["status"] == "error"
-        assert (row["error_message"] or "").startswith("DUPLICATE_FILE:")
-        assert (row["phase_message"] or "").startswith("DUPLICATE_FILE:")
+        assert (row["error_message"] or "").startswith(f"{stable_code}:")
+        assert (row["phase_message"] or "").startswith(f"{stable_code}:")
     finally:
         pool.close_all()
         conn.close()
 
 
-async def test_lease_transport_duplicate_settles_first_attempt(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "error_type, stable_code",
+    [
+        (DuplicateFileError, INGEST_ERROR_DUPLICATE_FILE),
+        (CSVColumnMismatchError, INGEST_ERROR_CSV_COLUMN_MISMATCH),
+    ],
+)
+async def test_lease_transport_deterministic_refusal_settles_first_attempt(
+    tmp_path, monkeypatch, error_type, stable_code
+):
     db_path, conn = _seed(tmp_path, "lease.db")
     pool = SQLiteConnectionPool(db_path, max_size=4)
     lease_conn = _connect(db_path)
@@ -357,10 +375,10 @@ async def test_lease_transport_duplicate_settles_first_attempt(tmp_path, monkeyp
         lease = JobLease(lease_conn, reclaim_timeout_seconds=300.0, max_attempts=3)
         monkeypatch.setattr(settings, "jobs_max_attempts", 3)
 
-        async def _duplicate(task):  # noqa: ARG001
-            raise DuplicateFileError("file with hash h already indexed in vault 1")
+        async def _deterministic_refusal(task):  # noqa: ARG001
+            raise error_type("input refused deterministically")
 
-        monkeypatch.setattr(processor, "_run_task_processing", _duplicate)
+        monkeypatch.setattr(processor, "_run_task_processing", _deterministic_refusal)
         row = lease.claim(INGESTION_QUEUE, worker_id)
         assert row is not None
         await processor._process_ingest_job_row(row, worker_id)  # noqa: SLF001
@@ -369,10 +387,10 @@ async def test_lease_transport_duplicate_settles_first_attempt(tmp_path, monkeyp
             (INGESTION_QUEUE,),
         ).fetchone()
         assert jobs_row["status"] == "failed", (
-            "a duplicate must settle the jobs row terminally 'failed' on the "
+            "a deterministic refusal must settle the jobs row terminally 'failed' on the "
             f"FIRST attempt; got {jobs_row['status']!r}"
         )
-        assert "DUPLICATE_FILE" in (jobs_row["error"] or "")
+        assert stable_code in (jobs_row["error"] or "")
         assert "attempt_cap_exceeded" not in (jobs_row["error"] or "")
     finally:
         pool.close_all()

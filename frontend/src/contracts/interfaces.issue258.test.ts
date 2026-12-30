@@ -31,18 +31,15 @@
 //            "strict": true,
 //            "noEmit": true,
 //            "skipLibCheck": true,
-//            "ignoreDeprecations": "6.0",
-//            "baseUrl": ".",
 //            "paths": { "@/*": ["./src/*"] }
 //          },
 //          "include": ["src/vite-env.d.ts", "src/contracts/interfaces.contracts.ts"]
 //        }
-//      (ignoreDeprecations is required by this repo's TypeScript with
-//      baseUrl, matching the main tsconfig.json; src/vite-env.d.ts is
+//      (Paths are relative to this config. src/vite-env.d.ts is
 //      included so `import.meta.env` in the transitively imported api
 //      modules typechecks.)
 //
-// MECHANISM: `npx tsc --noEmit -p tsconfig.contracts.json` must exit 0.
+// MECHANISM: the pinned native TypeScript CLI must compile the contracts project.
 // Exit 0 means every `@ts-expect-error` directive was ACTUALLY consumed by
 // a real compile error. If an interface regresses to allow a bad shape (the
 // Phase 4.5 mutant: `vault_id?: number` on CreateSessionRequest), the
@@ -59,6 +56,7 @@ import { resolve } from "node:path";
 
 // src/contracts/interfaces.issue258.test.ts → frontend/
 const frontendDir = resolve(__dirname, "..", "..");
+const nativeTsc = resolve(frontendDir, "node_modules/ragapp-typescript-native/bin/tsc");
 const tsconfigPath = resolve(frontendDir, "tsconfig.contracts.json");
 const contractsPath = resolve(frontendDir, "src", "contracts", "interfaces.contracts.ts");
 
@@ -75,10 +73,9 @@ describe("AC7 — negative-compile interface contracts (TEST-006)", () => {
     expect(projectExists, `missing ${tsconfigPath} — see header comment for the required project shape`).toBe(true);
     expect(contractsExists, `missing ${contractsPath} — see header comment for the required contract cases`).toBe(true);
 
-    const result = spawnSync("npx", ["tsc", "--noEmit", "-p", "tsconfig.contracts.json"], {
+    const result = spawnSync(process.execPath, [nativeTsc, "--noEmit", "-p", "tsconfig.contracts.json"], {
       cwd: frontendDir,
       encoding: "utf-8",
-      shell: process.platform === "win32",
     });
 
     console.log(

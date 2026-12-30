@@ -1094,6 +1094,7 @@ curl -s -H "Authorization: Bearer <token>" \
 # 2. Check failed files in database
 # error_message carries a stable code prefix (PARSER_UNAVAILABLE / PARSE_FAILED /
 # PARSE_TIMEOUT / FILE_MISSING / ENRICHMENT_FAILED / DIMENSION_CHANGED /
+# CSV_COLUMN_MISMATCH [correct the fields to match the header, then re-upload] /
 # EMBEDDING_FAILED / VECTOR_STORE_FAILED / VECTOR_STORE_LOCK_TIMEOUT [issue #1011:
 # write-lock contention, retried non-terminally] / REINDEX_INTERRUPTED [issue
 # #1010: reindex attempt interrupted mid-file, re-selected by the next pass] /

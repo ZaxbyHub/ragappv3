@@ -101,6 +101,140 @@ class TestEditorialFactEdges(Issue517PipelineBase):
             self.assertEqual(self._claims(self._current_revision()["id"])[0]["status"],
                              "unsupported")
 
+    async def test_single_token_actions_are_nonwaivable_and_cannot_be_ready(self):
+        from app.api.routes.draft_room import DraftRoomHTTPError, _sync_mark_ready
+
+        cases = [
+            (text, text, "empty", "", True)
+            for text in ("Increase.", "Stop!", "Fees are high. Increase.")
+        ]
+        incidental = (
+            ("Increase.", "Increase.", "Fees may increase next year."),
+            ("Increase.", "Increase.", "The board voted not to increase fees."),
+            ("Fees are high. Increase.", "Increase.", "Fees may increase next year."),
+            ("Fees are high. Increase.", "Fees are high. Increase.",
+             "Fees are high. Increase is expected."),
+            ("Now increase.", "Now increase.",
+             "Analysts note that now increase is expected."),
+            ("Immediately promptly stop!", "Immediately promptly stop!",
+             "The memo lists immediately promptly stop as a heading."),
+            ("Stop!", "Stop!", "The board voted not to stop repairs."),
+            ("Increase.", "Increase.", '"Increase." was a section heading.'),
+            ("Increase.", "Increase.", "The board voted not to\nincrease."),
+            ("Increase.", "Increase.", "Fees at Acme Inc. increase."),
+            ("Increase.", "Increase.", '"Fees" increase.'),
+            ("Stop now.", "Stop now.", "The board voted not to stop now."),
+            ("Stop now.", "Stop now.", '"Stop now." was a heading.'),
+            ("Increase fees.", "Increase fees.", "The board voted not to increase fees."),
+            ("Increase fees.", "Increase fees.", '"Increase fees." was a heading.'),
+            ("The board voted not to. Increase.", "The board voted not to. Increase.",
+             "The board voted not to increase."),
+            ("The board voted not to\nIncrease.", "The board voted not to\nIncrease.",
+             "The board voted not to increase."),
+            ("Do not. Increase fees.", "Do not. Increase fees.",
+             "Do not increase fees."),
+        )
+        for text, proposition, context in incidental:
+            for origin in ("brief", "source"):
+                cases.append((text, proposition, origin, context, True))
+        for text in (
+            "Increase.", "Now increase.", "Fees are high. Increase.",
+            "Immediately promptly stop!", "\"Fees\" Increase.",
+            "Stop now.", "Increase fees.",
+        ):
+            for origin in ("brief", "source"):
+                cases.append((text, text, origin, text, False))
+        mixed_quote = '"Stop!" We should increase funding.'
+        cases.append((mixed_quote, mixed_quote, "source",
+                      "The archive said " + mixed_quote, False))
+        classifications = (("opinion", "opinion"), ("factual", "supported"))
+        run_index = 0
+        for text, proposition, origin, context, expect_blocker in cases:
+            labels = classifications if expect_blocker else classifications[:1]
+            for claim_type, status in labels:
+                if run_index:
+                    self._fresh_draft()
+                run_index += 1
+                with self.subTest(
+                    text=text, proposition=proposition, origin=origin,
+                    context=context, claim_type=claim_type,
+                ):
+                    if origin == "brief":
+                        brief = json.loads(self.conn.execute(
+                            "SELECT brief_json FROM drafts WHERE id = ?",
+                            (self.draft_id,),
+                        ).fetchone()[0])
+                        brief["purpose"] = context
+                        self.conn.execute(
+                            "UPDATE drafts SET brief_json = ? WHERE id = ?",
+                            (json.dumps(brief), self.draft_id),
+                        )
+                        self.conn.commit()
+                    retriever = FakeRetriever(empty=True)
+                    if origin == "source":
+                        source = replace(
+                            DOC_SOURCE, passage=context,
+                            content_sha256=sha256_text(context),
+                        )
+                        retriever = FakeRetriever(sources=(source,))
+                    model = FakeModel(happy_responses(
+                        draft=[draft_section_json(markdown=text)],
+                        fact=[fact_json(
+                            proposition=proposition, claim_type=claim_type, status=status,
+                        )],
+                    ))
+                    await self._run(model=model, retriever=retriever)
+                    revision = self._current_revision()
+                    self.assertIsNotNone(revision, dict(self._job_row()))
+                    findings = self._recommendation_findings()
+                    if not expect_blocker:
+                        self.assertEqual(findings, [])
+                        continue
+                    self.assertEqual(len(findings), 1)
+                    finding = self.conn.execute(
+                        "SELECT id, severity, waivable FROM draft_findings WHERE id = ?",
+                        (findings[0]["id"],),
+                    ).fetchone()
+                    self.assertIsNotNone(finding)
+                    self.assertEqual(finding["severity"], "blocker")
+                    self.assertEqual(finding["waivable"], 0)
+                    self.assertEqual(self._claims(revision["id"])[0]["status"],
+                                     "unsupported")
+                    with self.assertRaisesRegex(DraftValidationError, "not waivable"):
+                        self.store.waive_finding(
+                            draft_id=self.draft_id, finding_id=finding["id"],
+                            resolved_by=OWNER_ID, resolution_note="Reviewed directive",
+                            waiver_rule_version=PROMPT_BUNDLE_VERSION,
+                        )
+                    lock = self.conn.execute(
+                        "SELECT lock_version FROM drafts WHERE id = ?",
+                        (self.draft_id,),
+                    ).fetchone()[0]
+                    with self.assertRaises(DraftRoomHTTPError) as caught:
+                        _sync_mark_ready(
+                            self.conn, draft_id=self.draft_id, owner_id=OWNER_ID,
+                            revision_id=revision["id"], lock_version=lock,
+                            acknowledge_source_only=True,
+                        )
+                    self.assertEqual(caught.exception.code, "non_waivable_blocker")
+
+    async def test_quoted_single_token_actions_keep_opinion_classification(self):
+        for index, text in enumerate(('"Increase."', '"Stop!"')):
+            if index:
+                self._fresh_draft()
+            with self.subTest(text=text):
+                model = FakeModel(happy_responses(
+                    draft=[draft_section_json(markdown=text)],
+                    fact=[fact_json(
+                        proposition=text, claim_type="opinion", status="opinion",
+                    )],
+                ))
+                await self._run(model=model, retriever=FakeRetriever(empty=True))
+                revision = self._current_revision()
+                self.assertIsNotNone(revision, dict(self._job_row()))
+                self.assertEqual(self._recommendation_findings(), [])
+                self.assertEqual(self._claims(revision["id"])[0]["status"], "opinion")
+
     async def test_unassigned_action_blocker_cannot_be_waived_or_marked_ready(self):
         from app.api.routes.draft_room import DraftRoomHTTPError, _sync_mark_ready
 

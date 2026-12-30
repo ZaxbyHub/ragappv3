@@ -185,6 +185,124 @@ def test_dimension_old_intact_closes_exact_own_marker_without_generation(tmp_pat
     assert "chunks" in H.store_snapshot(lance_dir)["tables"]
 
 
+def test_managed_repair_arrow_conversion_failure_preserves_canonical_chunks(
+    tmp_path, monkeypatch
+):
+    """Managed repair must convert retained Arrow data before dropping canonical."""
+    from app.models import migration_journal
+    from app.models.database import init_db
+    from app.services.vector_store import VectorStore
+
+    monkeypatch.setattr(vector_store_module.settings, "data_dir", tmp_path)
+    init_db(str(tmp_path / "app.db"))
+    lance_dir = tmp_path / "lancedb"
+
+    async def scenario():
+        store = VectorStore(db_path=lance_dir)
+        await store.connect()
+        claim = None
+        try:
+            await store.init_table(H.OLD_DIM)
+            await store.add_chunks(
+                [H.chunk_record("canonical-keep", dim=H.OLD_DIM)]
+            )
+            claim = migration_journal.index_swap_owner_claim(lance_dir, timeout=0)
+            conn = sqlite3.connect(str(tmp_path / "app.db"))
+            try:
+                migration_journal.publish_index_generation(
+                    conn, store=H.STORE, table_name=H.TABLE, detail="managed repair failure"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            swap_id = store._begin_index_swap(
+                claim,
+                required_facts=("table", "generation", "identity"),
+                detail="managed Arrow conversion failure",
+            )
+            stage_table = await store.db.create_table(
+                "chunks_dim_rebuild",
+                data=H.staged_frame(
+                    H.NEW_DIM,
+                    ["staged-replacement"],
+                    ["replacement"],
+                    ["1"],
+                ),
+            )
+            descriptor = await store._stage_descriptor(
+                stage_table,
+                stage_name="chunks_dim_rebuild",
+                mutation_kind="dimension",
+                identity={
+                    "model_id": H.NEW_MODEL,
+                    "prefix_hash": H.NEW_PREFIX_HASH,
+                    "dim": H.NEW_DIM,
+                },
+            )
+            store._record_swap_intent(swap_id, descriptor)
+            conn = store._swap_db_connection()
+            try:
+                migration_journal.mark_index_swap_replacement_started(
+                    conn, swap_id=swap_id
+                )
+            finally:
+                conn.close()
+            store._end_index_swap(swap_id, "failed")
+
+            # Make the retained old-intact proof stale while leaving a readable
+            # canonical table in place, forcing repair down its replacement path.
+            await store.add_chunks(
+                [H.chunk_record("canonical-second", dim=H.OLD_DIM)]
+            )
+            marker = next(
+                item for item in store._read_swap_state()["markers"]
+                if item["swap_id"] == swap_id
+            )
+            assert not marker["active"]
+            assert marker["intent"]["prior_canonical"]["row_count"] == 1
+            assert store._has_index_swap_debt(swap_id)
+
+            original_to_thread = asyncio.to_thread
+            conversion_calls = 0
+
+            async def fail_arrow_conversion(func, *args, **kwargs):
+                nonlocal conversion_calls
+                if getattr(func, "__name__", None) == "to_pandas":
+                    conversion_calls += 1
+                    raise RuntimeError("controlled Arrow conversion failure")
+                return await original_to_thread(func, *args, **kwargs)
+
+            with monkeypatch.context() as conversion_fault:
+                conversion_fault.setattr(
+                    vector_store_module.asyncio, "to_thread", fail_arrow_conversion
+                )
+                with pytest.raises(
+                    RuntimeError, match="controlled Arrow conversion failure"
+                ):
+                    await store._repair_managed_swap(
+                        claim,
+                        marker,
+                        migration_name="managed repair conversion failure",
+                        preflight_token=None,
+                    )
+            assert conversion_calls == 1, "repair did not reach Arrow-to-pandas conversion"
+
+            assert "chunks" in await vector_store_module._list_table_names(store.db), (
+                "canonical chunks dropped before replacement conversion"
+            )
+            canonical = await store.db.open_table("chunks")
+            rows = await canonical.query().select(["id"]).to_pandas()
+            assert sorted(rows["id"].tolist()) == ["canonical-keep", "canonical-second"]
+            state = store._read_swap_state()
+            assert any(item["swap_id"] == swap_id for item in state["debts"])
+        finally:
+            if claim is not None:
+                claim.release()
+            H.close_connection(store)
+
+    asyncio.run(scenario())
+
+
 def test_old_intact_resolution_does_not_clear_inherited_debt(tmp_path, monkeypatch):
     """Resolving one exact old-intact marker leaves older unrelated debt."""
     from app.models import migration_journal

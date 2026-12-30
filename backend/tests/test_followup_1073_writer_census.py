@@ -251,14 +251,31 @@ class TestEnrichmentWriterCensus(unittest.TestCase):
         """Every string literal updating files.enrichment_status is sanctioned."""
         hits = []
         for label, src in (("dp", self.dp), ("bt", self.bt)):
-            for lit in re.findall(r'"""(.*?)"""|"(.*?)"', src, re.S):
-                text = lit[0] or lit[1]
+            nodes = list(ast.walk(ast.parse(src)))
+            f_string_parts = {
+                part for node in nodes if isinstance(node, ast.JoinedStr)
+                for part in node.values
+            }
+            for node in nodes:
+                if isinstance(node, ast.JoinedStr):
+                    text = "".join(
+                        part.value if isinstance(part, ast.Constant) else "{...}"
+                        for part in node.values
+                    )
+                elif (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node not in f_string_parts
+                ):
+                    text = node.value
+                else:
+                    continue
                 if "UPDATE files" in text and "enrichment_status" in text:
                     hits.append(label)
         # dp: the generalized writer (incl. complete CASE) + the stale/cancel
         # CAS + the re-ingest NULL reset; bt: recovery sweep x2 arms + atom
-        # sync. Any sixth-or-newer shape must be consciously dispositioned.
-        self.assertEqual(len(hits), 6, f"UPDATE files roster drifted: {hits}")
+        # sync. Any change in either file's count must be dispositioned.
+        self.assertCountEqual(hits, ["dp"] * 3 + ["bt"] * 3)
 
 
 class TestTruncationTokenCensus(unittest.TestCase):

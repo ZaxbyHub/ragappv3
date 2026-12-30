@@ -28,6 +28,7 @@ SHIPPED_INGEST_ERROR_CODES = frozenset(
     {
         "PARSER_UNAVAILABLE",
         "PARSE_FAILED",
+        "CSV_COLUMN_MISMATCH",
         "FILE_MISSING",
         "ENRICHMENT_FAILED",
         # issue #691: dimension-changing single-file ingests are refused with

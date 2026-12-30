@@ -18,12 +18,11 @@ run shows which contract holds on the current tree:
   absent and no backend/app or scripts caller remains.
 
 Junction/toolchain dependency (documented per the issue-tracer worktree setup):
-the AC8 node shells out to the TypeScript compiler through
-``frontend/node_modules``. In a linked worktree that directory is a junction to
-the primary checkout's install; when it does not resolve the node falls back to
-``npx tsc``. When no Node toolchain is on PATH at all the node SKIPS with an
-explicit reason instead of false-failing — on any machine that can build the
-frontend (dev boxes, CI frontend job) it runs for real.
+the AC8 node invokes the pinned native TypeScript compiler under
+``frontend/node_modules``. A linked worktree can use a junction to a matching
+installation. The check skips with an explicit reason when the local compiler
+or Node is unavailable. The frontend CI job installs the toolchain and
+requires this check to run.
 """
 
 import re
@@ -67,7 +66,7 @@ def _node_config_typecheck_argv() -> list[str] | None:
     tsconfig.contracts.json surface — it does not substitute for this
     tsconfig.node.json check, which no npm script invokes.
     """
-    local_tsc = FRONTEND / "node_modules" / "typescript" / "bin" / "tsc"
+    local_tsc = FRONTEND / "node_modules" / "ragapp-typescript-native" / "bin" / "tsc"
     if _NODE and local_tsc.is_file():
         return [_NODE, str(local_tsc), "-p", "tsconfig.node.json", "--noEmit"]
     return None

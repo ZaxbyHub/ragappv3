@@ -79,7 +79,7 @@ Use the CI mirror to run the full command.
 npm run typecheck
 npm run lint        # zero-warning gate: eslint src --max-warnings 0
 npm test            # vitest run
-npm run build       # tsc && vite build (CI also runs two subpath builds)
+npm run build       # native TypeScript and Vite build (CI also runs two subpath builds)
 ```
 
 ### Quality contracts (from repo root)

@@ -6,14 +6,17 @@ import { useState, useCallback, useEffect, useRef } from "react";
 import type { JSX } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  useReactTable,
-  getCoreRowModel,
-  getSortedRowModel,
-  getPaginationRowModel,
-  SortingState,
-  ColumnDef,
+  columnVisibilityFeature,
+  createSortedRowModel,
   flexRender,
+  rowPaginationFeature,
+  rowSortingFeature,
+  sortFn_alphanumeric,
+  sortFn_text,
+  tableFeatures,
+  useTable,
 } from "@tanstack/react-table";
+import type { ColumnDef, SortingState } from "@tanstack/react-table";
 import {
   Table,
   TableBody,
@@ -58,6 +61,14 @@ interface GroupTableProps {
 
 const PAGE_SIZE = 20;
 
+const groupTableFeatures = tableFeatures({
+  columnVisibilityFeature,
+  rowPaginationFeature,
+  rowSortingFeature,
+  sortedRowModel: createSortedRowModel(),
+  sortFns: { alphanumeric: sortFn_alphanumeric, text: sortFn_text },
+});
+
 // ============================================================================
 // Skeleton Row Component
 // ============================================================================
@@ -96,6 +107,8 @@ export function GroupTable({
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sorting, setSorting] = useState<SortingState>([]);
+  const primarySort = sorting[0];
+  const primarySortDirection = primarySort?.desc ? "descending" : "ascending";
 
   // Debounce search input (300ms)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -179,7 +192,7 @@ export function GroupTable({
     </div>
   );
 
-  const columns: ColumnDef<Group>[] = [
+  const columns: ColumnDef<typeof groupTableFeatures, Group>[] = [
     {
       accessorKey: "name",
       header: "Group Name",
@@ -219,16 +232,14 @@ export function GroupTable({
   // React Table Instance
   // ============================================================================
 
-  const table = useReactTable({
+  const table = useTable({
+    features: groupTableFeatures,
     data: groups,
     columns,
     state: {
       sorting,
     },
     onSortingChange: setSorting,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
     manualPagination: true,
     pageCount: totalPages,
   });
@@ -296,7 +307,10 @@ export function GroupTable({
             {table.getHeaderGroups().map((headerGroup) => (
               <TableRow key={headerGroup.id}>
                 {headerGroup.headers.map((header) => (
-                  <TableHead key={header.id}>
+                  <TableHead
+                    key={header.id}
+                    aria-sort={primarySort?.id === header.column.id ? primarySortDirection : undefined}
+                  >
                     {header.isPlaceholder ? null : (
                       <button
                         type="button"

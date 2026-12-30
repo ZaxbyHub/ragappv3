@@ -1152,13 +1152,8 @@ def _has_declarative_action_subject(words: Sequence[str]) -> bool:
     return False
 
 
-def _is_actionable_recommendation(proposition: str) -> bool:
-    """Recognize a closed directive grammar without trusting model labels.
-
-    Quoted historical words are data, and descriptions of legal obligations
-    are not proposals. The bounded grammar deliberately makes no semantic
-    inference from arbitrary modals or topical vocabulary.
-    """
+def _unquoted_recommendation_sentences(proposition: str) -> list[str]:
+    """Use the directive grammar's existing protected-quote boundaries."""
     parts: list[str] = []
     cursor = 0
     for start, end in _protected_quote_spans(proposition):
@@ -1166,20 +1161,62 @@ def _is_actionable_recommendation(proposition: str) -> bool:
         parts.append(" ")
         cursor = end
     parts.append(proposition[cursor:])
-    for sentence in re.split(r"[.!?;\n]", "".join(parts)):
+    return re.split(r"[.!?;\n]", "".join(parts))
+
+
+def _is_action_leading_recommendation(sentence: str) -> bool:
+    """Use the closed imperative branch consistently for provenance."""
+    tokens = _proposition_tokens(sentence)
+    if not tokens:
+        return False
+    action_start = 0
+    while action_start < len(tokens) and tokens[action_start] in (
+        "immediately", "promptly", "now",
+    ):
+        action_start += 1
+    nominal_subject = _has_declarative_action_subject(
+        re.findall(r"\w+(?:['’]\w+)?", sentence)[action_start:],
+    )
+    return (
+        action_start < len(tokens)
+        and tokens[action_start] in _RECOMMENDATION_ACTIONS
+        and not nominal_subject
+    )
+
+
+def _recommendation_provenance_tokens(value: str) -> tuple[Optional[str], ...]:
+    """Normalize a whole value without discarding context or boundaries."""
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    tokens: list[Optional[str]] = []
+
+    def extend(fragment: str) -> None:
+        tokens.extend(
+            token.casefold().replace("’", "'")
+            for token in re.findall(r"\w+(?:['’]\w+)?|[^\w\s]|\n", fragment)
+        )
+
+    cursor = 0
+    for start, end in _protected_quote_spans(value):
+        extend(value[cursor:start])
+        tokens.append(None)
+        extend(value[start:end])
+        tokens.append(None)
+        cursor = end
+    extend(value[cursor:])
+    return tuple(tokens)
+
+def _is_actionable_recommendation(proposition: str) -> bool:
+    """Recognize a closed directive grammar without trusting model labels.
+
+    Quoted historical words are data, and descriptions of legal obligations
+    are not proposals. The bounded grammar deliberately makes no semantic
+    inference from arbitrary modals or topical vocabulary.
+    """
+    for sentence in _unquoted_recommendation_sentences(proposition):
         tokens = _proposition_tokens(sentence)
         if not tokens:
             continue
-        action_start = 0
-        while action_start < len(tokens) and tokens[action_start] in (
-            "immediately", "promptly", "now",
-        ):
-            action_start += 1
-        nominal_subject = _has_declarative_action_subject(
-            re.findall(r"\w+(?:['’]\w+)?", sentence)[action_start:],
-        )
-        if (action_start < len(tokens) and tokens[action_start] in _RECOMMENDATION_ACTIONS
-                and len(tokens) > 1 and not nominal_subject):
+        if _is_action_leading_recommendation(sentence):
             return True
         for index, word in enumerate(tokens):
             action = index + 1
@@ -3755,6 +3792,13 @@ class _CompileRun:
         )
 
     def _recommendation_is_traceable(self, proposition: str) -> bool:
+        # Action-leading directives require a whole-value match. Inferring
+        # source sentence boundaries from soft wraps, abbreviations or erased
+        # quotations can authorize an incidental or negated action instead.
+        action_leading = any(
+            _is_action_leading_recommendation(sentence)
+            for sentence in _unquoted_recommendation_sentences(proposition)
+        )
         brief = _projected_brief_dict(self._ctx)
         assignment: list[str] = []
         for key in ("purpose", "additional_instructions", "must_include"):
@@ -3767,10 +3811,15 @@ class _CompileRun:
             passage for label, passage in self._evidence_passages.items()
             if label in self._evidence_ids
         )
-        return any(
-            _contains_proposition(proposition, text)
-            for text in (*assignment, *passages)
-        )
+        for text in (*assignment, *passages):
+            if not _contains_proposition(proposition, text):
+                continue
+            if not action_leading:
+                return True
+            if (_recommendation_provenance_tokens(proposition)
+                    == _recommendation_provenance_tokens(text)):
+                return True
+        return False
 
     async def _resolve_claims(
         self, report: FactReport, candidate: str
