@@ -340,6 +340,12 @@ class Settings(BaseSettings):
     """Number of top chunks to retrieve (unifies max_context_chunks and vector_top_k)."""
     vector_metric: str = "cosine"
     """Distance metric for vector similarity search."""
+    vector_refine_factor: int = 2
+    """Refine factor for IvfPq dense queries (issue #1516): candidates
+    fetched from the compressed index are re-scored against their full
+    vectors, so returned neighbours and distances are true values.
+    2 keeps >=90% of the exact top-20 in the audit probe; bypass-index
+    searches are unaffected. Override via VECTOR_REFINE_FACTOR."""
     max_distance_threshold: float = 0.75
     """Maximum distance threshold for relevance filtering (replaces rag_relevance_threshold).
 
