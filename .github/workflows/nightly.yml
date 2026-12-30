@@ -73,7 +73,7 @@ jobs:
         # Same hang-class coverage as the full-suite step (#1021): these
         # real-parser paths are exactly the C-extension-heavy code the wedge
         # class lives in, and nothing else bounds this step.
-        run: pytest --tb=short -v -s --timeout=300 --timeout-method=thread tests/test_real_docs_parsing.py tests/test_lifespan_fts_validation.py
+        run: pytest --tb=short -v -s --timeout=300 --timeout-method=thread tests/test_real_docs_parsing.py tests/test_real_docs_table_rows.py tests/test_lifespan_fts_validation.py
 
       - name: Real-unstructured vocabulary gate (no-skip proof, #745 AC10)
         # The full-suite step below cannot fail on a SKIP, so the real

@@ -49,6 +49,7 @@ from .chunking import (
     SemanticChunker,
     compute_parent_windows,
     partition_plain_text,
+    render_element_table_text,
 )
 from .contextual_chunking import ContextualChunker
 from .document_artifacts import (
@@ -4492,9 +4493,17 @@ class DocumentProcessor:
                 exc,
             )
         # Join all element texts for use as context in contextual chunking.
-        # Unchanged raw join: parent-window offsets and retrieval depend on it
-        # byte-for-byte (issue #460 preserves existing text retrieval behavior).
-        document_text = "\n".join([str(e) for e in elements])
+        # Table elements with parser HTML render one row per line here too
+        # (issue #1515), so parent-window offsets locate the same rendered
+        # rows the chunker emits; every other element keeps its present
+        # text byte-for-byte.
+        def _element_searchable_text(element):
+            rendered = render_element_table_text(element)
+            return rendered[0] if rendered is not None else str(element)
+
+        document_text = "\n".join(
+            _element_searchable_text(element) for element in elements
+        )
 
         # Parser-neutral ordered atoms (issue #460). Document chunks generally
         # merge multiple elements, so per-chunk singular atom provenance is NOT
