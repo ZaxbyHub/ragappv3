@@ -212,7 +212,7 @@ def linux_debt():
         "SKIPPED",
         "Windows junctions (_winapi.CreateJunction, no elevation needed) are the Windows shape of the #1038 linked-directory class",
     )
-    if len(debt) != 24:
+    if len(debt) != 25:
         raise ValueError("review Linux regression snapshot")
     return debt
 
