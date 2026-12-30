@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "docs" / "general-chat-acceptance" / "fixtures"
+CASE_CATALOG = ROOT / "docs" / "general-chat-acceptance" / "cases.md"
 MAX_FIXTURE_BYTES = 64 * 1024
 MAX_RECEIPT_BYTES = 4 * 1024 * 1024
 MODES = ("instant", "thinking")
@@ -66,6 +68,17 @@ def load_fixtures() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         _read_json(FIXTURE_DIR / "journey.json"),
         _read_json(FIXTURE_DIR / "literal-index.json"),
     )
+
+
+def _load_case_ids() -> set[str]:
+    try:
+        text = _read_bounded(CASE_CATALOG, MAX_FIXTURE_BYTES).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise FixtureError("cannot read UTF-8 acceptance case catalog") from exc
+    case_ids = set(re.findall(r"(?m)^####\s+([A-Z][0-9]{2})(?:\s|$)", text))
+    if not case_ids:
+        raise FixtureError("acceptance case catalog has no case IDs")
+    return case_ids
 
 
 def _parse_instant(value: object, label: str) -> datetime:
@@ -149,12 +162,37 @@ def validate_fixtures() -> dict[str, Any]:
         raise FixtureError("retrospective record must separate event and publication dates")
 
     steps = journey.get("steps")
-    if not isinstance(steps, list) or [step.get("id") for step in steps if isinstance(step, dict)] != [
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps) or [
+        step.get("id") for step in steps
+    ] != [
         "conversation.vent",
         "research.latest",
         "coding.switch",
     ]:
         raise FixtureError("journey fixture must include the three ordered synthetic tasks")
+    case_ids = _load_case_ids()
+    for step in steps:
+        prompt = step.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise FixtureError(f"journey step {step['id']} needs a prompt")
+
+        has_source_case = "source_case" in step
+        has_source_cases = "source_cases" in step
+        if has_source_case == has_source_cases:
+            raise FixtureError(f"journey step {step['id']} must reference source_case or source_cases")
+        source_cases = [step["source_case"]] if has_source_case else step["source_cases"]
+        if (
+            not isinstance(source_cases, list)
+            or not source_cases
+            or any(not isinstance(case_id, str) or case_id not in case_ids for case_id in source_cases)
+        ):
+            raise FixtureError(f"journey step {step['id']} references an unknown source case")
+
+        # Only the research task uses an external expected-answer fixture.
+        if (step["id"] == "research.latest" and step.get("expected_fixture") != "news.json") or (
+            step["id"] != "research.latest" and "expected_fixture" in step
+        ):
+            raise FixtureError(f"journey step {step['id']} references an unknown expected fixture")
 
     samples = literal_index.get("samples")
     if not isinstance(samples, list) or len(samples) != 4:

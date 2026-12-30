@@ -251,8 +251,11 @@ def workspace_router(get_store, current_user, reauthorize, delete_record, before
             raise HTTPException(status_code=404, detail="project not found")
         async with before_delete(owner, project_id) if before_delete is not None else _no_guard():
             await reauthorize(request, owner)
-            if not await _blocking(projects.delete, owner, project_id):
-                raise HTTPException(status_code=404, detail="project not found")
+            try:
+                if not await _blocking(projects.delete, owner, project_id):
+                    raise HTTPException(status_code=404, detail="project not found")
+            except ValueError as exc:
+                raise _fail(exc) from exc
         return _private({"deleted": True})
 
     @router.post("/threads/{thread_id}/save")

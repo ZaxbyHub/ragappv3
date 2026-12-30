@@ -3,6 +3,7 @@ import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerE
 import { Copy, FileDown, Volume2 } from 'lucide-react'
 import type { WorkspaceTransport } from './workspaceApi'
 import type { GeneralFile, GeneralMessage } from './types'
+import { formatBytes } from './formatBytes'
 import './mediaTools.css'
 
 export type MediaDocumentFormat = 'docx' | 'xlsx' | 'pptx' | 'pdf' | 'csv'
@@ -824,7 +825,12 @@ export function AttachmentViewer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      const dialog = dialogRef.current
+      const target = event.target
+      if (!dialog || !(target instanceof Element) || !dialog.contains(target)) return
+      if (target.closest('[role="dialog"]') !== dialog) return
+      onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -889,12 +895,23 @@ export function AttachmentViewer({
     setRegion(next)
   }
 
+  const beginAttachmentAction = useCallback(() => {
+    // Disabling a focused action can send the next Escape to the page.
+    // Keep focus in this viewer without taking it from a nested dialog.
+    const dialog = dialogRef.current
+    const active = document.activeElement
+    if (dialog && (active === document.body || active?.closest('[role="dialog"]') === dialog)) {
+      dialog.focus({ preventScroll: true })
+    }
+    setBusy(true)
+  }, [])
+
   const downloadOriginal = useCallback(async () => {
     if (disabled || busy || !inspection?.has_original) return
     const ownerKey = keyRef.current
     const controller = new AbortController()
     controllerRef.current = controller
-    setBusy(true)
+    beginAttachmentAction()
     setStatus('Preparing the original attachment…')
     try {
       const blob = await transport.download(attachmentPath(threadId, file.id, 'download'), {
@@ -915,14 +932,14 @@ export function AttachmentViewer({
       if (controllerRef.current === controller) controllerRef.current = null
       if (activeRef.current && keyRef.current === ownerKey) setBusy(false)
     }
-  }, [busy, createUrl, disabled, file.id, file.name, inspection?.has_original, onError, revokeUrl, threadId, transport])
+  }, [beginAttachmentAction, busy, createUrl, disabled, file.id, file.name, inspection?.has_original, onError, revokeUrl, threadId, transport])
 
   const runCalculation = useCallback(async () => {
     if (!supported || !inspection?.has_original || !cells.trim() || disabled || busy) return
     const ownerKey = keyRef.current
     const controller = new AbortController()
     controllerRef.current = controller
-    setBusy(true)
+    beginAttachmentAction()
     setStatus('Calculating the selected range locally…')
     try {
       const result = await transport.request<CalculationResult>(attachmentPath(threadId, file.id, 'calculate'), {
@@ -945,7 +962,7 @@ export function AttachmentViewer({
       if (controllerRef.current === controller) controllerRef.current = null
       if (activeRef.current && keyRef.current === ownerKey) setBusy(false)
     }
-  }, [busy, cells, disabled, file.id, format, inspection?.has_original, onError, operation, sheet, supported, threadId, transport])
+  }, [beginAttachmentAction, busy, cells, disabled, file.id, format, inspection?.has_original, onError, operation, sheet, supported, threadId, transport])
 
   const transferCalculation = () => {
     if (!calculation) return
@@ -958,7 +975,7 @@ export function AttachmentViewer({
     const path = projectPath.trim()
     if (!onImport || !path || disabled || busy) return
     const ownerKey = keyRef.current
-    setBusy(true)
+    beginAttachmentAction()
     setStatus('Importing this attachment into the selected project…')
     try {
       await onImport(path)
@@ -971,7 +988,7 @@ export function AttachmentViewer({
     } finally {
       if (activeRef.current && keyRef.current === ownerKey) setBusy(false)
     }
-  }, [busy, disabled, onError, onImport, projectPath])
+  }, [beginAttachmentAction, busy, disabled, onError, onImport, projectPath])
 
   const handleClose = () => {
     controllerRef.current?.abort()
@@ -997,7 +1014,7 @@ export function AttachmentViewer({
           {inspection && (
             <>
               <div className="gc-attachment-meta">
-                <span>{inspection.has_original ? `${Math.max(1, Math.ceil(inspection.size / 1024))} KB original` : 'Original file unavailable'}</span>
+                <span>{inspection.has_original ? `${formatBytes(inspection.size)} original` : 'Original file unavailable'}</span>
                 <button className="gc-media-action" type="button" disabled={disabled || busy || !inspection.has_original} onClick={() => void downloadOriginal()}>
                   Download original
                 </button>
@@ -1048,7 +1065,7 @@ export function AttachmentViewer({
                           const ownerKey = keyRef.current
                           const controller = new AbortController()
                           controllerRef.current = controller
-                          setBusy(true)
+                          beginAttachmentAction()
                           setStatus('Editing the selected region locally…')
                           try {
                             const generated = await transport.request<GeneralFile>(`/threads/${encodeURIComponent(threadId)}/image`, {

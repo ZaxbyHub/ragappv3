@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { AnswerTools, AttachmentViewer, MediaComposer } from './MediaTools'
+import { formatBytes } from './formatBytes'
 import type { MediaCapabilities } from './MediaTools'
 import type { WorkspaceTransport } from './workspaceApi'
 import type { GeneralFile, GeneralMessage } from './types'
@@ -324,6 +325,9 @@ describe('General Chat media tools', () => {
     installObjectUrlMocks(onTestFinished)
     const { transport, request, download } = makeTransport()
     request.mockResolvedValue({ name: csvFile.name, text: 'private source', has_original: true, size: 4096 })
+    let finishDownload!: (blob: Blob) => void
+    download.mockReturnValueOnce(new Promise<Blob>((resolve) => { finishDownload = resolve }))
+    const onClose = vi.fn()
     const onImport = vi.fn().mockResolvedValue(undefined)
     render(
       <AttachmentViewer
@@ -334,17 +338,32 @@ describe('General Chat media tools', () => {
         file={csvFile}
         onError={vi.fn()}
         onFile={vi.fn()}
-        onClose={vi.fn()}
+        onClose={onClose}
         onImport={onImport}
         onDraft={vi.fn()}
       />,
     )
     const dialog = await screen.findByRole('dialog', { name: csvFile.name })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Download original' }))
-    await waitFor(() => expect(download).toHaveBeenCalledWith('/threads/thread-2/attachments/8/download', expect.objectContaining({ cache: 'no-store' })))
+    expect(within(dialog).getByText(`${formatBytes(4096)} original`)).toBeInTheDocument()
+    const original = within(dialog).getByRole('button', { name: 'Download original' })
+    original.focus()
+    fireEvent.click(original)
+    expect(download).toHaveBeenCalledWith('/threads/thread-2/attachments/8/download', expect.objectContaining({ cache: 'no-store' }))
+    expect(original).toBeDisabled()
+    expect(dialog).toHaveFocus()
+    expect(onImport).not.toHaveBeenCalled()
+    finishDownload(new Blob(['private source']))
+    await within(dialog).findByText('Downloaded sales.csv.')
     fireEvent.change(within(dialog).getByLabelText('Project path'), { target: { value: 'reports/source-sales.csv' } })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import attachment' }))
-    await waitFor(() => expect(onImport).toHaveBeenCalledWith('reports/source-sales.csv'))
+    const importButton = within(dialog).getByRole('button', { name: 'Import attachment' })
+    importButton.focus()
+    fireEvent.click(importButton)
+    expect(onImport).toHaveBeenCalledWith('reports/source-sales.csv')
+    expect(importButton).toBeDisabled()
+    expect(dialog).toHaveFocus()
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledOnce()
+    await within(dialog).findByText('Imported as reports/source-sales.csv.')
   })
 
   it('sends normalized image edit coordinates and creates a separate attachment', async ({ onTestFinished }) => {
@@ -381,5 +400,49 @@ describe('General Chat media tools', () => {
     expect(imageCall).toBeDefined()
     expect(JSON.parse(String(imageCall?.[1]?.body))).toEqual({ prompt: 'Add a pale blue flower', source_id: 11, region: [0.1, 0.15, 0.6, 0.65] })
     expect(image).toHaveAttribute('alt', 'Original attachment: garden.png')
+  })
+
+  it('retains the image edit prompt on composing, handled, and nested Escape', async ({ onTestFinished }) => {
+    installObjectUrlMocks(onTestFinished)
+    const png = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: 'application/octet-stream' })
+    const { transport, request } = makeTransport({}, png)
+    request.mockImplementation(async (path: string) => path.endsWith('/inspect')
+      ? { name: 'garden.png', text: 'A garden', has_original: true, size: png.size }
+      : { id: 19, name: 'edit-19.png' })
+    const onClose = vi.fn()
+    render(
+      <AttachmentViewer
+        transport={transport}
+        capabilities={capabilities}
+        disabled={false}
+        threadId="thread-3"
+        file={{ id: 11, name: 'garden.png' }}
+        onError={vi.fn()}
+        onFile={vi.fn()}
+        onClose={onClose}
+        onDraft={vi.fn()}
+      />,
+    )
+
+    const dialog = await screen.findByRole('dialog', { name: 'garden.png' })
+    const prompt = within(dialog).getByLabelText('Change in selected region')
+    fireEvent.change(prompt, { target: { value: 'Keep this image edit prompt' } })
+    fireEvent.keyDown(prompt, { key: 'Escape', isComposing: true })
+
+    const handledEscape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    handledEscape.preventDefault()
+    prompt.dispatchEvent(handledEscape)
+
+    const nestedDialog = document.createElement('div')
+    nestedDialog.setAttribute('role', 'dialog')
+    dialog.append(nestedDialog)
+    nestedDialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+
+    expect(screen.getByRole('dialog', { name: 'garden.png' })).toBeInTheDocument()
+    expect(prompt).toHaveValue('Keep this image edit prompt')
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(prompt, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledOnce()
   })
 })

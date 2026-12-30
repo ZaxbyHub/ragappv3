@@ -83,11 +83,19 @@ def authenticated_service(monkeypatch, tmp_path):
         for part in answer_parts:
             yield {"type": "delta", "text": part}
 
+    stopped = set()
+
     async def runner_call(operation, **fields):
         if operation == "profiles":
             return [{**RUN_PROFILE, "qualified": True}]
+        if operation == "reserve":
+            return f"{len(runner_starts) + 1:032x}"
         if operation == "cancel_all":
+            stopped.update(run["id"] for run in runner_starts)
             return {"cleanup_verified": True}
+        if operation == "reconcile":
+            return [{"id": item["id"], "owner": item["owner"], "project_id": item["project_id"],
+                     "status": "settled" if item["id"] in stopped else "live"} for item in fields["intents"]]
         if operation == "start":
             runner_starts.append(fields)
             return {

@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import PurePosixPath
 
 from .driver import Driver, DriverResult, InputFile
@@ -18,6 +19,9 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 PROFILE_KEYS = ("id", "label", "platform", "image", "fixture", "dependencies", "required_checks")
 ACTIVE = ("queued", "running", "preview", "quarantined")
+MAX_PENDING_STARTS = 100
+MAX_OWNER_PENDING_STARTS = 16
+START_PERMIT_SECONDS = 60
 PNG = b"\x89PNG\r\n\x1a\n"
 KEYS = {"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", " "}
 
@@ -36,6 +40,11 @@ class StartBusy(StartRefused):
 
 def _matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _intent_binding(run_id, owner, project, grant):
+    value = json.dumps([run_id, owner, project, grant], separators=(",", ":"))
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
 def _profile(value):
@@ -108,6 +117,9 @@ class Supervisor:
                 receipt TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS fences (owner TEXT NOT NULL, project TEXT NOT NULL,
                 PRIMARY KEY(owner, project));
+            CREATE TABLE IF NOT EXISTS start_permits (id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                project TEXT NOT NULL, binding TEXT NOT NULL, expires_at INTEGER NOT NULL);
+            DELETE FROM start_permits;
             CREATE TABLE IF NOT EXISTS control (id INTEGER PRIMARY KEY CHECK(id=1), stopped INTEGER NOT NULL);
             INSERT OR IGNORE INTO control VALUES (1, 0);
         """)
@@ -134,30 +146,55 @@ class Supervisor:
     def _recover(self):
         for _, record in self._all():
             if record["state"] in ACTIVE:
-                clean = self._cleanup(record["id"])
-                record.update(state="cancelled" if clean else "quarantined", cleanup_verified=clean,
-                              finished_at=max(int(time.time()), record["created_at"]), duration_ms=0,
-                              checks=[], exit_code=None)
-                self._save(record)
+                self._recover_job(record)
+
+    def _recover_job(self, record):
+        clean = self._cleanup(record["id"])
+        record.update(state="cancelled" if clean else "quarantined", cleanup_verified=clean,
+                      finished_at=max(int(time.time()), record["created_at"]), duration_ms=0,
+                      checks=[], exit_code=None)
+        self._save(record)
 
     def profiles(self):
         return [{**p, "qualified": True} for p in self.catalog.values()]
 
+    def reserve(self, owner, project_id, grant_digest):
+        """Only the supervisor can issue a fresh one-use ID. No guest starts here."""
+        if (not _matches(DIGEST, owner) or not _matches(ID, project_id)
+                or not _matches(DIGEST, grant_digest)):
+            raise Rejected()
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                now = int(time.time())
+                self.db.execute("DELETE FROM start_permits WHERE expires_at <= ?", (now,))
+                total, owned = self.db.execute(
+                    "SELECT count(*), count(CASE WHEN owner=? THEN 1 END) FROM start_permits", (owner,)
+                ).fetchone()
+                if (total >= MAX_PENDING_STARTS or owned >= MAX_OWNER_PENDING_STARTS
+                        or self.db.execute("SELECT stopped FROM control WHERE id=1").fetchone()[0]
+                        or self.db.execute("SELECT 1 FROM fences WHERE owner=? AND project=?",
+                                           (owner, project_id)).fetchone()):
+                    raise Rejected()
+                run_id = uuid.uuid4().hex
+                if self.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone():
+                    raise Rejected()
+                binding = _intent_binding(run_id, owner, project_id, grant_digest)
+                self.db.execute("INSERT INTO start_permits VALUES (?,?,?,?,?)",
+                                (run_id, owner, project_id, binding, now + START_PERMIT_SECONDS))
+                self.db.execute("COMMIT")
+                return run_id
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
     def start(self, request):
         for field, pattern in (("owner", DIGEST), ("grant_digest", DIGEST), ("id", ID),
-                               ("project_id", ID), ("revision_id", ID), ("manifest_digest", DIGEST),
-                               ("chain_root", ID)):
+                               ("project_id", ID)):
             if not _matches(pattern, request.get(field)):
                 raise Rejected()
-        profile = _profile(request.get("profile"))
-        files = _files(request.get("files"))
-        attempt, previous = request.get("attempt"), request.get("repair_of")
-        if type(attempt) is not int or attempt not in (0, 1, 2):
-            raise Rejected()
-        if (attempt == 0 and (previous is not None or request["chain_root"] != request["id"])) or (
-                attempt > 0 and not _matches(ID, previous)):
-            raise Rejected()
         fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        binding = _intent_binding(request["id"], request["owner"], request["project_id"], request["grant_digest"])
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
@@ -167,8 +204,34 @@ class Supervisor:
                         raise Rejected()
                     self.db.execute("COMMIT")
                     return json.loads(existing[2])
+                permit = self.db.execute("SELECT binding, expires_at FROM start_permits WHERE id=?",
+                                         (request["id"],)).fetchone()
+                if permit is None:
+                    raise StartRefused()
+                if permit[0] != binding:
+                    raise Rejected()
+                # Commit consumption with either the job or an explicit refusal.
+                # Never reissue an ID supplied by the controller.
+                self.db.execute("DELETE FROM start_permits WHERE id=?", (request["id"],))
+                if (permit[1] <= int(time.time()) or self.db.execute(
+                    "SELECT 1 FROM fences WHERE owner=? AND project=?", (request["owner"], request["project_id"])
+                ).fetchone()):
+                    raise StartRefused()
+                try:
+                    for field, pattern in (("revision_id", ID), ("manifest_digest", DIGEST), ("chain_root", ID)):
+                        if not _matches(pattern, request.get(field)):
+                            raise Rejected()
+                    profile = _profile(request.get("profile"))
+                    files = _files(request.get("files"))
+                    attempt, previous = request.get("attempt"), request.get("repair_of")
+                    if type(attempt) is not int or attempt not in (0, 1, 2):
+                        raise Rejected()
+                    if (attempt == 0 and (previous is not None or request["chain_root"] != request["id"])) or (
+                            attempt > 0 and not _matches(ID, previous)):
+                        raise Rejected()
+                except Rejected as exc:
+                    raise StartRefused() from exc
                 if (self.db.execute("SELECT stopped FROM control WHERE id=1").fetchone()[0]
-                        or self.db.execute("SELECT 1 FROM fences WHERE owner=? AND project=?", (request["owner"], request["project_id"])).fetchone()
                         or self.catalog.get(profile["id"]) != profile):
                     raise StartRefused()
                 all_runs = self._all()
@@ -193,6 +256,13 @@ class Supervisor:
                               cleanup_verified=False, created_at=int(time.time()), finished_at=None, duration_ms=None)
                 self.db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?)", (request["id"], request["owner"], request["project_id"], request["grant_digest"], fingerprint, json.dumps(record)))
                 self.db.execute("COMMIT")
+            except StartRefused:
+                try:
+                    self.db.execute("COMMIT")
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+                raise
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
@@ -200,8 +270,63 @@ class Supervisor:
             thread = threading.Thread(target=self._run, args=(record["id"], files, profile, event), daemon=True)
             self.events[record["id"]] = event
             self.threads[record["id"]] = thread
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                # The queued row has already committed. No guest can run before
+                # the worker acquires this lock. Recover it as an admitted job.
+                event.set()
+                if thread.ident is None:
+                    self.threads.pop(record["id"], None)
+                    self.events.pop(record["id"], None)
+                    self._recover_job(record)
+                raise Rejected() from exc
             return record
+
+    def reconcile(self, intents):
+        """Resolve admissions while preventing an absent ID from starting later."""
+        if not isinstance(intents, list) or not 1 <= len(intents) <= 100:
+            raise Rejected()
+        seen = set()
+        for item in intents:
+            if (not isinstance(item, dict) or set(item) != {"id", "owner", "project_id", "grant_digest"}
+                    or not _matches(ID, item["id"]) or not _matches(DIGEST, item["owner"])
+                    or not _matches(ID, item["project_id"]) or not _matches(DIGEST, item["grant_digest"])
+                    or item["id"] in seen):
+                raise Rejected()
+            seen.add(item["id"])
+        results = []
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for item in intents:
+                    identity = (item["owner"], item["project_id"], item["grant_digest"])
+                    row = self.db.execute("SELECT owner, project, grant_digest, receipt FROM runs WHERE id=?", (item["id"],)).fetchone()
+                    if row:
+                        status = "unresolved"
+                        if row[:3] == identity:
+                            record = json.loads(row[3])
+                            if record["state"] in ("queued", "running", "preview"):
+                                status = "live"
+                            elif (record["state"] in ("preview_finished", "completed", "failed", "cancelled")
+                                  and record["cleanup_verified"] is True):
+                                status = "settled"
+                    else:
+                        binding = _intent_binding(item["id"], *identity)
+                        permit = self.db.execute("SELECT binding FROM start_permits WHERE id=?", (item["id"],)).fetchone()
+                        if permit is not None and permit[0] != binding:
+                            status = "unresolved"
+                        else:
+                            # Revoke even an in-transit start before certifying absence.
+                            self.db.execute("DELETE FROM start_permits WHERE id=?", (item["id"],))
+                            status = "no_launch"
+                    results.append({"id": item["id"], "owner": item["owner"],
+                                    "project_id": item["project_id"], "status": status})
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        return results
 
     def _run(self, run_id, files, profile, event):
         started = time.monotonic()
@@ -350,11 +475,13 @@ class Supervisor:
         with self.lock:
             if owner is None:
                 self.db.execute("UPDATE control SET stopped=1 WHERE id=1")
+                self.db.execute("DELETE FROM start_permits")
                 targets = [(o, r["id"]) for o, r in self._all() if r["state"] in ACTIVE]
             else:
                 if not _matches(DIGEST, owner) or not _matches(ID, project):
                     raise Rejected()
                 self.db.execute("INSERT OR IGNORE INTO fences VALUES (?,?)", (owner, project))
+                self.db.execute("DELETE FROM start_permits WHERE owner=? AND project=?", (owner, project))
                 targets = [(o, r["id"]) for o, r in self._all() if o == owner and r["project_id"] == project and r["state"] in ACTIVE]
             for _, run_id in targets:
                 if run_id in self.events:

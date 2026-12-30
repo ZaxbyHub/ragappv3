@@ -215,9 +215,13 @@ async def deliver(request: Request):
 @app.post("/calculate")
 async def calculate_range(request: Request, name: str = Query(min_length=1, max_length=255)):
     async with _job():
-        payload = json.loads(await _payload(request, 8 * 1024 * 1024))
-        content = base64.b64decode(payload["data"], validate=True)
-        selected = Calculation.model_validate(payload["range"])
+        raw = await _payload(request, 8 * 1024 * 1024)
+        try:
+            payload = json.loads(raw)
+            content = base64.b64decode(payload["data"], validate=True)
+            selected = Calculation.model_validate(payload["range"])
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise HTTPException(422, "Invalid calculation request") from None
         return await _process(calculate, name, content, selected)
 
 

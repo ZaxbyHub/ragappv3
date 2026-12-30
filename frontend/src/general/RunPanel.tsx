@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { GeneralChatApiError } from './api'
 import { runApi, type RunProfile, type RunRecord } from './runApi'
 import type { ProjectSnapshot, WorkspaceTransport } from './workspaceApi'
 import './runs.css'
+
+function isLive(run: RunRecord) {
+  return ['queued', 'running', 'preview'].includes(run.state)
+}
 
 interface Props {
   transport: WorkspaceTransport
@@ -36,6 +41,25 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
   const autoFailureSets = useRef(new Set<string>())
   const autoAbort = useRef<AbortController | null>(null)
   const autoCurrentRun = useRef<RunRecord | null>(null)
+  const cancelling = useRef<string | null>(null)
+  const autoHandoff = useRef<{
+    run: RunRecord
+    transport: WorkspaceTransport
+    cancelRequested: boolean
+  } | null>(null)
+  useEffect(() => () => {
+    autoEnabled.current = false
+    const controller = autoAbort.current
+    autoAbort.current = null
+    cancelling.current = null
+    controller?.abort()
+    const handoff = autoHandoff.current
+    autoHandoff.current = null
+    if (handoff && !handoff.cancelRequested && isLive(handoff.run)) {
+      handoff.cancelRequested = true
+      void runApi(handoff.transport).cancel(handoff.run.id).catch(() => undefined)
+    }
+  }, [])
   const refresh = useCallback(async () => {
     const ticket = Symbol()
     request.current = ticket
@@ -68,7 +92,7 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
   const autoRepairEligible = Boolean(run && run.state === 'failed' && run.cleanup_verified &&
     run.duration_ms !== null && failure && run.profile.id !== 'browser-preview-v1')
   useEffect(() => {
-    if (!runs.some(item => ['queued', 'running', 'preview'].includes(item.state))) return
+    if (!runs.some(isLive)) return
     let live = true
     let timer = window.setTimeout(poll, 2000)
     function poll() {
@@ -78,11 +102,6 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
     }
     return () => { live = false; window.clearTimeout(timer) }
   }, [runs, refresh])
-
-  useEffect(() => () => {
-    autoEnabled.current = false
-    autoAbort.current?.abort()
-  }, [])
 
   const previewId = run?.state === 'preview' ? run.id : null
   useEffect(() => {
@@ -134,10 +153,27 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
     finally { setBusy(false) }
   }
   const cancelRun = useCallback(async (id: string) => {
+    // A Stop can outlive the revision refresh that triggered it. Its own
+    // request owns the busy flag until it finishes or the panel unmounts.
+    if (cancelling.current === id) return
+    cancelling.current = id
     setBusy(true)
-    try { await runApi(transport).cancel(id); await refresh() }
-    catch (err) { setAutoRepairMessage('Stop was requested, but cancellation of the active rerun could not be confirmed. Check run history.'); onSessionError(err) }
-    finally { setBusy(false) }
+    try {
+      await runApi(transport).cancel(id)
+      if (cancelling.current !== id) return
+      await refresh()
+    } catch (err) {
+      const isCurrent = cancelling.current === id
+      if (isCurrent) {
+        setAutoRepairMessage('Stop was requested, but cancellation of the active rerun could not be confirmed. Check run history.')
+      }
+      if (isCurrent || err instanceof GeneralChatApiError) onSessionError(err)
+    } finally {
+      if (cancelling.current === id) {
+        cancelling.current = null
+        setBusy(false)
+      }
+    }
   }, [transport, refresh, onSessionError])
   const submitAutoRepair = useCallback(async (source: RunRecord, path: string) => {
     const selectedModel = model?.trim()
@@ -172,39 +208,73 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
     let created: RunRecord | null = null
     try {
       created = await runApi(transport).repair(source.id, selectedModel, path, source.revision_id, controller.signal)
+      if (autoAbort.current !== controller) {
+        if (isLive(created)) await runApi(transport).cancel(created.id)
+        return
+      }
       autoCurrentRun.current = created
+      const handoff = { run: created, transport, cancelRequested: false }
+      autoHandoff.current = handoff
+      if (controller.signal.aborted && isLive(created)) {
+        handoff.cancelRequested = true
+        void cancelRun(created.id)
+      }
       setRuns(current => [created!, ...current.filter(item => item.id !== created!.id)])
       setSelected(created.id)
       try {
         await onRevisionChanged(created.revision_id)
       } catch {
+        if (autoAbort.current !== controller) return
+        if (handoff.cancelRequested) {
+          if (autoHandoff.current === handoff) autoHandoff.current = null
+          return
+        }
         autoEnabled.current = false
         setAutoRepairEnabled(false)
         setAutoRepairMessage(`A new immutable version was saved, but the workspace kept your unsaved edits. Automatic repair stopped; the new run was cancelled where possible.`)
-        if (['queued', 'running', 'preview'].includes(created.state)) await cancelRun(created.id)
+        if (isLive(handoff.run)) {
+          handoff.cancelRequested = true
+          await cancelRun(created.id)
+        }
+        if (autoHandoff.current === handoff) autoHandoff.current = null
         return
       }
+      if (autoAbort.current !== controller) return
+      if (autoHandoff.current === handoff) autoHandoff.current = null
       if (!autoEnabled.current) {
-        if (autoCurrentRun.current?.verified) return
+        if (autoCurrentRun.current?.verified || handoff.cancelRequested) return
         setAutoRepairMessage(`The repair request finished after Stop was pressed. Revision ${created.revision_id.slice(0, 8)} is saved; the returned run was cancelled where possible.`)
-        if (['queued', 'running', 'preview'].includes(created.state)) await cancelRun(created.id)
+        if (isLive(handoff.run)) {
+          handoff.cancelRequested = true
+          await cancelRun(created.id)
+        }
         return
       }
       setAutoRepairMessage(`Created immutable revision ${created.revision_id.slice(0, 8)} and started the same checks on ${path}.`)
     } catch (err) {
+      if (autoAbort.current !== controller || controller.signal.aborted) {
+        // Real authorization failures still invalidate the parent session.
+        if (err instanceof GeneralChatApiError) onSessionError(err)
+        return
+      }
       autoEnabled.current = false
       setAutoRepairEnabled(false)
-      setAutoRepairMessage(controller.signal.aborted
-        ? 'Stop requested. The in-flight request was cancelled; check run history and refresh the workspace if the server created a version.'
-        : 'Automatic repair did not complete. The server may have saved a new version before denying the launch; refresh the workspace before another run.')
+      setAutoRepairMessage('Automatic repair did not complete. The server may have saved a new version before denying the launch; refresh the workspace before another run.')
       onSessionError(err)
     } finally {
-      if (autoAbort.current === controller) autoAbort.current = null
-      setAutoRepairBusy(false)
+      if (autoAbort.current === controller) {
+        autoAbort.current = null
+        setAutoRepairBusy(false)
+      }
     }
   }, [cancelRun, model, onRevisionChanged, onSessionError, transport])
 
   useEffect(() => {
+    const handoff = autoHandoff.current
+    if (handoff && run?.id === handoff.run.id) {
+      handoff.run = run
+      autoCurrentRun.current = run
+    }
     if (!autoRepairEnabled || !run || autoCurrentRun.current?.id !== run.id) return
     if (run.verified) {
       autoCurrentRun.current = run
@@ -257,7 +327,12 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
     autoAbort.current?.abort()
     setAutoRepairMessage('Stop requested. No further automatic repair will start.')
     const activeRun = autoCurrentRun.current
-    if (activeRun && ['queued', 'running', 'preview'].includes(activeRun.state)) void cancelRun(activeRun.id)
+    if (activeRun && isLive(activeRun)) {
+      const handoff = autoHandoff.current
+      if (handoff?.cancelRequested) return
+      if (handoff?.run.id === activeRun.id) handoff.cancelRequested = true
+      void cancelRun(activeRun.id)
+    }
   }
   const repair = () => {
     if (!run || repairStopped) return
@@ -287,7 +362,10 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
         : `${run.checks.length} checks collected, ${run.profile.required_checks.length} required.`} Cleanup {run.cleanup_verified ? 'verified' : 'not verified'}.</p>
       {run.duration_ms !== null && <p>Runtime: {run.duration_ms} ms.</p>}
       <ul>{run.checks.map(check => <li key={check.id}>{check.id}: {check.outcome}</li>)}</ul>
-      {['queued', 'running', 'preview'].includes(run.state) && <button type="button" disabled={busy} onClick={() => { void cancel() }}>Cancel run</button>}
+      {isLive(run) && <button type="button" disabled={busy} onClick={() => {
+        if ((autoRepairEnabled || autoRepairBusy) && autoCurrentRun.current?.id === run.id) stopAutoRepair()
+        else void cancel()
+      }}>Cancel run</button>}
       {!run.verified && ['failed', 'completed'].includes(run.state) && <><button type="button" disabled={repairStopped || autoRepairEnabled} onClick={repair}>Ask for a repair ({2 - repairs.length} left in this session)</button>{repairStopped && <p>Repair stopped: the attempt limit, unchanged revision, or repeated failure was reached.</p>}</>}
       {run.state === 'failed' && <section className="gc-auto-repair" aria-label="Autonomous repair and rerun">
         <h4>Autonomous local repair</h4>
@@ -300,7 +378,7 @@ export function RunPanel({ transport, snapshot, activePath, onSessionError, onRe
         {run.duration_ms === null && <p>Automatic repair requires a completed run receipt.</p>}
         {!failure && <p>Automatic repair requires at least one failed check.</p>}
         {!onRevisionChanged && <p>Automatic repair needs the workspace revision refresh callback.</p>}
-        {!autoRepairEnabled && <button type="button" disabled={!autoRepairEligible || remainingAutoRepairs <= 0 || !repairPath || !model?.trim() || !onRevisionChanged || busy}
+        {!autoRepairEnabled && <button type="button" disabled={!autoRepairEligible || remainingAutoRepairs <= 0 || !repairPath || !model?.trim() || !onRevisionChanged || busy || autoRepairBusy}
             onClick={startAutoRepair}>Approve and start automatic repair</button>}
       </section>}
       {(autoRepairEnabled || autoRepairBusy || autoRepairMessage) && <div className="gc-auto-repair-status">

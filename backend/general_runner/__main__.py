@@ -36,6 +36,8 @@ def dispatch(supervisor, request):
         "profiles": set(), "get": {"owner", "id"}, "list": {"owner", "project_id"},
         "cancel": {"owner", "id"}, "cancel_project": {"owner", "project_id"}, "cancel_all": set(),
         "forget_project": {"owner", "project_id"},
+        "reserve": {"owner", "project_id", "grant_digest"},
+        "reconcile": {"intents"},
         "frame": {"owner", "id"}, "input": {"owner", "id", "event"},
         "start": {"owner", "grant_digest", "id", "project_id", "revision_id", "manifest_digest",
                   "profile", "files", "chain_root", "repair_of", "attempt"},
@@ -44,8 +46,12 @@ def dispatch(supervisor, request):
         raise Rejected()
     if op == "profiles":
         return supervisor.profiles()
+    if op == "reserve":
+        return supervisor.reserve(request["owner"], request["project_id"], request["grant_digest"])
     if op == "start":
         return supervisor.start(request)
+    if op == "reconcile":
+        return supervisor.reconcile(request["intents"])
     if op == "get":
         return supervisor.get(request.get("owner"), request.get("id"))
     if op == "list":

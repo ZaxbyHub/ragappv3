@@ -6,6 +6,7 @@ import {
   type SelectionContext, type WorkspaceDiffResult, type WorkspaceTransport,
 } from './workspaceApi'
 import type { WorkspaceQuotas } from './types'
+import { formatBytes } from './formatBytes'
 import './workspace.css'
 
 export interface WorkspaceHandle {
@@ -36,12 +37,6 @@ const DEFAULT_QUOTAS: WorkspaceQuotas = {
   files_per_project: 100,
   project_bytes: 20 * 1024 * 1024,
   revisions_per_project: 100,
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
 function QuotaSummary({ projectCount, fileCount, projectBytes, revisionCount, quotas }: {

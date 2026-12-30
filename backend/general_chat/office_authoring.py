@@ -546,10 +546,9 @@ def _render_csv(spec: OfficeAuthoringSpec) -> tuple[bytes, tuple[str, ...]]:
         raise OfficeAuthoringError("CSV output requires one table")
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator="\r\n")
-    writer.writerow(table.columns)
-    expected_rows: list[list[str]] = [list(table.columns)]
+    expected_rows: list[list[str]] = []
     injection_protected = False
-    for row in table.rows:
+    for row in (table.columns, *table.rows):
         safe_row: list[str] = []
         for value in row:
             safe_value, changed = _csv_safe(value)

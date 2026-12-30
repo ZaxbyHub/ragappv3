@@ -61,7 +61,7 @@ def test_csv_authoring_reopens_and_protects_formula_like_text() -> None:
             "blocks": [
                 {
                     "type": "table",
-                    "columns": ["Item", "Value"],
+                    "columns": ["=Header", "Value"],
                     "rows": [["=1+1", 0], ["Travel", 12]],
                     "sum_columns": ["Value"],
                 }
@@ -72,10 +72,19 @@ def test_csv_authoring_reopens_and_protects_formula_like_text() -> None:
     artifact = author_office(spec)
     rows = list(csv.reader(io.StringIO(artifact.data.decode("utf-8"), newline="")))
     assert artifact.filename == "Export.csv"
-    assert rows[:3] == [["Item", "Value"], ["'=1+1", "0"], ["Travel", "12"]]
+    assert rows[:3] == [["'=Header", "Value"], ["'=1+1", "0"], ["Travel", "12"]]
     assert rows[3] == ["Total (computed; CSV has no formulas)", "12"]
     assert any("apostrophe" in warning for warning in artifact.warnings)
     assert any("no formulas" in warning for warning in artifact.warnings)
+
+    headers_only = OfficeAuthoringSpec.model_validate({
+        "format": "csv", "title": "Headings",
+        "blocks": [{"type": "table", "columns": ["  +Notes", "@Name", "Plain"], "rows": [["A", "B", -1]]}],
+    })
+    protected = author_office(headers_only)
+    rows = list(csv.reader(io.StringIO(protected.data.decode("utf-8"), newline="")))
+    assert rows == [["'  +Notes", "'@Name", "Plain"], ["A", "B", "-1"]]
+    assert any("apostrophe" in warning for warning in protected.warnings)
 
 
 def test_xlsx_authoring_keeps_editable_sum_formula_and_chart_data() -> None:

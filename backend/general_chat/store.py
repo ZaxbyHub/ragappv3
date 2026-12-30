@@ -285,9 +285,7 @@ class GeneralStore:
                 from .project_store import ensure_schema
 
                 ensure_schema(conn)
-                if not conn.execute(
-                    "SELECT 1 FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)
-                ).fetchone():
+                if self._project_head(conn, owner, project_id) is None:
                     raise ValueError("project not found")
             conn.execute(
                 "INSERT INTO threads(id, owner, title, mode, created_at, updated_at, saved, project_id) "
@@ -524,6 +522,26 @@ class GeneralStore:
         conn.execute("PRAGMA synchronous = FULL")
         return conn
 
+    @classmethod
+    def _project_deleted(cls, ledger: sqlite3.Connection, owner: str, project_id: str) -> bool:
+        key = cls._deletion_digest(owner, "project", project_id)
+        return ledger.execute("SELECT 1 FROM deletions WHERE digest = ?", (key,)).fetchone() is not None
+
+    def _project_head(self, conn: sqlite3.Connection, owner: str, project_id: str) -> sqlite3.Row | None:
+        """A durable deletion takes precedence over a stale controller row.
+
+        Writers call this under BEGIN IMMEDIATE, in the same lock order as
+        deletion. A controller commit can fail after the ledger has committed.
+        Do not accept changes that would disappear on the next startup replay.
+        """
+        row = conn.execute(
+            "SELECT head FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)
+        ).fetchone()
+        if row is None:
+            return None
+        with closing(self._ledger()) as ledger:
+            return None if self._project_deleted(ledger, owner, project_id) else row
+
     def _ensure_ledger_binding(self, conn: sqlite3.Connection) -> None:
         conn.execute("CREATE TABLE IF NOT EXISTS gc_ledger_binding (id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL)")
         binding = conn.execute("SELECT token FROM gc_ledger_binding WHERE id = 1").fetchone()
@@ -542,6 +560,14 @@ class GeneralStore:
                 row = ledger.execute("SELECT token FROM metadata WHERE id = 1").fetchone()
                 if row is None or (binding and binding[0] != row[0]):
                     raise RuntimeError("General Chat deletion ledger binding mismatch")
+                # Before deletion, only a one-way membership key is needed.
+                ledger.execute("CREATE TABLE IF NOT EXISTS run_projects (digest TEXT PRIMARY KEY)")
+                # Pending deletions also need routing keys when a backup
+                # predates the entire project and has no owner or project ID.
+                ledger.execute(
+                    "CREATE TABLE IF NOT EXISTS run_purges (owner_digest TEXT NOT NULL, "
+                    "project_id TEXT NOT NULL, PRIMARY KEY(owner_digest, project_id))"
+                )
                 if not binding:
                     conn.execute("INSERT INTO gc_ledger_binding VALUES (1, ?)", (row[0],))
         finally:
@@ -560,6 +586,10 @@ class GeneralStore:
                     raise ChatLimitError("deletion ledger limit reached")
                 ledger.execute("INSERT OR IGNORE INTO deletions VALUES (?, ?)",
                                (self._deletion_digest(owner, kind, object_id), int(time.time())))
+                if kind == "project":
+                    from . import run_store
+
+                    run_store.record_purge(conn, ledger, owner, object_id)
         finally:
             ledger.close()
 
@@ -575,6 +605,7 @@ class GeneralStore:
             ledger = self._ledger()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                from . import run_store
                 from .project_store import ensure_schema
 
                 ensure_schema(conn)
@@ -592,8 +623,10 @@ class GeneralStore:
                             digest = self._deletion_digest(row["owner"], kind, str(key))
                             if ledger.execute("SELECT 1 FROM deletions WHERE digest = ?", (digest,)).fetchone():
                                 if table == "gc_projects":
+                                    run_store.fence_deletion(conn, row["owner"], row["id"], replay=True)
                                     conn.execute("UPDATE threads SET project_id = NULL WHERE owner = ? AND project_id = ?", (row["owner"], row["id"]))
                                 deleted += conn.execute(f"DELETE FROM {table} WHERE owner = ? AND id = ?", (row["owner"], row["id"])).rowcount
+                run_store.replay_purges(conn, ledger)
                 return deleted
             finally:
                 ledger.close()
@@ -652,7 +685,7 @@ class GeneralStore:
                 from .project_store import ensure_schema
 
                 ensure_schema(conn)
-                if not conn.execute("SELECT 1 FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)).fetchone():
+                if self._project_head(conn, owner, project_id) is None:
                     return False
             return conn.execute("UPDATE threads SET project_id = ? WHERE owner = ? AND id = ? AND saved = 1", (project_id, owner, thread_id)).rowcount == 1
 
@@ -686,8 +719,11 @@ class GeneralStore:
             copied_bytes = conn.execute("SELECT COALESCE(sum(length(original)), 0) FROM files WHERE owner = ? AND thread_id = ?", (owner, thread_id)).fetchone()[0]
             if current_bytes + copied_bytes > 100 * 1024 * 1024:
                 raise ChatLimitError("attachment storage limit reached")
+            project_id = row["project_id"]
+            if project_id is not None and self._project_head(conn, owner, project_id) is None:
+                project_id = None
             conn.execute("INSERT INTO threads(id, owner, title, mode, created_at, updated_at, saved, project_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
-                         (new_id, owner, row["title"], row["mode"], now, now, row["project_id"]))
+                         (new_id, owner, row["title"], row["mode"], now, now, project_id))
             conn.execute("INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json) SELECT ?, role, content, sources_json, queries_json, segments_json FROM messages WHERE thread_id = ? AND (? IS NULL OR id <= ?) ORDER BY id", (new_id, thread_id, through_message_id, through_message_id))
             conn.execute("INSERT INTO files(thread_id, owner, name, extracted_text, original, media_type, deletion_key) SELECT ?, owner, name, extracted_text, original, media_type, lower(hex(randomblob(16))) FROM files WHERE owner = ? AND thread_id = ?", (new_id, owner, thread_id))
             if request_key is not None:

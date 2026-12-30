@@ -153,13 +153,16 @@ def launch(response, epoch, user, csrf):
         return asyncio.run(launch_route(response, request, epoch, user, csrf, db))
 
 
-def _identity_database(user_id):
+def _identity_database(user_id, *, without_unixepoch=False):
     from app.models.database import (
         _GENERAL_IDENTITY_DDL,
         migrate_add_general_chat_identities,
     )
 
     conn = sqlite3.connect(":memory:", check_same_thread=False)
+    if without_unixepoch:
+        # Exercise both installation and identity lookup without SQLite 3.38's shortcut.
+        conn.create_function("unixepoch", -1, None)
     conn.executescript("""
         PRAGMA foreign_keys=ON;
         CREATE TABLE users(id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -542,9 +545,11 @@ def test_durable_owner_binding_is_stable_and_never_recovers_a_reused_id():
     from app.general_access import chat_identity
     from app.models.database import migrate_add_general_chat_identities
 
-    with closing(_identity_database(42)) as db, closing(_identity_database(42)) as other:
+    with closing(_identity_database(42, without_unixepoch=True)) as db, closing(_identity_database(42)) as other:
         original = chat_identity(db, 42)
         assert original.legacy_since is not None
+        assert isinstance(original.legacy_since, int)
+        assert db.execute("SELECT typeof(installed_at) FROM general_chat_installation").fetchone() == ("integer",)
         assert chat_identity(other, 42).owner != original.owner
         migrate_add_general_chat_identities(db)
         assert chat_identity(db, 42) == original

@@ -217,7 +217,15 @@ async def test_code_still_passes_private_and_hidden_reasoning_filters(monkeypatc
     assert "$x[0] = '[REDACTED]'" in text
 
 
-def test_prior_code_survives_planning_and_bounded_answer_context():
+def test_prior_code_survives_planning_and_bounded_answer_context(monkeypatch):
+    fixed_now = datetime(2035, 4, 5, 23, 59, 59, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+    monkeypatch.setattr(engine, "datetime", FrozenDateTime)
     code = "```python\n" + "x = items[1]\n" * 500 + "return items[99]\n```"
     history = [{"role": "assistant", "content": code}]
     answer = engine._messages_for_answer("Now do QA on the program.", history, [], [], False)
@@ -225,7 +233,7 @@ def test_prior_code_survives_planning_and_bounded_answer_context():
     assert "not run" in answer[0]["content"].lower()
     plan = engine._messages_for_plan("Check the latest API.", history, [])
     assert "x = items\n" not in plan[1]["content"]
-    assert datetime.now(UTC).date().isoformat() in plan[0]["content"]
+    assert "Today's date (UTC) is 2035-04-05." in plan[0]["content"]
 
 
 @pytest.mark.asyncio

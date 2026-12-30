@@ -53,6 +53,8 @@ def operations(monkeypatch, tmp_path):
             return [{**PROFILE, "qualified": True}]
         if fields["owner"] != owner:
             raise run_client.RunnerUnavailable()
+        if operation == "reserve":
+            return f"{len(starts) + 1:032x}"
         if operation == "get":
             return next(item for item in history if item["id"] == fields["id"])
         if operation == "list":

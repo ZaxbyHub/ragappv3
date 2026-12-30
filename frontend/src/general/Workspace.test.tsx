@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { createRef } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { Workspace, type WorkspaceHandle } from './Workspace'
+import { formatBytes } from './formatBytes'
 import { applyTextEditPreservingNewlines, bytesToBase64, createWorkspaceDiff, decodeText } from './workspaceApi'
 import type { ProjectSnapshot, WorkspaceTransport } from './workspaceApi'
 
@@ -124,7 +125,9 @@ describe('Workspace', () => {
     document.body.appendChild(rail)
     const onUseSelection = vi.fn()
     const view = render(<Workspace transport={transport} open onOpenChange={vi.fn()} projectId="project" onProjectChange={vi.fn()} onSnapshot={vi.fn()} onSessionError={vi.fn()} onUseSelection={onUseSelection} railContainer={rail} />)
-    expect(rail.querySelector('select')).toBeTruthy()
+    const projectSelector = within(rail).getByRole('combobox', { name: 'Choose a project' })
+    expect(within(projectSelector).getByRole('option', { name: 'No project' })).toBeInTheDocument()
+    expect(await within(projectSelector).findByRole('option', { name: 'Research' })).toBeInTheDocument()
     const editor = await screen.findByLabelText('Edit notes.txt') as HTMLTextAreaElement
     editor.setSelectionRange(1, 4)
     fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
@@ -178,7 +181,7 @@ describe('Workspace', () => {
 
     expect(await screen.findByText('Projects 1/3')).toBeTruthy()
     expect(screen.getByText('Files 1/7')).toBeTruthy()
-    expect(screen.getByText('Version 5 B / 2.0 KiB')).toBeTruthy()
+    expect(screen.getByText(`Version 5 B / ${formatBytes(2 * 1024)}`)).toBeTruthy()
     expect(screen.getByText('Revisions 1/9')).toBeTruthy()
   })
 })

@@ -676,7 +676,7 @@ _GENERAL_IDENTITY_DDL = """
 CREATE TABLE IF NOT EXISTS general_chat_installation (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     namespace TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
-    installed_at INTEGER NOT NULL DEFAULT (unixepoch())
+    installed_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
 );
 CREATE TABLE IF NOT EXISTS general_chat_identities (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

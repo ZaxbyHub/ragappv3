@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import hashlib
 import re
-import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -22,11 +20,15 @@ from .config import settings
 from .inference_client import InferenceUnauthorized, InferenceUnavailable
 from .project_store import ProjectStore, RevisionConflict
 from .repair import propose_repair
+from .run_store import owner_digest as _owner
 from .store import ChatLimitError
 
 ID = re.compile(r"^[0-9a-f]{32}$")
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 LIVE_STATES = {"queued", "running", "preview"}
+# One chat worker owns admission. A periodic sweep must not fence a request
+# while that worker is still sending it. Shutdown and deletion take priority.
+_starting: set[str] = set()
 
 
 def _clean(value: Any) -> bool:
@@ -35,7 +37,8 @@ def _clean(value: Any) -> bool:
 
 def _settled(record: dict, run_id: str, project_id: str) -> bool:
     return (record["id"] == run_id and record["project_id"] == project_id
-            and record["state"] not in LIVE_STATES and record["cleanup_verified"] is True)
+            and record["state"] not in LIVE_STATES and record["state"] != "quarantined"
+            and record["cleanup_verified"] is True)
 
 
 class Launch(BaseModel):
@@ -70,17 +73,10 @@ async def run_profiles() -> list[dict[str, Any]]:
 
 
 async def cancel_project_runs(owner: str, project_id: str) -> None:
-    """Atomically fence a project and cancel its runs before deletion."""
+    """Stop individual jobs. Only a committed deletion may fence the project."""
     if not ID.fullmatch(project_id):
         raise ValueError("invalid project ID")
-    store = context.saved_store()
-    rows = await asyncio.to_thread(run_store.fence, store, _owner(owner), project_id)
-    if not rows:
-        return
-    result = await _call("cancel_project", owner=_owner(owner), project_id=project_id)
-    if not _clean(result):
-        raise HTTPException(503, "Run cleanup could not be verified")
-    await asyncio.to_thread(run_store.finish_many, store, _owner(owner), project_id, [row["id"] for row in rows])
+    await _reconcile(context.saved_store(), stop=True, scope=(_owner(owner), project_id))
 
 
 async def purge_deleted_runs() -> None:
@@ -104,14 +100,13 @@ async def purge_deleted_runs() -> None:
 async def cancel_all_runs() -> None:
     """Fence admission and cancel all owned jobs on application shutdown."""
     store = context.saved_store()
-    rows = await asyncio.to_thread(run_store.stop, store)
-    if not rows:
+    if not await asyncio.to_thread(run_store.stop, store):
         return
     result = await _call("cancel_all")
     if not _clean(result):
         raise HTTPException(503, "Run cleanup could not be verified")
-    for row in rows:
-        await asyncio.to_thread(run_store.finish, store, row["id"], row["owner"], row["project_id"])
+    # A clean bulk stop cannot rule out a start still in transit.
+    await _reconcile(store, stop=True)
 
 
 async def resume_runs() -> None:
@@ -121,31 +116,61 @@ async def resume_runs() -> None:
 
 
 async def cancel_expired_runs() -> None:
-    """Cancel active jobs whose originating grants are missing or unavailable."""
-    store = context.saved_store()
-    active = await asyncio.to_thread(run_store.active, store)
-    if not isinstance(active, list) or len(active) > 1000:
-        raise HTTPException(503, "Invalid active run list")
+    """Recover lost start replies as well as cancelling revoked grants."""
+    await _reconcile(context.saved_store(), stop=False)
+
+
+def _valid_intent(row: dict) -> bool:
+    return all(isinstance(row.get(key), str) and pattern.fullmatch(row[key])
+               for key, pattern in (("id", ID), ("project_id", ID),
+                                    ("owner", DIGEST), ("grant_digest", DIGEST)))
+
+
+async def _reconcile(store, *, stop: bool, scope: tuple[str, str] | None = None) -> None:
+    """Reconcile every page independently. Never infer absence from an RPC error."""
     failed = False
-    for item in active:
-        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
-                or not ID.fullmatch(item["id"]) or not isinstance(item.get("owner"), str)
-                or not isinstance(item.get("project_id"), str) or not ID.fullmatch(item["project_id"])
-                or not DIGEST.fullmatch(item["owner"]) or not isinstance(item.get("grant_digest"), str)
-                or not DIGEST.fullmatch(item["grant_digest"])):
+    cursor = ""
+    while page := await asyncio.to_thread(run_store.active, store, cursor, scope):
+        cursor = page[-1]["id"]
+        intents = []
+        for row in page:
+            if not _valid_intent(row):
+                failed = True
+            elif stop or row["id"] not in _starting:
+                intents.append(row)
+        if not intents:
+            continue
+        try:
+            results = await _call("reconcile", intents=intents)
+        except HTTPException:
             failed = True
             continue
-        valid = await _grant_valid(item["grant_digest"], item["owner"])
-        if not valid:
-            try:
-                result = _record(await _call("cancel", owner=item["owner"], id=item["id"]))
-            except HTTPException:
+        if not isinstance(results, list) or len(results) != len(intents):
+            failed = True
+            continue
+        done = []
+        for item, result in zip(intents, results, strict=True):
+            if (not isinstance(result, dict) or set(result) != {"id", "owner", "project_id", "status"}
+                    or any(result[key] != item[key] for key in ("id", "owner", "project_id"))):
                 failed = True
                 continue
-            if not _settled(result, item["id"], item["project_id"]):
+            if result["status"] == "live":
+                if not stop and await _grant_valid(item["grant_digest"], item["owner"]):
+                    continue
+                try:
+                    receipt = _record(await _call("cancel", owner=item["owner"], id=item["id"]))
+                except HTTPException:
+                    failed = True
+                    continue
+                if not _settled(receipt, item["id"], item["project_id"]):
+                    failed = True
+                    continue
+            elif result["status"] not in ("settled", "no_launch"):
                 failed = True
                 continue
-            await asyncio.to_thread(run_store.finish, store, item["id"], item["owner"], item["project_id"])
+            done.append(item)
+        if done:
+            await asyncio.to_thread(run_store.settle, store, done)
     if failed:
         raise HTTPException(503, "Run cleanup could not be verified")
 
@@ -157,10 +182,6 @@ async def _grant_valid(digest: str, owner: str) -> bool:
                 and isinstance(grant[0], str) and _owner(grant[0]) == owner)
     except (OSError, ValueError):
         return False
-
-
-def _owner(owner: str) -> str:
-    return hashlib.sha256(owner.encode("utf-8")).hexdigest()
 
 
 async def _call(operation: str, **kwargs: Any) -> Any:
@@ -342,8 +363,7 @@ def run_router(*, validate_model: Callable[[str], Awaitable[str]] | None = None)
         files = [item for item in saved["files"] if item["path"] in selected]
         if len(files) != len(selected):
             raise HTTPException(400, "File unavailable")
-        run_id = uuid.uuid4().hex
-        root, attempt = run_id, 0
+        parent_root, attempt = None, 0
         if body.repair_of:
             parent = await get(request, owner, body.repair_of)
             if (parent["project_id"] != body.project_id or parent["state"] not in {"failed", "completed"}
@@ -351,14 +371,21 @@ def run_router(*, validate_model: Callable[[str], Awaitable[str]] | None = None)
                     or parent["profile"] != profile or set(parent["paths"]) != selected or parent["attempt"] >= 2):
                 raise HTTPException(409, "Repair requires a changed revision after a failed run")
             await _check_repair_chain(owner, parent)
-            root, attempt = parent["chain_root"], parent["attempt"] + 1
+            parent_root, attempt = parent["chain_root"], parent["attempt"] + 1
         payload = [{**{k: f[k] for k in ("path", "size", "sha256")},
                     "content_base64": base64.b64encode(f["content"]).decode("ascii")} for f in files]
+        # A reservation is short-lived and cannot launch a job by itself. Only
+        # send the snapshot after reauthorization and durable local admission.
+        run_id = await _call("reserve", owner=_owner(owner), project_id=body.project_id, grant_digest=grant_digest)
+        if not isinstance(run_id, str) or not ID.fullmatch(run_id) or run_id in _starting:
+            raise HTTPException(503, "Invalid run reservation")
+        root = parent_root or run_id
         await context.reauthorize(request, owner)
         store = context.saved_store()
-        if not await asyncio.to_thread(run_store.admit, store, run_id, _owner(owner), body.project_id, grant_digest):
-            raise HTTPException(409, "Project deletion is in progress")
+        _starting.add(run_id)
         try:
+            if not await asyncio.to_thread(run_store.admit, store, run_id, _owner(owner), body.project_id, grant_digest):
+                raise HTTPException(409, "Run admission is paused or the project has been deleted")
             raw_result = await _call("start", owner=_owner(owner), id=run_id,
                                      project_id=body.project_id, revision_id=body.revision_id,
                                      manifest_digest=saved["manifest_digest"], profile=profile, files=payload,
@@ -373,6 +400,8 @@ def run_router(*, validate_model: Callable[[str], Awaitable[str]] | None = None)
             if isinstance(exc, run_client.RunnerBusy):
                 raise HTTPException(409, "Another isolated run is already in progress") from exc
             raise HTTPException(409, "Run declined. Check the current project, profile and run limits.") from exc
+        finally:
+            _starting.discard(run_id)
         result = _record(raw_result)
         if (result["id"] != run_id or result["project_id"] != body.project_id
                 or result["revision_id"] != body.revision_id or result["manifest_digest"] != saved["manifest_digest"]

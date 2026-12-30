@@ -124,12 +124,19 @@ def test_legacy_adoption_requires_original_installation_and_keeps_clock(tmp_path
 
 
 def test_deletion_ledger_replays_after_database_restore(tmp_path):
+    import hashlib
+
+    from general_chat import run_store
+
     store = GeneralStore(tmp_path, deletion_ledger_path=tmp_path / "independent" / "deletions.sqlite3")
     thread = store.create_thread("owner", saved=True)
     project = ProjectStore(store).create("owner", "project")
+    owner = hashlib.sha256(b"owner").hexdigest()
+    assert run_store.admit(store, "a" * 32, owner, project["id"], "b" * 64)
     backup_path = tmp_path / "backup.sqlite3"
     with store._connection() as source, sqlite3.connect(backup_path) as backup:
         source.backup(backup)
+    run_store.finish(store, "a" * 32, owner, project["id"])
     assert store.delete_thread("owner", thread["id"])
     assert ProjectStore(store).delete("owner", project["id"])
     with sqlite3.connect(backup_path) as backup, sqlite3.connect(store.db_path) as destination:
@@ -137,6 +144,10 @@ def test_deletion_ledger_replays_after_database_restore(tmp_path):
     assert store.replay_deletions() == 2
     assert store.get_thread("owner", thread["id"]) is None
     assert ProjectStore(store).get_project_revision("owner", project["id"]) is None
+    assert not run_store.admit(store, "c" * 32, owner, project["id"], "b" * 64)
+    assert run_store.pending_purges(store) == []
+    run_store.finish(store, "a" * 32, owner, project["id"])
+    assert run_store.pending_purges(store) == [{"owner": owner, "project_id": project["id"]}]
 
 
 def test_deletions_survive_restoring_a_snapshot_from_before_identity_migration(tmp_path):

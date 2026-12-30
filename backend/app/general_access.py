@@ -31,7 +31,7 @@ class _Grant:
 def chat_identity(db: sqlite3.Connection, user_id: int) -> ChatIdentity | None:
     """Read only the account binding. The isolated service never sees the account row."""
     row = db.execute(
-        "SELECT i.namespace, a.generation, a.legacy, unixepoch(u.created_at), i.installed_at "
+        "SELECT i.namespace, a.generation, a.legacy, CAST(strftime('%s', u.created_at) AS INTEGER), i.installed_at "
         "FROM general_chat_identities AS a JOIN users AS u ON u.id = a.user_id "
         "JOIN general_chat_installation AS i ON i.singleton = 1 "
         "WHERE a.user_id = ? AND u.is_active = 1", (user_id,),

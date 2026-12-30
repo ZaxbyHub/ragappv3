@@ -866,29 +866,41 @@ async def _before_project_delete(owner: str, project_id: str):
         _deleting_projects.discard(key)
 
 
-async def _review_run_grants() -> None:
+async def _recover_runs() -> bool:
+    try:
+        await cancel_all_runs()
+        await resume_runs()
+    except HTTPException:
+        logger.error("General Chat execution disabled until previous job cleanup is verified")
+        return False
+    return True
+
+
+RUN_GRANT_REVIEW_SECONDS = 5
+
+
+async def _review_run_grants(*, recovering: bool = False) -> None:
     while True:
         try:
-            await cancel_expired_runs()
+            if recovering:
+                recovering = not await _recover_runs()
+            else:
+                await cancel_expired_runs()
         except Exception:
             logger.error("General Chat job cancellation awaiting verified cleanup")
         try:
             await purge_deleted_runs()
         except Exception:
             logger.error("General Chat job history deletion awaiting verified cleanup")
-        await asyncio.sleep(5)
+        await asyncio.sleep(RUN_GRANT_REVIEW_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await asyncio.to_thread(_store().replay_deletions)
-    try:
-        await cancel_all_runs()
-        await resume_runs()
-    except HTTPException:
-        logger.error("General Chat execution disabled until previous job cleanup is verified")
+    recovered = await _recover_runs()
     expiry_task = asyncio.create_task(_expire_threads_loop())
-    run_task = asyncio.create_task(_review_run_grants())
+    run_task = asyncio.create_task(_review_run_grants(recovering=not recovered))
     try:
         yield
     finally:

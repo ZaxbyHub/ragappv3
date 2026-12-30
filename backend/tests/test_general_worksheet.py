@@ -76,6 +76,10 @@ def test_parser_routes_bound_input_and_preserve_synthetic_csv() -> None:
         assert client.post("/extract?name=bad.exe", content=b"MZ").status_code == 415
         assert client.post("/extract?name=huge.csv", content=b"x" * (parser.MAX_UPLOAD + 1)).status_code == 413
         payload = {"data": base64.b64encode(b"1,2").decode(), "range": {"cells": "A1:B1", "operation": "sum"}}
+        for invalid in (b"{", b"[]", b"{}", b'{"data":"!"}', b'{"data":"MQ==","range":null}'):
+            rejected = client.post("/calculate?name=small.csv", content=invalid)
+            assert rejected.status_code == 422
+            assert rejected.json() == {"detail": "Invalid calculation request"}
         result = client.post("/calculate?name=small.csv", content=json.dumps(payload))
         assert result.status_code == 200
         assert result.json()["value"] == "3"

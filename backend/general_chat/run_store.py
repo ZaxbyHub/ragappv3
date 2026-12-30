@@ -1,6 +1,19 @@
 """Durable admission intents and project fences for isolated jobs."""
 
+import hashlib
+from contextlib import closing
+
 from .store import GeneralStore
+
+PAGE_SIZE = 100
+
+
+def owner_digest(owner: str) -> str:
+    return hashlib.sha256(owner.encode("utf-8")).hexdigest()
+
+
+def _project_digest(owner_hash: str, project: str) -> str:
+    return GeneralStore._deletion_digest(owner_hash, "run-project", project)
 
 
 def _schema(conn):
@@ -18,30 +31,53 @@ def admit(store: GeneralStore, run_id: str, owner: str, project: str, grant: str
         if (conn.execute("SELECT stopped FROM gc_run_control WHERE id=1").fetchone()[0]
                 or conn.execute("SELECT 1 FROM gc_run_fences WHERE owner=? AND project_id=?", (owner, project)).fetchone()):
             return False
-        conn.execute("INSERT INTO gc_run_intents VALUES (?, ?, ?, ?)", (run_id, owner, project, grant))
+        with closing(store._ledger()) as ledger, ledger:
+            # A launch can already hold a snapshot when the independent
+            # deletion record commits but the local fence rolls back. Check the
+            # durable decision while still holding the controller write lock.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gc_projects'").fetchone():
+                row = conn.execute("SELECT owner FROM gc_projects WHERE id=?", (project,)).fetchone()
+                if row and (owner_digest(row[0]) != owner or store._project_deleted(ledger, row[0], project)):
+                    return False
+            conn.execute("INSERT INTO gc_run_intents VALUES (?, ?, ?, ?)", (run_id, owner, project, grant))
+            # Before sending a start, remember that this project may have receipts.
+            # One digest per project survives restoring an older controller DB.
+            ledger.execute("INSERT OR IGNORE INTO run_projects VALUES (?)", (_project_digest(owner, project),))
         return True
 
 
-def fence(store: GeneralStore, owner: str, project: str) -> list[dict]:
+def fence_deletion(conn, owner: str, project: str, *, replay: bool = False) -> bool:
+    """Called inside the project DELETE transaction, serialized with admit()."""
+    _schema(conn)
+    key = (owner_digest(owner), project)
+    # An independent deletion ledger can survive rollback of the local DB.
+    # Replayed deletions are final. Startup still reconciles restored intents.
+    if not replay and conn.execute("SELECT 1 FROM gc_run_intents WHERE owner=? AND project_id=?", key).fetchone():
+        return False
+    conn.execute("INSERT OR IGNORE INTO gc_run_fences VALUES (?, ?)", key)
+    return True
+
+
+def active(store: GeneralStore, after: str = "", scope: tuple[str, str] | None = None) -> list[dict]:
+    """Keyset pages stay valid when earlier rows are settled during a sweep."""
     with store._connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
         _schema(conn)
-        conn.execute("INSERT OR IGNORE INTO gc_run_fences VALUES (?, ?)", (owner, project))
-        return [dict(row) for row in conn.execute("SELECT * FROM gc_run_intents WHERE owner=? AND project_id=?", (owner, project))]
+        if scope is None:
+            rows = conn.execute("SELECT * FROM gc_run_intents WHERE id>? ORDER BY id LIMIT ?", (after, PAGE_SIZE))
+        else:
+            rows = conn.execute(
+                "SELECT * FROM gc_run_intents WHERE id>? AND owner=? AND project_id=? ORDER BY id LIMIT ?",
+                (after, *scope, PAGE_SIZE),
+            )
+        return [dict(row) for row in rows]
 
 
-def active(store: GeneralStore) -> list[dict]:
-    with store._connection() as conn:
-        _schema(conn)
-        return [dict(row) for row in conn.execute("SELECT * FROM gc_run_intents LIMIT 1001")]
-
-
-def stop(store: GeneralStore) -> list[dict]:
+def stop(store: GeneralStore) -> bool:
     with store._connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _schema(conn)
         conn.execute("UPDATE gc_run_control SET stopped=1 WHERE id=1")
-        return [dict(row) for row in conn.execute("SELECT * FROM gc_run_intents LIMIT 1001")]
+        return conn.execute("SELECT 1 FROM gc_run_intents LIMIT 1").fetchone() is not None
 
 
 def resume(store: GeneralStore) -> bool:
@@ -80,6 +116,42 @@ def finish_many(store: GeneralStore, owner: str, project: str, run_ids: list[str
             conn.execute("INSERT OR IGNORE INTO gc_run_history VALUES (?, ?)", (owner, project))
 
 
+def settle(store: GeneralStore, intents: list[dict]) -> int:
+    """Remember projects that may need supervisor cleanup after deletion."""
+    with store._connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _schema(conn)
+        count = 0
+        for item in intents:
+            removed = conn.execute(
+                "DELETE FROM gc_run_intents WHERE id=:id AND owner=:owner AND project_id=:project_id "
+                "AND grant_digest=:grant_digest", item,
+            )
+            if removed.rowcount:
+                conn.execute("INSERT OR IGNORE INTO gc_run_history VALUES (:owner, :project_id)", item)
+                count += 1
+        return count
+
+
+def record_purge(conn, ledger, owner: str, project: str) -> None:
+    """Share the tombstone transaction. A never-run project needs no supervisor."""
+    key = (owner_digest(owner), project)
+    if ledger.execute("SELECT 1 FROM run_projects WHERE digest=?", (_project_digest(*key),)).fetchone():
+        # The user may be deleting a restored project before its first local run.
+        conn.execute("INSERT OR IGNORE INTO gc_run_history VALUES (?, ?)", key)
+    elif not conn.execute("SELECT 1 FROM gc_run_history WHERE owner=? AND project_id=?", key).fetchone():
+        return
+    ledger.execute("INSERT OR IGNORE INTO run_purges VALUES (?, ?)", key)
+
+
+def replay_purges(conn, ledger) -> None:
+    """Recover cleanup keys that may be newer than every local run table."""
+    _schema(conn)
+    for key in ledger.execute("SELECT owner_digest, project_id FROM run_purges"):
+        conn.execute("INSERT OR IGNORE INTO gc_run_fences VALUES (?, ?)", key)
+        conn.execute("INSERT OR IGNORE INTO gc_run_history VALUES (?, ?)", key)
+
+
 def pending_purges(store: GeneralStore) -> list[dict]:
     """A fence alone is insufficient. Project deletion must have committed."""
     with store._connection() as conn:
@@ -100,15 +172,13 @@ def purged(store: GeneralStore, owner: str, project: str) -> None:
     with store._connection() as conn:
         _schema(conn)
         conn.execute("DELETE FROM gc_run_history WHERE owner=? AND project_id=?", (owner, project))
+        # Only a verified, idempotent forget_project reply reaches this point.
+        # A crash between commits can cause a retry, never a lost cleanup.
+        with closing(store._ledger()) as ledger, ledger:
+            ledger.execute("DELETE FROM run_purges WHERE owner_digest=? AND project_id=?", (owner, project))
+            ledger.execute("DELETE FROM run_projects WHERE digest=?", (_project_digest(owner, project),))
 
 
 def reject_start(store: GeneralStore, run_id: str, owner: str, project: str, grant: str) -> bool:
     """Clear only the exact admission row rejected before a runner job existed."""
-    with store._connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        _schema(conn)
-        cursor = conn.execute(
-            "DELETE FROM gc_run_intents WHERE id=? AND owner=? AND project_id=? AND grant_digest=?",
-            (run_id, owner, project, grant),
-        )
-        return cursor.rowcount == 1
+    return settle(store, [{"id": run_id, "owner": owner, "project_id": project, "grant_digest": grant}]) == 1

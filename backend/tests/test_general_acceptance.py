@@ -168,6 +168,33 @@ def test_fixture_validation_and_replay_are_explicitly_non_acceptance():
     assert replay["news"]["expected_at_cutoff"]["excluded"] == ["after", "retro"]
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid_reference"),
+    [("source_case", "C99"), ("source_cases", ["R01", "C99"])],
+)
+def test_fixture_validation_rejects_unresolved_source_case_references(monkeypatch, field, invalid_reference):
+    news, journey, literal_index = acceptance.load_fixtures()
+    journey["steps"][0 if field == "source_case" else 1][field] = invalid_reference
+    monkeypatch.setattr(acceptance, "load_fixtures", lambda: (news, journey, literal_index))
+
+    with pytest.raises(acceptance.FixtureError, match="unknown source case"):
+        acceptance.validate_fixtures()
+
+
+def test_fixture_validation_rejects_unresolved_expected_fixture(monkeypatch):
+    news, journey, literal_index = acceptance.load_fixtures()
+    monkeypatch.setattr(acceptance, "load_fixtures", lambda: (news, journey, literal_index))
+
+    step = journey["steps"][1]
+    for wrong in ("missing.json", "literal-index.json", "journey.json"):
+        step["expected_fixture"] = wrong
+        with pytest.raises(acceptance.FixtureError, match="unknown expected fixture"):
+            acceptance.validate_fixtures()
+    del step["expected_fixture"]
+    with pytest.raises(acceptance.FixtureError, match="unknown expected fixture"):
+        acceptance.validate_fixtures()
+
+
 def test_scorecard_requires_each_mode_and_never_auto_approves():
     report = acceptance.score_receipts(_passing_batch(), _frozen_rubric())
 

@@ -7,9 +7,11 @@ import hashlib
 import json
 import time
 import uuid
+from contextlib import closing
 from pathlib import PurePosixPath
 from typing import Any
 
+from . import run_store
 from .store import ChatLimitError, GeneralStore
 
 MAX_PROJECTS = 20
@@ -103,12 +105,17 @@ class ProjectStore:
     def list(self, owner: str) -> list[dict[str, Any]]:
         with self.store._connection() as conn:
             ensure_schema(conn)
-            return [dict(row) for row in conn.execute("SELECT id, name, head, created_at FROM gc_projects WHERE owner = ? ORDER BY created_at DESC, id", (owner,))]
+            rows = conn.execute(
+                "SELECT id, name, head, created_at FROM gc_projects WHERE owner = ? ORDER BY created_at DESC, id",
+                (owner,),
+            ).fetchall()
+            with closing(self.store._ledger()) as ledger:
+                return [dict(row) for row in rows if not self.store._project_deleted(ledger, owner, row["id"])]
 
     def revisions(self, owner: str, project_id: str) -> list[dict[str, Any]] | None:
         with self.store._connection() as conn:
             ensure_schema(conn)
-            if not conn.execute("SELECT 1 FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)).fetchone():
+            if self.store._project_head(conn, owner, project_id) is None:
                 return None
             return [dict(row) for row in conn.execute("SELECT id, parent, digest, created_at FROM gc_revisions WHERE project_id = ? ORDER BY rowid DESC", (project_id,))]
 
@@ -118,7 +125,7 @@ class ProjectStore:
         """Read paths once per revision without decoding project files for every poll."""
         with self.store._connection() as conn:
             ensure_schema(conn)
-            if not conn.execute("SELECT 1 FROM gc_projects WHERE owner=? AND id=?", (owner, project_id)).fetchone():
+            if self.store._project_head(conn, owner, project_id) is None:
                 return None
             rows = conn.execute(
                 """SELECT r.id, r.digest,
@@ -141,7 +148,7 @@ class ProjectStore:
                    WHERE p.owner = ? AND p.id = ? AND r.id = COALESCE(?, p.head)""",
                 (owner, project_id, revision_id),
             ).fetchone()
-            if row is None:
+            if row is None or self.store._project_head(conn, owner, project_id) is None:
                 return None
             manifest = json.loads(row["manifest"])
             if include_name:
@@ -160,7 +167,7 @@ class ProjectStore:
         with self.store._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             ensure_schema(conn)
-            project = conn.execute("SELECT head FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)).fetchone()
+            project = self.store._project_head(conn, owner, project_id)
             if project is None:
                 return None
             prior = conn.execute("SELECT fingerprint, revision_id FROM gc_revision_requests WHERE project_id = ? AND request_key = ?", (project_id, request_key)).fetchone()
@@ -187,7 +194,7 @@ class ProjectStore:
     def project_thread_ids(self, owner: str, project_id: str) -> list[str]:
         with self.store._connection() as conn:
             ensure_schema(conn)
-            if not conn.execute("SELECT 1 FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)).fetchone():
+            if self.store._project_head(conn, owner, project_id) is None:
                 return []
             return [row[0] for row in conn.execute("SELECT id FROM threads WHERE owner = ? AND project_id = ?", (owner, project_id))]
 
@@ -202,7 +209,7 @@ class ProjectStore:
             conn.execute("BEGIN IMMEDIATE")
             ensure_schema(conn)
             self.store._expire_threads(conn, int(time.time()))
-            project = conn.execute("SELECT head FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)).fetchone()
+            project = self.store._project_head(conn, owner, project_id)
             if project is None:
                 return None
             prior = conn.execute("SELECT fingerprint, revision_id FROM gc_revision_requests WHERE project_id = ? AND request_key = ?", (project_id, request_key)).fetchone()
@@ -239,6 +246,12 @@ class ProjectStore:
             ensure_schema(conn)
             result = conn.execute("DELETE FROM gc_projects WHERE owner = ? AND id = ?", (owner, project_id)).rowcount
             if result:
-                self.store._record_deletion(conn, owner, "project", project_id)
+                # A launch can win after cancellation, before this transaction.
+                # Roll the DELETE back in that case, before writing the ledger.
+                if not run_store.fence_deletion(conn, owner, project_id):
+                    raise RevisionConflict("A run started during deletion. Stop the run and retry.")
                 conn.execute("UPDATE threads SET project_id = NULL WHERE owner = ? AND project_id = ?", (owner, project_id))
+                # Save the durable decision only after local validation and
+                # thread updates succeed. Replay completes an interrupted commit.
+                self.store._record_deletion(conn, owner, "project", project_id)
             return result == 1

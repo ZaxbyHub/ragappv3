@@ -13,9 +13,9 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,101 worker identities for #1546 from Windows/Linux artifacts 18189111029/18181641288.
-# 368 additions and three replacements. Membership only, never a skip approval.
-MEMBERSHIP = "5e5fcffbe109b2c4df4da0431e32811b342fd4d0dc037b49b42fe9c2e191dbef"
+# 16,121 worker identities for #1546. Preserve matching Windows/Linux artifacts
+# 18210173757/18205466263 and add 20 feedback regressions. No skip approval.
+MEMBERSHIP = "40e1a547043e366f5912fff89650a39fa7dec4a47ca3187ffafed27a8c8ab0ce"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
