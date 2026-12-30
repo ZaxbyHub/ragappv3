@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,285 identities for #1544. Linux receipt 18156318754 adds the DocumentTable
-# accessibility regression to the previous 4,284 identities with no removals.
-MEMBERSHIP = "2fe0fdfd9322f8ec5def52c61b5db64689a32961611b21778e1e502963a72a9d"
+# 4,349 identities across 664 files. Preserve matching Windows/Linux
+# artifacts 18205988110/18203014665 and add nine #1546 regressions.
+MEMBERSHIP = "8436653e02a19a0e6c15d26e16b637fc978f2c4ef65c38d4e0340fdd3a61beb1"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

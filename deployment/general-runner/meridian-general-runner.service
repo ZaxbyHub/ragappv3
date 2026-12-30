@@ -1,0 +1,47 @@
+[Unit]
+Description=Meridian isolated local guest supervisor
+After=local-fs.target
+
+[Service]
+Type=simple
+User=meridian-runner
+Group=meridian-runner-wire
+SupplementaryGroups=kvm
+WorkingDirectory=/opt/meridian-runner
+EnvironmentFile=/etc/meridian/general-runner.env
+ExecStart=/usr/bin/python3 -EsB -m general_runner --config /etc/meridian/general-runner.json --state-dir /var/lib/meridian-general-runner --socket /run/meridian-general-runner/runner.sock --client-uid ${MERIDIAN_CHAT_UID}
+RuntimeDirectory=meridian-general-runner
+RuntimeDirectoryMode=0750
+StateDirectory=meridian-general-runner
+StateDirectoryMode=0700
+UMask=0077
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/run/docker.sock -/run/containerd -/run/dbus
+PrivateTmp=true
+PrivateIPC=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitCORE=0
+Delegate=no
+CPUQuota=200%
+MemoryMax=3G
+MemorySwapMax=0
+TasksMax=96
+KillMode=control-group
+SendSIGKILL=yes
+TimeoutStopSec=10
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

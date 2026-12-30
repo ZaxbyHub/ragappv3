@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from app.config import settings
 from app.general_access import broker_available, resolve_grant
+from general_chat.protocol import body_limit, multipart, response_kind, supported
 
 router = APIRouter(prefix="/general", include_in_schema=False)
 logger = logging.getLogger(__name__)
@@ -23,12 +24,6 @@ _SAFE = {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
     "Referrer-Policy": "no-referrer",
     "X-Accel-Buffering": "no",
-}
-_THREAD = r"threads/[0-9a-f]{32}"
-_OPERATIONS = {
-    "GET": re.compile(rf"config|threads|{_THREAD}"),
-    "POST": re.compile(rf"threads|{_THREAD}/(?:files|mode|plan|turn)"),
-    "DELETE": re.compile(rf"{_THREAD}(?:/files/[1-9][0-9]{{0,18}})?"),
 }
 
 
@@ -89,10 +84,8 @@ class _Relay(Response):
                     headers=self.upstream_headers, content=self.body,
                 ) as result:
                     # No upstream cookies, redirects, HTML, or response header passthrough.
-                    kind = "application/x-ndjson" if (
-                        self.path.endswith("/turn") and result.status_code == 200
-                    ) else "application/json"
-                    if (result.status_code not in {200, 400, 401, 403, 404, 409, 413, 415, 422, 429, 503}
+                    kind = response_kind(self.path, result.status_code)
+                    if (result.status_code not in {200, 400, 401, 403, 404, 408, 409, 413, 415, 422, 429, 503}
                             or result.headers.get("content-type", "").split(";")[0] != kind
                             or result.headers.get("content-encoding", "identity") != "identity"):
                         raise ValueError("Unexpected chat response")
@@ -109,8 +102,11 @@ class _Relay(Response):
                             logger.warning("General Chat relay stream failed")
                             raise RuntimeError("General Chat relay stream failed") from None
 
+                    headers = dict(_SAFE)
+                    if kind in ("application/zip", "application/octet-stream"):
+                        headers["Content-Disposition"] = "attachment"
                     response = StreamingResponse(
-                        bounded(), status_code=result.status_code, headers=_SAFE, media_type=kind,
+                        bounded(), status_code=result.status_code, headers=headers, media_type=kind,
                     )
                     started = True
                     await response(scope, receive, send)
@@ -126,7 +122,7 @@ class _Relay(Response):
 @router.api_route("/{path:path}", methods=["GET", "POST", "DELETE"])
 async def relay(path: str, request: Request):
     if (not embedded() or not settings.users_enabled or not settings.general_chat_enabled
-            or len(path) > 96 or not _OPERATIONS[request.method].fullmatch(path)
+            or not supported(request.method, path)
             or request.url.query):
         raise HTTPException(404, "Unknown chat operation")
     if not broker_available():
@@ -140,10 +136,12 @@ async def relay(path: str, request: Request):
     ) is None:
         raise HTTPException(401, "Reopen General Chat")
     headers = {"authorization": auth, "accept-encoding": "identity"}
+    if request.headers.get("x-general-temporary") == "1":
+        headers["x-general-temporary"] = "1"
     body = bytearray()
     if request.method == "POST":
-        upload = path.endswith("/files")
-        limit = 6 * 1024 * 1024 if upload else 512 * 1024
+        upload = multipart(path)
+        limit = body_limit(path)
         length = request.headers.get("content-length", "")
         if not re.fullmatch(r"[0-9]{1,9}", length) or int(length) > limit:
             raise HTTPException(413, "Invalid request size")

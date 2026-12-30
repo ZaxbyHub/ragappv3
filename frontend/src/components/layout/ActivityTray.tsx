@@ -123,7 +123,7 @@ function readCollapsedPreference(): boolean | null {
  * (#1256 U-01): an expanded panel covers most of a phone screen. */
 const MOBILE_DEFAULT_COLLAPSED_BELOW = 768;
 
-export function ActivityTray() {
+export function ActivityTray({ placement = "overlay" }: { placement?: "overlay" | "dock" }) {
   const { rows, loading, refresh } = useActivityJobs();
   const [collapsed, setCollapsed] = useState(() => {
     const stored = readCollapsedPreference();
@@ -151,6 +151,7 @@ export function ActivityTray() {
   // reappears in place when the sheet closes. The user's collapsed state is
   // neither changed nor persisted. `=== true` tolerates partial store mocks.
   const behindSheet = useChatShellStore((s) => s.evidenceSheetOpen) === true;
+  const docked = placement === "dock";
   const activeCount = rows.filter((r) => !r.terminal).length;
   const completedGroups = completedUploadGroups(rows);
   // Row-keyed in-flight marker: the clicked action's button is disabled
@@ -354,7 +355,8 @@ export function ActivityTray() {
   }, [rows]);
 
   return (
-    // Stacked ABOVE the upload indicator on both breakpoints: the indicator
+    // Floating mode is stacked ABOVE the upload indicator on both breakpoints:
+    // the indicator
     // is `bottom-20 right-4 z-50` on mobile and `md:bottom-4` on desktop, so
     // the tray's previous `bottom-20` anchor sat exactly under it and the
     // upload card painted over the tray's only affordance (PRR-027 /
@@ -389,6 +391,9 @@ export function ActivityTray() {
     // neither keep the #1158 anchors.
     // While the below-lg evidence sheet is open (`behindSheet`) the anchor is
     // the plain floor with no clearance term, behind the sheet.
+    // Dock mode skips viewport anchors and stays in PageShell's flex flow.
+    // Its scroll area is capped by the viewport so a long job list remains
+    // compact while keeping the Activity controls available.
     // A labelled <section> carries the region landmark role implicitly —
     // AC1's `getByRole("region", { name: /activity/i })` resolves against
     // the implicit role (jsx-a11y forbids the explicit attribute).
@@ -396,7 +401,9 @@ export function ActivityTray() {
       ref={sectionRef}
       aria-label="Activity"
       className={
-        behindSheet
+        docked
+          ? "relative w-full min-w-0 shrink-0 border-t bg-background"
+          : behindSheet
           ? "fixed bottom-40 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] md:bottom-54"
           : collapsed
             ? "fixed right-4 z-40 w-80 max-w-[calc(100vw-2rem)] bottom-[max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-6.5rem))] md:bottom-[max(13.5rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-6.5rem))]"
@@ -433,7 +440,10 @@ export function ActivityTray() {
         }
       }}
     >
-      <div className="rounded-lg border bg-background/95 shadow-lg backdrop-blur">
+      <div className={docked
+        ? "grid grid-cols-[minmax(0,1fr)_auto] items-center"
+        : "rounded-lg border bg-background/95 shadow-lg backdrop-blur"}
+      >
         <button
           type="button"
           aria-expanded={!collapsed}
@@ -464,11 +474,17 @@ export function ActivityTray() {
             : `${activeCount} active background job${activeCount === 1 ? "" : "s"}`}
         </span>
         {!collapsed && (
-          <div className="flex items-center justify-end border-t px-3 py-1">
+          <div className={docked
+            ? "flex items-center justify-end px-3"
+            : "flex items-center justify-end border-t px-3 py-1"}
+          >
             <button
               type="button"
-              onClick={() => setCollapsedByUser(true)}
-              className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => {
+                sectionRef.current?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus();
+                setCollapsedByUser(true);
+              }}
+              className="flex min-h-6 items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
             >
               <ChevronDown className="h-3 w-3" aria-hidden="true" />
               Hide
@@ -476,7 +492,7 @@ export function ActivityTray() {
           </div>
         )}
         {!collapsed && rows.length > 0 && (
-          // #1256: the list keeps its 18rem cap but never grows past the
+          // Floating mode keeps its 18rem cap but never grows past the
           // space above the anchor (the same expression the section's
           // `bottom` uses, per breakpoint) minus 5rem for the header/Hide
           // rows and 4rem for the chat header, so the whole panel fits
@@ -492,7 +508,8 @@ export function ActivityTray() {
           // sync with ChatShell's SheetContent peek and <main> padding
           // (ActivityTray.mobileDefault.test.tsx fails when they differ). At the 85vh snap the panel
           // is covered either way.
-          // tabIndex: the clamp can make the list scroll, and kms/reindex
+          // Dock mode uses its own compact viewport-relative cap. tabIndex:
+          // either cap can make the list scroll, and kms/reindex
           // rows carry no buttons, so the region must be focusable itself
           // (axe scrollable-region-focusable). The list only renders with
           // rows, so the tab stop is unconditional.
@@ -531,7 +548,9 @@ export function ActivityTray() {
               pendingBlurIdsRef.current.add(id);
             }}
             className={
-              behindSheet
+              docked
+                ? "col-span-2 min-w-0 max-h-[min(22dvh,7rem)] overflow-y-auto border-t px-3 py-2 md:max-h-[min(25dvh,12rem)]"
+                : behindSheet
                 ? "max-h-[clamp(0px,calc(45vh-15.5rem),18rem)] md:max-h-[clamp(0px,calc(45vh-19rem),18rem)] overflow-y-auto px-3 py-2"
                 : "max-h-[clamp(0px,calc(100dvh-max(10rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] md:max-h-[clamp(0px,calc(100dvh-max(13.5rem,min(max(var(--composer-clearance,0px),var(--documents-clearance,0px)),100dvh-9rem))-5rem-min(4rem,var(--composer-clearance,0px))),18rem)] overflow-y-auto px-3 py-2"
             }

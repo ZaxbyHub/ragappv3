@@ -531,7 +531,23 @@ class TestAuthRoutes(unittest.TestCase):
             self.assertEqual(issued.json()["origin"], "")
             grant = issued.json()["token"]
             digest = hashlib.sha256(grant.encode()).digest()
-            self.assertEqual(resolve_grant(digest), (str(signed["user"]["id"]), ""))
+            conn = self.test_pool.get_connection()
+            try:
+                identity = conn.execute(
+                    "SELECT i.namespace, a.generation, a.legacy "
+                    "FROM general_chat_installation AS i "
+                    "JOIN general_chat_identities AS a ON i.singleton = 1 "
+                    "WHERE a.user_id = ?",
+                    (signed["user"]["id"],),
+                ).fetchone()
+            finally:
+                self.test_pool.release_connection(conn)
+            self.assertIsNotNone(identity)
+            namespace, account_generation, legacy = identity
+            self.assertEqual(legacy, 0)
+            owner = f"{namespace}.{account_generation}"
+            self.assertRegex(owner, r"^[0-9a-f]{32}\.[0-9a-f]{32}$")
+            self.assertEqual(resolve_grant(digest), (owner, ""))
             data_url = prefix + "/general/threads"
             self.assertEqual(browser.get(data_url, headers=headers).status_code, 401)
             scoped = {"Authorization": "Bearer " + grant}

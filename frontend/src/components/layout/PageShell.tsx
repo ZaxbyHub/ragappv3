@@ -63,7 +63,8 @@ export function PageShell({ children, activeItem, onItemSelect, healthStatus }: 
   // General Chat and /chat with an optional session ID stay full-bleed. The canvas route
   // (/chat/:sessionId/canvas/:artifactUid) is a regular scrolling page, so the
   // match is anchored to at most one trailing segment (issue #776/UI-R4-05).
-  const isChat = activeItem === "generalChat" || /^\/chat(\/[^/]+)?\/*$/.test(location.pathname);
+  const isGeneralChat = activeItem === "generalChat";
+  const isChat = isGeneralChat || /^\/chat(\/[^/]+)?\/*$/.test(location.pathname);
 
   // Suppress translate when user prefers reduced motion; keep a brief opacity
   // cross-fade so the page transition still has perceptible feedback.
@@ -107,7 +108,11 @@ export function PageShell({ children, activeItem, onItemSelect, healthStatus }: 
       <main
         id="main-content"
         tabIndex={-1}
-        className="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden"
+        className={
+          isGeneralChat
+            ? "flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden pb-20 md:pb-0"
+            : "flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden"
+        }
       >
         {activeItem !== "generalChat" && chatConfigured === false && (
           <UnconfiguredChatBanner chatConfigured={false} />
@@ -116,12 +121,19 @@ export function PageShell({ children, activeItem, onItemSelect, healthStatus }: 
             the user lands after Setup finishes, self-hiding when complete or
             dismissed. Renders null while pending/failed (fail-open). */}
         <FirstRunChecklist />
-        {/* Issue #776 (UI-R1-01, UI-R3-07): the chat branch clears the fixed
-            mobile bottom nav (measured ~61-65px + safe-area inset; 80px also
-            covers ChatShell's own safe-area spacer) below md; the non-chat
-            branch caps the content measure so `mx-auto` actually centers wide
-            screens. Desktop chat keeps its exact edge-to-edge layout (md:pb-0). */}
-        <div className={isChat ? "flex-1 min-h-0 overflow-hidden pb-20 md:pb-0" : "flex-1 min-h-0 p-6 lg:p-8 overflow-auto pb-20 md:pb-6 max-w-[1536px] mx-auto w-full"}>
+        {/* Issue #776 (UI-R1-01, UI-R3-07): chat clears the fixed mobile bottom
+            nav below md; General Chat reserves that space on <main> so its
+            in-flow Activity dock stays above the nav. The non-chat branch caps
+            the content measure so `mx-auto` actually centers wide screens. */}
+        <div
+          className={
+            isGeneralChat
+              ? "flex-1 min-h-0 overflow-hidden"
+              : isChat
+                ? "flex-1 min-h-0 overflow-hidden pb-20 md:pb-0"
+                : "flex-1 min-h-0 p-6 lg:p-8 overflow-auto pb-20 md:pb-6 max-w-[1536px] mx-auto w-full"
+          }
+        >
           {/* Issue #779 (UI-R2-06): route-scoped containment. The only
               other boundary wraps the whole router (App.tsx), so a page
               render error used to unmount navigation entirely and its
@@ -154,16 +166,13 @@ export function PageShell({ children, activeItem, onItemSelect, healthStatus }: 
             </AnimatePresence>
           </ErrorBoundary>
         </div>
+        {/* One shell-owned Activity tray stays mounted across routes. */}
+        <ActivityTray placement={isGeneralChat ? "dock" : "overlay"} />
       </main>
 
       {/* Global Upload Indicator - Shows on all pages */}
       <UploadIndicator />
 
-      {/* Issue #784: shell-level Activity tray — every family's server-side
-          background jobs, visible from any route. Additive alongside the
-          upload indicator (which tracks this tab's in-flight HTTP uploads,
-          a different concern from server-side job state). */}
-      <ActivityTray />
     </div>
   );
 }

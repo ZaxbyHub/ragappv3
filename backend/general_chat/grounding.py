@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from .answer_text import without_inline_code
 from .research import FetchedPage
 
 _MAX_BUFFER = 4096
@@ -200,7 +201,9 @@ class GroundingFilter:
             return sentence
         if re.fullmatch(r"\|[\s:|\-]+\|?", stripped):
             return sentence
-        cited = {int(i) for i in _MARKER.findall(sentence)}
+        # An index such as `rows[1]` must not select the first source as
+        # evidence. Keep validating the surrounding claim, including its dates.
+        cited = {int(i) for i in _MARKER.findall(without_inline_code(sentence))}
         passages = [self._passages[i] for i in cited if i in self._passages]
         raw_passages = [self._raw_passages[i] for i in cited if i in self._raw_passages]
         if not cited:

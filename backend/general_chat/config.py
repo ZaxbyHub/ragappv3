@@ -49,6 +49,10 @@ def _optional_choice(name: str, choices: set[str]) -> str | None:
 @dataclass
 class Config:
     data_dir: Path = Path(os.getenv("GENERAL_CHAT_DATA", "/var/lib/general-chat"))
+    deletion_ledger_path: Path | None = (
+        Path(os.environ["GENERAL_CHAT_DELETION_LEDGER"])
+        if os.getenv("GENERAL_CHAT_DELETION_LEDGER") else None
+    )
     static_dir: Path = Path(os.getenv("GENERAL_CHAT_STATIC", "/app/static"))
     grant_dir: Path = Path(os.getenv("GENERAL_CHAT_GRANTS", "/run/grants"))
     model_url: str = _standalone_model_value("GENERAL_CHAT_MODEL_URL")

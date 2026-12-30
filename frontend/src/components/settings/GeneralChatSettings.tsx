@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { testDonsetchConnection } from "@/lib/api";
+import { probeDonsetchPublicAccess, testDonsetchConnection } from "@/lib/api";
 import type { SettingsFormData } from "@/stores/useSettingsStore";
 
 interface Props {
@@ -40,11 +40,23 @@ export function GeneralChatSettings({
   saving,
 }: Props) {
   const [testingConnection, setTestingConnection] = useState(false);
+  const [probingPublicAccess, setProbingPublicAccess] = useState(false);
   const [connectionFeedback, setConnectionFeedback] =
     useState<ConnectionFeedback | null>(null);
+  const [publicProbeFeedback, setPublicProbeFeedback] =
+    useState<ConnectionFeedback | null>(null);
+  const requestEpoch = useRef(0);
+  const busy = testingConnection || probingPublicAccess;
 
   useEffect(() => {
+    const epoch = ++requestEpoch.current;
+    setTestingConnection(false);
+    setProbingPublicAccess(false);
     setConnectionFeedback(null);
+    setPublicProbeFeedback(null);
+    return () => {
+      if (requestEpoch.current === epoch) requestEpoch.current += 1;
+    };
   }, [
     embeddedMode,
     formData.donsetch_url,
@@ -55,25 +67,51 @@ export function GeneralChatSettings({
   ]);
 
   const handleTestSavedConnection = async () => {
+    const epoch = requestEpoch.current;
     setTestingConnection(true);
     setConnectionFeedback(null);
     try {
       const result = await testDonsetchConnection();
+      if (epoch !== requestEpoch.current) return;
       setConnectionFeedback(
         result.ok
-          ? { kind: "success", message: "Saved connection succeeded." }
+          ? { kind: "success", message: "Saved endpoint connection succeeded." }
           : {
               kind: "error",
-              message: "Saved connection failed.",
+              message: "Saved endpoint connection failed.",
             },
       );
     } catch {
+      if (epoch !== requestEpoch.current) return;
       setConnectionFeedback({
         kind: "error",
         message: "Could not test the saved connection.",
       });
     } finally {
-      setTestingConnection(false);
+      if (epoch === requestEpoch.current) setTestingConnection(false);
+    }
+  };
+
+  const handleProbePublicAccess = async () => {
+    const epoch = requestEpoch.current;
+    setProbingPublicAccess(true);
+    setPublicProbeFeedback(null);
+    try {
+      const result = await probeDonsetchPublicAccess();
+      if (epoch !== requestEpoch.current) return;
+      setPublicProbeFeedback(
+        result.ok
+          ? { kind: "success", message: "Public search and page read succeeded." }
+          : { kind: "error", message: "Public search and page read failed." },
+      );
+    } catch {
+      if (epoch !== requestEpoch.current) return;
+      setPublicProbeFeedback({
+        kind: "error",
+        message: "Could not complete the public search and page read probe.",
+      });
+    } finally {
+      if (epoch === requestEpoch.current) setProbingPublicAccess(false);
     }
   };
 
@@ -85,8 +123,9 @@ export function GeneralChatSettings({
           Make General Chat available to signed-in users. The existing-site deployment adds it to
           Meridian navigation. The standalone deployment opens it from Chat. Changing these
           settings ends active General Chat sessions. Inside Meridian, General Chat uses the
-          Thinking and Instant modes configured in Settings → Models. The selected provider
-          receives messages and file excerpts even when web research is off. Auto mode is the
+          Thinking and Instant modes configured in Settings → Models. Only local model endpoints
+          are supported. The selected local model receives messages and file excerpts even when
+          web research is off. Auto mode is the
           default when a Donsetch endpoint is configured.
         </CardDescription>
       </CardHeader>
@@ -95,7 +134,7 @@ export function GeneralChatSettings({
           <Checkbox
             id="general-enabled"
             checked={formData.general_chat_enabled}
-            disabled={saving || testingConnection}
+            disabled={saving || busy}
             onCheckedChange={(value) => onChange("general_chat_enabled", value === true)}
           />
           <Label htmlFor="general-enabled">Enable General Chat</Label>
@@ -109,7 +148,7 @@ export function GeneralChatSettings({
             placeholder="https://research.example.org/mcp"
             value={formData.donsetch_url ?? ""}
             aria-describedby="donsetch-help"
-            disabled={saving || testingConnection}
+            disabled={saving || busy}
             onChange={(event) => {
               const nextUrl = event.target.value.trim();
               if (nextUrl !== formData.donsetch_url) {
@@ -137,7 +176,7 @@ export function GeneralChatSettings({
                 id="donsetch-api-key"
                 type="password"
                 autoComplete="new-password"
-                disabled={saving || testingConnection || !formData.donsetch_url}
+                disabled={saving || busy || !formData.donsetch_url}
                 placeholder={
                   hasSavedDonsetchApiKey
                     ? "Saved key, enter a replacement"
@@ -164,7 +203,7 @@ export function GeneralChatSettings({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={saving || testingConnection}
+                    disabled={saving || busy}
                     onClick={() =>
                       onDonsetchApiKeyDraftChange(
                         donsetchApiKeyDraft === "" ? null : "",
@@ -178,16 +217,21 @@ export function GeneralChatSettings({
             </div>
 
             <div className="space-y-2">
+              <p className="text-sm text-muted-foreground">
+                Model-only chat uses the provider configured in Settings → Models and works
+                independently of Web research.
+              </p>
               <Button
                 type="button"
                 variant="outline"
-                disabled={saving || !canTestSavedConnection || testingConnection}
+                disabled={saving || !canTestSavedConnection || busy}
                 onClick={() => void handleTestSavedConnection()}
               >
-                {testingConnection ? "Testing connection…" : "Test connection"}
+                {testingConnection ? "Checking saved connection…" : "Check saved connection"}
               </Button>
               <p className="text-sm text-muted-foreground">
-                Save and enable General Chat first. This test uses the saved endpoint and key.
+                Uses the saved endpoint and key to check connectivity. It does not search or read
+                public pages.
               </p>
               {connectionFeedback && (
                 <p
@@ -200,6 +244,33 @@ export function GeneralChatSettings({
                   }
                 >
                   {connectionFeedback.message}
+                </p>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                disabled={saving || !canTestSavedConnection || busy}
+                onClick={() => void handleProbePublicAccess()}
+              >
+                {probingPublicAccess
+                  ? "Checking public search and page read…"
+                  : "Check public search and page read"}
+              </Button>
+              <p className="text-sm text-muted-foreground">
+                Admin initiated. Runs one real public search and reads a result using the saved
+                endpoint and key. Save and enable General Chat first.
+              </p>
+              {publicProbeFeedback && (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  className={
+                    publicProbeFeedback.kind === "error"
+                      ? "text-sm text-destructive"
+                      : "text-sm text-muted-foreground"
+                  }
+                >
+                  {publicProbeFeedback.message}
                 </p>
               )}
             </div>

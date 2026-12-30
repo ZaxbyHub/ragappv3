@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -20,14 +20,45 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import readiness as _readiness
-from .auth import AuthorizationUnavailable, current_user
+from .auth import AuthorizationUnavailable, current_user, read_grant
 from .boundary import ChatBoundary
 from .config import settings
+from .context import (
+    attach_project,
+    reauthorize,
+    request_store,
+    saved_store,
+    web_preference,
+)
 from .engine import make_plan, run_turn
-from .files import save_attachment
+from .files import MAX_FILE_BYTES, MAX_FILES_PER_THREAD, save_attachment
 from .inference_client import InferenceUnauthorized, InferenceUnavailable
+from .media_router import router as media_router
+from .project_store import (
+    MAX_BYTES,
+    MAX_FILES,
+    MAX_PROJECTS,
+    MAX_REVISIONS,
+    ProjectStore,
+)
 from .readiness import chat_ready, embedded, web_ready
-from .store import ChatLimitError, GeneralStore
+from .run_router import (
+    cancel_all_runs,
+    cancel_expired_runs,
+    cancel_project_runs,
+    purge_deleted_runs,
+    resume_runs,
+    run_router,
+)
+from .segments import build_message_segments, stable_source_id
+from .store import (
+    MAX_MESSAGES_PER_THREAD,
+    MAX_THREADS_PER_OWNER,
+    ChatLimitError,
+    GeneralStore,
+)
+from .turns import TurnTrace, prior_turn, turn_fingerprint
+from .workspace_router import workspace_router
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +74,16 @@ router = APIRouter(prefix="/api/general")
 class _TurnSession:
     task: asyncio.Task[Any] | None = None
     cancelled: bool = False
+    public: bool = False
+    project_id: str | None = None
 
 
 _active_turns: dict[tuple[str, str], _TurnSession] = {}
 _active_turns_lock = asyncio.Lock()
 _deleting: set[tuple[str, str]] = set()
 _pending_writes: dict[tuple[str, str], set[asyncio.Task]] = {}
+_deleting_projects: set[tuple[str, str]] = set()
+_blocking_web: set[str] = set()
 
 
 async def _append(store: GeneralStore, owner: str, thread_id: str, *args, **kwargs):
@@ -117,11 +152,46 @@ async def _delete_record(operation, owner: str, thread_id: str, *args):
     return result
 
 
-class PlanRequest(BaseModel):
+class ThreadCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
+class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str = Field(min_length=1, max_length=512)
+    start_line: int = Field(alias="startLine", ge=1, le=1_000_000)
+    end_line: int = Field(alias="endLine", ge=1, le=1_000_000)
+    text: str = Field(min_length=1, max_length=50_000)
+
+
+class ChatInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
     model: str = Field(min_length=1, max_length=200)
+    project_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    selected_paths: list[str] | None = Field(default=None, max_length=100)
+    selection: Selection | None = None
+    timezone: str | None = Field(default=None, max_length=80)
+    as_of: str | None = Field(default=None, max_length=40)
+
+    def append_selection(self, context: list[dict[str, Any]], project_id: str | None) -> None:
+        item = self.selection
+        if item is None:
+            return
+        if not project_id or not self.project_revision or item.start_line > item.end_line:
+            raise HTTPException(409, "Review your selection and linked project before sending.")
+        # A draft selection is private input, separate from both the public
+        # question and the committed project files. Never label it as saved.
+        context.append({
+            "name": f"Draft selection in {item.path}, lines {item.start_line}–{item.end_line}",
+            "path": item.path, "source": "project_code", "text": item.text,
+        })
+
+
+class PlanRequest(ChatInput):
     mode: Literal["deep"]
 
 
@@ -130,17 +200,20 @@ class ModeRequest(BaseModel):
     mode: Literal["auto", "off", "deep"]
 
 
-class TurnRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class PreferenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    web_off: bool
 
-    message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
-    model: str = Field(min_length=1, max_length=200)
+
+class TurnRequest(ChatInput):
     mode: Literal["auto", "off", "deep"]
     plan: str = Field(default="", max_length=20_000)
+    request_key: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{16,100}$")
+    after_event: int = Field(default=0, ge=0, le=300_000)
 
 
 def _store() -> GeneralStore:
-    return GeneralStore(Path(settings.data_dir))
+    return saved_store()
 
 
 def _validated_model(model: str) -> str:
@@ -195,51 +268,103 @@ async def get_config(
     _owner: str = Depends(current_user),
 ) -> dict[str, Any]:
     endpoint = _donsetch_url(request)
+    await _adopt_identity(request, _owner)
     try:
         models = await _readiness.list_embedded_models() if embedded() else list(settings.models)
     except (InferenceUnauthorized, InferenceUnavailable) as exc:
         raise HTTPException(status_code=503, detail="Chat unavailable") from exc
-    return {
+    result = {
         "models": models,
         "web_available": bool(endpoint) and (not embedded() or await web_ready(endpoint)),
         "preference_key": hashlib.sha256(f"general-mode:{_owner}".encode()).hexdigest(),
+        "limits": {
+            "threads": MAX_THREADS_PER_OWNER, "messages": MAX_MESSAGES_PER_THREAD,
+            "attachments": MAX_FILES_PER_THREAD, "attachment_bytes": MAX_FILE_BYTES,
+            "projects": MAX_PROJECTS, "files_per_project": MAX_FILES,
+            "project_bytes": MAX_BYTES, "revisions_per_project": MAX_REVISIONS,
+        },
     }
+    if await asyncio.to_thread(web_preference, _store(), _owner):
+        result["web_off"] = True
+    return result
+
+
+async def _adopt_identity(request: Request, owner: str) -> None:
+    if "." in owner:
+        legacy_id, since = getattr(request.state, "legacy_identity", ("", 0))
+        await asyncio.to_thread(_store().adopt_legacy, owner, legacy_id, since)
+
+
+@router.post("/preferences")
+async def change_web_preference(
+    request: Request, body: PreferenceRequest, owner: str = Depends(current_user),
+) -> dict[str, bool]:
+    if owner in _blocking_web:
+        raise HTTPException(409, "Web preference is being updated")
+    _blocking_web.add(owner)
+    try:
+        if body.web_off:
+            keys = [key for key, session in _active_turns.items() if key[0] == owner and session.public]
+            await asyncio.gather(*(_cancel_thread_turn(*key) for key in keys))
+        await reauthorize(request, owner)
+        value = await asyncio.to_thread(web_preference, _store(), owner, body.web_off)
+        return {"web_off": value}
+    finally:
+        _blocking_web.discard(owner)
 
 
 @router.get("/threads")
 async def list_threads(
+    request: Request,
     owner: str = Depends(current_user),
 ) -> list[dict[str, Any]]:
+    await _adopt_identity(request, owner)
     return await asyncio.to_thread(_store().list_threads, owner)
 
 
 @router.post("/threads")
 async def create_thread(
+    request: Request,
+    body: ThreadCreate | None = None,
     owner: str = Depends(current_user),
 ) -> dict[str, Any]:
+    store = request_store(request)
+    temporary = request.headers.get("x-general-temporary") == "1"
     try:
-        return await asyncio.to_thread(_store().create_thread, owner)
+        row = await asyncio.to_thread(
+            store.create_thread, owner, saved=not temporary,
+            project_id=body.project_id if body else None,
+        )
+        return {**row, "saved": not temporary, "temporary": temporary,
+                "project_id": body.project_id if body else None}
     except ChatLimitError as exc:
         raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(404, "Project or session unavailable") from exc
 
 
 @router.get("/threads/{thread_id}")
 async def get_thread(
     thread_id: str,
+    request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, Any]:
-    thread = await asyncio.to_thread(_store().get_thread, owner, thread_id)
+    thread = await asyncio.to_thread(request_store(request).get_thread, owner, thread_id, include_ids=True)
     if thread is None:
         raise HTTPException(status_code=404, detail="thread not found")
     thread.pop("_file_context", None)
+    thread["temporary"] = request.headers.get("x-general-temporary") == "1"
     return thread
 
 
 @router.post("/threads/{thread_id}/mode")
 async def update_mode(
-    thread_id: str, body: ModeRequest, owner: str = Depends(current_user),
+    thread_id: str, body: ModeRequest, request: Request, owner: str = Depends(current_user),
 ) -> dict[str, str]:
-    if not await asyncio.to_thread(_store().set_mode, owner, thread_id, body.mode):
+    store = request_store(request)
+    if body.mode == "off":
+        await _cancel_thread_turn(owner, thread_id)
+    if not await asyncio.to_thread(store.set_mode, owner, thread_id, body.mode):
         raise HTTPException(404, "thread not found")
     return {"mode": body.mode}
 
@@ -247,9 +372,10 @@ async def update_mode(
 @router.delete("/threads/{thread_id}")
 async def delete_thread(
     thread_id: str,
+    request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, bool]:
-    deleted = await _delete_record(_store().delete_thread, owner, thread_id)
+    deleted = await _delete_record(request_store(request).delete_thread, owner, thread_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="thread not found")
     return {"deleted": True}
@@ -259,9 +385,10 @@ async def delete_thread(
 async def upload_file(
     thread_id: str,
     file: UploadFile,
+    request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, int | str]:
-    store = _store()
+    store = request_store(request)
     await asyncio.to_thread(_thread_or_404, store, owner, thread_id)
     return await save_attachment(
         store,
@@ -269,6 +396,7 @@ async def upload_file(
         thread_id,
         file,
         parser_url=str(getattr(settings, "parser_url", None) or ""),
+        check_access=lambda: reauthorize(request, owner),
     )
 
 
@@ -276,9 +404,10 @@ async def upload_file(
 async def delete_file(
     thread_id: str,
     file_id: int,
+    request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, bool]:
-    store = _store()
+    store = request_store(request)
     await asyncio.to_thread(_thread_or_404, store, owner, thread_id)
     deleted = await _delete_record(store.delete_file, owner, thread_id, file_id)
     if not deleted:
@@ -298,23 +427,40 @@ async def plan_thread(
     grant_digest = _grant_digest(request)
     key = (owner, thread_id)
 
+    # Do not read a project snapshot while its thread is being removed.
+    # Check again under the registration lock after the asynchronous read.
+    async with _active_turns_lock:
+        if key in _active_turns or key in _deleting:
+            raise HTTPException(409, "Conversation is busy.")
+    store = request_store(request)
+    thread = await asyncio.to_thread(_thread_or_404, store, owner, thread_id)
+    project_id = thread.get("project_id")
+
     async def generate():
-        thread = await asyncio.to_thread(_thread_or_404, _store(), owner, thread_id)
+        context, project_name = await asyncio.to_thread(
+            attach_project, store, owner, thread, body.project_revision, body.selected_paths,
+        )
+        body.append_selection(context, project_id)
         return await make_plan(
             deep=True,
             message=message,
             history=thread["messages"],
-            files=thread["_file_context"],
+            files=[*thread["_file_context"], *context],
+            project_name=project_name,
             model=model,
             model_url=settings.model_url,
             grant_digest=grant_digest,
+            timezone=body.timezone,
+            as_of=body.as_of,
         )
 
     async with _active_turns_lock:
-        if key in _active_turns or key in _deleting:
+        if key in _active_turns or key in _deleting or (owner, project_id) in _deleting_projects:
             raise HTTPException(409, "Thread is busy")
+        if owner in _blocking_web or await asyncio.to_thread(web_preference, _store(), owner):
+            raise HTTPException(409, "Web is off. Enable it before starting public research.")
         task = asyncio.create_task(generate())
-        session = _TurnSession(task=task)
+        session = _TurnSession(task=task, project_id=project_id, public=True)
         _active_turns[key] = session
     try:
         plan = await task
@@ -421,22 +567,36 @@ async def _turn_events(
     history: list[dict[str, Any]],
     files: list[dict[str, str]],
     donsetch_url: str,
+    project_name: str = "",
     grant_digest: str = "",
+    request: Request | None = None,
+    turn_key: str | None = None,
+    fingerprint: str = "",
+    timezone: str | None = None,
+    as_of: str | None = None,
 ) -> AsyncIterator[bytes]:
     answer_parts: list[str] = []
     sources: list[dict[str, Any]] = []
     queries: list[str] = []
+    trace = TurnTrace(turn_key)
+
+    def emit(event: dict[str, Any]) -> bytes:
+        return _event_line(trace.add(event))
+
     answer_size = 0
     iterator = run_turn(
         message=message,
         history=history,
         files=files,
+        project_name=project_name,
         mode=mode,
         model=model,
         model_url=settings.model_url,
         donsetch_url="" if mode == "off" else donsetch_url,
         grant_digest=grant_digest,
         plan=plan,
+        timezone=timezone,
+        as_of=as_of,
     )
     try:
         async for raw in iterator:
@@ -445,14 +605,15 @@ async def _turn_events(
             event_type = raw.get("type")
             text = str(raw.get("text", ""))
             if event_type == "error":
-                yield _event_line({"type": "error", "text": "The response could not be completed."})
+                yield emit({"type": "error", "text": "The response could not be completed."})
                 return
             if event_type in {"progress", "warning"}:
-                yield _event_line({"type": event_type, "text": text[:2_000]})
+                yield emit({"type": event_type, "text": text[:2_000]})
             elif event_type == "query":
-                if len(queries) < 24:
-                    queries.append(text[:1_000])
-                yield _event_line({"type": "query", "text": text[:1_000]})
+                if len(queries) >= 24:
+                    continue
+                queries.append(text[:1_000])
+                yield emit({"type": "query", "text": text[:1_000]})
             elif event_type == "source":
                 try:
                     url = str(raw.get("url", ""))[:2_000]
@@ -469,46 +630,73 @@ async def _turn_events(
                         "title": str(raw.get("title", ""))[:500],
                         "url": url,
                     }
+                    if not 1 <= source["id"] <= 64:
+                        continue
+                    for field in (
+                        "publisher", "passage", "location", "content_digest", "retrieved_at",
+                        "published_at", "updated_at", "event_date", "source_group",
+                    ):
+                        if isinstance(raw.get(field), str) and raw[field]:
+                            source[field] = raw[field][:(3600 if field == "passage" else 256)]
                 except (KeyError, TypeError, ValueError):
                     continue
-                if len(sources) < 64 and source not in sources:
+                stable_id = stable_source_id(source)
+                if stable_id is not None:
+                    source["stable_id"] = stable_id
+                if len(sources) < 64 and all(existing["id"] != source["id"] for existing in sources):
                     sources.append(source)
-                    yield _event_line({"type": "source", **source})
+                    yield emit({"type": "source", **source})
             elif event_type == "delta":
                 if not text:
                     continue
                 if answer_size + len(text) > MAX_ANSWER_CHARS:
-                    yield _event_line(
+                    yield emit(
                         {"type": "error", "text": "The response exceeded its size limit."}
                     )
                     return
                 answer_parts.append(text)
                 answer_size += len(text)
-                yield _event_line({"type": "delta", "text": text})
+                yield emit({"type": "delta", "text": text})
         answer = "".join(answer_parts)
         if not answer.strip():
-            yield _event_line({"type": "error", "text": "No answer was returned. Please retry."})
+            yield emit({"type": "error", "text": "No answer was returned. Please retry."})
             return
+        if request is not None:
+            await reauthorize(request, owner)
+        saved_sources, segments = build_message_segments(answer, sources)
         saved = await _append(
             store,
             owner,
             thread_id,
             "assistant",
             answer,
-            sources=sources,
+            sources=saved_sources,
             queries=queries,
+            segments=segments,
+            turn_key=turn_key,
+            fingerprint=fingerprint,
+            turn_trace=trace.entries,
         )
         if not saved:
-            yield _event_line({"type": "error", "text": "Thread is no longer available."})
+            yield emit({"type": "error", "text": "Thread is no longer available."})
             return
-        yield _event_line({"type": "done"})
+        # Legacy clients without a replay key expect the bare terminal frame.
+        done: dict[str, Any] = {"type": "done"}
+        if turn_key and segments is not None:
+            done["segments"] = segments
+        yield emit(done)
     except asyncio.CancelledError:
         raise
-    except InferenceUnauthorized:
-        yield _event_line({"type": "error", "code": "access_revoked", "text": "Sign-in required."})
+    except AuthorizationUnavailable:
+        yield emit({"type": "error", "code": "authorization_unavailable", "text": "Sign-in unavailable."})
+    except (InferenceUnauthorized, HTTPException) as exc:
+        if isinstance(exc, HTTPException) and exc.status_code not in (401, 403):
+            yield emit({"type": "error", "text": "Could not save the response."})
+        else:
+            yield emit({"type": "error", "code": "access_revoked", "text": "Sign-in required."})
     except Exception:
         logger.error("general chat turn failed")
-        yield _event_line({"type": "error", "text": "The response could not be completed."})
+        yield emit({"type": "error", "text": "The response could not be completed."})
     finally:
         close = getattr(iterator, "aclose", None)
         if close is not None:
@@ -549,18 +737,46 @@ async def turn_thread(
     owner: str = Depends(current_user),
 ) -> StreamingResponse:
     message = _nonblank_message(body.message)
-    model = await _validated_request_model(body.model)
-    store = _store()
-    thread = await asyncio.to_thread(_store().get_thread, owner, thread_id)
+    if body.after_event and not body.request_key:
+        raise HTTPException(422, "A response position requires a request key.")
+    store = request_store(request)
+    thread = await asyncio.to_thread(store.get_thread, owner, thread_id)
     if thread is None:
         raise HTTPException(status_code=404, detail="thread not found")
     key = (owner, thread_id)
-    session = _TurnSession()
+    project_id = thread.get("project_id")
+    session = _TurnSession(public=body.mode != "off", project_id=project_id)
     async with _active_turns_lock:
-        if key in _active_turns or key in _deleting:
+        if key in _active_turns or key in _deleting or (owner, project_id) in _deleting_projects:
             raise HTTPException(status_code=409, detail="thread already has an active turn")
         _active_turns[key] = session
     try:
+        fingerprint = turn_fingerprint(body.model_dump(exclude={"after_event"}))
+        if body.request_key:
+            previous = await asyncio.to_thread(
+                prior_turn, store, owner, thread_id, body.request_key, fingerprint, body.after_event,
+            )
+            if previous is not None:
+                async def replay():
+                    for event in previous:
+                        yield _event_line(event)
+
+                await reauthorize(request, owner)
+                _active_turns.pop(key, None)
+                return StreamingResponse(replay(), media_type="application/x-ndjson",
+                                         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        if session.public and (
+            owner in _blocking_web or await asyncio.to_thread(web_preference, _store(), owner)
+        ):
+            raise HTTPException(409, "Web is off. Enable it before starting public research.")
+        model = await _validated_request_model(body.model)
+        context, project_name = await asyncio.to_thread(
+            attach_project, store, owner, thread, body.project_revision, body.selected_paths,
+        )
+        body.append_selection(context, project_id)
+        if session.cancelled:
+            raise HTTPException(409, "Request cancelled")
+        await reauthorize(request, owner)
         added = await _append(
             store,
             owner,
@@ -568,6 +784,8 @@ async def turn_thread(
             "user",
             message,
             mode=body.mode,
+            turn_key=body.request_key,
+            fingerprint=fingerprint,
         )
         if not added or session.cancelled:
             raise HTTPException(status_code=404, detail="thread not found")
@@ -575,10 +793,17 @@ async def turn_thread(
         updated = await asyncio.to_thread(store.get_thread, owner, thread_id)
         if updated is None or session.cancelled:
             raise HTTPException(status_code=404, detail="thread not found")
-        files = updated.pop("_file_context", [])
+        if project_id != updated.get("project_id"):
+            raise HTTPException(409, "Project link changed. Review the selection and retry.")
+        files = [*updated.pop("_file_context", []), *context]
         messages = updated.get("messages", [])
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         kwargs = {
+            "request": request,
+            "turn_key": body.request_key,
+            "fingerprint": fingerprint,
+            "timezone": body.timezone,
+            "as_of": body.as_of,
             "store": store,
             "owner": owner,
             "thread_id": thread_id,
@@ -588,6 +813,7 @@ async def turn_thread(
             "plan": body.plan,
             "history": messages[:-1],
             "files": files,
+            "project_name": project_name,
             "donsetch_url": _donsetch_url(request),
             "grant_digest": _grant_digest(request),
         }
@@ -605,6 +831,7 @@ async def _expire_threads_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(_store().purge_expired)
+            await asyncio.to_thread(_expire_temporary_sessions)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -612,15 +839,79 @@ async def _expire_threads_loop() -> None:
         await asyncio.sleep(EXPIRY_SWEEP_SECONDS)
 
 
+def _expire_temporary_sessions() -> None:
+    for session in GeneralStore.list_temporary_sessions():
+        try:
+            valid = read_grant(bytes.fromhex(session)) is not None
+        except (ValueError, OSError):
+            valid = False
+        if not valid:
+            GeneralStore.expire_session(session)
+
+
+@asynccontextmanager
+async def _before_project_delete(owner: str, project_id: str):
+    key = (owner, project_id)
+    if key in _deleting_projects:
+        raise HTTPException(409, "Project deletion is in progress")
+    _deleting_projects.add(key)
+    try:
+        async with AsyncExitStack() as stack:
+            await cancel_project_runs(owner, project_id)
+            threads = await asyncio.to_thread(ProjectStore(_store()).project_thread_ids, owner, project_id)
+            for thread_id in threads:
+                await stack.enter_async_context(_deletion(owner, thread_id))
+            yield
+    finally:
+        _deleting_projects.discard(key)
+
+
+async def _recover_runs() -> bool:
+    try:
+        await cancel_all_runs()
+        await resume_runs()
+    except HTTPException:
+        logger.error("General Chat execution disabled until previous job cleanup is verified")
+        return False
+    return True
+
+
+RUN_GRANT_REVIEW_SECONDS = 5
+
+
+async def _review_run_grants(*, recovering: bool = False) -> None:
+    while True:
+        try:
+            if recovering:
+                recovering = not await _recover_runs()
+            else:
+                await cancel_expired_runs()
+        except Exception:
+            logger.error("General Chat job cancellation awaiting verified cleanup")
+        try:
+            await purge_deleted_runs()
+        except Exception:
+            logger.error("General Chat job history deletion awaiting verified cleanup")
+        await asyncio.sleep(RUN_GRANT_REVIEW_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    await asyncio.to_thread(_store().replay_deletions)
+    recovered = await _recover_runs()
     expiry_task = asyncio.create_task(_expire_threads_loop())
+    run_task = asyncio.create_task(_review_run_grants(recovering=not recovered))
     try:
         yield
     finally:
         expiry_task.cancel()
+        run_task.cancel()
+        await asyncio.gather(run_task, return_exceptions=True)
         with suppress(asyncio.CancelledError):
             await expiry_task
+        for session in GeneralStore.list_temporary_sessions():
+            GeneralStore.expire_session(session)
+        await cancel_all_runs()
 
 
 app = FastAPI(
@@ -638,6 +929,11 @@ async def authorization_unavailable(_request: Request, _exc: AuthorizationUnavai
     return JSONResponse({"detail": "Sign-in unavailable", "code": "authorization_unavailable"}, 503)
 
 
+router.include_router(workspace_router(
+    _store, current_user, reauthorize, _delete_record, _before_project_delete,
+))
+router.include_router(media_router)
+router.include_router(run_router(validate_model=_validated_request_model))
 app.include_router(router)
 app.mount(
     "/assets",
