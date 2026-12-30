@@ -69,7 +69,11 @@ function SortHeader({
 }) {
   const active = sortBy === column;
   return (
-    <th scope="col" className={cn("text-left p-4 font-medium flex-none", className)}>
+    <th
+      scope="col"
+      aria-sort={active ? (sortOrder === "asc" ? "ascending" : "descending") : undefined}
+      className={cn("text-left p-4 font-medium flex-none", className)}
+    >
       <button
         type="button"
         className="inline-flex items-center gap-1 hover:text-foreground"
@@ -208,6 +212,7 @@ export function DocumentTable({
                 </th>
                 <th
                   scope="col"
+                  aria-sort={sortBy === "file_name" ? (sortOrder === "asc" ? "ascending" : "descending") : undefined}
                   className="text-left p-4 font-medium relative flex-none"
                   style={{ width: filenameColWidth, flexShrink: 0 }}
                 >

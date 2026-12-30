@@ -86,12 +86,20 @@ function renderTable(overrides: Partial<Parameters<typeof DocumentTable>[0]> = {
     onSort,
     ...overrides,
   };
-  render(
+  const view = render(
     <MemoryRouter>
       <DocumentTable {...props} />
     </MemoryRouter>
   );
-  return { onSort };
+  return {
+    onSort,
+    rerender: (nextOverrides: Partial<Parameters<typeof DocumentTable>[0]> = {}) =>
+      view.rerender(
+        <MemoryRouter>
+          <DocumentTable {...props} {...nextOverrides} />
+        </MemoryRouter>
+      ),
+  };
 }
 
 describe("DocumentTable sorting", () => {
@@ -105,6 +113,32 @@ describe("DocumentTable sorting", () => {
     expect(onSort).toHaveBeenCalledWith("created_at");
     fireEvent.click(screen.getByRole("button", { name: "Sort by Status" }));
     expect(onSort).toHaveBeenCalledWith("status");
+  });
+
+  it("exposes aria-sort only on the active column header", () => {
+    const { rerender } = renderTable();
+    const expectOnlySortedHeader = (label: string, direction: "ascending" | "descending") => {
+      const activeHeader = screen.getByRole("button", { name: `Sort by ${label}` }).closest("th");
+      const headers = screen.getAllByRole("columnheader");
+
+      expect(activeHeader).toHaveAttribute("aria-sort", direction);
+      expect(headers.filter((header) => header.hasAttribute("aria-sort"))).toEqual([activeHeader]);
+    };
+
+    // Uploaded is the default sort and should start descending.
+    expectOnlySortedHeader("Uploaded", "descending");
+
+    rerender({ sortBy: "file_name", sortOrder: "asc" });
+    expectOnlySortedHeader("Filename", "ascending");
+
+    rerender({ sortBy: "file_name", sortOrder: "desc" });
+    expectOnlySortedHeader("Filename", "descending");
+
+    rerender({ sortBy: "file_size", sortOrder: "asc" });
+    expectOnlySortedHeader("Size", "ascending");
+
+    rerender({ sortBy: "status", sortOrder: "desc" });
+    expectOnlySortedHeader("Status", "descending");
   });
 
   it("renders assigned tag badges and links the filename to the detail page", () => {

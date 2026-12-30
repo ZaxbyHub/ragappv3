@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,339 identities for #1546. Windows/Linux artifacts 18183341295/18179159369
-# agree on 55 additions, no removals and all cases passing before this check.
-MEMBERSHIP = "6cf23bd5f912b6d4b7fc71dda0126b3a4638b7e7f832b563311f0c71959ded22"
+# 4,340 identities. Keep the DocumentTable case from #1544 (18160505519)
+# and all 55 additions from #1546 (18183341295 and 18179159369).
+MEMBERSHIP = "ed0ebc5b10bd6d2ce24e2da146081810ff2d43eefc05b9e53b16556d5791e2e8"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")
