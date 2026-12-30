@@ -975,6 +975,49 @@ Output `CopyReport` records each applied edit with:
 
 If the copy desk requests a factual change unsupported by current evidence, record a finding and leave the text unchanged.
 
+Copy and Standards share the closed editorial finding codes below. The server
+derives severity; a model-supplied severity cannot change it. Historical plain
+string findings remain readable as warning-level desk observations.
+
+| Code | Persisted severity | Rule identity |
+|---|---|---|
+| `clarity` | `warning` | `copy.clarity` or `standards.clarity` |
+| `factuality` | `blocker` | `copy.factuality` or `standards.factuality` |
+
+Structured findings contain `code` and `message`. An edit may also carry `code`;
+an unapplied edit produces one stage-qualified `edit_not_located` or
+`edit_invalidated` finding at the severity mapped from that code. Uncoded edits
+retain the historical warning behavior.
+
+Editing prompts include server-generated paragraph IDs (`p1`, `p2`, ...) and
+SHA-256 pins. Paragraphs are nonempty runs separated by blank lines. Hash text
+excludes separator lines and surrounding whitespace, and normalizes CRLF/CR to
+LF. Character offsets still refer to the original candidate. Prompt rendering
+and edit application use the same paragraph helper. When an edit supplies an
+address, both ID and hash must match before resolving its excerpt inside that
+paragraph. A stale or incomplete address never falls back to another paragraph
+or to the legacy document-wide search. Omitting both address fields retains
+legacy offset/unique-excerpt resolution, independently of severity code.
+
+Both desks and bounded lint rewrites protect locked spans, required outline
+spans, and complete quoted passages while `preserve_quotes` is enabled (the
+default). A rejected protected edit remains visible as an unapplied finding.
+Ordinary straight-double-quoted passages pair within one paragraph; soft line
+breaks remain inside the passage, while a blank paragraph ends an unmatched
+straight opener. Explicit Markdown quotation blocks (lines prefixed with `>`,
+including `>` on quoted blank lines) remain protected across paragraphs.
+Directional curly quotations may continue across paragraphs only when each
+following paragraph begins with an opening curly mark. An unmarked paragraph
+ends an unmatched curly opener. Soft line breaks retain paired boundaries.
+Complete nested curly pairs remain protected; an unmatched outer opener does
+not protect text outside a complete inner pair. Complete straight quotations
+keep curly marks in their bodies literal, so a stray opener of either style
+cannot consume a complete quotation of the other style.
+Measurement marks do not open quotations or let unrelated prose inherit
+quotation protection.
+Deletion cleanup reduces only a blank-line run joined at the deletion point to
+at most two blank lines; unrelated whitespace remains unchanged.
+
 ### 11.7 Stage 6 — Standards desk
 
 The Standards desk checks stock framing, mechanical rhythm, repeated structures, vague attribution, hedging, inflated significance, silent loss of nuance, unearned certainty, and divergence from approved style exemplars. It MUST NOT score or claim to evade AI detectors.
@@ -991,6 +1034,78 @@ Applied standards edits use the same edit record as Copy. The bounded pre-Fact l
 ### 11.8 Stage 7 — Fact desk, the final semantic gate
 
 The Fact desk decomposes the complete candidate into atomic claims, runs claim-specific retrieval for every factual claim, verifies quotation fidelity, and populates the normalized ledger in section 12. It may reuse only a cached retrieval result keyed by the exact normalized claim, vault ID, immutable source snapshot, retrieval configuration, and model-independent query parameters; it may not treat drafting evidence as verification without that claim query.
+
+A proposition absent verbatim from the candidate stays in the ledger with null
+span bounds, blocker severity, and a non-waivable `fact.claim_span_unresolved`
+finding. It cannot retain a supported verdict or acquire a `supports` link.
+Already-adverse verdicts remain distinct; an otherwise nonblocking verdict is
+normalized to `unsupported`.
+
+Fact also checks explicit actionable recommendations independently of the
+model's claim type or verdict. The deterministic grammar recognizes a subject
+followed by `should`, `ought to`, or `need/needs to`, `we/I recommend/propose`,
+and sentence-initial action imperatives. A single `not` or the bounded adverbs
+`immediately`, `promptly`, and `now` may precede the action. The closed action
+verbs are: adopt, abolish, add, allocate, approve, ban, change, create, cut,
+eliminate, establish, expand, fund, implement, increase, introduce, invest,
+launch, lower, maintain, provide, reduce, reject, remove, replace, require,
+retain, revise, stop, and suspend. Quoted historical material and factual
+`must`/`shall` obligations do not become recommendations merely because of a
+model label. An unquoted occurrence is checked even if the same text also
+appears in a quotation.
+The initial-action rule uses a conservative positive declarative exception.
+An action word immediately followed by a finite copula (`is`, `are`, `was`,
+`were`, including their contracted negatives) and a nonempty complement is
+descriptive, preserving “Change was slow” and “Increase is expected”.
+Other subject forms use a closed nominal-leading vocabulary: ban, change, cut,
+fund, increase, launch, lower, reject, and stop. These must be followed by a
+listed subject noun (management, leadership, fee/fees, sign/signs,
+manager/managers), directly or through `in`/`of` and an optional a/an/the.
+A short prepositional subject also permits any single word before an immediate
+finite copula and nonempty complement, preserving “Change in enrollment was
+4% in 2024” and “Cut of meat was 50 grams”. This does not admit unknown subject
+words into the separate event-object frames below.
+The predicate must occur immediately at that subject boundary; an unknown
+participle or relative clause is not skipped to find a later predicate.
+
+At those listed noun-subject boundaries, a finite copula with a complement
+qualifies. The reported/followed/saw frames allow optional a/an/the before a
+listed event object; took effect is an exact idiom:
+
+| Predicate | Event objects | Tail |
+|---|---|---|
+| reported | gain/gains, loss/losses, profit/profits, revenue/revenues, growth, decline/declines, progress, improvement | empty or the bounded relative-time tail below |
+| followed | vote, election, decision, review, meeting | empty or the bounded relative-time tail below |
+| saw | flooding, growth, decline, gains, losses | empty or the bounded relative-time tail below |
+| took | effect | empty, or `in` followed by a decimal year |
+
+The relative-time tail is a duration unit (day/days, week/weeks, month/months,
+year/years, decade/decades, century/centuries) followed by ago, earlier, later,
+before, prior, or back. It may have one preceding decimal quantity or one of
+one through ten, several, many, or few. This preserves “Fund managers reported
+gains years earlier” without accepting a time or place word as the object.
+The separate proper-name form is `lower` plus one capitalized non-function-word
+name, and only the `saw` event-object frame; it preserves “Lower Manhattan saw
+flooding”. A one-word nominal is not sufficient for these past-predicate frames,
+so “Fund reported gains” remains a directive.
+
+There is no generic plural, noun-suffix, regular-past, capitalization, or
+determiner-led object inference. An unrecognized action-leading form remains
+a directive. This conservative policy may produce false-positive blockers for
+unfamiliar factual descriptions. “Retain workers hired overseas”, “Replace
+pipes installed upstairs”, and relative/conditional complements do not acquire
+a declarative exemption. This is a closed grammar, not general English parsing.
+One or more leading immediately/promptly/now markers may precede a bare action;
+the same positive declarative exception applies after those markers.
+An explicit subject-plus-modal recommendation is still checked independently.
+
+A detected recommendation must occur as a complete, contiguous normalized word
+sequence in explicit assignment text (`purpose`, `additional_instructions`, or
+`must_include`) or an immutable snapshotted source passage. Topic overlap and
+evidence labels alone do not establish this provenance. Without it, Fact emits
+the non-waivable `fact.untraceable_recommendation` blocker and records the claim
+as unsupported. This bounded recognition rule does not claim general semantic
+classification of arbitrary prose.
 
 Non-negotiable invariant:
 

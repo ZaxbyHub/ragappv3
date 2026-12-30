@@ -40,6 +40,24 @@ function strArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+interface EditorialArtifactFinding {
+  message: string;
+  code?: string;
+}
+
+function editorialFindingArray(value: unknown): EditorialArtifactFinding[] {
+  if (!Array.isArray(value)) return [];
+  const findings: EditorialArtifactFinding[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      findings.push({ message: item });
+    } else if (isRecord(item) && typeof item.message === "string" && item.message.length > 0) {
+      findings.push({ message: item.message, code: str(item.code, "") });
+    }
+  }
+  return findings;
+}
+
 function recordArray(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter(isRecord) : [];
 }
@@ -329,7 +347,7 @@ function CopyStandardsArtifactView({ artifact }: { artifact: unknown }) {
     return <UnknownArtifact artifact={artifact} />;
   }
   const edits = recordArray(artifact.edits);
-  const findings = strArray(artifact.findings);
+  const findings = editorialFindingArray(artifact.findings);
 
   return (
     <div className="space-y-3">
@@ -369,7 +387,10 @@ function CopyStandardsArtifactView({ artifact }: { artifact: unknown }) {
       {findings.length > 0 && (
         <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
           {findings.map((finding, index) => (
-            <li key={index}>{finding}</li>
+            <li key={index}>
+              {finding.code && <Badge variant="outline" className="mr-1">{finding.code}</Badge>}
+              {finding.message}
+            </li>
           ))}
         </ul>
       )}

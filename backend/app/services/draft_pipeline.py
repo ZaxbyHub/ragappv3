@@ -79,6 +79,7 @@ from pydantic import BaseModel, ValidationError
 from app.config import settings
 from app.services.citation_validator import calculate_citation_lexical_overlap
 from app.services.draft_prompts import (
+    EDITORIAL_CODE_SEVERITY,
     PROMPT_BUNDLE_VERSION,
     PROMPTS,
     CompletionResult,
@@ -87,6 +88,7 @@ from app.services.draft_prompts import (
     CopyReport,
     DraftArtifact,
     DraftSection,
+    EditorialFinding,
     FactClaim,
     FactReport,
     IntakeInputRecord,
@@ -102,6 +104,7 @@ from app.services.draft_prompts import (
     RetrievalAudit,
     StandardsModelReport,
     StandardsReport,
+    paragraph_spans,
 )
 from app.services.draft_provider_policy import (
     ProviderPolicyError,
@@ -765,8 +768,9 @@ class _ClaimRow:
 
     ``span_start``/``span_end`` are ``None`` for a claim whose proposition
     could not be located verbatim in the candidate (e.g. the Fact desk
-    paraphrased it): the claim stays in the ledger with its desk verdict,
-    but no span — and therefore no span hash — is invented for it.
+    paraphrased it): the claim stays in the ledger with an adverse status,
+    normalized to ``unsupported`` if necessary, but no span — and therefore
+    no span hash — is invented for it.
     """
 
     ordinal: int
@@ -786,12 +790,13 @@ class _ClaimRow:
 class _UnappliedEdit:
     """A desk edit the pipeline declined to apply, and why.
 
-    Two structurally different causes share one ledger channel, so the reason
+    Structurally different causes share one ledger channel, so the reason
     is carried rather than flattened into prose: ``not_located`` means the
     desk's span could not be tied to a unique occurrence of its excerpt,
     ``invalidated`` means the span resolved but a higher-offset application
     (an overlap or a duplicate proposal) moved the bytes underneath it before
-    it could be applied. Operators triage the two differently.
+    it could be applied. ``protected`` means the proposed splice intersects
+    protected content. Operators triage these causes differently.
     """
 
     edit: CopyEdit
@@ -1031,6 +1036,177 @@ def _is_high_stakes(claim: FactClaim) -> bool:
     )
 
 
+# Closed directive vocabulary; keep the documented list in SPEC.md in sync.
+_RECOMMENDATION_ACTIONS = frozenset({
+    "adopt", "abolish", "add", "allocate", "approve", "ban", "change",
+    "create", "cut", "eliminate", "establish", "expand", "fund", "implement",
+    "increase", "introduce", "invest", "launch", "lower", "maintain",
+    "provide", "reduce", "reject", "remove", "replace", "require", "retain",
+    "revise", "stop", "suspend",
+})
+
+
+def _proposition_tokens(text: str) -> tuple[str, ...]:
+    """Normalize words, keeping full-token boundaries rather than overlap."""
+    return tuple(re.findall(r"\w+(?:['’]\w+)?", text.casefold()))
+
+
+def _contains_proposition(proposition: str, passage: str) -> bool:
+    wanted = _proposition_tokens(proposition)
+    if not wanted:
+        return False
+    # Token padding makes a full contiguous proposition necessary, including
+    # every qualification; a shared noun or a related label cannot qualify.
+    return f" {' '.join(wanted)} " in f" {' '.join(_proposition_tokens(passage))} "
+
+
+def _has_declarative_action_subject(words: Sequence[str]) -> bool:
+    """Require a closed nominal subject and positive finite-predicate evidence.
+
+    Unknown action-leading forms remain directives. A suffix, capitalization,
+    or an arbitrary past participle cannot establish a direct object.
+    """
+    tokens = tuple(word.casefold() for word in words)
+    if len(tokens) < 3 or tokens[0] not in _RECOMMENDATION_ACTIONS:
+        return False
+    copulas = {
+        "is", "are", "was", "were", "isn't", "aren't", "wasn't", "weren't",
+        "isn’t", "aren’t", "wasn’t", "weren’t",
+    }
+    if tokens[1] in copulas:
+        return True
+    nominal_heads = {"ban", "change", "cut", "fund", "increase", "launch", "lower", "reject", "stop"}
+    subject_nouns = {
+        "management", "leadership", "fee", "fees", "sign", "signs",
+        "manager", "managers",
+    }
+    if tokens[0] not in nominal_heads:
+        return False
+    proper_name = False
+    if tokens[1] in subject_nouns:
+        end = 2
+    elif tokens[1] in {"in", "of"}:
+        end = 2
+        if tokens[end] in {"a", "an", "the"}:
+            end += 1
+        if end >= len(tokens):
+            return False
+        # A short prepositional subject has positive declarative evidence when
+        # its next word is a finite copula with a complement. Do not scan past
+        # modifiers or allow unknown nouns into the separate event frames.
+        if (end + 2 < len(tokens) and tokens[end + 1] in copulas):
+            return True
+        if tokens[end] not in subject_nouns:
+            return False
+        end += 1
+    elif (tokens[0] == "lower" and words[1][:1].isupper()
+            and tokens[1] not in {"a", "an", "the", "this", "that", "these", "those"}):
+        end = 2
+        proper_name = True
+    else:
+        return False
+    if end + 1 >= len(tokens):
+        return False
+    predicate, complement = tokens[end], tokens[end + 1:]
+    if proper_name and predicate != "saw":
+        return False
+    if predicate in copulas:
+        return True
+
+    def time_tail(tail: Sequence[str]) -> bool:
+        if not tail:
+            return True
+        if len(tail) not in (2, 3):
+            return False
+        if len(tail) == 3 and not (
+            tail[0].isdecimal() or tail[0] in {
+                "one", "two", "three", "four", "five", "six", "seven",
+                "eight", "nine", "ten", "several", "many", "few",
+            }
+        ):
+            return False
+        return tail[-2] in {
+            "day", "days", "week", "weeks", "month", "months", "year", "years",
+            "decade", "decades", "century", "centuries",
+        } and tail[-1] in {"ago", "earlier", "later", "before", "prior", "back"}
+
+    event_objects = {
+        "reported": {
+            "gain", "gains", "loss", "losses", "profit", "profits", "revenue",
+            "revenues", "growth", "decline", "declines", "progress", "improvement",
+        },
+        "followed": {"vote", "election", "decision", "review", "meeting"},
+        "saw": {"flooding", "growth", "decline", "gains", "losses"},
+    }
+    if predicate in event_objects:
+        if complement[0] in {"a", "an", "the"}:
+            complement = complement[1:]
+        return bool(
+            complement and complement[0] in event_objects[predicate]
+            and time_tail(complement[1:])
+        )
+    if predicate == "took" and complement[0] == "effect":
+        return len(complement) == 1 or (
+            len(complement) == 3 and complement[1] == "in" and complement[2].isdecimal()
+        )
+    return False
+
+
+def _is_actionable_recommendation(proposition: str) -> bool:
+    """Recognize a closed directive grammar without trusting model labels.
+
+    Quoted historical words are data, and descriptions of legal obligations
+    are not proposals. The bounded grammar deliberately makes no semantic
+    inference from arbitrary modals or topical vocabulary.
+    """
+    parts: list[str] = []
+    cursor = 0
+    for start, end in _protected_quote_spans(proposition):
+        parts.append(proposition[cursor:start])
+        parts.append(" ")
+        cursor = end
+    parts.append(proposition[cursor:])
+    for sentence in re.split(r"[.!?;\n]", "".join(parts)):
+        tokens = _proposition_tokens(sentence)
+        if not tokens:
+            continue
+        action_start = 0
+        while action_start < len(tokens) and tokens[action_start] in (
+            "immediately", "promptly", "now",
+        ):
+            action_start += 1
+        nominal_subject = _has_declarative_action_subject(
+            re.findall(r"\w+(?:['’]\w+)?", sentence)[action_start:],
+        )
+        if (action_start < len(tokens) and tokens[action_start] in _RECOMMENDATION_ACTIONS
+                and len(tokens) > 1 and not nominal_subject):
+            return True
+        for index, word in enumerate(tokens):
+            action = index + 1
+            if word == "should" and index > 0:
+                pass
+            elif word in ("ought", "need", "needs") and index > 0:
+                if action >= len(tokens) or tokens[action] != "to":
+                    continue
+                action += 1
+            elif word in ("recommend", "propose") and index > 0:
+                if tokens[index - 1] not in ("we", "i"):
+                    continue
+                if action < len(tokens) and tokens[action] == "to":
+                    action += 1
+            else:
+                continue
+            if action < len(tokens) and tokens[action] == "not":
+                action += 1
+            if action < len(tokens) and tokens[action] in (
+                "immediately", "promptly", "now",
+            ):
+                action += 1
+            if action < len(tokens) and tokens[action] in _RECOMMENDATION_ACTIONS:
+                return True
+    return False
+
+
 def _quoted_spans(text: str) -> tuple[str, ...]:
     """Every straight/curly double-quoted run in ``text``."""
     out: list[str] = []
@@ -1077,7 +1253,189 @@ def _unapplied_from_persisted(
     )
 
 
-def _apply_edits(text: str, edits: Sequence[CopyEdit]) -> _TextResult:
+def _protected_quote_spans(text: str) -> list[tuple[int, int]]:
+    """Paired quotations and explicitly marked Markdown quotation blocks.
+
+    Straight quotes pair within a paragraph, including soft line breaks.
+    A blank line ends an unmatched straight quotation. Curly continuations
+    repeat ``“`` at each new paragraph; unmarked paragraphs end an opener.
+    Explicit ``>`` lines remain protected across quoted blank lines,
+    independently of delimiters. Complete nested curly pairs stay protected;
+    unmatched outer openers do not absorb the surrounding prose.
+    Directional boundaries keep measurement marks from opening quotations.
+    """
+    spans: list[tuple[int, int]] = []
+    boundaries: set[int] = set()
+    curly_breaks: set[int] = set()
+    after_blank = False
+    blocks: list[tuple[int, int]] = []
+    offset = 0
+    block_start: Optional[int] = None
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        indented = body.lstrip(" ")
+        marked = len(body) - len(indented) <= 3 and indented.startswith(">")
+        if marked and block_start is None:
+            block_start = offset
+        elif not marked and block_start is not None:
+            blocks.append((block_start, offset))
+            block_start = None
+        if not body.strip():
+            boundaries.add(offset)
+            after_blank = True
+        elif after_blank:
+            # A continued curly quotation repeats its opening mark at every
+            # paragraph. Unmarked prose must not inherit a stray opener.
+            if not body.lstrip().startswith("“"):
+                curly_breaks.add(offset)
+            after_blank = False
+        offset += len(line)
+    if block_start is not None:
+        blocks.append((block_start, len(text)))
+    for begin, end in blocks:
+        boundaries.update((begin, end))
+        curly_breaks.update((begin, end))
+    spans.extend(blocks)
+
+    # Record delimiter roles once. A reverse pass identifies the next decisive
+    # closer without repeatedly scanning the remainder for every inch mark.
+    tokens: list[tuple[int, str, int, bool, bool, bool, int]] = []
+    escaped = False
+    paragraph = 0
+    curly_epoch = 0
+    block_index = 0
+    for index, char in enumerate(text):
+        if index in boundaries:
+            paragraph += 1
+        if index in curly_breaks:
+            curly_epoch += 1
+        while block_index < len(blocks) and blocks[block_index][1] <= index:
+            block_index += 1
+        if block_index < len(blocks) and blocks[block_index][0] <= index:
+            escaped = False
+            continue
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char not in ('"', "“", "”"):
+            continue
+        left = text[index - 1] if index else ""
+        right = text[index + 1] if index + 1 < len(text) else ""
+        opens = not left or left.isspace() or left in "([{<:;,=—–"
+        closes = not right or right.isspace() or right in ".,;:!?)]}>—–"
+        following = index + 1
+        while following < len(text) and text[following] in " \t":
+            following += 1
+        measurement = (
+            left.isdigit() and following < len(text)
+            and (
+                (right in (" ", "\t") and text[following].isalpha())
+                or text[following] in ("×", "-", "‑", "–")
+            )
+        )
+        tokens.append((index, char, paragraph, opens, closes, measurement, curly_epoch))
+
+    future_closer: dict[int, bool] = {}
+    next_role = ""
+    next_paragraph = -1
+    for index, char, paragraph, opens, closes, measurement, _ in reversed(tokens):
+        if paragraph != next_paragraph:
+            next_role = ""
+            next_paragraph = paragraph
+        if char != '"':
+            continue
+        future_closer[index] = next_role == "close"
+        if opens and not closes:
+            next_role = "open"
+        elif closes and not measurement:
+            next_role = "close"
+
+    # Complete straight quotations make curly glyphs in their body literal.
+    # Parse those first so an unmatched opener of either style cannot hide a
+    # later complete quotation of the other style.
+    straight_spans: list[tuple[int, int]] = []
+    start: Optional[int] = None
+    started_paragraph = -1
+    for index, char, paragraph, opens, closes, measurement, _ in tokens:
+        if char != '"':
+            continue
+        if paragraph != started_paragraph:
+            start = None
+        if start is None:
+            if opens:
+                start = index
+                started_paragraph = paragraph
+        elif measurement and future_closer[index]:
+            continue
+        elif opens and not closes:
+            start = index
+            started_paragraph = paragraph
+        elif closes:
+            straight_spans.append((start, index + 1))
+            start = None
+    spans.extend(straight_spans)
+
+    # A complete inner pair remains a quotation even if an outer opener is
+    # unmatched. Repeated openers are continuation markers only at a new,
+    # explicitly marked paragraph; within a paragraph they nest.
+    curly_starts: list[int] = []
+    curly_paragraph = -1
+    started_curly_epoch = -1
+    straight_index = 0
+    for index, char, paragraph, _, _, _, curly_epoch in tokens:
+        if char not in ("“", "”"):
+            continue
+        while (straight_index < len(straight_spans)
+               and straight_spans[straight_index][1] <= index):
+            straight_index += 1
+        if (straight_index < len(straight_spans)
+                and straight_spans[straight_index][0] <= index):
+            continue
+        if curly_epoch != started_curly_epoch:
+            curly_starts.clear()
+            started_curly_epoch = curly_epoch
+        if char == "“":
+            if not curly_starts or paragraph == curly_paragraph:
+                curly_starts.append(index)
+            curly_paragraph = paragraph
+        elif curly_starts:
+            spans.append((curly_starts.pop(), index + 1))
+
+    merged: list[tuple[int, int]] = []
+    for begin, end in sorted(spans):
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((begin, end))
+    return merged
+
+
+def _deletion_span(text: str, start: int, end: int) -> tuple[int, int, str]:
+    """Clamp only the blank-line run joined by this deletion."""
+    left, right = start, end
+    while left > 0 and text[left - 1] in " \t\r\n":
+        left -= 1
+    while right < len(text) and text[right] in " \t\r\n":
+        right += 1
+    separator = text[left:start] + text[end:right]
+    normalized = separator.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.count("\n") <= 3:
+        return start, end, ""
+    prefix = normalized.split("\n", 1)[0]
+    suffix = normalized.rsplit("\n", 1)[1]
+    newline = "\r\n" if "\r\n" in separator else "\r" if "\r" in separator else "\n"
+    return left, right, prefix + newline * 3 + suffix
+
+
+def _apply_edits(
+    text: str,
+    edits: Sequence[CopyEdit],
+    *,
+    protected_spans: Sequence[tuple[int, int]] = (),
+) -> _TextResult:
     """Apply precise, in-range desk edits highest-offset-first.
 
     An edit is applied only when the live text at its span still satisfies
@@ -1098,10 +1456,16 @@ def _apply_edits(text: str, edits: Sequence[CopyEdit]) -> _TextResult:
     as a finding — never silently dropped. A replacement identical to the
     live span text is silently skipped: nothing is lost, the requested end
     state already holds.
+
+    A supplied paragraph address must verify before either location path is
+    considered. Protected ranges follow accepted splices. Deletion cleanup is
+    deterministic server formatting adjacent to the requested deletion; the
+    persisted stage candidate hash covers that formatting as well as edits.
     """
     applied: list[CopyEdit] = []
     unapplied: list[_UnappliedEdit] = []
     new_text = text
+    protected = [(start, end) for start, end in protected_spans if 0 <= start < end <= len(text)]
 
     def _pin(edit: CopyEdit, start: int, end: int) -> CopyEdit:
         """Server-computed pins for ``new_text[start:end]``.
@@ -1126,15 +1490,25 @@ def _apply_edits(text: str, edits: Sequence[CopyEdit]) -> _TextResult:
 
     def _locate(edit: CopyEdit) -> Optional[CopyEdit]:
         """Resolve one edit against the current text, or return None."""
+        lower, upper = 0, len(new_text)
+        if edit.paragraph_id is not None or edit.paragraph_sha256 is not None:
+            if not edit.paragraph_id or not edit.paragraph_sha256:
+                return None
+            anchors = {ident: (start, end, pin) for ident, start, end, pin in paragraph_spans(new_text)}
+            anchor = anchors.get(edit.paragraph_id)
+            if anchor is None or anchor[2] != edit.paragraph_sha256:
+                return None
+            lower, upper = anchor[:2]
         if (
-            0 <= edit.start < edit.end <= len(new_text)
+            lower <= edit.start < edit.end <= upper
             and sha256_text(new_text[edit.start : edit.end]) == edit.before_sha256
         ):
             # The span verified, but normalize the after-pin anyway so the
             # persisted record always describes what was written.
             return _pin(edit, edit.start, edit.end)
-        if new_text.count(edit.before_excerpt) == 1:
-            start = new_text.index(edit.before_excerpt)
+        paragraph = new_text[lower:upper]
+        if paragraph.count(edit.before_excerpt) == 1:
+            start = lower + paragraph.index(edit.before_excerpt)
             return _pin(edit, start, start + len(edit.before_excerpt))
         return None
 
@@ -1162,7 +1536,18 @@ def _apply_edits(text: str, edits: Sequence[CopyEdit]) -> _TextResult:
         replacement = pinned.after_excerpt
         if replacement == new_text[pinned.start : pinned.end]:
             continue
-        new_text = new_text[: pinned.start] + replacement + new_text[pinned.end :]
+        start, end = pinned.start, pinned.end
+        if not replacement:
+            start, end, replacement = _deletion_span(new_text, start, end)
+        if any(start < stop and end > begin for begin, stop in protected):
+            unapplied.append(_UnappliedEdit(edit=pinned, reason="protected"))
+            continue
+        new_text = new_text[:start] + replacement + new_text[end:]
+        delta = len(replacement) - (end - start)
+        protected = [
+            (begin + delta, stop + delta) if begin >= end else (begin, stop)
+            for begin, stop in protected
+        ]
         applied.append(pinned)
     semantic = any(e.semantic_change for e in applied)
     return _TextResult(
@@ -2605,21 +2990,55 @@ class _CompileRun:
         """Resolve input-relative locked spans into candidate-relative ranges.
 
         Locked spans are stored as offsets into an input's parsed text, while
-        lint and rewrite operate on the generated candidate. Each locked span
-        is therefore located in the CURRENT candidate by its exact text, with
-        a whitespace-normalized fallback for incidental reflowing, so the
-        author's preserved wording can be excluded from initial lint and from
-        every subsequent relint/rewrite pass (issue #517 DRAFT-018). A locked
+        lint and rewrite operate on the generated candidate. A unique intact
+        input preserves its original lock offsets; otherwise a unique intact
+        containing paragraph preserves the lock's relative offset. Rewritten
+        or ambiguous source context retains the first exact-text match, with
+        a whitespace-normalized fallback for incidental reflowing, rather
+        than granting every lexical duplicate a lock. A locked
         span the candidate no longer contains simply contributes no exclusion
-        here; the §11.6 exact-preservation contract is enforced on the desks
-        by prompt, and a vanished locked span surfaces through review rather
-        than through an invented offset.
+        here; the editing boundary enforces these resolved ranges, and a
+        vanished locked span surfaces through review rather than through an
+        invented offset.
         """
         spans: list[tuple[int, int]] = []
+        candidate_paragraphs: dict[str, list[int]] = {}
+        for _, begin, finish, _ in paragraph_spans(self._candidate):
+            candidate_paragraphs.setdefault(
+                self._candidate[begin:finish], []
+            ).append(begin)
         for inp in self._ctx.inputs:
+            input_at = self._candidate.find(inp.parsed_text)
+            intact_input = (
+                bool(inp.parsed_text)
+                and input_at >= 0
+                and self._candidate.find(inp.parsed_text, input_at + 1) < 0
+            )
+            source_paragraphs = paragraph_spans(inp.parsed_text)
             for start, end in inp.locked_spans:
                 if not (0 <= start < end <= len(inp.parsed_text)):
                     continue
+                if intact_input:
+                    spans.append((input_at + start, input_at + end))
+                    continue
+                containing = next(
+                    (
+                        (begin, finish)
+                        for _, begin, finish, _ in source_paragraphs
+                        if begin <= start < end <= finish
+                    ),
+                    None,
+                )
+                if containing is not None:
+                    begin, finish = containing
+                    matches = candidate_paragraphs.get(
+                        inp.parsed_text[begin:finish], []
+                    )
+                    if len(matches) == 1:
+                        spans.append(
+                            (matches[0] + start - begin, matches[0] + end - begin)
+                        )
+                        continue
                 text = inp.parsed_text[start:end]
                 at = self._candidate.find(text)
                 if at >= 0:
@@ -2632,6 +3051,27 @@ class _CompileRun:
                 match = pattern.search(self._candidate)
                 if match:
                     spans.append((match.start(), match.end()))
+        return spans
+
+    def _candidate_editorial_spans(self) -> list[tuple[int, int]]:
+        """Resolve all text the editing desks and lint must leave intact."""
+        spans = self._candidate_locked_spans()
+        for entry in self._outline.sections if self._outline else ():
+            for text in entry.must_preserve:
+                if not text:
+                    continue
+                at = self._candidate.find(text)
+                if at >= 0:
+                    spans.append((at, at + len(text)))
+                # Preserve the retained occurrence, not every unapproved copy.
+                # Duplicate rules get their separate all-occurrence exemption
+                # through _lint_gate_inputs()["preserve_texts"].
+        try:
+            brief = json.loads(self._ctx.brief_json or "{}")
+        except (TypeError, ValueError):
+            brief = {}
+        if not isinstance(brief, dict) or brief.get("preserve_quotes", True):
+            spans.extend(_protected_quote_spans(self._candidate))
         return spans
 
     def _lint_gate_inputs(
@@ -2702,7 +3142,7 @@ class _CompileRun:
                 return
 
         await self._open_stage_row("lint", input_sha)
-        locked = self._candidate_locked_spans()
+        locked = self._candidate_editorial_spans()
         report = run_deterministic_lint(
             self._candidate,
             locked_spans=locked,
@@ -2738,11 +3178,11 @@ class _CompileRun:
         await self._persist_stage("lint", input_sha, report, candidate=self._candidate)
 
     def _candidate_locked_spans_after(self, rewritten: str) -> list[tuple[int, int]]:
-        """``_candidate_locked_spans`` against a not-yet-committed candidate."""
+        """Editorial exclusions against a not-yet-committed candidate."""
         original = self._candidate
         self._candidate = rewritten
         try:
-            return self._candidate_locked_spans()
+            return self._candidate_editorial_spans()
         finally:
             self._candidate = original
 
@@ -2775,31 +3215,29 @@ class _CompileRun:
                 )
             )
 
-    def _collect_desk_findings(self, stage: str, findings: list[str]) -> None:
-        """Normalize a desk report's free-form findings into ledger rows.
+    def _collect_desk_findings(
+        self, stage: str, findings: list[str | EditorialFinding]
+    ) -> None:
+        """Normalize coded findings and historical free-form observations.
 
-        Copy and Standards report editorial concerns as plain strings; the
-        review workflow can only disposition findings that exist as
-        ``draft_findings`` rows, so every message becomes one row with a
-        stable stage/rule identity (``<stage>.desk_finding``) and
-        conservative semantics: advisory severity (a desk observation never
-        blocks Ready by itself), waivable, and no span — the desks are not
-        required to locate their concerns, so none is invented. The stage's
-        prior findings are cleared first so correction/convergence reruns
-        replace rather than duplicate.
+        Codes carry server-derived severity and stage-qualified rule IDs.
+        Historical strings retain their warning identity. Findings have no
+        invented span, and reruns replace the stage's previous findings.
         """
         self._findings = [f for f in self._findings if f.stage != stage]
-        for message in findings:
+        for finding in findings:
+            code = finding.code if isinstance(finding, EditorialFinding) else None
+            message = finding.message if isinstance(finding, EditorialFinding) else finding
             text = (message or "").strip()
             if not text:
                 continue
             self._findings.append(
                 _PendingFinding(
                     stage=stage,
-                    rule_id=f"{stage}.desk_finding",
+                    rule_id=f"{stage}.{code}" if code else f"{stage}.desk_finding",
                     rule_version=PROMPT_BUNDLE_VERSION,
-                    category="style",
-                    severity="warning",
+                    category="factuality" if code == "factuality" else "style",
+                    severity=EDITORIAL_CODE_SEVERITY[code] if code else "warning",
                     message=text,
                     waivable=True,
                 )
@@ -2812,19 +3250,26 @@ class _CompileRun:
 
         Called AFTER ``_collect_desk_findings`` (which clears the stage's
         findings first) so convergence re-runs replace rather than duplicate;
-        each pass's findings reflect that pass's candidate. The two decline
-        reasons get distinct rule ids and messages: a hallucinated span
-        (``not_located``) and a span invalidated by an overlapping or
-        duplicate proposal (``invalidated``) are different operational
-        problems. The excerpts ride on ``original_text``/``suggestion`` so
+        each pass's findings reflect that pass's candidate. Decline reasons
+        distinguish a hallucinated span (``not_located``) from a span invalidated
+        by an overlapping or duplicate proposal (``invalidated``). These are
+        different operational problems. Protected refusals share the existing
+        invalidated code but explain their cause. Rehydrated records may no
+        longer distinguish the latter two causes, so their common message
+        covers both. The excerpts ride on ``original_text``/``suggestion`` so
         the review workflow can see exactly what was not applied.
         """
         for item in unapplied:
             edit = item.edit
-            if item.reason == "invalidated":
+            if item.reason in ("invalidated", "protected"):
                 rule = f"{stage}.edit_invalidated"
+                cause = (
+                    "intersects protected content"
+                    if item.reason == "protected"
+                    else "is protected or no longer matches after another edit"
+                )
                 message = (
-                    "a desk edit's span was invalidated by an overlapping edit "
+                    f"a desk edit's span {cause} "
                     f"and was not applied ({edit.category}: {edit.rationale})"
                 )
             else:
@@ -2838,8 +3283,10 @@ class _CompileRun:
                     stage=stage,
                     rule_id=rule,
                     rule_version=PROMPT_BUNDLE_VERSION,
-                    category="style",
-                    severity="warning",
+                    category="factuality" if edit.code == "factuality" else "style",
+                    severity=(
+                        EDITORIAL_CODE_SEVERITY[edit.code] if edit.code else "warning"
+                    ),
                     message=message,
                     waivable=True,
                     original_text=edit.before_excerpt or None,
@@ -2919,7 +3366,12 @@ class _CompileRun:
         desk: CopyModelReport = model  # type: ignore[assignment]
         # Off the event loop: locating N excerpts costs O(N x len(text)) and
         # the desks run again in every convergence/correction pass.
-        result = await asyncio.to_thread(_apply_edits, self._candidate, desk.edits)
+        result = await asyncio.to_thread(
+            _apply_edits,
+            self._candidate,
+            desk.edits,
+            protected_spans=self._candidate_editorial_spans(),
+        )
         self._candidate = result.text
         self._collect_desk_findings("copy", desk.findings)
         self._surface_unapplied_edits("copy", result.unapplied_edits)
@@ -2989,7 +3441,10 @@ class _CompileRun:
         )
         desk: StandardsModelReport = model  # type: ignore[assignment]
         result = await asyncio.to_thread(
-            _apply_edits, self._candidate, desk.edits
+            _apply_edits,
+            self._candidate,
+            desk.edits,
+            protected_spans=self._candidate_editorial_spans(),
         )
         self._candidate = result.text
         self._collect_desk_findings("standards", desk.findings)
@@ -3299,6 +3754,24 @@ class _CompileRun:
             for finding in self._findings
         )
 
+    def _recommendation_is_traceable(self, proposition: str) -> bool:
+        brief = _projected_brief_dict(self._ctx)
+        assignment: list[str] = []
+        for key in ("purpose", "additional_instructions", "must_include"):
+            value = brief.get(key)
+            if isinstance(value, str):
+                assignment.append(value)
+            elif isinstance(value, list):
+                assignment.extend(item for item in value if isinstance(item, str))
+        passages = (
+            passage for label, passage in self._evidence_passages.items()
+            if label in self._evidence_ids
+        )
+        return any(
+            _contains_proposition(proposition, text)
+            for text in (*assignment, *passages)
+        )
+
     async def _resolve_claims(
         self, report: FactReport, candidate: str
     ) -> list[_ClaimRow]:
@@ -3322,18 +3795,63 @@ class _CompileRun:
         rows: list[_ClaimRow] = []
         self._findings = [f for f in self._findings if f.stage != "fact"]
         ordinal = 0
+        quoted_ranges = _protected_quote_spans(candidate)
         for claim in report.claims:
             span_start = candidate.find(claim.proposition)
+            span_end = span_start + len(claim.proposition)
+            quoted_only = bool(claim.proposition) and span_start >= 0
+            occurrence = span_start
+            first_unquoted: Optional[int] = None
+            quote_index = 0
+            while quoted_only and occurrence >= 0:
+                while (quote_index < len(quoted_ranges)
+                       and quoted_ranges[quote_index][1] <= occurrence):
+                    quote_index += 1
+                quoted_only = (
+                    quote_index < len(quoted_ranges)
+                    and quoted_ranges[quote_index][0] <= occurrence
+                    and occurrence + len(claim.proposition)
+                    <= quoted_ranges[quote_index][1]
+                )
+                if not quoted_only:
+                    first_unquoted = occurrence
+                occurrence = candidate.find(
+                    claim.proposition, occurrence + len(claim.proposition)
+                )
+            untraceable = (
+                not quoted_only
+                and _is_actionable_recommendation(claim.proposition)
+                and not self._recommendation_is_traceable(claim.proposition)
+            )
+            if untraceable:
+                if first_unquoted is not None:
+                    span_start = first_unquoted
+                    span_end = span_start + len(claim.proposition)
+                self._findings.append(
+                    _PendingFinding(
+                        stage="fact",
+                        rule_id="fact.untraceable_recommendation",
+                        rule_version=PROMPT_BUNDLE_VERSION,
+                        category="factuality",
+                        severity="blocker",
+                        message=(
+                            "an actionable recommendation is absent from the "
+                            "user assignment and immutable source passages"
+                        ),
+                        waivable=False,
+                        span_start=span_start if span_start >= 0 else None,
+                        span_end=span_end if span_start >= 0 else None,
+                    )
+                )
             if span_start < 0 or not claim.proposition:
-                # No verifiable span: keep the claim in the ledger with its
-                # desk verdict but no invented span, and let the severity
-                # follow the verdict. An adverse (blocking) claim that fails
-                # exact anchoring must stay review-blocking — dropping it
-                # would let a paraphrased unsupported claim ship as a passed
-                # revision with an empty-looking ledger (issue #517
-                # DRAFT-010).
-                status = claim.status
-                adverse = status in _BLOCKING_CLAIM_STATUSES
+                # A model verdict cannot establish support for prose that
+                # cannot be located. Retain the claim without invented spans
+                # or source links, and fail closed for every reported type.
+                status = (
+                    claim.status
+                    if claim.status in _BLOCKING_CLAIM_STATUSES
+                    else "unsupported"
+                )
                 audit: Optional[RetrievalAudit] = None
                 if claim.claim_type == "factual":
                     audit = await self._claim_retrieval_audit_cached(claim)
@@ -3346,13 +3864,7 @@ class _CompileRun:
                         span_end=None,
                         claim_type=claim.claim_type,
                         status=status,
-                        severity=(
-                            "blocker"
-                            if adverse
-                            else "warning"
-                            if _is_high_stakes(claim)
-                            else "info"
-                        ),
+                        severity="blocker",
                         rationale="",
                         retrieval_audit_json=(
                             canonical_json(audit.model_dump(mode="json"))
@@ -3368,20 +3880,19 @@ class _CompileRun:
                         rule_id="fact.claim_span_unresolved",
                         rule_version=PROMPT_BUNDLE_VERSION,
                         category="operational",
-                        severity="blocker" if adverse else "warning",
+                        severity="blocker",
                         message=(
                             "a reported claim could not be located in the "
                             "candidate text and is retained in the claim "
-                            "ledger without a span"
-                            + (" as an unresolved adverse verdict" if adverse else "")
+                            "ledger without a span as an unresolved adverse verdict"
                         ),
-                        waivable=not adverse,
+                        waivable=False,
                     )
                 )
                 continue
             span_end = span_start + len(claim.proposition)
 
-            status = claim.status
+            status = "unsupported" if untraceable else claim.status
             labels = [
                 label for label in claim.evidence_labels if label in self._evidence_ids
             ]

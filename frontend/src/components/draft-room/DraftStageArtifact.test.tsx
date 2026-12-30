@@ -196,6 +196,32 @@ describe("DraftStageArtifact", () => {
     expect(screen.getByText("Semantic change")).toBeInTheDocument();
   });
 
+  for (const stageName of ["copy", "standards"] as const) {
+    it("renders legacy and coded findings visibly for " + stageName, () => {
+      render(<DraftStageArtifact stage={makeStage({
+        stage: stageName,
+        artifact: {
+          edits: [],
+          findings: [
+            "Legacy editorial observation.",
+            { code: "clarity", message: "Clarify the opening sentence." },
+            { code: "factuality", message: "Verify the review-window premise." },
+            null,
+            { code: "clarity", message: 42 },
+          ],
+        },
+      })} />);
+
+      const findings = within(screen.getByRole("list"));
+      expect(findings.getByText("Legacy editorial observation.")).toBeVisible();
+      expect(findings.getByText("Clarify the opening sentence.")).toBeVisible();
+      expect(findings.getByText("Verify the review-window premise.")).toBeVisible();
+      expect(findings.getByText("clarity")).toBeVisible();
+      expect(findings.getByText("factuality")).toBeVisible();
+      expect(findings.getAllByRole("listitem")).toHaveLength(3);
+    });
+  }
+
   it("renders fact-stage summary counts rather than full claim detail", () => {
     const stage = makeStage({
       stage: "fact",
