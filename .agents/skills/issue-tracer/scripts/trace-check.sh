@@ -171,7 +171,7 @@ tree_id() {
   index="$(mktemp "${TMPDIR:-/tmp}/issue-tracer-index.XXXXXX")"
   rm -f "$index"
   if ! GIT_INDEX_FILE="$index" git -C "$root" read-tree HEAD \
-    || ! GIT_INDEX_FILE="$index" git -C "$root" add -A -- . \
+    || ! GIT_INDEX_FILE="$index" git -C "$root" add -A -- . ':(exclude).agents/issue-traces' \
     || ! GIT_INDEX_FILE="$index" git -C "$root" rm -r --cached --ignore-unmatch -q -- .agents/issue-traces \
     || ! GIT_INDEX_FILE="$index" git -C "$root" write-tree; then
     rm -f "$index"
