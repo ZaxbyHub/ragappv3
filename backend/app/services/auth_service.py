@@ -163,7 +163,8 @@ def compute_client_fingerprint(user_agent: str | None) -> str:
 
 
 def create_access_token(
-    user_id: int, username: str, role: str, *, client_fingerprint: str | None = None
+    user_id: int, username: str, role: str, *, client_fingerprint: str | None = None,
+    session_id: int | None = None,
 ) -> str:
     """Create a JWT access token with a unique jti claim for revocation support.
 
@@ -190,6 +191,8 @@ def create_access_token(
     }
     if client_fingerprint is not None:
         payload["fpt"] = client_fingerprint
+    if session_id is not None:
+        payload["sid"] = int(session_id)
     return jwt.encode(payload, secret, algorithm=algorithm)
 
 

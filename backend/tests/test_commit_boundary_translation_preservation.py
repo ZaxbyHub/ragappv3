@@ -532,7 +532,7 @@ def test_logout_commit_failure_still_writes_audit(tmp_path: Path) -> None:
         world.close()
 
 
-# ── 5. the #1068 site census pin: 21 converted sites, 2 NAP ──────────────────
+# ── 5. the #1068 site census pin: 22 converted sites, 2 NAP ──────────────────
 
 _ROUTES_DIR = Path(auth_mod.__file__).parent
 
@@ -540,6 +540,7 @@ _EXPECTED_UNITS: dict[str, dict[str, int]] = {
     "auth.py": {
         "register": 1,
         "login": 2,  # login_failed arm + login_success arm
+        "refresh": 1,  # #1447 refresh-expiry delete + cache invalidation (PC-7)
         "logout": 1,
         "change_password": 1,
         "revoke_session": 1,
@@ -594,9 +595,9 @@ def _drained_unit_calls(fn: ast.AST) -> int:
     )
 
 
-def test_commit_boundary_census_21_converted_2_nap() -> None:
+def test_commit_boundary_census_22_converted_2_nap() -> None:
     """The #1068 census pin (mirroring how the frozen family files classify):
-    21 converted sites — 20 drained-unit handler sites plus update_vault's
+    22 converted sites — 21 drained-unit handler sites plus update_vault's
     single unit carrying BOTH conditional census tails — and 2
     not-converted sites (compile replay rollback path;
     promotion-cleanup-failure error path). A reverted site, an added unit,
@@ -633,8 +634,8 @@ def test_commit_boundary_census_21_converted_2_nap() -> None:
         "audit tails (vault.org_id_updated AND vault.visibility_updated)"
     )
     converted_sites = total_units + 1
-    assert converted_sites == 21, (
-        f"census drift: expected 21 converted sites (20 handler units + "
+    assert converted_sites == 22, (
+        f"census drift: expected 22 converted sites (21 handler units + "
         f"update_vault's second tail), counted {converted_sites}"
     )
 

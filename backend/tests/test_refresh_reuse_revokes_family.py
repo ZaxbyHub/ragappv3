@@ -681,6 +681,54 @@ class TestRefreshReuseRevokesFamily(unittest.TestCase):
         # Clean up active-user cache
         invalidate_active_user_cache(user_id)
 
+    def test_expired_delete_is_hash_guarded(self):
+        """Issue #1447 review R1: the expired-session delete only removes the row
+        that still carries the looked-up hash, so a concurrent rotation (same id,
+        new hash) is not deleted by a stale expired lookup."""
+        from fastapi.testclient import TestClient
+
+        from app.api.routes import auth as auth_routes
+
+        client = TestClient(self.app)
+        register_resp = client.post(
+            "/api/auth/register",
+            json={"username": "expguard", "password": "Password123"},
+        )
+        self.assertEqual(register_resp.status_code, 200)
+        refresh_token = register_resp.cookies.get("refresh_token")
+        self.assertIsNotNone(refresh_token)
+        correct_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+
+        conn = self.test_pool.get_connection()
+        try:
+            row = conn.execute(
+                "SELECT id FROM user_sessions WHERE refresh_token_hash = ?",
+                (correct_hash,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            session_id = row[0]
+
+            # Stale hash: the row must survive the expired-delete.
+            auth_routes._delete_expired_session_db(conn, session_id, "stale" * 16)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM user_sessions WHERE id = ?", (session_id,)
+                ).fetchone()[0],
+                1,
+                "hash-guarded delete must not remove a row with a different hash",
+            )
+
+            # Correct hash: the row is removed.
+            auth_routes._delete_expired_session_db(conn, session_id, correct_hash)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM user_sessions WHERE id = ?", (session_id,)
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            self.test_pool.release_connection(conn)
+
 
 if __name__ == "__main__":
     unittest.main()
