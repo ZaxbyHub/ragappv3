@@ -18,7 +18,7 @@ from pathlib import Path
 # base; recomputed from the merged head's CI Linux pair log (run 52967737805,
 # artifact ragapp-backend-linux-pair-1 id 18331902244), the authoritative worker
 # record for this head. No skip approval.
-MEMBERSHIP = "8c89c3ccf1cfce3e16969662c7df9e3dcda51b2580a419d315a80a82d643daea"
+MEMBERSHIP = "f131ed6a7042e75be00bff90cb1d60a64de2302b82367abc40ee16171c01e835"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
