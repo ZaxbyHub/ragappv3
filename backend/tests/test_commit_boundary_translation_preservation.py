@@ -484,7 +484,7 @@ def test_logout_commit_failure_still_writes_audit(tmp_path: Path) -> None:
     """The one site-specific exception: _logout_db's commit failing is
     logged and the route continues — the auth.logout audit row must still
     be written (the try/except preserved INSIDE the drained unit), and the
-    route must still complete with its success response."""
+    route must report that sign-out could not be confirmed."""
     token = "logout-commit-failure-probe"
     world = _World(tmp_path, "logout-commit.db")
     world.seed_users((OWNER_ID, "root"))
@@ -515,9 +515,9 @@ def test_logout_commit_failure_still_writes_audit(tmp_path: Path) -> None:
                 _csrf_token="t",
             )
         )
-        assert kind == "returned" and value == {"message": "Logged out successfully"}, (
-            f"logout must still complete with its success response (got {kind} {value!r})"
-        )
+        assert kind == "returned" and value == {
+            "message": "Sign-out incomplete", "general_chat_revoked": False,
+        }, f"failed logout commit must not confirm sign-out (got {kind} {value!r})"
         assert world.audit_rows("auth.logout") == 1, (
             "logout's commit-failure path must STILL write its auth.logout "
             "audit row (the site-specific try/except inside the drained unit)"

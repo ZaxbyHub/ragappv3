@@ -170,7 +170,7 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
         {},
         expect.objectContaining({
           withCredentials: true,
-          headers: { Authorization: "Bearer current-token" },
+          headers: expect.objectContaining({ Authorization: "Bearer current-token" }),
         }),
       );
       const queuedPreLogoutRefresh = useAuthStore.getState().refreshToken();

@@ -16,6 +16,7 @@ import type { NavItemId } from "./navigationTypes";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
 import { DRAFT_ROOM_NAV_LABEL } from "@/components/draft-room/labels";
 import { useGeneralChatVisible } from "@/hooks/useGeneralChatVisible";
+import { toast } from "sonner";
 
 interface MobileBottomNavProps {
   // null = no item active (unmapped routes like /search; issue #779/UI-R1-08).
@@ -63,16 +64,24 @@ export function MobileBottomNav({ activeItem, onItemSelect }: MobileBottomNavPro
     setMoreOpen(false);
     // The store deliberately rejects stale/deadline logout to its callers.
     // This UI boundary consumes that rejection so a dropped click never leaks
-    // an unhandled promise, and it navigates only after the current success.
+    // an unhandled promise, and it navigates only after the current completion.
     const operation = logout();
     const logoutOwner = captureAuthOwner();
     return operation.then(
+      (result) => {
+        if (!isCurrentAuthOwner(logoutOwner)) return;
+        if (result?.generalChatRevoked === true) {
+          toast.success("Signed out. Existing General Chat sessions were revoked.");
+        } else {
+          toast.error("This tab was cleared. Sign-out is incomplete. Check your other tabs and sign out again.");
+        }
+        if (isMounted.current) navigate("/login", { replace: true });
+      },
       () => {
-        if (isMounted.current && isCurrentAuthOwner(logoutOwner)) {
-          navigate("/login", { replace: true });
+        if (isCurrentAuthOwner(logoutOwner)) {
+          toast.error("This tab was cleared. Sign-out is incomplete. Check your other tabs and sign out again.");
         }
       },
-      () => undefined,
     );
   };
 

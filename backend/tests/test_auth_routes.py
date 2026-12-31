@@ -16,6 +16,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 # Add parent directory to path for imports
@@ -423,6 +424,417 @@ class TestAuthRoutes(unittest.TestCase):
 
         self.assertEqual(response.status_code, 401)
 
+    def test_general_chat_logout_confirmation_during_renewal(self):
+        import hashlib
+        import threading
+        from unittest.mock import patch
+
+        import jwt
+
+        from app.api.routes import auth
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        credentials = {"username": "renewing", "password": "Password123"}
+        registered = self.client.post("/api/auth/register", json=credentials)
+        self.assertEqual(registered.status_code, 200, registered.text)
+        old_cookie = registered.cookies.get("refresh_token")
+        account_id = registered.json()["user"]["id"]
+        other = TestClient(self.app)
+        self.addCleanup(other.close)
+        second = other.post(
+            "/api/auth/register", json={"username": "otheraccount", "password": "Password123"}
+        )
+        self.assertEqual(second.status_code, 200, second.text)
+        other_id = second.json()["user"]["id"]
+        first_grant = issue(account_id, "", generation())
+        other_grant = issue(other_id, "", generation())
+        first_digest = hashlib.sha256(first_grant.encode()).digest()
+        other_digest = hashlib.sha256(other_grant.encode()).digest()
+        self.assertIsNotNone(resolve_grant(first_digest))
+        self.assertIsNotNone(resolve_grant(other_digest))
+
+        expired = jwt.encode(
+            {"sub": str(account_id), "jti": "expired", "type": "access", "exp": 1},
+            settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+        )
+        committed = threading.Event()
+        release = threading.Event()
+        original_rotate = auth._rotate_refresh_token_block
+        refresh_results = []
+        refresh_errors = []
+
+        def pause_after_commit(*args, **kwargs):
+            original_rotate(*args, **kwargs)
+            committed.set()
+            if not release.wait(10):
+                raise TimeoutError("refresh response was not released")
+
+        def renew():
+            try:
+                refresh_results.append(self.client.post("/api/auth/refresh"))
+            except Exception as exc:
+                refresh_errors.append(exc)
+
+        with patch.object(auth, "_rotate_refresh_token_block", side_effect=pause_after_commit):
+            thread = threading.Thread(target=renew)
+            thread.start()
+            try:
+                self.assertTrue(committed.wait(10), "refresh did not commit")
+                # A second tab still sends the old cookie before refresh delivers its replacement.
+                # These are additional browser sessions on one live app. Entering
+                # TestClient itself would run (and then shut down) its lifespan.
+                with closing(TestClient(self.app)) as signing_out:
+                    result = signing_out.post(
+                        "/api/auth/refresh/logout",
+                        cookies={"refresh_token": old_cookie},
+                        headers={"Authorization": f"Bearer {expired}"},
+                    )
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertIs(result.json()["general_chat_revoked"], False)
+                self.assertIn("incomplete", result.json()["message"].lower())
+                self.assertNotIn("set-cookie", result.headers)
+                self.assertIsNotNone(resolve_grant(first_digest))
+                self.assertIsNotNone(resolve_grant(other_digest))
+                # A still-valid bearer can identify and revoke the account even
+                # while its old refresh cookie has already been rotated away.
+                with closing(TestClient(self.app)) as signing_out:
+                    valid_result = signing_out.post(
+                        "/api/auth/refresh/logout",
+                        cookies={"refresh_token": old_cookie},
+                        headers={"Authorization": "Bearer " + registered.json()["access_token"]},
+                    )
+                self.assertEqual(valid_result.status_code, 200, valid_result.text)
+                self.assertFalse(valid_result.json()["general_chat_revoked"])
+                self.assertIn("incomplete", valid_result.json()["message"].lower())
+                self.assertIsNone(resolve_grant(first_digest))
+                self.assertIsNotNone(resolve_grant(other_digest))
+            finally:
+                release.set()
+                thread.join(15)
+            self.assertFalse(thread.is_alive(), "refresh thread did not finish")
+        self.assertFalse(refresh_errors, refresh_errors)
+        self.assertEqual(len(refresh_results), 1)
+        self.assertEqual(refresh_results[0].status_code, 200, refresh_results[0].text)
+        # The delayed renewal can still restore the browser cookie. The
+        # incomplete response must let this user retry against that cookie.
+        self.assertNotEqual(refresh_results[0].cookies.get("refresh_token"), old_cookie)
+        renewed = self.client.post("/api/auth/refresh")
+        self.assertEqual(renewed.status_code, 200, renewed.text)
+        retried = self.client.post("/api/auth/refresh/logout", json={})
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertTrue(retried.json()["general_chat_revoked"])
+        self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
+        self.assertIsNone(resolve_grant(first_digest))
+        self.assertIsNotNone(resolve_grant(other_digest))
+
+    def test_logout_revocation_failure_reports_incomplete_and_clears_session(self):
+        import hashlib
+        from unittest.mock import patch
+
+        from app.api.routes import auth
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        for username, use_bearer in (("failbearer", True), ("failcookie", False)):
+            with self.subTest(username=username), closing(TestClient(self.app)) as browser:
+                registered = browser.post(
+                    "/api/auth/register", json={"username": username, "password": "Password123"}
+                )
+                self.assertEqual(registered.status_code, 200, registered.text)
+                user_id = registered.json()["user"]["id"]
+                token = issue(user_id, "", generation())
+                digest = hashlib.sha256(token.encode()).digest()
+                headers = {}
+                if use_bearer:
+                    headers["Authorization"] = "Bearer " + registered.json()["access_token"]
+                with patch.object(auth, "revoke_general_grants", side_effect=RuntimeError("failure")):
+                    result = browser.post("/api/auth/refresh/logout", headers=headers)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertFalse(result.json()["general_chat_revoked"])
+                self.assertIn("incomplete", result.json()["message"].lower())
+                self.assertIn("Max-Age=0", result.headers.get("set-cookie", ""))
+                self.assertIsNotNone(resolve_grant(digest))
+                conn = self.test_pool.get_connection()
+                try:
+                    self.assertEqual(conn.execute(
+                        "SELECT count(*) FROM user_sessions WHERE user_id = ?", (user_id,)
+                    ).fetchone()[0], 0)
+                finally:
+                    self.test_pool.release_connection(conn)
+
+    def test_scoped_logout_without_cookie_ends_only_the_bearer_session(self):
+        from unittest.mock import patch
+
+        from app.api.routes import auth
+
+        for fails in (False, True):
+            with self.subTest(revocation_fails=fails), closing(TestClient(self.app)) as tab:
+                result = self.client.post(
+                    "/api/auth/register",
+                    json={"username": f"nocookie{int(fails)}", "password": "Password123"},
+                )
+                self.assertEqual(result.status_code, 200, result.text)
+                sibling = self.client.post("/api/auth/refresh")
+                self.assertEqual(sibling.status_code, 200, sibling.text)
+                headers = {"Authorization": "Bearer " + result.json()["access_token"]}
+                with patch.object(
+                    auth, "revoke_general_grants", wraps=auth.revoke_general_grants,
+                    side_effect=RuntimeError("failure") if fails else None,
+                ):
+                    response = tab.post("/api/auth/refresh/logout", headers=headers)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertIs(response.json()["general_chat_revoked"], not fails)
+                sibling_auth = {"Authorization": "Bearer " + sibling.json()["access_token"]}
+                self.assertEqual(self.client.get("/api/auth/me", headers=sibling_auth).status_code, 401)
+                self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
+
+    def test_logout_revokes_launch_started_during_session_delete(self):
+        import hashlib
+        from unittest.mock import patch
+
+        from app.api.routes import auth
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        member = self.client.post(
+            "/api/auth/register", json={"username": "launchrace", "password": "Password123"}
+        )
+        self.assertEqual(member.status_code, 200, member.text)
+        user_id = member.json()["user"]["id"]
+        launches = []
+        order = []
+        invalidate = auth.invalidate_active_user_cache
+
+        def observe_invalidation(owner, **kwargs):
+            # A separate connection must see the committed removal before
+            # the cache can be cleared and the final revocation published.
+            conn = self.test_pool.get_connection()
+            try:
+                remaining = conn.execute(
+                    "SELECT count(*) FROM user_sessions WHERE user_id = ?", (owner,)
+                ).fetchone()[0]
+            finally:
+                self.test_pool.release_connection(conn)
+            order.append(("committed", remaining))
+            invalidate(owner, **kwargs)
+            order.append(("invalidated", owner))
+
+        def revoke_then_launch(owner):
+            revoke(owner)
+            order.append(("revoked", owner))
+            if not launches:
+                # Another tab can still authenticate until the session delete commits.
+                epoch = generation()
+                launches.append((epoch, issue(owner, "", epoch)))
+
+        with (
+            patch.object(auth, "revoke_general_grants", side_effect=revoke_then_launch),
+            patch.object(auth, "invalidate_active_user_cache", side_effect=observe_invalidation),
+        ):
+            result = self.client.post(
+                "/api/auth/refresh/logout",
+                headers={"Authorization": "Bearer " + member.json()["access_token"]},
+            )
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertTrue(result.json()["general_chat_revoked"])
+        self.assertEqual(order, [
+            ("revoked", user_id), ("committed", 0), ("invalidated", user_id), ("revoked", user_id),
+        ])
+        self.assertEqual(len(launches), 1)
+        epoch, grant = launches[0]
+        self.assertIsNotNone(grant)
+        self.assertIsNone(resolve_grant(hashlib.sha256(grant.encode()).digest()))
+        self.assertIsNone(issue(user_id, "", epoch))
+
+    def test_logout_ends_both_presented_sessions_for_one_owner(self):
+        credentials = {"username": "sameowner", "password": "Password123"}
+        first = self.client.post("/api/auth/register", json=credentials)
+        self.assertEqual(first.status_code, 200, first.text)
+        sibling = self.client.post("/api/auth/refresh")
+        self.assertEqual(sibling.status_code, 200, sibling.text)
+        sibling_auth = {"Authorization": "Bearer " + sibling.json()["access_token"]}
+        self.assertNotEqual(first.json()["access_token"], sibling.json()["access_token"])
+        with closing(TestClient(self.app)) as shared_browser, closing(TestClient(self.app)) as device:
+            second = shared_browser.post("/api/auth/login", json=credentials)
+            third = device.post("/api/auth/login", json=credentials)
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(third.status_code, 200, third.text)
+            second_auth = {"Authorization": "Bearer " + second.json()["access_token"]}
+            self.assertEqual(self.client.get("/api/auth/me", headers=sibling_auth).status_code, 200)
+            self.assertEqual(shared_browser.get("/api/auth/me", headers=second_auth).status_code, 200)
+            response = shared_browser.post(
+                "/api/auth/refresh/logout",
+                headers={"Authorization": "Bearer " + first.json()["access_token"]},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["general_chat_revoked"])
+            self.assertEqual(self.client.get("/api/auth/me", headers=sibling_auth).status_code, 401)
+            self.assertEqual(shared_browser.get("/api/auth/me", headers=second_auth).status_code, 401)
+            self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
+            self.assertEqual(device.post("/api/auth/refresh").status_code, 200)
+
+    def test_logout_conflicting_owners_preserves_other_account(self):
+        import hashlib
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        first = self.client.post(
+            "/api/auth/register", json={"username": "firstowner", "password": "Password123"}
+        )
+        with closing(TestClient(self.app)) as other:
+            second = other.post(
+                "/api/auth/register", json={"username": "secondowner", "password": "Password123"}
+            )
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(second.status_code, 200, second.text)
+            grants = [
+                issue(response.json()["user"]["id"], "", generation())
+                for response in (first, second)
+            ]
+            digests = [hashlib.sha256(grant.encode()).digest() for grant in grants]
+            sibling = self.client.post("/api/auth/refresh")
+            self.assertEqual(sibling.status_code, 200, sibling.text)
+            sibling_auth = {"Authorization": "Bearer " + sibling.json()["access_token"]}
+            self.assertNotEqual(sibling.json()["access_token"], first.json()["access_token"])
+            self.assertEqual(self.client.get("/api/auth/me", headers=sibling_auth).status_code, 200)
+            shared_cookie = other.cookies.get("refresh_token")
+            result = other.post(
+                "/api/auth/refresh/logout",
+                headers={"Authorization": "Bearer " + first.json()["access_token"]},
+            )
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertTrue(result.json()["general_chat_revoked"])
+            self.assertIsNone(resolve_grant(digests[0]))
+            self.assertIsNotNone(resolve_grant(digests[1]))
+            self.assertEqual(other.cookies.get("refresh_token"), shared_cookie)
+            self.assertNotIn("set-cookie", result.headers)
+            self.assertEqual(other.post("/api/auth/refresh").status_code, 200)
+            self.assertEqual(self.client.get(
+                "/api/auth/me", headers={"Authorization": "Bearer " + first.json()["access_token"]}
+            ).status_code, 401)
+            self.assertEqual(self.client.get("/api/auth/me", headers=sibling_auth).status_code, 401)
+            self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
+            conn = self.test_pool.get_connection()
+            try:
+                self.assertEqual(conn.execute(
+                    "SELECT count(*) FROM user_sessions WHERE user_id = ?",
+                    (second.json()["user"]["id"],),
+                ).fetchone()[0], 1)
+                logout_targets = conn.execute(
+                    "SELECT target_user_id FROM security_audit_log WHERE event_type = 'auth.logout'"
+                ).fetchall()
+                self.assertEqual([row[0] for row in logout_targets], [first.json()["user"]["id"]])
+            finally:
+                self.test_pool.release_connection(conn)
+
+    def test_logout_owner_hint_vetoes_shared_cookie_and_allows_matching_expired_bearer(self):
+        self._check_logout_owner_hint("same")
+
+    def test_logout_expired_bearer_with_other_accounts_cookie(self):
+        self._check_logout_owner_hint("expired")
+
+    def test_logout_hint_without_bearer_preserves_other_accounts_cookie(self):
+        self._check_logout_owner_hint("absent")
+
+    def test_logout_expired_bearer_without_hint_preserves_other_accounts_cookie(self):
+        self._check_logout_owner_hint("nohint")
+
+    def _check_logout_owner_hint(self, case):
+        import hashlib
+
+        import jwt
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        with closing(TestClient(self.app)) as browser:
+            first = browser.post(
+                "/api/auth/register", json={"username": f"hintfirst{case}", "password": "Password123"}
+            )
+            self.assertEqual(first.status_code, 200, first.text)
+            first_id = first.json()["user"]["id"]
+            expired = jwt.encode(
+                {"sub": str(first_id), "jti": "expired", "type": "access", "exp": 1},
+                settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
+            )
+            if case != "same":
+                second = browser.post(
+                    "/api/auth/register", json={"username": f"hintsecond{case}", "password": "Password123"}
+                )
+                self.assertEqual(second.status_code, 200, second.text)
+            else:
+                second = first
+            second_id = second.json()["user"]["id"]
+            digest = hashlib.sha256(issue(second_id, "", generation()).encode()).digest()
+            shared_cookie = browser.cookies.get("refresh_token")
+            headers = {} if case == "nohint" else {"X-Logout-Owner": str(first_id)}
+            if case != "absent":
+                headers["Authorization"] = f"Bearer {expired}"
+            result = browser.post("/api/auth/refresh/logout", headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            if case == "same":
+                self.assertTrue(result.json()["general_chat_revoked"])
+                self.assertIsNone(resolve_grant(digest))
+                self.assertEqual(browser.post("/api/auth/refresh").status_code, 401)
+            else:
+                self.assertFalse(result.json()["general_chat_revoked"])
+                self.assertIsNotNone(resolve_grant(digest))
+                self.assertEqual(browser.cookies.get("refresh_token"), shared_cookie)
+                self.assertNotIn("set-cookie", result.headers)
+                self.assertEqual(browser.post("/api/auth/refresh").status_code, 200)
+
+    def test_logout_unverified_bearer_cannot_select_grant_owner(self):
+        import hashlib
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        registered = self.client.post(
+            "/api/auth/register", json={"username": "fingerprintowner", "password": "Password123"},
+            headers={"User-Agent": "OriginalBrowser"},
+        )
+        self.assertEqual(registered.status_code, 200, registered.text)
+        grant = issue(registered.json()["user"]["id"], "", generation())
+        digest = hashlib.sha256(grant.encode()).digest()
+        with closing(TestClient(self.app)) as stranger:
+            result = stranger.post(
+                "/api/auth/refresh/logout",
+                headers={"Authorization": "Bearer " + registered.json()["access_token"],
+                         "User-Agent": "DifferentBrowser"},
+            )
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertFalse(result.json()["general_chat_revoked"])
+        self.assertIsNotNone(resolve_grant(digest))
+
+    def test_logout_expired_refresh_cannot_select_grant_owner(self):
+        import hashlib
+
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        registered = self.client.post(
+            "/api/auth/register", json={"username": "expiredowner", "password": "Password123"}
+        )
+        self.assertEqual(registered.status_code, 200, registered.text)
+        user_id = registered.json()["user"]["id"]
+        grant = issue(user_id, "", generation())
+        digest = hashlib.sha256(grant.encode()).digest()
+        conn = self.test_pool.get_connection()
+        try:
+            conn.execute(
+                "UPDATE user_sessions SET expires_at = ? WHERE user_id = ?",
+                ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(), user_id),
+            )
+            conn.commit()
+        finally:
+            self.test_pool.release_connection(conn)
+        result = self.client.post("/api/auth/refresh/logout")
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertFalse(result.json()["general_chat_revoked"])
+        self.assertIsNotNone(resolve_grant(digest))
+
     def test_browser_logout_revokes_grant_and_refresh_session_with_expired_bearer(self):
         import hashlib
 
@@ -457,6 +869,7 @@ class TestAuthRoutes(unittest.TestCase):
         finally:
             self.app.dependency_overrides[csrf_protect] = override
         self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["general_chat_revoked"])
         self.assertIsNone(resolve_grant(digest))
         self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
         conn = self.test_pool.get_connection()
@@ -594,6 +1007,113 @@ class TestAuthRoutes(unittest.TestCase):
             self.assertIsNone(resolve_grant(digest))
             self.assertEqual(browser.post("/knowledgevault/api/auth/refresh").status_code, 401)
 
+    def test_logout_during_required_password_change_ends_matching_session(self):
+        import hashlib
+
+        from app.api.deps import invalidate_active_user_cache
+        from app.general_access import generation, issue, resolve_grant, revoke
+        from app.services.auth_service import decode_access_token
+
+        self.addCleanup(revoke)
+        result = self.client.post(
+            "/api/auth/register", json={"username": "changeatlogin", "password": "Password123"},
+        )
+        self.assertEqual(result.status_code, 200, result.text)
+        owner = result.json()["user"]["id"]
+        conn = self.test_pool.get_connection()
+        try:
+            conn.execute("UPDATE users SET must_change_password = 1 WHERE id = ?", (owner,))
+            conn.commit()
+        finally:
+            self.test_pool.release_connection(conn)
+        invalidate_active_user_cache(owner)
+        self.addCleanup(invalidate_active_user_cache, owner)
+        headers = {
+            "Authorization": "Bearer " + result.json()["access_token"],
+            "X-Logout-Owner": str(owner),
+        }
+        grant = issue(owner, "", generation())
+        grant_digest = hashlib.sha256(grant.encode()).digest()
+        self.assertIsNotNone(resolve_grant(grant_digest))
+        self.assertIn("refresh_token", self.client.cookies)
+        other_owner = self.client.post(
+            "/api/auth/refresh/logout", headers={**headers, "X-Logout-Owner": str(owner + 1)},
+        )
+        self.assertEqual(other_owner.status_code, 200, other_owner.text)
+        self.assertFalse(other_owner.json()["general_chat_revoked"])
+        self.assertIn("refresh_token", self.client.cookies)
+        self.assertIsNotNone(resolve_grant(grant_digest))
+        jti = decode_access_token(result.json()["access_token"])["jti"]
+        response = self.client.post("/api/auth/refresh/logout", headers=headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["general_chat_revoked"])
+        self.assertIsNone(resolve_grant(grant_digest))
+        self.assertNotIn("refresh_token", self.client.cookies)
+        conn = self.test_pool.get_connection()
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", (owner,)
+            ).fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM access_token_denylist WHERE user_id = ? AND jti = ?",
+                (owner, jti),
+            ).fetchone()[0], 1)
+        finally:
+            self.test_pool.release_connection(conn)
+
+    def test_required_password_change_cannot_end_another_owners_session(self):
+        import hashlib
+
+        from app.api.deps import invalidate_active_user_cache
+        from app.general_access import generation, issue, resolve_grant, revoke
+
+        self.addCleanup(revoke)
+        first = self.client.post(
+            "/api/auth/register", json={"username": "blockedfirst", "password": "Password123"},
+        )
+        second = self.client.post(
+            "/api/auth/register", json={"username": "activeother", "password": "Password123"},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        owner = first.json()["user"]["id"]
+        conn = self.test_pool.get_connection()
+        try:
+            conn.execute("UPDATE users SET must_change_password = 1 WHERE id = ?", (owner,))
+            conn.commit()
+        finally:
+            self.test_pool.release_connection(conn)
+        invalidate_active_user_cache(owner)
+        self.addCleanup(invalidate_active_user_cache, owner)
+        other = second.json()["user"]["id"]
+        grant = issue(other, "", generation())
+        digest = hashlib.sha256(grant.encode()).digest()
+        cookie = self.client.cookies.get("refresh_token")
+        response = self.client.post(
+            "/api/auth/refresh/logout", headers={"Authorization": "Bearer " + first.json()["access_token"]},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["general_chat_revoked"])
+        self.assertEqual(self.client.cookies.get("refresh_token"), cookie)
+        self.assertIsNotNone(resolve_grant(digest))
+        self.assertEqual(self.client.post("/api/auth/refresh").status_code, 200)
+
+    def test_legacy_logout_without_cookie_cannot_confirm_session_end(self):
+        result = self.client.post(
+            "/api/auth/register", json={"username": "legacylogout", "password": "Password123"},
+        )
+        self.assertEqual(result.status_code, 200, result.text)
+        with closing(TestClient(self.app)) as legacy:
+            response = legacy.post(
+                "/api/auth/logout",
+                headers={"Authorization": "Bearer " + result.json()["access_token"]},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["general_chat_revoked"])
+        self.assertEqual(response.json()["message"], "Sign-out incomplete")
+        self.assertIn("refresh_token", self.client.cookies)
+        self.assertEqual(self.client.post("/api/auth/refresh").status_code, 200)
+
     def test_logout_revokes_grant_with_signed_token_without_expiry(self):
         import hashlib
 
@@ -601,15 +1121,25 @@ class TestAuthRoutes(unittest.TestCase):
 
         from app.general_access import generation, issue, resolve_grant, revoke
 
-        token = issue(1, "", generation())
+        # Register a real account in a separate browser. No refresh cookie
+        # can authorize the bearer-only sign-out under test.
+        with closing(TestClient(self.app)) as registration:
+            result = registration.post(
+                "/api/auth/register", json={"username": "legacyowner", "password": "Password123"},
+            )
+            self.assertEqual(result.status_code, 200, result.text)
+            owner = result.json()["user"]["id"]
+        self.assertNotIn("refresh_token", self.client.cookies)
+        token = issue(owner, "", generation())
         digest = hashlib.sha256(token.encode()).digest()
         self.addCleanup(revoke)
         bearer = jwt.encode(
-            {"sub": "1", "jti": "no-exp", "type": "access"},
+            {"sub": str(owner), "jti": "no-exp", "type": "access"},
             settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
         )
         response = self.client.post("/api/auth/logout", headers={"Authorization": f"Bearer {bearer}"})
         self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["general_chat_revoked"])
         self.assertIsNone(resolve_grant(digest))
 
     def test_logout_denies_access_token(self):

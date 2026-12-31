@@ -37,8 +37,8 @@ committed baseline JSON is the source of truth, this table must match it):
 |----------|-------|
 | HIGH     | 6     |
 | MEDIUM   | 62    |
-| LOW      | 52    |
-| **Total**| **120** |
+| LOW      | 51    |
+| **Total**| **119** |
 
 across 29 files under `backend/app`. The dominant finding families are:
 
@@ -46,7 +46,7 @@ across 29 files under `backend/app`. The dominant finding families are:
 |-----------|---------|-------|
 | B608 | Hardcoded SQL expressions (string-built queries) | 62 |
 | B105 | Hardcoded password / secret string | 31 |
-| B110 | `try/except/pass` (errors swallowed) | 16 |
+| B110 | `try/except/pass` (errors swallowed) | 15 |
 | B324 | Weak hashlib import/use | 6 |
 | others | misc | 5 |
 

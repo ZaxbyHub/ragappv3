@@ -33,6 +33,7 @@ import { useDraftRoomUiStore } from "@/stores/useDraftRoomUiStore";
 import { resetCitationReport } from "@/lib/api/onboarding";
 import { AuthTransportTimeoutError, type AuthOwner, captureAuthOwner, captureAuthPrincipalGeneration, enqueueAuthTransport, isCurrentAuthOwner, publishAuthPrincipal, reserveReplacementAuthOwner, StaleAuthOwnerError, subscribeAuthPrincipal } from "@/lib/api/auth-lifecycle";
 import { onJwtAccessTokenPublished } from "@/lib/api/core";
+import { publishGeneralChatSignOut } from "@/lib/general-chat-signout";
 
 interface User {
   id: number;
@@ -52,6 +53,11 @@ interface LoginResponse {
 interface RegisterResponse {
   access_token: string;
   user: User;
+}
+
+export interface LogoutResult {
+  /** True only when the logout response explicitly confirms account-wide General Chat revocation. */
+  generalChatRevoked: boolean;
 }
 
 export interface RegisterPublicationScope {
@@ -140,7 +146,7 @@ interface AuthState {
   // Actions
   login: (username: string, password: string) => Promise<void>;
   register: (username: string, password: string, fullName?: string) => Promise<void>;
-  logout: () => Promise<void>;
+  logout: () => Promise<LogoutResult>;
   refreshToken: () => Promise<string | null>;
   fetchMe: () => Promise<void>;
   checkSetupStatus: (owner?: AuthOwner) => Promise<void>;
@@ -663,7 +669,7 @@ export const useAuthStore = create<AuthState>()(
         }
       },
 
-      logout: (): Promise<void> => {
+      logout: (): Promise<LogoutResult> => {
         // Before-logout flush (review round 1 PRR-007): give mounted pages
         // holding confirmed destructive intent (e.g. DocumentsPage's pending
         // deletes) one synchronous dispatch while the bearer and CSRF
@@ -671,28 +677,33 @@ export const useAuthStore = create<AuthState>()(
         // clears the token, and resets CSRF, after which any flushed delete
         // would 401 and the intent would be lost with a spurious toast on
         // the login screen.
+        const logoutUserId = get().user?.id;
         window.dispatchEvent(new Event("ragapp:before-logout"));
+        if (logoutUserId !== undefined) publishGeneralChatSignOut(logoutUserId);
         const logoutAccessToken = get().accessToken;
         const owner = reserveReplacementAuthOwner();
         if (isCurrentAuthOwner(owner)) set({ isLoading: true });
         const operation = (async () => {
-          let requestFailure: unknown = null;
+          let generalChatRevoked = false;
           let timeoutFailure: AuthTransportTimeoutError | null = null;
           try {
-            await enqueueAuthTransport(owner, (context) =>
+            const response = await enqueueAuthTransport(owner, (context) =>
               authClient.post("/auth/refresh/logout", {}, {
                 withCredentials: true,
                 signal: context.signal,
-                ...(logoutAccessToken ? { headers: { Authorization: `Bearer ${logoutAccessToken}` } } : {}),
+                headers: {
+                  ...(logoutAccessToken ? { Authorization: `Bearer ${logoutAccessToken}` } : {}),
+                  ...(logoutUserId !== undefined ? { "X-Logout-Owner": String(logoutUserId) } : {}),
+                },
               }),
             );
+            generalChatRevoked = response?.data?.general_chat_revoked === true;
           } catch (error) {
             // A stale/deadline logout must remain observable to its caller.
             if (error instanceof AuthTransportTimeoutError) {
               timeoutFailure = error;
             }
             if (error instanceof StaleAuthOwnerError) throw error;
-            requestFailure = error;
             console.error("Logout request failed:", error);
           }
           if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
@@ -708,9 +719,7 @@ export const useAuthStore = create<AuthState>()(
           // just ended — clear it before any other user can log in here.
           resetChatStateForIdentitySwitch();
           if (timeoutFailure) throw timeoutFailure;
-          // Preserve the longstanding best-effort server logout for ordinary
-          // request failures while keeping lifecycle cancellation rejecting.
-          void requestFailure;
+          return { generalChatRevoked };
         })();
         void operation.catch(() => undefined);
         return operation;

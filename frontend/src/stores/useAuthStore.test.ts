@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Use vi.hoisted to make mock functions available at mock time
-const { mockPostFn, mockGetFn, mockPatchFn, mockResetCsrfToken, mockEnsureCsrfToken, mockResetSubpathRefreshDiagnostic, mockResetCitationReport } = vi.hoisted(() => ({
+const { mockPostFn, mockGetFn, mockPatchFn, mockResetCsrfToken, mockEnsureCsrfToken, mockResetSubpathRefreshDiagnostic, mockResetCitationReport, mockPublishGeneralChatSignOut } = vi.hoisted(() => ({
   mockPostFn: vi.fn(),
   mockGetFn: vi.fn(),
   mockPatchFn: vi.fn(),
@@ -9,6 +9,7 @@ const { mockPostFn, mockGetFn, mockPatchFn, mockResetCsrfToken, mockEnsureCsrfTo
   mockEnsureCsrfToken: vi.fn().mockResolvedValue("mock-csrf-token"),
   mockResetSubpathRefreshDiagnostic: vi.fn(),
   mockResetCitationReport: vi.fn(),
+  mockPublishGeneralChatSignOut: vi.fn(),
 }));
 
 const { mockJwtTokenHolder } = vi.hoisted(() => ({
@@ -37,6 +38,10 @@ vi.mock("axios", () => ({
 vi.mock("@/lib/api/core", () => ({
   getJwtAccessToken: vi.fn(() => mockJwtTokenHolder.value),
   onJwtAccessTokenPublished: vi.fn(() => () => {}),
+}));
+
+vi.mock("@/lib/general-chat-signout", () => ({
+  publishGeneralChatSignOut: mockPublishGeneralChatSignOut,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -107,6 +112,7 @@ describe("useAuthStore", () => {
     mockGet.mockReset();
     mockPatch.mockReset();
     mockResetCsrfToken.mockReset();
+    mockPublishGeneralChatSignOut.mockReset();
     mockEnsureCsrfToken.mockReset();
     mockEnsureCsrfToken.mockResolvedValue("mock-csrf-token");
     mockFetchVaults.mockReset();
@@ -361,6 +367,49 @@ describe("useAuthStore", () => {
       expect(setJwtAccessToken).toHaveBeenCalledWith(null);
     });
 
+    it("publishes the account sign-out before the request and reports only an explicit revocation confirmation", async () => {
+      useAuthStore.setState({
+        user: mockUser,
+        accessToken: "jwt123",
+        isAuthenticated: true,
+        authMode: "jwt",
+      });
+      let publishedBeforeRequest = false;
+      mockPost.mockImplementationOnce(async () => {
+        publishedBeforeRequest = mockPublishGeneralChatSignOut.mock.calls.some(([userId]) => userId === mockUser.id);
+        return { data: { general_chat_revoked: true } };
+      });
+
+      const result = await useAuthStore.getState().logout();
+
+      expect(publishedBeforeRequest).toBe(true);
+      expect(mockPost).toHaveBeenCalledWith("/auth/refresh/logout", {}, expect.objectContaining({
+        headers: { Authorization: "Bearer jwt123", "X-Logout-Owner": String(mockUser.id) },
+      }));
+      expect(mockPublishGeneralChatSignOut).toHaveBeenCalledWith(mockUser.id);
+      expect(result).toEqual({ generalChatRevoked: true });
+      expect(useAuthStore.getState().user).toBeNull();
+    });
+
+    it.each([
+      { name: "explicitly incomplete", data: { general_chat_revoked: false, message: "General Chat revocation could not be confirmed" } },
+      { name: "missing confirmation", data: { message: "Logged out" } },
+    ])("reports $name server revocation as incomplete and clears local auth", async ({ data }) => {
+      useAuthStore.setState({
+        user: mockUser,
+        accessToken: "jwt123",
+        isAuthenticated: true,
+        authMode: "jwt",
+      });
+      mockPost.mockResolvedValueOnce({ data });
+
+      const result = await useAuthStore.getState().logout();
+
+      expect(result).toEqual({ generalChatRevoked: false });
+      expect(useAuthStore.getState().user).toBeNull();
+      expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    });
+
     it("resets the settings store on logout (PRR-013/K-20: no admin payload survives the identity boundary)", async () => {
       // Seed the settings store the way PageShell's shell fill now does —
       // an admin-session GET /settings payload including admin-scoped fields.
@@ -401,12 +450,13 @@ describe("useAuthStore", () => {
       
       mockPost?.mockRejectedValueOnce(new Error("Network error"));
 
-      await logout();
+      const result = await logout();
 
       const state = useAuthStore.getState();
       expect(state.user).toBeNull();
       expect(state.accessToken).toBeNull();
       expect(state.isAuthenticated).toBe(false);
+      expect(result).toEqual({ generalChatRevoked: false });
     });
   });
 

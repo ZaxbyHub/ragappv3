@@ -5,7 +5,13 @@ import { NavigationRail } from "./NavigationRail";
 import { useThemeStore } from "@/stores/useThemeStore";
 import type { NavItemId } from "./navigationTypes";
 
-const mockLogout = vi.hoisted(() => vi.fn());
+const { mockLogout, toastSuccess, toastError } = vi.hoisted(() => ({
+  mockLogout: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
 
 // NOTE: We intentionally do NOT mock "@hugeicons/react". The real HugeiconsIcon
 // spreads its `icon` prop (`[...icon]`), so it throws "currentIcon is not
@@ -25,7 +31,7 @@ vi.mock("@/stores/useThemeStore", () => ({
 
 // Mock useAuthStore — default to admin so all nav items are visible
 vi.mock("@/stores/useAuthStore", () => ({
-  useAuthStore: vi.fn((selector: (s: { user: { role: string } | null; logout: () => Promise<void> }) => unknown) =>
+  useAuthStore: vi.fn((selector: (s: { user: { role: string } | null; logout: () => Promise<{ generalChatRevoked: boolean }> }) => unknown) =>
     selector({ user: { role: "admin" }, logout: mockLogout })
   ),
 }));
@@ -48,8 +54,10 @@ const mockHealthStatus = {
 
 describe("NavigationRail", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
+    toastSuccess.mockReset();
+    toastError.mockReset();
   });
 
   describe("Navigation Items", () => {
@@ -197,6 +205,24 @@ describe("NavigationRail", () => {
       fireEvent.click(screen.getByLabelText("Log out"));
 
       await waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(
+        "Signed out. Existing General Chat sessions were revoked."
+      ));
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("reports incomplete General Chat revocation after clearing the local session", async () => {
+      mockLogout.mockResolvedValueOnce({ generalChatRevoked: false });
+      render(
+        <MemoryRouter>
+          <NavigationRail healthStatus={mockHealthStatus} />
+        </MemoryRouter>
+      );
+
+      fireEvent.click(screen.getByLabelText("Log out"));
+
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(expect.stringContaining("Sign-out is incomplete")));
+      expect(toastSuccess).not.toHaveBeenCalled();
     });
   });
 

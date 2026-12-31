@@ -227,6 +227,32 @@ def decode_access_token(token: str) -> dict:
         raise TokenInvalidError("Invalid token")
 
 
+def expired_access_matches_session(token: str, session_user_id: int) -> bool:
+    """Compare a signed, expired subject to an independently verified session.
+
+    This returns no identity or claims. Only a current refresh session may
+    authorize logout here. Never use an expired token as a credential.
+    """
+    try:
+        decode_access_token(token)
+    except TokenExpiredError:
+        pass
+    except TokenInvalidError:
+        return False
+    else:
+        # A current token rejected by the normal account checks is ineligible.
+        return False
+    try:
+        secret, algorithm = get_jwt_config()
+        claims = jwt.decode(
+            token, secret, algorithms=[algorithm],
+            options={"verify_exp": False, "require": ["sub", "exp", "type"]},
+        )
+    except (jwt.InvalidTokenError, TypeError, ValueError):
+        return False
+    return claims["type"] == "access" and claims["sub"] == str(session_user_id)
+
+
 def create_refresh_token() -> Tuple[str, str]:
     """
     Create a refresh token.
