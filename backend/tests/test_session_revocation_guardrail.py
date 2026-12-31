@@ -48,7 +48,7 @@ except ImportError:
     _unstructured.__path__ = []
     _unstructured.partition = types.ModuleType("unstructured.partition")
     _unstructured.partition.auto = types.ModuleType("unstructured.partition.auto")
-    _unstructured.partition.auto.partition = partition
+    _unstructured.partition.auto.partition = lambda *args, **kwargs: []
     _unstructured.chunking = types.ModuleType("unstructured.chunking")
     _unstructured.chunking.title = types.ModuleType("unstructured.chunking.title")
     _unstructured.chunking.title.chunk_by_title = lambda *args, **kwargs: []
@@ -225,6 +225,14 @@ class TestSessionRevocationGuardrail(unittest.TestCase):
         )
         self.assertEqual(rf.status_code, 200, rf.text)
         self._assert_post_commit(reg["user"]["id"], "refresh rotation must invalidate")
+        # Grant-preserving rotation (issue #1447 F-10): the refresh site invalidates
+        # WITHOUT revoking grants — rotating a token must not drop vault grants.
+        rot_calls = [c for c in self.calls if c[0] == reg["user"]["id"]]
+        self.assertTrue(rot_calls, "refresh rotation must record an invalidation")
+        self.assertTrue(
+            all(rg is False for _, rg in rot_calls),
+            f"refresh rotation must invalidate with revoke_grants=False, got {rot_calls}",
+        )
         self.calls.clear()
         self.events.clear()
         rotated_cookie = rf.cookies.get("refresh_token")

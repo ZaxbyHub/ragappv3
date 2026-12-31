@@ -46,7 +46,7 @@ except ImportError:
     _unstructured.__path__ = []
     _unstructured.partition = types.ModuleType("unstructured.partition")
     _unstructured.partition.auto = types.ModuleType("unstructured.partition.auto")
-    _unstructured.partition.auto.partition = partition
+    _unstructured.partition.auto.partition = lambda *args, **kwargs: []
     _unstructured.chunking = types.ModuleType("unstructured.chunking")
     _unstructured.chunking.title = types.ModuleType("unstructured.chunking.title")
     _unstructured.chunking.title.chunk_by_title = lambda *args, **kwargs: []

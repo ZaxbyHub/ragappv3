@@ -69,15 +69,15 @@
     "_totals": {
       "CONFIDENCE.HIGH": 27,
       "CONFIDENCE.LOW": 25,
-      "CONFIDENCE.MEDIUM": 69,
+      "CONFIDENCE.MEDIUM": 68,
       "CONFIDENCE.UNDEFINED": 0,
       "SEVERITY.HIGH": 6,
       "SEVERITY.LOW": 52,
-      "SEVERITY.MEDIUM": 63,
+      "SEVERITY.MEDIUM": 62,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 122015,
+      "loc": 125250,
       "nosec": 0,
-      "skipped_tests": 77
+      "skipped_tests": 94
     },
     "backend/app/__init__.py": {
       "CONFIDENCE.HIGH": 0,
@@ -101,7 +101,7 @@
       "SEVERITY.LOW": 2,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 811,
+      "loc": 837,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -140,7 +140,7 @@
       "SEVERITY.LOW": 15,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 987,
+      "loc": 1043,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -179,7 +179,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 14,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 3419,
+      "loc": 3426,
       "nosec": 0,
       "skipped_tests": 4
     },
@@ -244,7 +244,33 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 158,
+      "loc": 164,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "backend/app/api/routes/general_access.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 88,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "backend/app/api/routes/general_bridge.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 149,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -283,7 +309,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 323,
+      "loc": 325,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -400,7 +426,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 2238,
+      "loc": 2388,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -413,7 +439,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 176,
+      "loc": 197,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -465,7 +491,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1303,
+      "loc": 1305,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -478,9 +504,48 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1956,
+      "loc": 1962,
       "nosec": 0,
       "skipped_tests": 2
+    },
+    "backend/app/frontend_assets.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 8,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "backend/app/general_access.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 219,
+      "nosec": 0,
+      "skipped_tests": 0
+    },
+    "backend/app/general_inference.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 321,
+      "nosec": 0,
+      "skipped_tests": 0
     },
     "backend/app/lifespan.py": {
       "CONFIDENCE.HIGH": 0,
@@ -491,7 +556,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1400,
+      "loc": 1450,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -517,7 +582,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 245,
+      "loc": 249,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -556,7 +621,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 63,
+      "loc": 64,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -634,7 +699,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 7665,
+      "loc": 7842,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -738,7 +803,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 734,
+      "loc": 743,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -816,7 +881,7 @@
       "SEVERITY.LOW": 1,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 224,
+      "loc": 227,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -842,9 +907,9 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 6068,
+      "loc": 6244,
       "nosec": 0,
-      "skipped_tests": 6
+      "skipped_tests": 8
     },
     "backend/app/services/canvas_store.py": {
       "CONFIDENCE.HIGH": 0,
@@ -998,7 +1063,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 2,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 5056,
+      "loc": 6075,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1440,22 +1505,22 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 241,
+      "loc": 310,
       "nosec": 0,
       "skipped_tests": 0
     },
     "backend/app/services/kms_store.py": {
       "CONFIDENCE.HIGH": 0,
       "CONFIDENCE.LOW": 2,
-      "CONFIDENCE.MEDIUM": 1,
+      "CONFIDENCE.MEDIUM": 0,
       "CONFIDENCE.UNDEFINED": 0,
       "SEVERITY.HIGH": 0,
       "SEVERITY.LOW": 0,
-      "SEVERITY.MEDIUM": 3,
+      "SEVERITY.MEDIUM": 2,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 673,
+      "loc": 721,
       "nosec": 0,
-      "skipped_tests": 0
+      "skipped_tests": 2
     },
     "backend/app/services/llm_client.py": {
       "CONFIDENCE.HIGH": 0,
@@ -1466,7 +1531,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1702,
+      "loc": 1706,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1531,7 +1596,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 136,
+      "loc": 139,
       "nosec": 0,
       "skipped_tests": 1
     },
@@ -1648,7 +1713,7 @@
       "SEVERITY.LOW": 19,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 4301,
+      "loc": 4341,
       "nosec": 0,
       "skipped_tests": 2
     },
@@ -1804,7 +1869,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 63,
+      "loc": 73,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1817,7 +1882,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 3,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 233,
+      "loc": 250,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -1908,7 +1973,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 5647,
+      "loc": 5969,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2012,7 +2077,7 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 169,
+      "loc": 165,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2025,9 +2090,22 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 1,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 527,
+      "loc": 633,
       "nosec": 0,
-      "skipped_tests": 0
+      "skipped_tests": 4
+    },
+    "backend/app/services/wiki_source_files.py": {
+      "CONFIDENCE.HIGH": 0,
+      "CONFIDENCE.LOW": 0,
+      "CONFIDENCE.MEDIUM": 0,
+      "CONFIDENCE.UNDEFINED": 0,
+      "SEVERITY.HIGH": 0,
+      "SEVERITY.LOW": 0,
+      "SEVERITY.MEDIUM": 0,
+      "SEVERITY.UNDEFINED": 0,
+      "loc": 95,
+      "nosec": 0,
+      "skipped_tests": 7
     },
     "backend/app/services/wiki_store.py": {
       "CONFIDENCE.HIGH": 0,
@@ -2038,9 +2116,9 @@
       "SEVERITY.LOW": 0,
       "SEVERITY.MEDIUM": 13,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 2545,
+      "loc": 2570,
       "nosec": 0,
-      "skipped_tests": 3
+      "skipped_tests": 5
     },
     "backend/app/utils/__init__.py": {
       "CONFIDENCE.HIGH": 0,
@@ -2242,7 +2320,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "217                 db.execute(\"ROLLBACK\")\n218             except Exception:\n219                 pass\n220         raise\n",
+      "code": "237                 db.execute(\"ROLLBACK\")\n238             except Exception:\n239                 pass\n240         raise\n",
       "col_offset": 12,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2253,17 +2331,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 218,
+      "line_number": 238,
       "line_range": [
-        218,
-        219
+        238,
+        239
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "378                         db.rollback()\n379                     except Exception:\n380                         pass\n381                     raise\n",
+      "code": "407                         db.rollback()\n408                     except Exception:\n409                         pass\n410                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2274,17 +2352,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 379,
+      "line_number": 408,
       "line_range": [
-        379,
-        380
+        408,
+        409
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "428         \"access_token\": access_token,\n429         \"token_type\": \"bearer\",\n430         \"expires_in\": 900,\n431         \"user\": {\n432             \"id\": user_id,\n433             \"username\": body.username,\n434             \"full_name\": body.full_name or \"\",\n435             \"role\": role,\n436             \"is_active\": True,\n437         },\n438         \"message\": \"Registration successful\",\n439     }\n440 \n441 \n442 @router.post(\"/login\")\n",
+      "code": "458         \"access_token\": access_token,\n459         \"token_type\": \"bearer\",\n460         \"expires_in\": 900,\n461         \"user\": {\n462             \"id\": user_id,\n463             \"username\": body.username,\n464             \"full_name\": body.full_name or \"\",\n465             \"role\": role,\n466             \"is_active\": True,\n467         },\n468         \"message\": \"Registration successful\",\n469     }\n470 \n471 \n472 @router.post(\"/login\")\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2295,28 +2373,28 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 429,
+      "line_number": 459,
       "line_range": [
-        427,
-        428,
-        429,
-        430,
-        431,
-        432,
-        433,
-        434,
-        435,
-        436,
-        437,
-        438,
-        439
+        457,
+        458,
+        459,
+        460,
+        461,
+        462,
+        463,
+        464,
+        465,
+        466,
+        467,
+        468,
+        469
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "613                         db.rollback()\n614                     except Exception:\n615                         pass\n616                     raise\n",
+      "code": "654                         db.rollback()\n655                     except Exception:\n656                         pass\n657                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2327,49 +2405,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 614,
-      "line_range": [
-        614,
-        615
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
-      "test_id": "B110",
-      "test_name": "try_except_pass"
-    },
-    {
-      "code": "654         \"access_token\": access_token,\n655         \"token_type\": \"bearer\",\n656         \"expires_in\": 15 * 60,\n657         \"user\": {\n658             \"id\": user_id,\n659             \"username\": db_username,\n660             \"full_name\": full_name,\n661             \"role\": role,\n662             \"is_active\": bool(is_active),\n663             \"must_change_password\": bool(must_change_password),\n664         },\n665     }\n666 \n667 \n668 @router.post(\"/refresh\")\n",
-      "col_offset": 8,
-      "end_col_offset": 20,
-      "filename": "backend/app/api/routes/auth.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 259,
-        "link": "https://cwe.mitre.org/data/definitions/259.html"
-      },
-      "issue_severity": "LOW",
-      "issue_text": "Possible hardcoded password: 'bearer'",
       "line_number": 655,
       "line_range": [
-        653,
-        654,
         655,
-        656,
-        657,
-        658,
-        659,
-        660,
-        661,
-        662,
-        663,
-        664,
-        665
+        656
       ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
-      "test_id": "B105",
-      "test_name": "hardcoded_password_string"
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
+      "test_id": "B110",
+      "test_name": "try_except_pass"
     },
     {
-      "code": "749         \"access_token\": access_token,\n750         \"token_type\": \"bearer\",\n751         \"expires_in\": 15 * 60,\n752     }\n753 \n754 \n755 @router.post(\"/logout\")\n",
+      "code": "695         \"access_token\": access_token,\n696         \"token_type\": \"bearer\",\n697         \"expires_in\": 15 * 60,\n698         \"user\": {\n699             \"id\": user_id,\n700             \"username\": db_username,\n701             \"full_name\": full_name,\n702             \"role\": role,\n703             \"is_active\": bool(is_active),\n704             \"must_change_password\": bool(must_change_password),\n705         },\n706     }\n707 \n708 \n709 @router.post(\"/refresh\")\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2380,20 +2426,52 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 750,
+      "line_number": 696,
       "line_range": [
-        748,
-        749,
-        750,
-        751,
-        752
+        694,
+        695,
+        696,
+        697,
+        698,
+        699,
+        700,
+        701,
+        702,
+        703,
+        704,
+        705,
+        706
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "794                             purge_expired_denied_tokens(db)\n795                 except Exception:\n796                     # Best-effort: deny only — do not fail logout if token decode fails\n797                     pass\n798         if refresh_token:\n",
+      "code": "797         \"access_token\": access_token,\n798         \"token_type\": \"bearer\",\n799         \"expires_in\": 15 * 60,\n800     }\n801 \n802 \n803 @router.post(\"/logout\")\n",
+      "col_offset": 8,
+      "end_col_offset": 20,
+      "filename": "backend/app/api/routes/auth.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 259,
+        "link": "https://cwe.mitre.org/data/definitions/259.html"
+      },
+      "issue_severity": "LOW",
+      "issue_text": "Possible hardcoded password: 'bearer'",
+      "line_number": 798,
+      "line_range": [
+        796,
+        797,
+        798,
+        799,
+        800
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
+      "test_id": "B105",
+      "test_name": "hardcoded_password_string"
+    },
+    {
+      "code": "842                             purge_expired_denied_tokens(db)\n843                 except Exception:\n844                     # Best-effort: deny only \u2014 do not fail logout if token decode fails\n845                     pass\n846         if refresh_token:\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/api/routes/auth.py",
@@ -2404,18 +2482,18 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 795,
+      "line_number": 843,
       "line_range": [
-        795,
-        796,
-        797
+        843,
+        844,
+        845
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "819                             db_ref.rollback()\n820                         except Exception:\n821                             pass\n822                         raise\n",
+      "code": "867                             db_ref.rollback()\n868                         except Exception:\n869                             pass\n870                         raise\n",
       "col_offset": 24,
       "end_col_offset": 32,
       "filename": "backend/app/api/routes/auth.py",
@@ -2426,17 +2504,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 820,
+      "line_number": 868,
       "line_range": [
-        820,
-        821
+        868,
+        869
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "900                     db.rollback()\n901                 except Exception:\n902                     pass\n903                 raise\n",
+      "code": "950                     db.rollback()\n951                 except Exception:\n952                     pass\n953                 raise\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/api/routes/auth.py",
@@ -2447,17 +2525,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 901,
+      "line_number": 951,
       "line_range": [
-        901,
-        902
+        951,
+        952
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1015                         db.rollback()\n1016                     except Exception:\n1017                         pass\n1018                     raise\n",
+      "code": "1069                         db.rollback()\n1070                     except Exception:\n1071                         pass\n1072                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2468,17 +2546,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1016,
+      "line_number": 1070,
       "line_range": [
-        1016,
-        1017
+        1070,
+        1071
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1061         \"access_token\": access_token,\n1062         \"token_type\": \"bearer\",\n1063         \"expires_in\": 15 * 60,\n1064     }\n1065 \n1066 \n1067 @router.get(\"/sessions\", responses={401: {\"description\": \"Authentication required\"}})\n",
+      "code": "1116         \"access_token\": access_token,\n1117         \"token_type\": \"bearer\",\n1118         \"expires_in\": 15 * 60,\n1119     }\n1120 \n1121 \n1122 @router.get(\"/sessions\", responses={401: {\"description\": \"Authentication required\"}})\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2489,20 +2567,20 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1062,
+      "line_number": 1117,
       "line_range": [
-        1060,
-        1061,
-        1062,
-        1063,
-        1064
+        1115,
+        1116,
+        1117,
+        1118,
+        1119
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1157                         db.rollback()\n1158                     except Exception:\n1159                         pass\n1160                     raise\n",
+      "code": "1212                         db.rollback()\n1213                     except Exception:\n1214                         pass\n1215                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2513,17 +2591,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1158,
+      "line_number": 1213,
       "line_range": [
-        1158,
-        1159
+        1213,
+        1214
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1259                         db.rollback()\n1260                     except Exception:\n1261                         pass\n1262                     raise\n",
+      "code": "1330                         db.rollback()\n1331                     except Exception:\n1332                         pass\n1333                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2534,17 +2612,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1260,
+      "line_number": 1331,
       "line_range": [
-        1260,
-        1261
+        1331,
+        1332
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1299         \"access_token\": access_token,\n1300         \"token_type\": \"bearer\",\n1301         \"expires_in\": 15 * 60,\n1302     }\n",
+      "code": "1372         \"access_token\": access_token,\n1373         \"token_type\": \"bearer\",\n1374         \"expires_in\": 15 * 60,\n1375     }\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2555,13 +2633,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1300,
+      "line_number": 1373,
       "line_range": [
-        1298,
-        1299,
-        1300,
-        1301,
-        1302
+        1371,
+        1372,
+        1373,
+        1374,
+        1375
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
@@ -2569,8 +2647,8 @@
     },
     {
       "code": "1217             conn.execute,\n1218             f\"SELECT COUNT(*) FROM files WHERE vault_id = ?{_extra_clause()}\",\n1219             (vault_id, *extra_params),\n",
-      "col_offset": 12,
-      "end_col_offset": 77,
+      "col_offset": 14,
+      "end_col_offset": 59,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2589,8 +2667,8 @@
     },
     {
       "code": "1224             conn.execute,\n1225             f\"\"\"\n1226             SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1227                    created_at, processed_at, error_message, phase, phase_message,\n1228                    progress_percent, processed_units, total_units, unit_label,\n1229                    phase_started_at, processing_started_at, enrichment_status,\n1230                    enrichment_error, enrichment_enabled, vault_id, folder_id,\n1231                    partial_embeddings, extraction_diagnostics, supersedes_file_id,\n1232                    (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1233                    (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1234                     FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1235             FROM files\n1236             WHERE vault_id = ?{_extra_clause()}\n1237             {order_clause}\n1238             LIMIT ? OFFSET ?\n1239             \"\"\",\n1240             (vault_id, *extra_params, per_page, offset),\n",
-      "col_offset": 12,
-      "end_col_offset": 15,
+      "col_offset": 16,
+      "end_col_offset": 30,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2623,8 +2701,8 @@
     },
     {
       "code": "1251                 conn.execute,\n1252                 f\"SELECT COUNT(*) FROM files WHERE vault_id IN ({placeholders}){_extra_clause()}\",\n1253                 (*accessible_vaults, *extra_params),\n",
-      "col_offset": 16,
-      "end_col_offset": 97,
+      "col_offset": 18,
+      "end_col_offset": 64,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2643,8 +2721,8 @@
     },
     {
       "code": "1258                 conn.execute,\n1259                 f\"\"\"\n1260                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1261                        created_at, processed_at, error_message, phase, phase_message,\n1262                        progress_percent, processed_units, total_units, unit_label,\n1263                        phase_started_at, processing_started_at, enrichment_status,\n1264                        enrichment_error, enrichment_enabled, vault_id, folder_id,\n1265                    partial_embeddings, extraction_diagnostics, supersedes_file_id,\n1266                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1267                        (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1268                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1269                 FROM files\n1270                 WHERE vault_id IN ({placeholders}){_extra_clause()}\n1271                 {order_clause}\n1272                 LIMIT ? OFFSET ?\n1273                 \"\"\",\n1274                 (*accessible_vaults, *extra_params, per_page, offset),\n",
-      "col_offset": 16,
-      "end_col_offset": 19,
+      "col_offset": 20,
+      "end_col_offset": 35,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2677,8 +2755,8 @@
     },
     {
       "code": "1280                 conn.execute,\n1281                 f\"SELECT COUNT(*) FROM files{base_where}\",\n1282                 extra_params,\n",
-      "col_offset": 16,
-      "end_col_offset": 57,
+      "col_offset": 18,
+      "end_col_offset": 44,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2697,8 +2775,8 @@
     },
     {
       "code": "1286                 conn.execute,\n1287                 f\"\"\"\n1288                 SELECT id, file_name, file_path, status, chunk_count, chunks_failed, file_size,\n1289                        created_at, processed_at, error_message, phase, phase_message,\n1290                        progress_percent, processed_units, total_units, unit_label,\n1291                        phase_started_at, processing_started_at, enrichment_status,\n1292                        enrichment_error, enrichment_enabled, vault_id, folder_id,\n1293                    partial_embeddings, extraction_diagnostics, supersedes_file_id,\n1294                        (SELECT COUNT(*) FROM failed_chunks WHERE file_id = files.id) AS failed_chunks,\n1295                        (SELECT COALESCE(json_group_array(chunk_index), '[]')\n1296                         FROM failed_chunks WHERE file_id = files.id) AS failed_chunk_ids\n1297                 FROM files{base_where}\n1298                 {order_clause}\n1299                 LIMIT ? OFFSET ?\n1300                 \"\"\",\n1301                 (*extra_params, per_page, offset),\n",
-      "col_offset": 16,
-      "end_col_offset": 19,
+      "col_offset": 20,
+      "end_col_offset": 26,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2753,8 +2831,8 @@
     },
     {
       "code": "1528         conn.execute,\n1529         f\"\"\"\n1530         SELECT id, file_name AS filename, vault_id, status, chunk_count, phase,\n1531                progress_percent, wiki_pending, error_message,\n1532                partial_embeddings, extraction_diagnostics\n1533         FROM files WHERE id IN ({placeholders})\n1534         \"\"\",\n1535         tuple(deduped),\n",
-      "col_offset": 8,
-      "end_col_offset": 11,
+      "col_offset": 12,
+      "end_col_offset": 32,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2777,9 +2855,9 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2164 \n2165     ranked_sql = f\"\"\"\n2166     WITH raw_matches AS (\n2167         SELECT f.id, f.file_name, f.vault_id, f.status,\n2168                substr(f.parsed_text, 1, 600) AS parsed_text,\n2169                bm25(files_content_fts) AS rank,\n2170                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}\n2171                     THEN snippet(files_content_fts, 0, ?1, ?2, '…',\n2172                                  {_SNIPPET_TOKENS})\n2173                END AS excerpt_structured_raw,\n2174                1 AS type_priority\n2175         FROM files_content_fts\n2176         JOIN files f ON f.id = files_content_fts.rowid\n2177         WHERE files_content_fts MATCH ?\n2178           AND {vault_clause_body}\n2179         UNION ALL\n2180         SELECT f.id, f.file_name, f.vault_id, f.status,\n2181                substr(f.parsed_text, 1, 600) AS parsed_text,\n2182                bm25(files_search_fts) AS rank,\n2183                {_meta_protocol_expr} AS excerpt_structured_raw,\n2184                2 AS type_priority\n2185         FROM files_search_fts\n2186         JOIN files f ON f.id = files_search_fts.rowid\n2187         WHERE files_search_fts MATCH ?\n2188           AND {vault_clause_meta}\n2189         UNION ALL\n2190         SELECT f.id, f.file_name, f.vault_id, f.status,\n2191                substr(f.parsed_text, 1, 600) AS parsed_text,\n2192                0.0 AS rank,\n2193                NULL AS excerpt_structured_raw,\n2194                3 AS type_priority\n2195         FROM files f\n2196         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\'\n2197           AND {vault_clause_name}\n2198     ),\n2199     ranked AS (\n2200         SELECT id, file_name, vault_id, status, rank,\n2201                excerpt_structured_raw, parsed_text, type_priority,\n2202                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn\n2203         FROM raw_matches\n2204     ),\n2205     deduped AS (\n2206         SELECT id, file_name, vault_id, status, rank,\n2207                excerpt_structured_raw, parsed_text, type_priority\n2208         FROM ranked WHERE rn = 1\n2209     ),\n2210     full_count AS (\n2211         SELECT COUNT(*) AS n FROM deduped\n2212     )\n2213     SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,\n2214            d.excerpt_structured_raw,\n2215            d.parsed_text, d.type_priority, fc.n AS total_count\n2216     FROM deduped d, full_count fc\n2217     ORDER BY d.type_priority ASC, d.rank ASC\n2218     LIMIT ? OFFSET ?\n2219     \"\"\"\n2220 \n",
-      "col_offset": 17,
-      "end_col_offset": 7,
+      "code": "2164 \n2165     ranked_sql = f\"\"\"\n2166     WITH raw_matches AS (\n2167         SELECT f.id, f.file_name, f.vault_id, f.status,\n2168                substr(f.parsed_text, 1, 600) AS parsed_text,\n2169                bm25(files_content_fts) AS rank,\n2170                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}\n2171                     THEN snippet(files_content_fts, 0, ?1, ?2, '\u2026',\n2172                                  {_SNIPPET_TOKENS})\n2173                END AS excerpt_structured_raw,\n2174                1 AS type_priority\n2175         FROM files_content_fts\n2176         JOIN files f ON f.id = files_content_fts.rowid\n2177         WHERE files_content_fts MATCH ?\n2178           AND {vault_clause_body}\n2179         UNION ALL\n2180         SELECT f.id, f.file_name, f.vault_id, f.status,\n2181                substr(f.parsed_text, 1, 600) AS parsed_text,\n2182                bm25(files_search_fts) AS rank,\n2183                {_meta_protocol_expr} AS excerpt_structured_raw,\n2184                2 AS type_priority\n2185         FROM files_search_fts\n2186         JOIN files f ON f.id = files_search_fts.rowid\n2187         WHERE files_search_fts MATCH ?\n2188           AND {vault_clause_meta}\n2189         UNION ALL\n2190         SELECT f.id, f.file_name, f.vault_id, f.status,\n2191                substr(f.parsed_text, 1, 600) AS parsed_text,\n2192                0.0 AS rank,\n2193                NULL AS excerpt_structured_raw,\n2194                3 AS type_priority\n2195         FROM files f\n2196         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\'\n2197           AND {vault_clause_name}\n2198     ),\n2199     ranked AS (\n2200         SELECT id, file_name, vault_id, status, rank,\n2201                excerpt_structured_raw, parsed_text, type_priority,\n2202                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn\n2203         FROM raw_matches\n2204     ),\n2205     deduped AS (\n2206         SELECT id, file_name, vault_id, status, rank,\n2207                excerpt_structured_raw, parsed_text, type_priority\n2208         FROM ranked WHERE rn = 1\n2209     ),\n2210     full_count AS (\n2211         SELECT COUNT(*) AS n FROM deduped\n2212     )\n2213     SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,\n2214            d.excerpt_structured_raw,\n2215            d.parsed_text, d.type_priority, fc.n AS total_count\n2216     FROM deduped d, full_count fc\n2217     ORDER BY d.type_priority ASC, d.rank ASC\n2218     LIMIT ? OFFSET ?\n2219     \"\"\"\n2220 \n",
+      "col_offset": 21,
+      "end_col_offset": 64,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2852,8 +2930,8 @@
     },
     {
       "code": "2244         # matches exist). Single cheap count over the deduped CTE.\n2245         count_only_sql = f\"\"\"\n2246         WITH raw_matches AS (\n2247             SELECT f.id FROM files_content_fts\n2248             JOIN files f ON f.id = files_content_fts.rowid\n2249             WHERE files_content_fts MATCH ? AND {vault_clause_body}\n2250             UNION\n2251             SELECT f.id FROM files_search_fts\n2252             JOIN files f ON f.id = files_search_fts.rowid\n2253             WHERE files_search_fts MATCH ? AND {vault_clause_meta}\n2254             UNION\n2255             SELECT f.id FROM files f\n2256             WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\' AND {vault_clause_name}\n2257         )\n2258         SELECT COUNT(*) FROM raw_matches\n2259         \"\"\"\n2260         count_cursor = await to_thread_on_connection(conn,\n",
-      "col_offset": 25,
-      "end_col_offset": 11,
+      "col_offset": 29,
+      "end_col_offset": 48,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2886,8 +2964,8 @@
     },
     {
       "code": "2343         conn.execute,\n2344         f\"SELECT COUNT(*) as total_files FROM files {vault_filter_sql}\".strip(),\n2345         vault_filter_params,\n",
-      "col_offset": 8,
-      "end_col_offset": 71,
+      "col_offset": 10,
+      "end_col_offset": 52,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2906,8 +2984,8 @@
     },
     {
       "code": "2352         conn.execute,\n2353         f\"SELECT COALESCE(SUM(chunk_count), 0) as total_chunks FROM files {vault_filter_sql}\".strip(),\n2354         vault_filter_params,\n",
-      "col_offset": 8,
-      "end_col_offset": 93,
+      "col_offset": 10,
+      "end_col_offset": 74,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2926,8 +3004,8 @@
     },
     {
       "code": "2362             conn.execute,\n2363             f\"SELECT COALESCE(SUM(file_size), 0) as total_size FROM files {vault_filter_sql}\".strip(),\n2364             vault_filter_params,\n",
-      "col_offset": 12,
-      "end_col_offset": 93,
+      "col_offset": 14,
+      "end_col_offset": 74,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2946,8 +3024,8 @@
     },
     {
       "code": "2373         conn.execute,\n2374         f\"SELECT status, COUNT(*) as count FROM files {vault_filter_sql} GROUP BY status\".strip(),\n2375         vault_filter_params,\n",
-      "col_offset": 8,
-      "end_col_offset": 89,
+      "col_offset": 10,
+      "end_col_offset": 54,
       "filename": "backend/app/api/routes/documents.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2966,8 +3044,8 @@
     },
     {
       "code": "265     # Get total count with search filter\n266     total_query = f\"SELECT COUNT(*) FROM groups g {where_clause}\"\n267     total_cursor = await to_thread_on_connection(db,\n",
-      "col_offset": 18,
-      "end_col_offset": 65,
+      "col_offset": 20,
+      "end_col_offset": 50,
       "filename": "backend/app/api/routes/groups.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -2986,8 +3064,8 @@
     },
     {
       "code": "278         db.execute,\n279         f\"\"\"\n280         SELECT\n281             g.id,\n282             g.org_id,\n283             g.name,\n284             g.description,\n285             g.created_at,\n286             o.name as organization_name\n287         FROM groups g\n288         JOIN organizations o ON g.org_id = o.id\n289         {where_clause}\n290         ORDER BY g.name\n291         LIMIT ? OFFSET ?\n292         \"\"\",\n293         tuple(query_params),\n",
-      "col_offset": 8,
-      "end_col_offset": 11,
+      "col_offset": 12,
+      "end_col_offset": 8,
       "filename": "backend/app/api/routes/groups.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -3019,8 +3097,8 @@
     },
     {
       "code": "559         db.execute,\n560         f\"\"\"\n561         UPDATE groups\n562         SET {\", \".join(updates)}\n563         WHERE id = ?\n564         \"\"\",\n565         tuple(params),\n",
-      "col_offset": 8,
-      "end_col_offset": 11,
+      "col_offset": 12,
+      "end_col_offset": 12,
       "filename": "backend/app/api/routes/groups.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -3043,8 +3121,8 @@
     },
     {
       "code": "831                 found_users = db.execute(\n832                     f\"SELECT id FROM users WHERE id IN ({placeholders})\",\n833                     tuple(request.user_ids),\n",
-      "col_offset": 20,
-      "end_col_offset": 72,
+      "col_offset": 22,
+      "end_col_offset": 56,
       "filename": "backend/app/api/routes/groups.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3063,8 +3141,8 @@
     },
     {
       "code": "843                 org_members = db.execute(\n844                     f\"SELECT user_id FROM org_members WHERE org_id = ? AND user_id IN ({placeholders})\",\n845                     (group_org_id,) + tuple(request.user_ids),\n",
-      "col_offset": 20,
-      "end_col_offset": 103,
+      "col_offset": 22,
+      "end_col_offset": 87,
       "filename": "backend/app/api/routes/groups.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3083,8 +3161,8 @@
     },
     {
       "code": "1045                 found_vaults = db.execute(\n1046                     f\"SELECT id, org_id FROM vaults WHERE id IN ({placeholders})\",\n1047                     tuple(vault_ids),\n",
-      "col_offset": 20,
-      "end_col_offset": 81,
+      "col_offset": 22,
+      "end_col_offset": 65,
       "filename": "backend/app/api/routes/groups.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3103,8 +3181,8 @@
     },
     {
       "code": "1126 \n1127                 sql = f\"\"\"\n1128                     UPDATE memories\n1129                     SET {\", \".join(sql_fields)}, updated_at = CURRENT_TIMESTAMP\n1130                     WHERE id = ?\n1131                 \"\"\"\n1132                 await to_thread_on_connection(conn, conn.execute, sql, sql_params)\n",
-      "col_offset": 22,
-      "end_col_offset": 19,
+      "col_offset": 26,
+      "end_col_offset": 24,
       "filename": "backend/app/api/routes/memories.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -3127,8 +3205,8 @@
     },
     {
       "code": "509                         conn.execute(\n510                             f\"UPDATE organizations SET {', '.join(updates)} WHERE id = ?\",\n511                             attempt_params,\n",
-      "col_offset": 28,
-      "end_col_offset": 89,
+      "col_offset": 30,
+      "end_col_offset": 55,
       "filename": "backend/app/api/routes/organizations.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3147,8 +3225,8 @@
     },
     {
       "code": "454     update_values.append(user_id)\n455     sql = f\"UPDATE users SET {', '.join(update_fields)} WHERE id = ?\"\n456     if demotes_last_superadmin:\n",
-      "col_offset": 10,
-      "end_col_offset": 69,
+      "col_offset": 12,
+      "end_col_offset": 29,
       "filename": "backend/app/api/routes/users.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -3231,8 +3309,8 @@
     },
     {
       "code": "1456             cursor = conn.execute(\n1457                 f\"SELECT id FROM organizations WHERE id IN ({placeholders})\",\n1458                 tuple(org_ids),\n",
-      "col_offset": 16,
-      "end_col_offset": 76,
+      "col_offset": 18,
+      "end_col_offset": 60,
       "filename": "backend/app/api/routes/users.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3251,8 +3329,8 @@
     },
     {
       "code": "1748                     conn.execute(\n1749                         f\"\"\"DELETE FROM group_members\n1750                             WHERE user_id = ?\n1751                               AND group_id IN (\n1752                                   SELECT id FROM groups WHERE org_id IN ({placeholders})\n1753                               )\"\"\",\n1754                         (user_id, *caller_orgs),\n",
-      "col_offset": 24,
-      "end_col_offset": 34,
+      "col_offset": 28,
+      "end_col_offset": 73,
       "filename": "backend/app/api/routes/users.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3275,8 +3353,8 @@
     },
     {
       "code": "1788         cursor.execute(\n1789             f\"SELECT id, org_id FROM groups WHERE id IN ({placeholders})\",\n1790             tuple(body.group_ids),\n",
-      "col_offset": 12,
-      "end_col_offset": 73,
+      "col_offset": 14,
+      "end_col_offset": 57,
       "filename": "backend/app/api/routes/users.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3295,8 +3373,8 @@
     },
     {
       "code": "1839                 cursor.execute(\n1840                     f\"\"\"DELETE FROM group_members\n1841                         WHERE user_id = ?\n1842                           AND group_id IN (\n1843                               SELECT id FROM groups WHERE org_id IN ({placeholders})\n1844                               )\"\"\",\n1845                     (user_id, *caller_orgs),\n",
-      "col_offset": 20,
-      "end_col_offset": 34,
+      "col_offset": 24,
+      "end_col_offset": 69,
       "filename": "backend/app/api/routes/users.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3403,8 +3481,8 @@
     },
     {
       "code": "910 \n911             sql = f\"\"\"\n912                 UPDATE vaults\n913                 SET {\", \".join(fields)}, updated_at = CURRENT_TIMESTAMP\n914                 WHERE id = ?\n915             \"\"\"\n916             conn.execute(sql, [*bind, vault_id])\n",
-      "col_offset": 18,
-      "end_col_offset": 15,
+      "col_offset": 22,
+      "end_col_offset": 20,
       "filename": "backend/app/api/routes/vaults.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -3427,8 +3505,8 @@
     },
     {
       "code": "1822                 group_rows = conn.execute(\n1823                     f\"\"\"\n1824                     SELECT id, org_id FROM groups\n1825                     WHERE id IN ({placeholders})\n1826                     \"\"\",\n1827                     tuple(group_ids),\n",
-      "col_offset": 20,
-      "end_col_offset": 23,
+      "col_offset": 24,
+      "end_col_offset": 33,
       "filename": "backend/app/api/routes/vaults.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3449,7 +3527,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "89 # and the warning below targets exactly it.\n90 if settings.users_enabled and settings.admin_secret_token == \"admin-secret-token\":\n91     logger.warning(\n",
+      "code": "89 # decision record, issue #1001 Item A). Only that case warrants a warning.\n90 if settings.users_enabled and settings.admin_secret_token == \"admin-secret-token\":\n91     logger.warning(\n",
       "col_offset": 61,
       "end_col_offset": 81,
       "filename": "backend/app/main.py",
@@ -3469,7 +3547,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "65                     setattr(record, field, \"[redacted]\")\n66                 except Exception:  # pragma: no cover — defensive\n67                     pass\n68         return True\n",
+      "code": "65                     setattr(record, field, \"[redacted]\")\n66                 except Exception:  # pragma: no cover \u2014 defensive\n67                     pass\n68         return True\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/middleware/logging.py",
@@ -3553,8 +3631,8 @@
     },
     {
       "code": "172         return db.execute(\n173             f\"\"\"SELECT vault_id, permission FROM vault_members\n174                 WHERE user_id = ? AND vault_id IN ({placeholders})\"\"\",\n175             (user_id, *normalized_ids),\n",
-      "col_offset": 12,
-      "end_col_offset": 69,
+      "col_offset": 16,
+      "end_col_offset": 51,
       "filename": "backend/app/services/authz_policy.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3574,8 +3652,8 @@
     },
     {
       "code": "179         return db.execute(\n180             f\"\"\"SELECT vga.vault_id, vga.permission FROM vault_group_access vga\n181                JOIN group_members gm ON vga.group_id = gm.group_id\n182                JOIN groups g ON g.id = gm.group_id\n183                WHERE gm.user_id = ? AND vga.vault_id IN ({placeholders})\n184                  AND EXISTS (\n185                      SELECT 1 FROM org_members om\n186                      WHERE om.org_id = g.org_id AND om.user_id = ?\n187                  )\"\"\",\n188             (user_id, *normalized_ids, user_id),\n",
-      "col_offset": 12,
-      "end_col_offset": 21,
+      "col_offset": 16,
+      "end_col_offset": 57,
       "filename": "backend/app/services/authz_policy.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3601,8 +3679,8 @@
     },
     {
       "code": "192         return db.execute(\n193             f\"\"\"SELECT v.id FROM vaults v\n194                 WHERE v.visibility = 'public' AND v.id IN ({placeholders})\n195                 AND (v.org_id IS NULL OR EXISTS (\n196                     SELECT 1 FROM org_members WHERE org_id = v.org_id AND user_id = ?\n197                 ))\"\"\",\n198             (*normalized_ids, user_id),\n",
-      "col_offset": 12,
-      "end_col_offset": 21,
+      "col_offset": 16,
+      "end_col_offset": 59,
       "filename": "backend/app/services/authz_policy.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3625,8 +3703,8 @@
     },
     {
       "code": "202         return db.execute(\n203             f\"\"\"SELECT v.id FROM vaults v\n204                 WHERE v.visibility = 'org' AND v.id IN ({placeholders})\n205                 AND v.org_id IS NOT NULL\n206                 AND EXISTS (\n207                     SELECT 1 FROM org_members WHERE org_id = v.org_id AND user_id = ?\n208                 )\"\"\",\n209             (*normalized_ids, user_id),\n",
-      "col_offset": 12,
-      "end_col_offset": 20,
+      "col_offset": 16,
+      "end_col_offset": 56,
       "filename": "backend/app/services/authz_policy.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3671,8 +3749,8 @@
     },
     {
       "code": "2087                 cursor = conn.execute(\n2088                     f\"\"\"\n2089                     UPDATE files\n2090                     SET enrichment_status = {status_sql},\n2091                         enrichment_error = ?,\n2092                         enrichment_updated_at = ?\n2093                     {where}\n2094                     \"\"\",\n2095                     params,\n",
-      "col_offset": 20,
-      "end_col_offset": 23,
+      "col_offset": 24,
+      "end_col_offset": 44,
       "filename": "backend/app/services/document_processor.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3697,8 +3775,8 @@
     },
     {
       "code": "2924                     conn.execute(\n2925                         f\"DELETE FROM failed_chunks WHERE id IN ({placeholders})\",\n2926                         clear_ids,\n",
-      "col_offset": 24,
-      "end_col_offset": 81,
+      "col_offset": 26,
+      "end_col_offset": 65,
       "filename": "backend/app/services/document_processor.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3717,8 +3795,8 @@
     },
     {
       "code": "196             conn.execute(\n197                 f\"UPDATE files SET {', '.join(sets)} WHERE id = ?\",\n198                 params,\n",
-      "col_offset": 16,
-      "end_col_offset": 66,
+      "col_offset": 18,
+      "end_col_offset": 35,
       "filename": "backend/app/services/document_progress.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3838,8 +3916,8 @@
     },
     {
       "code": "451     \"\"\"\n452     return f\"\"\"\n453 CASE\n454   WHEN (SELECT COUNT(*) FROM ingestion_stage_states s\n455         WHERE s.file_id = files.id AND s.stage = '{ENRICH_STAGE}'\n456           AND s.atom_id IS NOT NULL) = 0\n457     THEN 'complete'\n458   WHEN (SELECT COUNT(*) FROM ingestion_stage_states s\n459         WHERE s.file_id = files.id AND s.stage = '{ENRICH_STAGE}'\n460           AND s.atom_id IS NOT NULL AND s.status = '{SUCCEEDED}')\n461      = (SELECT COUNT(*) FROM ingestion_stage_states s\n462         WHERE s.file_id = files.id AND s.stage = '{ENRICH_STAGE}'\n463           AND s.atom_id IS NOT NULL)\n464     THEN 'complete'\n465   WHEN (SELECT COUNT(*) FROM ingestion_stage_states s\n466         WHERE s.file_id = files.id AND s.stage = '{ENRICH_STAGE}'\n467           AND s.atom_id IS NOT NULL AND s.status = '{FAILED_PERMANENT}')\n468      = (SELECT COUNT(*) FROM ingestion_stage_states s\n469         WHERE s.file_id = files.id AND s.stage = '{ENRICH_STAGE}'\n470           AND s.atom_id IS NOT NULL)\n471     THEN 'error'\n472   ELSE 'partial'\n473 END\n474 \"\"\"\n475 \n",
-      "col_offset": 11,
-      "end_col_offset": 3,
+      "col_offset": 15,
+      "end_col_offset": 50,
       "filename": "backend/app/services/enrichment_state.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -3952,8 +4030,8 @@
     },
     {
       "code": "118             rows = self._db.execute(\n119                 f\"\"\"SELECT id FROM folders\n120                     WHERE vault_id = ? AND parent_folder_id IN ({placeholders})\"\"\",\n121                 (vault_id, *frontier),\n",
-      "col_offset": 16,
-      "end_col_offset": 82,
+      "col_offset": 20,
+      "end_col_offset": 64,
       "filename": "backend/app/services/folder_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3973,8 +4051,8 @@
     },
     {
       "code": "291             self._db.execute(\n292                 f\"UPDATE folders SET {set_clause} WHERE id = ? AND vault_id = ?\",\n293                 values,\n",
-      "col_offset": 16,
-      "end_col_offset": 80,
+      "col_offset": 18,
+      "end_col_offset": 37,
       "filename": "backend/app/services/folder_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -3993,8 +4071,8 @@
     },
     {
       "code": "348             cur = self._db.execute(\n349                 f\"UPDATE files SET folder_id = ? WHERE id IN ({placeholders})\",\n350                 (folder_id, *valid_files),\n",
-      "col_offset": 16,
-      "end_col_offset": 78,
+      "col_offset": 18,
+      "end_col_offset": 62,
       "filename": "backend/app/services/folder_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4013,8 +4091,8 @@
     },
     {
       "code": "300             params = [vault_id]\n301         sql = f\"SELECT {columns} FROM kms_entries AS e WHERE {where}\"\n302         if hidden:\n",
-      "col_offset": 14,
-      "end_col_offset": 69,
+      "col_offset": 16,
+      "end_col_offset": 23,
       "filename": "backend/app/services/kms_store.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -4033,8 +4111,8 @@
     },
     {
       "code": "336             placeholders = \",\".join(\"?\" * len(ids))\n337             sql = f\"SELECT COUNT(*) FROM kms_entries AS e WHERE id IN ({placeholders}) AND vault_id = ?\"\n338             params = [*ids, vault_id]\n",
-      "col_offset": 18,
-      "end_col_offset": 104,
+      "col_offset": 20,
+      "end_col_offset": 71,
       "filename": "backend/app/services/kms_store.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -4052,27 +4130,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "351         cur = self._db.execute(\n352             f\"UPDATE kms_entries SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n353         )\n",
-      "col_offset": 12,
-      "end_col_offset": 80,
-      "filename": "backend/app/services/kms_store.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 89,
-        "link": "https://cwe.mitre.org/data/definitions/89.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 352,
-      "line_range": [
-        352
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
-      "test_id": "B608",
-      "test_name": "hardcoded_sql_expressions"
-    },
-    {
-      "code": "2205             token_pack_stats: Dict[str, int] = {\n2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n",
+      "code": "2205             token_pack_stats: Dict[str, int] = {\n2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
       "col_offset": 16,
       "end_col_offset": 37,
       "filename": "backend/app/services/rag_engine.py",
@@ -4096,7 +4154,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n",
+      "code": "2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n",
       "col_offset": 16,
       "end_col_offset": 36,
       "filename": "backend/app/services/rag_engine.py",
@@ -4120,7 +4178,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n2213             # feeding the fused, deduplicated set into distillation.\n",
+      "code": "2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n2213             # feeding the fused, deduplicated set into distillation.\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4240,7 +4298,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2411                             \"token_pack_included\": 0,\n2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned — pending/processing files are hidden.\n",
+      "code": "2411                             \"token_pack_included\": 0,\n2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
       "col_offset": 28,
       "end_col_offset": 48,
       "filename": "backend/app/services/rag_engine.py",
@@ -4264,7 +4322,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned — pending/processing files are hidden.\n2418             indexed_file_ids: Optional[Set[str]] = None\n",
+      "code": "2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2418             indexed_file_ids: Optional[Set[str]] = None\n",
       "col_offset": 28,
       "end_col_offset": 50,
       "filename": "backend/app/services/rag_engine.py",
@@ -4529,8 +4587,8 @@
     },
     {
       "code": "4984                     sql = (\n4985                         f\"SELECT id FROM files \"\n4986                         f\"WHERE supersedes_file_id IN ({placeholders}) \"\n4987                         f\"AND status IN ('indexed', 'partial')\"\n4988                     )\n",
-      "col_offset": 24,
-      "end_col_offset": 63,
+      "col_offset": 26,
+      "end_col_offset": 55,
       "filename": "backend/app/services/rag_engine.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -4551,8 +4609,8 @@
     },
     {
       "code": "37     rows = db.execute(\n38         f\"SELECT id FROM files WHERE vault_id = ? AND id IN ({placeholders})\",\n39         (vault_id, *file_ids),\n",
-      "col_offset": 8,
-      "end_col_offset": 77,
+      "col_offset": 10,
+      "end_col_offset": 61,
       "filename": "backend/app/services/store_utils.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4571,8 +4629,8 @@
     },
     {
       "code": "119             cur = self._db.execute(\n120                 f\"UPDATE tags SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n121             )\n",
-      "col_offset": 16,
-      "end_col_offset": 77,
+      "col_offset": 18,
+      "end_col_offset": 34,
       "filename": "backend/app/services/tag_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4591,8 +4649,8 @@
     },
     {
       "code": "155         rows = self._db.execute(\n156             f\"SELECT id FROM tags WHERE vault_id = ? AND id IN ({placeholders})\",\n157             (vault_id, *tag_ids),\n",
-      "col_offset": 12,
-      "end_col_offset": 80,
+      "col_offset": 14,
+      "end_col_offset": 64,
       "filename": "backend/app/services/tag_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4611,8 +4669,8 @@
     },
     {
       "code": "263         rows = self._db.execute(\n264             f\"\"\"WITH selected_tags AS (\n265                     SELECT dt.file_id, dt.tag_id\n266                     FROM document_tags dt\n267                     JOIN tags t ON t.id = dt.tag_id\n268                     JOIN files f ON f.id = dt.file_id\n269                     WHERE dt.file_id IN ({placeholders}) AND t.vault_id = f.vault_id\n270                 ), tag_counts AS (\n271                     SELECT tag_id, COUNT(*) AS document_count\n272                     FROM document_tags\n273                     WHERE tag_id IN (SELECT tag_id FROM selected_tags)\n274                     GROUP BY tag_id\n275                 )\n276                 SELECT st.file_id AS _fid, t.*, tc.document_count\n277                 FROM selected_tags st\n278                 JOIN tags t ON t.id = st.tag_id\n279                 JOIN tag_counts tc ON tc.tag_id = st.tag_id\n280                 ORDER BY t.name COLLATE NOCASE ASC\"\"\",\n281             tuple(file_ids),\n",
-      "col_offset": 12,
-      "end_col_offset": 53,
+      "col_offset": 16,
+      "end_col_offset": 41,
       "filename": "backend/app/services/tag_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4667,8 +4725,8 @@
     },
     {
       "code": "728             rows = conn.execute(\n729                 f\"SELECT claim_id, source_kind FROM wiki_claim_sources \"\n730                 f\"WHERE claim_id IN ({placeholders}) AND ({source_visible})\",\n731                 (*claim_ids, *visibility_params),\n",
-      "col_offset": 16,
-      "end_col_offset": 53,
+      "col_offset": 18,
+      "end_col_offset": 37,
       "filename": "backend/app/services/wiki_retrieval.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4688,8 +4746,8 @@
     },
     {
       "code": "907         cur = self._db.execute(\n908             f\"UPDATE wiki_pages SET {set_clause} WHERE id = ? AND vault_id = ? AND version = ?\",\n909             values,\n",
-      "col_offset": 12,
-      "end_col_offset": 95,
+      "col_offset": 14,
+      "end_col_offset": 36,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4708,8 +4766,8 @@
     },
     {
       "code": "1008                 conflicts = self._db.execute(\n1009                     f\"SELECT canonical_name FROM wiki_entities WHERE vault_id = ? AND id != ? AND lower(canonical_name) IN ({placeholders})\",\n1010                     [vault_id, existing_entity.id] + [a.lower() for a in merged_aliases],\n",
-      "col_offset": 20,
-      "end_col_offset": 140,
+      "col_offset": 22,
+      "end_col_offset": 124,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4728,8 +4786,8 @@
     },
     {
       "code": "1059             rows = self._db.execute(\n1060                 f\"SELECT * FROM wiki_entities WHERE id IN ({placeholders}) AND vault_id = ?\"\n1061                 f\" ORDER BY canonical_name{page_clause}\",\n1062                 [*ids, vault_id, *page_params],\n",
-      "col_offset": 16,
-      "end_col_offset": 56,
+      "col_offset": 18,
+      "end_col_offset": 59,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4749,8 +4807,8 @@
     },
     {
       "code": "1065             rows = self._db.execute(\n1066                 f\"SELECT * FROM wiki_entities WHERE vault_id = ? AND page_id = ?\"\n1067                 f\" ORDER BY canonical_name{page_clause}\",\n1068                 [vault_id, page_id, *page_params],\n",
-      "col_offset": 16,
-      "end_col_offset": 56,
+      "col_offset": 18,
+      "end_col_offset": 42,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4770,8 +4828,8 @@
     },
     {
       "code": "1071             rows = self._db.execute(\n1072                 f\"SELECT * FROM wiki_entities WHERE vault_id = ?\"\n1073                 f\" ORDER BY canonical_name{page_clause}\",\n1074                 [vault_id, *page_params],\n",
-      "col_offset": 16,
-      "end_col_offset": 56,
+      "col_offset": 18,
+      "end_col_offset": 42,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4791,8 +4849,8 @@
     },
     {
       "code": "1160             placeholders = \",\".join(\"?\" * len(ids))\n1161             sql = f\"SELECT * FROM wiki_claims WHERE id IN ({placeholders}) AND vault_id = ?\"\n1162             params: list[Any] = [*ids, vault_id]\n",
-      "col_offset": 18,
-      "end_col_offset": 92,
+      "col_offset": 20,
+      "end_col_offset": 59,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "LOW",
       "issue_cwe": {
@@ -4811,8 +4869,8 @@
     },
     {
       "code": "1268         self._db.execute(\n1269             f\"UPDATE wiki_claims SET {set_clause} WHERE id = ? AND vault_id = ?\", values\n1270         )\n",
-      "col_offset": 12,
-      "end_col_offset": 80,
+      "col_offset": 14,
+      "end_col_offset": 37,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4831,8 +4889,8 @@
     },
     {
       "code": "1351         rows = self._db.execute(\n1352             f\"SELECT * FROM wiki_claim_sources WHERE claim_id IN ({placeholders}) ORDER BY claim_id, id\",\n1353             claim_ids,\n",
-      "col_offset": 12,
-      "end_col_offset": 104,
+      "col_offset": 14,
+      "end_col_offset": 66,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4851,8 +4909,8 @@
     },
     {
       "code": "2656             rows = self._db.execute(\n2657                 f\"SELECT id FROM {table} WHERE id IN ({ph}) AND vault_id = ?{extra_clauses}\",\n2658                 [*chunk, vault_id, *params],\n",
-      "col_offset": 16,
-      "end_col_offset": 92,
+      "col_offset": 18,
+      "end_col_offset": 33,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4871,8 +4929,8 @@
     },
     {
       "code": "2706                 rows = self._db.execute(\n2707                     f\"SELECT * FROM wiki_pages WHERE id IN ({ph}) \"\n2708                     f\"ORDER BY {order_col} {order_dir} LIMIT ?\",\n2709                     [*matched, limit],\n",
-      "col_offset": 20,
-      "end_col_offset": 63,
+      "col_offset": 22,
+      "end_col_offset": 60,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4892,8 +4950,8 @@
     },
     {
       "code": "2718                 rows = self._db.execute(\n2719                     f\"SELECT * FROM wiki_claims WHERE id IN ({ph}) \"\n2720                     \"ORDER BY created_at DESC, id DESC LIMIT ?\",\n2721                     [*matched, limit],\n",
-      "col_offset": 20,
-      "end_col_offset": 63,
+      "col_offset": 22,
+      "end_col_offset": 61,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4913,8 +4971,8 @@
     },
     {
       "code": "2730                 rows = self._db.execute(\n2731                     f\"SELECT * FROM wiki_entities WHERE id IN ({ph}) \"\n2732                     \"ORDER BY canonical_name LIMIT ?\",\n2733                     [*matched, limit],\n",
-      "col_offset": 20,
-      "end_col_offset": 53,
+      "col_offset": 22,
+      "end_col_offset": 63,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4934,8 +4992,8 @@
     },
     {
       "code": "2916                 for r in self._db.execute(\n2917                     f\"SELECT id, slug FROM wiki_pages WHERE vault_id = ? AND slug IN ({placeholders})\",\n2918                     [vault_id, *unique_slugs],\n",
-      "col_offset": 20,
-      "end_col_offset": 102,
+      "col_offset": 22,
+      "end_col_offset": 86,
       "filename": "backend/app/services/wiki_store.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -4953,7 +5011,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "30     # Add jitter: ±25% of base delay\n31     jitter = base_delay_ms * 0.25 * (random.random() * 2 - 1)\n32     return (base_delay_ms + jitter) / 1000.0\n",
+      "code": "30     # Add jitter: \u00b125% of base delay\n31     jitter = base_delay_ms * 0.25 * (random.random() * 2 - 1)\n32     return (base_delay_ms + jitter) / 1000.0\n",
       "col_offset": 37,
       "end_col_offset": 52,
       "filename": "backend/app/utils/retry.py",

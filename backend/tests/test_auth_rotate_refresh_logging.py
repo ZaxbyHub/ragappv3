@@ -66,6 +66,8 @@ _stub_optional_deps()
 
 
 # Imported after env + stubs so the Settings() validator sees test values.
+from fastapi import HTTPException  # noqa: E402
+
 from app.api.routes import auth as auth_routes  # noqa: E402
 
 LOGGER_NAME = "app.api.routes.auth"
@@ -77,12 +79,11 @@ def _make_db_mock(begin_exclusive_raises: bool) -> MagicMock:
     The function executes, in order:
       1. ``BEGIN EXCLUSIVE`` (or raises OperationalError)
       2. ``SELECT id FROM user_sessions ...``
-      3. ``INSERT INTO user_sessions ...``
-      4. ``DELETE FROM user_sessions ...``
-      5. ``COMMIT``
+      3. ``UPDATE user_sessions SET ... WHERE id = ? AND refresh_token_hash = ?``
+      4. ``COMMIT``
 
-    We make (2) find the session so the happy path is exercised; the only
-    behaviour we vary is whether (1) raises.
+    We make (2) find the session and (3) report one changed row so the happy
+    path is exercised; the only behaviour we vary is whether (1) raises.
     """
     db = MagicMock()
 
@@ -94,6 +95,8 @@ def _make_db_mock(begin_exclusive_raises: bool) -> MagicMock:
         cur = MagicMock()
         # SELECT path: pretend the session is valid
         cur.fetchone.return_value = (1,)
+        # UPDATE path: the in-place rotation must report exactly one changed row
+        cur.rowcount = 1
         return cur
 
     db.execute.side_effect = execute_side_effect
@@ -153,6 +156,38 @@ class TestRotateRefreshTokenBlockLogging(unittest.TestCase):
                 new_refresh_token_hash="y" * 64,
                 new_expires_at=_new_expires_at(),
             )
+
+    def test_zero_row_rotation_update_raises_reuse_401(self):
+        """Issue #1447 F-4 guard: a zero-row rotation UPDATE is reuse, not success.
+
+        The re-verify SELECT finds the session, but the in-place UPDATE matches
+        nothing (rowcount 0). The block must roll back and raise 401 rather than
+        mint a token for a row that is no longer there.
+        """
+        db = MagicMock()
+
+        def execute_side_effect(sql: str, *args, **kwargs):
+            cur = MagicMock()
+            cur.fetchone.return_value = (1,)  # re-verify SELECT finds the row
+            cur.rowcount = 0 if "UPDATE user_sessions" in sql else 1
+            return cur
+
+        db.execute.side_effect = execute_side_effect
+
+        with self.assertRaises(HTTPException) as ctx:
+            auth_routes._rotate_refresh_token_block(
+                db,
+                session_id=1,
+                token_hash="x" * 64,
+                user_id=1,
+                new_refresh_token_hash="y" * 64,
+                new_expires_at=_new_expires_at(),
+            )
+
+        self.assertEqual(ctx.exception.status_code, 401)
+        executed = [c.args[0] for c in db.execute.call_args_list if c.args]
+        self.assertIn("ROLLBACK", executed)
+        self.assertNotIn("COMMIT", executed)
 
 
 if __name__ == "__main__":

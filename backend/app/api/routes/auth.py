@@ -162,23 +162,39 @@ def _rotate_refresh_token_block(
                     db.execute("ROLLBACK")
             raise HTTPException(status_code=401, detail="Refresh token already used", headers={"WWW-Authenticate": "Bearer"})
 
-        # Insert new session BEFORE deleting old — if INSERT fails, old session remains valid
-        db.execute(
-            "INSERT INTO user_sessions (user_id, refresh_token_hash, expires_at, last_used_at) VALUES (?, ?, ?, ?)",
+        # Issue #1447 (review F-4): rotate the refresh hash IN PLACE instead of
+        # INSERT-new/DELETE-old. The session row — and therefore its id, which is
+        # the ``sid`` claim every access token for this session carries — survives
+        # rotation, so sibling tabs holding the pre-rotation access token keep
+        # working. If the UPDATE fails the old session remains valid (crash-safe,
+        # same guarantee the old INSERT-before-DELETE gave).
+        cursor = db.execute(
+            "UPDATE user_sessions SET refresh_token_hash = ?, expires_at = ?, last_used_at = ? "
+            "WHERE id = ? AND refresh_token_hash = ?",
             (
-                user_id,
                 new_refresh_token_hash,
                 new_expires_at.isoformat(),
                 datetime.now(timezone.utc).isoformat(),
+                session_id,
+                token_hash,
             ),
         )
-        # Delete old session
-        db.execute("DELETE FROM user_sessions WHERE id = ?", (session_id,))
-        new_session_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if cursor.rowcount != 1:
+            # Unreachable under BEGIN EXCLUSIVE (the re-verify SELECT above already
+            # matched id + hash and no other connection can intervene). Treat a
+            # zero-row UPDATE as reuse rather than minting a token for a row that
+            # is no longer there.
+            if exclusive_started and db.in_transaction:
+                db.execute("ROLLBACK")
+            raise HTTPException(
+                status_code=401,
+                detail="Refresh token already used",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         db.execute("COMMIT")
         from app.api.deps import invalidate_active_user_cache
         invalidate_active_user_cache(user_id, revoke_grants=False)
-        return new_session_id
+        return session_id
     except sqlite3.IntegrityError:
         # FR-003: refresh-token reuse detected — revoke entire family + emit audit event
         try:
@@ -224,10 +240,18 @@ def _rotate_refresh_token_block(
         raise
 
 
-def _delete_expired_session_db(db, session_id: int) -> None:
-    """Delete an expired session from the database with rollback on failure."""
+def _delete_expired_session_db(db, session_id: int, token_hash: str) -> None:
+    """Delete an expired session from the database with rollback on failure.
+
+    The delete is guarded by the refresh hash: a concurrent rotation keeps the
+    session id but changes the hash, so a stale expired lookup must not delete
+    the freshly rotated row (issue #1447 review R1).
+    """
     try:
-        db.execute("DELETE FROM user_sessions WHERE id = ?", (session_id,))
+        db.execute(
+            "DELETE FROM user_sessions WHERE id = ? AND refresh_token_hash = ?",
+            (session_id, token_hash),
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -584,7 +608,7 @@ async def login(
         nonlocal access_token
         try:
             def _login_create_session():
-                nonlocal session_id
+                nonlocal session_id, access_token
                 try:
                     session_id = db.execute(
                         "INSERT INTO user_sessions (user_id, refresh_token_hash, expires_at, ip_address, user_agent) VALUES (?, ?, ?, ?, ?)",
@@ -614,6 +638,15 @@ async def login(
                             "UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = ? WHERE id = ?",
                             (datetime.now(timezone.utc).isoformat(), user_id),
                         )
+                    # Issue #1447 (review F-7/SC-1): mint the access token BEFORE
+                    # committing, so a signing failure (e.g. a bad JWT_ALGORITHM)
+                    # rolls back the session row and login bookkeeping instead of
+                    # orphaning a durable session and returning 500.
+                    access_token = create_access_token(
+                        user_id, db_username, role,
+                        client_fingerprint=compute_client_fingerprint(user_agent),
+                        session_id=session_id,
+                    )
                     db.commit()
                     invalidate_active_user_cache(user_id, revoke_grants=False)
                 except Exception:
@@ -628,11 +661,6 @@ async def login(
             logger.error("Failed to create session", exc_info=True)
             raise HTTPException(status_code=500, detail="An internal error occurred. Please try again later.")
 
-        access_token = create_access_token(
-            user_id, db_username, role,
-            client_fingerprint=compute_client_fingerprint(user_agent),
-            session_id=session_id,
-        )
         # Set httpOnly refresh cookie
         response.set_cookie(
             key=REFRESH_TOKEN_COOKIE_NAME,
@@ -715,7 +743,7 @@ async def refresh(
         # form ONE drained unit, so a cancellation delivered at the commit await
         # cannot leave the deleted session cached (PC-7).
         async def _expiry_unit() -> None:
-            await to_thread_on_connection(db, _delete_expired_session_db, db, session_id)
+            await to_thread_on_connection(db, _delete_expired_session_db, db, session_id, token_hash)
             invalidate_active_user_cache(user_id, revoke_grants=False)
         await drained_unit(_expiry_unit())
         raise HTTPException(status_code=401, detail="Refresh token expired", headers={"WWW-Authenticate": "Bearer"})
@@ -723,7 +751,7 @@ async def refresh(
     if not is_active:
         raise HTTPException(status_code=403, detail="User account is inactive")
 
-    # Rotate: delete old session, create new with SQLite serialization
+    # Rotate: update the session row in place (stable sid) under SQLite serialization
     new_refresh_token_raw, new_refresh_token_hash = create_refresh_token()
     new_expires_at = datetime.now(timezone.utc) + timedelta(
         days=REFRESH_TOKEN_MAX_AGE_DAYS
@@ -1277,10 +1305,25 @@ async def revoke_all_sessions(
                         "DELETE FROM user_sessions WHERE user_id = ? AND id != ?",
                         (user["id"], current_session_id),
                     )
-                    db.execute(
-                        "UPDATE user_sessions SET refresh_token_hash = ?, expires_at = ? WHERE id = ?",
-                        (new_refresh_token_hash, new_expires_at.isoformat(), current_session_id),
+                    cursor = db.execute(
+                        "UPDATE user_sessions SET refresh_token_hash = ?, expires_at = ? "
+                        "WHERE id = ? AND refresh_token_hash = ?",
+                        (
+                            new_refresh_token_hash,
+                            new_expires_at.isoformat(),
+                            current_session_id,
+                            token_hash,
+                        ),
                     )
+                    # Issue #1447 (review F-6/R2): the kept session must still exist
+                    # AND still carry the hash we looked it up by. A zero-row UPDATE
+                    # means it vanished or was concurrently rotated between lookup and
+                    # rotation; roll the sibling delete back too and fail loudly instead
+                    # of minting a token bound to a stale or dead session.
+                    if cursor.rowcount != 1:
+                        raise RuntimeError(
+                            f"revoke_all: kept session {current_session_id} missing or rotated at rotation"
+                        )
                     db.commit()
                 except Exception:
                     try:

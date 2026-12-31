@@ -154,6 +154,9 @@ class TestSessionRevocationAccessTokens(unittest.TestCase):
             "/api/auth/me", headers={"Authorization": f"Bearer {token_b}"}
         )
         self.assertEqual(b_after.status_code, 401, b_after.text)
+        self.assertEqual(
+            b_after.json().get("detail"), "session_revoked", b_after.text
+        )
 
         # Device A's new access token keeps working.
         a_after = self.client.get(
@@ -185,11 +188,171 @@ class TestSessionRevocationAccessTokens(unittest.TestCase):
             "/api/auth/me", headers={"Authorization": f"Bearer {token_b}"}
         )
         self.assertEqual(b_after.status_code, 401, b_after.text)
+        self.assertEqual(
+            b_after.json().get("detail"), "session_revoked", b_after.text
+        )
 
         a_after = self.client.get(
             "/api/auth/me", headers={"Authorization": f"Bearer {token_a}"}
         )
         self.assertEqual(a_after.status_code, 200, a_after.text)
+
+    def test_revoke_all_zero_row_kept_session_rolls_back(self):
+        """Issue #1447 F-6 guard: kept-session UPDATE affecting 0 rows rolls back.
+
+        The sibling DELETE is undone and no access token is issued (500), instead
+        of silently minting a token bound to a session that vanished mid-rotation.
+        """
+        credentials, token_a = self._register_device_a()
+        # A second session for the same user (the sibling revoke_all must delete).
+        logged = self.client.post("/api/auth/login", json=credentials)
+        self.assertEqual(logged.status_code, 200, logged.text)
+
+        def session_count():
+            conn = self.test_pool.get_connection()
+            try:
+                return conn.execute("SELECT COUNT(*) FROM user_sessions").fetchone()[0]
+            finally:
+                self.test_pool.release_connection(conn)
+
+        self.assertEqual(session_count(), 2)
+
+        from app.api.deps import get_db
+
+        class _ZeroCursor:
+            def __init__(self, cur):
+                self._cur = cur
+
+            @property
+            def rowcount(self):
+                return 0
+
+            def __getattr__(self, name):
+                return getattr(self._cur, name)
+
+        class _ZeroRowConn:
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, *args, **kwargs):
+                cur = self._real.execute(sql, *args, **kwargs)
+                if "UPDATE user_sessions SET refresh_token_hash" in sql:
+                    return _ZeroCursor(cur)
+                return cur
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def get_zero_db():
+            conn = self.test_pool.get_connection()
+            try:
+                yield _ZeroRowConn(conn)
+            finally:
+                self.test_pool.release_connection(conn)
+
+        self.app.dependency_overrides[get_db] = get_zero_db
+
+        revoked = self.client.delete(
+            "/api/auth/refresh/sessions",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        self.assertEqual(revoked.status_code, 500, revoked.text)
+        self.assertNotIn("access_token", revoked.json())
+        # The sibling DELETE was rolled back: both sessions survive.
+        self.assertEqual(session_count(), 2)
+
+    def test_revoke_all_rejects_kept_session_rotated_after_lookup(self):
+        """Issue #1447 review R2: a kept session rotated between lookup and the
+        kept-row UPDATE is rejected, not silently re-issued.
+
+        The proxy lands a concurrent hash change on the kept session inside the
+        request transaction, so the UPDATE's ``refresh_token_hash`` predicate no
+        longer matches. With the hash predicate the UPDATE hits zero rows and the
+        request 500s; without it the UPDATE would match and return 200.
+        """
+        credentials, token_a = self._register_device_a()
+        logged = self.client.post("/api/auth/login", json=credentials)
+        self.assertEqual(logged.status_code, 200, logged.text)
+
+        def session_count():
+            conn = self.test_pool.get_connection()
+            try:
+                return conn.execute("SELECT COUNT(*) FROM user_sessions").fetchone()[0]
+            finally:
+                self.test_pool.release_connection(conn)
+
+        self.assertEqual(session_count(), 2)
+
+        from app.api.deps import get_db
+
+        class _RaceConn:
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, *args, **kwargs):
+                # Inject the race independently of the guard under test: fire on
+                # ANY kept-session refresh-hash UPDATE, whether or not it carries
+                # the hash predicate. With the predicate (head) the injected hash
+                # makes the UPDATE match zero rows -> 500; without it (mutant) the
+                # UPDATE still matches by id -> 200, so the test's 500 expectation
+                # fails for the right reason.
+                if "UPDATE user_sessions SET refresh_token_hash" in sql:
+                    kept_id = args[0][2]
+                    self._real.execute(
+                        "UPDATE user_sessions SET refresh_token_hash = ? WHERE id = ?",
+                        ("raced" + "z" * 59, kept_id),
+                    )
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def get_race_db():
+            conn = self.test_pool.get_connection()
+            try:
+                yield _RaceConn(conn)
+            finally:
+                self.test_pool.release_connection(conn)
+
+        self.app.dependency_overrides[get_db] = get_race_db
+
+        revoked = self.client.delete(
+            "/api/auth/refresh/sessions",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        self.assertEqual(revoked.status_code, 500, revoked.text)
+        self.assertNotIn("access_token", revoked.json())
+        # Rollback restored the transaction: both sessions survive.
+        self.assertEqual(session_count(), 2)
+
+    def test_login_signer_failure_rolls_back_session(self):
+        """Issue #1447 F-7/SC-1: a signing failure during login rolls back the
+        session row and login bookkeeping instead of orphaning a durable session."""
+        from unittest.mock import patch
+
+        from app.api.routes import auth as auth_routes
+
+        credentials = {"username": "signerfail", "password": "Password123"}
+        reg = self.client.post("/api/auth/register", json=credentials)
+        self.assertEqual(reg.status_code, 200, reg.text)
+
+        def session_count():
+            conn = self.test_pool.get_connection()
+            try:
+                return conn.execute("SELECT COUNT(*) FROM user_sessions").fetchone()[0]
+            finally:
+                self.test_pool.release_connection(conn)
+
+        before = session_count()
+
+        with patch.object(
+            auth_routes, "create_access_token", side_effect=RuntimeError("signer down")
+        ):
+            logged = self.client.post("/api/auth/login", json=credentials)
+
+        self.assertEqual(logged.status_code, 500, logged.text)
+        # The session INSERT and login bookkeeping were rolled back: no new row.
+        self.assertEqual(session_count(), before)
 
     def test_legacy_token_without_sid_still_accepted(self):
         """AC4: a token with no sid claim (pre-deploy) is not rejected."""

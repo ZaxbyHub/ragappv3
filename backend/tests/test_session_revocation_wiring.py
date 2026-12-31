@@ -191,8 +191,9 @@ class TestSessionRevocationWiring(unittest.TestCase):
         token_l = logged_in.json()["access_token"]
         self.assertEqual(self._decode_payload(token_l).get("sid"), self._current_session_id(token_l))
 
-    def test_warm_cache_refresh_invalidates_old_token(self):
-        """C8: refresh rotation invalidates the cache; old token is rejected."""
+    def test_warm_cache_refresh_preserves_session_stable_sid(self):
+        """C8: refresh rotation keeps the session id stable (issue #1447 F-4),
+        so the pre-rotation access token stays valid — sibling tabs survive."""
         credentials = {"username": "refreshmember", "password": "Password123"}
         registered = self.client.post("/api/auth/register", json=credentials)
         self.assertEqual(registered.status_code, 200, registered.text)
@@ -202,14 +203,53 @@ class TestSessionRevocationWiring(unittest.TestCase):
         warm = self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {token_a}"})
         self.assertEqual(warm.status_code, 200, warm.text)
 
-        # Refresh rotates the session (old row deleted, new row inserted).
+        # Refresh rotates the refresh hash in place; the session row — and its
+        # id, hence the token's sid claim — is preserved.
         refreshed = self.client.post("/api/auth/refresh")
         self.assertEqual(refreshed.status_code, 200, refreshed.text)
 
-        # The old token's session is gone; with a warm (stale) cache the token
-        # must still be rejected because invalidation cleared the cache.
+        # The pre-rotation token must STILL be accepted: stable sid means the
+        # bound session survived rotation (the multi-tab fix).
         old_after = self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {token_a}"})
-        self.assertEqual(old_after.status_code, 401, old_after.text)
+        self.assertEqual(old_after.status_code, 200, old_after.text)
+
+    def test_rotation_keeps_single_session_for_two_tabs(self):
+        """Issue #1447 F-4/F-5: rotation must not spawn a sibling session row,
+        so two tabs sharing the account keep working off one stable sid."""
+        credentials = {"username": "twotabmember", "password": "Password123"}
+        registered = self.client.post("/api/auth/register", json=credentials)
+        self.assertEqual(registered.status_code, 200, registered.text)
+        token_a = registered.json()["access_token"]
+
+        def session_row_count():
+            conn = self.test_pool.get_connection()
+            try:
+                return conn.execute("SELECT COUNT(*) FROM user_sessions").fetchone()[0]
+            finally:
+                self.test_pool.release_connection(conn)
+
+        self.assertEqual(session_row_count(), 1)
+
+        # Tab A rotates. Stable sid keeps the same row instead of INSERT+DELETE.
+        refreshed = self.client.post("/api/auth/refresh")
+        self.assertEqual(refreshed.status_code, 200, refreshed.text)
+        token_b = refreshed.json()["access_token"]
+        self.assertEqual(
+            session_row_count(), 1, "rotation must not create a sibling session row"
+        )
+
+        # Both tabs' tokens carry the same stable sid and both are accepted.
+        self.assertEqual(
+            self._decode_payload(token_a).get("sid"),
+            self._decode_payload(token_b).get("sid"),
+        )
+        for token in (token_a, token_b):
+            self.assertEqual(
+                self.client.get(
+                    "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+                ).status_code,
+                200,
+            )
 
     def test_warm_cache_logout_invalidates_token(self):
         """C9: cookie-only logout invalidates the cache; token is rejected."""
