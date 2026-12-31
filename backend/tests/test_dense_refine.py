@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import random
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
-from app.config import settings
+from app.config import Settings, settings
 from app.services.vector_store import VectorStore
 
 
@@ -65,9 +67,12 @@ async def _seeded_store(tmp_path: Path, monkeypatch):
     for idx in indices:
         if getattr(idx, "index_type", None) != "IvfPq":
             continue
-        unindexed = getattr(idx, "num_unindexed_rows", None)
-        if unindexed is not None:
-            assert unindexed == 0, f"IvfPq index has {unindexed} unindexed rows"
+        # Hard precondition: a missing attribute must fail, not skip —
+        # the fully-indexed claim is meaningless without row-level proof.
+        assert getattr(idx, "num_unindexed_rows", None) == 0, (
+            f"IvfPq index has {getattr(idx, 'num_unindexed_rows', None)!r} "
+            "unindexed rows (expected 0)"
+        )
     return store, centroids, rows
 
 
@@ -183,6 +188,22 @@ async def test_unscaled_fallback_refines(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unscaled_bypass_unchanged(monkeypatch):
+    """The unscaled dense path (multi-scale disabled) also preserves
+    bypass: bypass_vector_index is taken and refine_factor is not."""
+    monkeypatch.setattr(settings, "multi_scale_indexing_enabled", False)
+    store = _make_store()
+    results = await store.search(
+        [0.1] * 128, limit=5, hybrid=False, bypass_vector_index=True
+    )
+    assert results
+    assert any(e[0] == "bypass_vector_index" for e in store.table.events)
+    assert not any(e[0] == "refine_factor" for e in store.table.events), (
+        f"bypass search must not refine: {store.table.events}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_multi_scale_search_refines(monkeypatch):
     monkeypatch.setattr(settings, "multi_scale_indexing_enabled", True)
     monkeypatch.setattr(settings, "multi_scale_chunk_sizes", "512,1024")
@@ -193,6 +214,21 @@ async def test_multi_scale_search_refines(monkeypatch):
     assert refine_calls, f"refine_factor never called: {store.table.events}"
     assert all(e[1] == settings.vector_refine_factor for e in refine_calls)
     assert not any(e[0] == "bypass_vector_index" for e in store.table.events)
+
+
+def test_vector_refine_factor_range():
+    """vector_refine_factor must be within 1..64, like its siblings."""
+    with patch.dict("os.environ", {"VECTOR_REFINE_FACTOR": "0"}):
+        with pytest.raises(ValidationError, match="vector_refine_factor must be >= 1"):
+            Settings()
+    with patch.dict("os.environ", {"VECTOR_REFINE_FACTOR": "-1"}):
+        with pytest.raises(ValidationError, match="vector_refine_factor must be >= 1"):
+            Settings()
+    with patch.dict("os.environ", {"VECTOR_REFINE_FACTOR": "65"}):
+        with pytest.raises(ValidationError, match="vector_refine_factor must be <= 64"):
+            Settings()
+    with patch.dict("os.environ", {"VECTOR_REFINE_FACTOR": "5"}):
+        assert Settings().vector_refine_factor == 5
 
 
 @pytest.mark.asyncio

@@ -1623,6 +1623,12 @@ class Settings(BaseSettings):
         """Validate vector_search_concurrency is in range 1..64."""
         return cls._validate_int_range(v, 1, 64, "vector_search_concurrency")
 
+    @field_validator("vector_refine_factor", mode="after")
+    @classmethod
+    def validate_vector_refine_factor(cls, v: int) -> int:
+        """Validate vector_refine_factor is in range 1..64."""
+        return cls._validate_int_range(v, 1, 64, "vector_refine_factor")
+
     @field_validator("search_semaphore_timeout_seconds", mode="after")
     @classmethod
     def validate_search_semaphore_timeout_seconds(cls, v: float) -> float:
