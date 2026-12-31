@@ -13,9 +13,12 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 15,736 worker identities for #1538. Add the five B1222 cases observed in
-# artifact 17891412794 to the paired base artifacts 17976984173/17972772789.
-MEMBERSHIP = "907c434eaa26f0348f4f73890d9038e1b915bd78d37b749e5a0499bc47701984"
+# 16,148 worker identities for the #1447 session-revocation branch (PR #1553):
+# the branch adds the session-revocation test files and their cases, so the suite
+# membership grew from the #1538 snapshot (15,736). Recomputed from the CI Linux
+# pair log of run 52951941610 (artifact ragapp-backend-linux-pair-1), which is the
+# authoritative worker record for this head.
+MEMBERSHIP = "8c89c3ccf1cfce3e16969662c7df9e3dcda51b2580a419d315a80a82d643daea"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
