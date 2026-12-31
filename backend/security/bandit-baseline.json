@@ -2471,7 +2471,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "842                             purge_expired_denied_tokens(db)\n843                 except Exception:\n844                     # Best-effort: deny only \u2014 do not fail logout if token decode fails\n845                     pass\n846         if refresh_token:\n",
+      "code": "842                             purge_expired_denied_tokens(db)\n843                 except Exception:\n844                     # Best-effort: deny only — do not fail logout if token decode fails\n845                     pass\n846         if refresh_token:\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/api/routes/auth.py",
@@ -2855,7 +2855,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2164 \n2165     ranked_sql = f\"\"\"\n2166     WITH raw_matches AS (\n2167         SELECT f.id, f.file_name, f.vault_id, f.status,\n2168                substr(f.parsed_text, 1, 600) AS parsed_text,\n2169                bm25(files_content_fts) AS rank,\n2170                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}\n2171                     THEN snippet(files_content_fts, 0, ?1, ?2, '\u2026',\n2172                                  {_SNIPPET_TOKENS})\n2173                END AS excerpt_structured_raw,\n2174                1 AS type_priority\n2175         FROM files_content_fts\n2176         JOIN files f ON f.id = files_content_fts.rowid\n2177         WHERE files_content_fts MATCH ?\n2178           AND {vault_clause_body}\n2179         UNION ALL\n2180         SELECT f.id, f.file_name, f.vault_id, f.status,\n2181                substr(f.parsed_text, 1, 600) AS parsed_text,\n2182                bm25(files_search_fts) AS rank,\n2183                {_meta_protocol_expr} AS excerpt_structured_raw,\n2184                2 AS type_priority\n2185         FROM files_search_fts\n2186         JOIN files f ON f.id = files_search_fts.rowid\n2187         WHERE files_search_fts MATCH ?\n2188           AND {vault_clause_meta}\n2189         UNION ALL\n2190         SELECT f.id, f.file_name, f.vault_id, f.status,\n2191                substr(f.parsed_text, 1, 600) AS parsed_text,\n2192                0.0 AS rank,\n2193                NULL AS excerpt_structured_raw,\n2194                3 AS type_priority\n2195         FROM files f\n2196         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\'\n2197           AND {vault_clause_name}\n2198     ),\n2199     ranked AS (\n2200         SELECT id, file_name, vault_id, status, rank,\n2201                excerpt_structured_raw, parsed_text, type_priority,\n2202                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn\n2203         FROM raw_matches\n2204     ),\n2205     deduped AS (\n2206         SELECT id, file_name, vault_id, status, rank,\n2207                excerpt_structured_raw, parsed_text, type_priority\n2208         FROM ranked WHERE rn = 1\n2209     ),\n2210     full_count AS (\n2211         SELECT COUNT(*) AS n FROM deduped\n2212     )\n2213     SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,\n2214            d.excerpt_structured_raw,\n2215            d.parsed_text, d.type_priority, fc.n AS total_count\n2216     FROM deduped d, full_count fc\n2217     ORDER BY d.type_priority ASC, d.rank ASC\n2218     LIMIT ? OFFSET ?\n2219     \"\"\"\n2220 \n",
+      "code": "2164 \n2165     ranked_sql = f\"\"\"\n2166     WITH raw_matches AS (\n2167         SELECT f.id, f.file_name, f.vault_id, f.status,\n2168                substr(f.parsed_text, 1, 600) AS parsed_text,\n2169                bm25(files_content_fts) AS rank,\n2170                CASE WHEN length(CAST(f.parsed_text AS BLOB)) <= {int(FTS_SNIPPET_MAX_COLUMN_BYTES)}\n2171                     THEN snippet(files_content_fts, 0, ?1, ?2, '…',\n2172                                  {_SNIPPET_TOKENS})\n2173                END AS excerpt_structured_raw,\n2174                1 AS type_priority\n2175         FROM files_content_fts\n2176         JOIN files f ON f.id = files_content_fts.rowid\n2177         WHERE files_content_fts MATCH ?\n2178           AND {vault_clause_body}\n2179         UNION ALL\n2180         SELECT f.id, f.file_name, f.vault_id, f.status,\n2181                substr(f.parsed_text, 1, 600) AS parsed_text,\n2182                bm25(files_search_fts) AS rank,\n2183                {_meta_protocol_expr} AS excerpt_structured_raw,\n2184                2 AS type_priority\n2185         FROM files_search_fts\n2186         JOIN files f ON f.id = files_search_fts.rowid\n2187         WHERE files_search_fts MATCH ?\n2188           AND {vault_clause_meta}\n2189         UNION ALL\n2190         SELECT f.id, f.file_name, f.vault_id, f.status,\n2191                substr(f.parsed_text, 1, 600) AS parsed_text,\n2192                0.0 AS rank,\n2193                NULL AS excerpt_structured_raw,\n2194                3 AS type_priority\n2195         FROM files f\n2196         WHERE LOWER(f.file_name) LIKE ? ESCAPE '\\\\'\n2197           AND {vault_clause_name}\n2198     ),\n2199     ranked AS (\n2200         SELECT id, file_name, vault_id, status, rank,\n2201                excerpt_structured_raw, parsed_text, type_priority,\n2202                ROW_NUMBER() OVER (PARTITION BY id ORDER BY type_priority ASC, rank ASC) AS rn\n2203         FROM raw_matches\n2204     ),\n2205     deduped AS (\n2206         SELECT id, file_name, vault_id, status, rank,\n2207                excerpt_structured_raw, parsed_text, type_priority\n2208         FROM ranked WHERE rn = 1\n2209     ),\n2210     full_count AS (\n2211         SELECT COUNT(*) AS n FROM deduped\n2212     )\n2213     SELECT d.id, d.file_name, d.vault_id, d.status, d.rank,\n2214            d.excerpt_structured_raw,\n2215            d.parsed_text, d.type_priority, fc.n AS total_count\n2216     FROM deduped d, full_count fc\n2217     ORDER BY d.type_priority ASC, d.rank ASC\n2218     LIMIT ? OFFSET ?\n2219     \"\"\"\n2220 \n",
       "col_offset": 21,
       "end_col_offset": 64,
       "filename": "backend/app/api/routes/documents.py",
@@ -3547,7 +3547,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "65                     setattr(record, field, \"[redacted]\")\n66                 except Exception:  # pragma: no cover \u2014 defensive\n67                     pass\n68         return True\n",
+      "code": "65                     setattr(record, field, \"[redacted]\")\n66                 except Exception:  # pragma: no cover — defensive\n67                     pass\n68         return True\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/middleware/logging.py",
@@ -3759,15 +3759,15 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2088,
+      "line_number": 2101,
       "line_range": [
-        2088,
-        2089,
-        2090,
-        2091,
-        2092,
-        2093,
-        2094
+        2101,
+        2102,
+        2103,
+        2104,
+        2105,
+        2106,
+        2107
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -3785,9 +3785,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 2925,
+      "line_number": 2938,
       "line_range": [
-        2925
+        2938
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -4130,7 +4130,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "2205             token_pack_stats: Dict[str, int] = {\n2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n",
+      "code": "2205             token_pack_stats: Dict[str, int] = {\n2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n",
       "col_offset": 16,
       "end_col_offset": 37,
       "filename": "backend/app/services/rag_engine.py",
@@ -4154,7 +4154,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n",
+      "code": "2206                 \"token_pack_included\": 0,\n2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n",
       "col_offset": 16,
       "end_col_offset": 36,
       "filename": "backend/app/services/rag_engine.py",
@@ -4178,7 +4178,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration \u2014 fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n2213             # feeding the fused, deduplicated set into distillation.\n",
+      "code": "2207                 \"token_pack_skipped\": 0,\n2208                 \"token_pack_truncated\": 0,\n2209             }\n2210             # ------------------------------------------------------------------\n2211             # FR-002 part 2: Multi-sub-query orchestration — fan out independent\n2212             # retrievals for each sub-query and RRF-fuse the results before\n2213             # feeding the fused, deduplicated set into distillation.\n",
       "col_offset": 16,
       "end_col_offset": 38,
       "filename": "backend/app/services/rag_engine.py",
@@ -4298,7 +4298,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2411                             \"token_pack_included\": 0,\n2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n",
+      "code": "2411                             \"token_pack_included\": 0,\n2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned — pending/processing files are hidden.\n",
       "col_offset": 28,
       "end_col_offset": 48,
       "filename": "backend/app/services/rag_engine.py",
@@ -4322,7 +4322,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned \u2014 pending/processing files are hidden.\n2418             indexed_file_ids: Optional[Set[str]] = None\n",
+      "code": "2412                             \"token_pack_skipped\": 0,\n2413                             \"token_pack_truncated\": 0,\n2414                         }\n2415 \n2416             # Fetch indexed file IDs for atomic visibility filter (Issue #13)\n2417             # Only chunks from fully-indexed files are returned — pending/processing files are hidden.\n2418             indexed_file_ids: Optional[Set[str]] = None\n",
       "col_offset": 28,
       "end_col_offset": 50,
       "filename": "backend/app/services/rag_engine.py",
@@ -5011,7 +5011,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "30     # Add jitter: \u00b125% of base delay\n31     jitter = base_delay_ms * 0.25 * (random.random() * 2 - 1)\n32     return (base_delay_ms + jitter) / 1000.0\n",
+      "code": "30     # Add jitter: ±25% of base delay\n31     jitter = base_delay_ms * 0.25 * (random.random() * 2 - 1)\n32     return (base_delay_ms + jitter) / 1000.0\n",
       "col_offset": 37,
       "end_col_offset": 52,
       "filename": "backend/app/utils/retry.py",

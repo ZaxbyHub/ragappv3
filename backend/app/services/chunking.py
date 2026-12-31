@@ -7,7 +7,9 @@ from __future__ import annotations
 import enum
 import logging
 import math
+import re
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, List, Optional
 
 from app.services.content_classifiers import is_toc_only_text, is_toc_text
@@ -48,6 +50,121 @@ class ProcessedChunk:
     parent_window_start: Optional[int] = None
     parent_window_end: Optional[int] = None
     chunk_position: Optional[int] = None
+
+
+class _TableHTMLParser(HTMLParser):
+    """Collect table rows/cells from a parser ``text_as_html`` fragment.
+
+    Each row is ``(is_header, cells)``: a row counts as a header row
+    only when every cell is a ``<th>``, which is what distinguishes a
+    new table's header from a split part's first data row.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: List[tuple[bool, List[str]]] = []
+        self._row: Optional[List[str]] = None
+        self._row_is_header = True
+        self._cell_parts: Optional[List[str]] = None
+        self._cell_is_header = False
+        self._cell_colspan = 1
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "tr":
+            self._row = []
+            self._row_is_header = True
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell_parts = []
+            self._cell_is_header = tag == "th"
+            if not self._cell_is_header:
+                self._row_is_header = False
+            self._cell_colspan = 1
+            for name, value in attrs:
+                if name == "colspan":
+                    try:
+                        self._cell_colspan = max(1, int(value))
+                    except (TypeError, ValueError):
+                        self._cell_colspan = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th") and self._cell_parts is not None and self._row is not None:
+            # A colspan cell spans several columns: keep the text in the
+            # first and empty fields for the rest, so later values stay
+            # under their own columns.
+            self._row.append(" ".join(self._cell_parts).strip())
+            self._row.extend([""] * (self._cell_colspan - 1))
+            self._cell_parts = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append((self._row_is_header, self._row))
+            self._row = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cell_parts is not None:
+            self._cell_parts.append(data)
+
+
+def _table_words(text: str) -> dict[str, int]:
+    """Word multiset of a text, ignoring ``|`` row separators."""
+    counts: dict[str, int] = {}
+    for token in re.split(r"[\s|]+", text.replace("|", " | ")):
+        if token:
+            counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def render_table_rows_from_html(
+    text_as_html: str, plain_text: str
+) -> Optional[tuple[str, bool]]:
+    """Render HTML table rows, or None when the present text must be kept.
+
+    Returns ``(rendered_text, first_row_is_header)``. Returns None when
+    the HTML carries no rows or drops a word the plain text has (the
+    pinned parser removes text after a line break inside a cell) —
+    never lose a word.
+    """
+    parser = _TableHTMLParser()
+    try:
+        parser.feed(text_as_html or "")
+        parser.close()
+    except Exception:  # noqa: BLE001 - malformed HTML keeps present text
+        return None
+    if not parser.rows:
+        return None
+    rendered = "\n".join(" | ".join(cells) for _is_header, cells in parser.rows)
+    rendered_words = _table_words(rendered)
+    for word, count in _table_words(plain_text).items():
+        if rendered_words.get(word, 0) < count:
+            return None
+    return rendered, parser.rows[0][0]
+
+
+def render_table_rows(text_as_html: str, plain_text: str) -> str:
+    """Render a table's HTML as one `` | ``-joined line per row.
+
+    Empty cells are kept as empty fields, so each value stays under its
+    own column instead of shifting left when the flat parser text drops
+    them. Falls back to ``plain_text`` when the HTML cannot be rendered
+    without losing a word.
+    """
+    rendered = render_table_rows_from_html(text_as_html, plain_text)
+    return rendered[0] if rendered is not None else plain_text
+
+
+def render_element_table_text(element: Any) -> Optional[tuple[str, bool]]:
+    """Row-per-line text for a Table/TableChunk element carrying HTML.
+
+    Returns ``(text, first_row_is_header)`` only when HTML rendering was
+    actually used; None for every other element (or a table element
+    without usable HTML), so callers keep the element's present text.
+    """
+    if type(element).__name__ not in ("Table", "TableChunk"):
+        return None
+    metadata = getattr(element, "metadata", None)
+    text_as_html = getattr(metadata, "text_as_html", None)
+    if not text_as_html:
+        return None
+    return render_table_rows_from_html(text_as_html, str(element))
 
 
 def filter_toc_chunks(
@@ -319,12 +436,45 @@ class SemanticChunker:
 
         processed_chunks = []
 
+        # Split-table header repetition (issue #1515 AC2): chunk_by_title
+        # can split one table into consecutive TableChunk parts whose
+        # HTML starts at data rows. A part whose first row is a <th>
+        # header row starts a new table and sets the header; a part
+        # whose first row is data repeats the previous table's header,
+        # unless the repeated candidate would exceed the chunk limit,
+        # in which case the part keeps its present text. A table that
+        # fell back to flat text (no usable HTML) never sets a header.
+        table_header: Optional[str] = None
         for idx, chunk in enumerate(chunks):
             # Get chunk text
             chunk_text = str(chunk)
+            rendered = render_element_table_text(chunk)
+            if rendered is not None:
+                table_text, first_row_is_header = rendered
+                rows = table_text.split("\n")
+                if first_row_is_header:
+                    table_header = rows[0] if rows else table_header
+                    if len(table_text) <= self.max_characters:
+                        chunk_text = table_text
+                    # else: keep the present text of this part (the
+                    # header is still recorded for following parts)
+                elif table_header is not None and rows:
+                    candidate = table_header + "\n" + table_text
+                    if len(candidate) <= self.max_characters:
+                        chunk_text = candidate
+                    # else: keep the present (flat) text of this part
+                else:
+                    chunk_text = table_text
+            else:
+                table_header = None
 
             # Extract metadata from the chunk
             metadata = self._get_element_metadata(chunk)
+            if rendered is not None:
+                # Rendered rows are already complete per chunk; the
+                # post-processor must not merge them on a leading-pipe
+                # empty first cell (see _post_process_chunks).
+                metadata["table_rendered"] = True
             metadata["chunk_index"] = idx
             metadata["total_chunks"] = len(chunks)
 
@@ -475,7 +625,13 @@ class SemanticChunker:
             last_line = lines[-1] if lines else ""
 
             in_code_block = code_fence_count % 2 == 1
-            in_table = last_line.strip().startswith("|")
+            # Rendered table rows (issue #1515) are complete per chunk;
+            # an empty first cell makes the last line start with "|",
+            # which must not trigger the markdown-table merge.
+            in_table = (
+                last_line.strip().startswith("|")
+                and not chunk.metadata.get("table_rendered")
+            )
 
             if in_code_block or in_table:
                 # Store original indices for tracking
@@ -906,6 +1062,22 @@ def compute_parent_windows(
         if idx == -1 and search_cursor > 0:
             # Retry from the beginning in case of out-of-order or overlap
             idx = source_text.find(search_text, 0)
+
+        if idx == -1:
+            # Split-table parts repeat the header row (issue #1515), so
+            # the full chunk text is not contiguous in the source, whose
+            # document_text carries the header once. Anchor on a data
+            # row of the chunk instead; the window still spans the row
+            # and its neighbours.
+            for anchor in reversed(
+                [line.strip() for line in search_text.split("\n") if line.strip()]
+            ):
+                idx = source_text.find(anchor, search_cursor)
+                if idx == -1 and search_cursor > 0:
+                    idx = source_text.find(anchor, 0)
+                if idx != -1:
+                    search_text = anchor
+                    break
 
         if idx == -1:
             # Could not locate chunk in source — leave offsets as None
