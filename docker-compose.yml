@@ -403,6 +403,7 @@ services:
       # vector_metric has an enum-validated non-empty default; an injected ""
       # is rejected by the vector-store config instead of falling back.
       - VECTOR_METRIC
+      - VECTOR_REFINE_FACTOR
       - RETRIEVAL_WINDOW
       - ALLOWED_EXTENSIONS=${ALLOWED_EXTENSIONS:-}
       # Embedding tuning

@@ -340,6 +340,12 @@ class Settings(BaseSettings):
     """Number of top chunks to retrieve (unifies max_context_chunks and vector_top_k)."""
     vector_metric: str = "cosine"
     """Distance metric for vector similarity search."""
+    vector_refine_factor: int = 2
+    """Refine factor for IvfPq dense queries (issue #1516): candidates
+    fetched from the compressed index are re-scored against their full
+    vectors, so returned neighbours and distances are true values.
+    2 keeps >=90% of the exact top-20 in the audit probe; bypass-index
+    searches are unaffected. Override via VECTOR_REFINE_FACTOR."""
     max_distance_threshold: float = 0.75
     """Maximum distance threshold for relevance filtering (replaces rag_relevance_threshold).
 
@@ -1616,6 +1622,12 @@ class Settings(BaseSettings):
     def validate_vector_search_concurrency(cls, v: int) -> int:
         """Validate vector_search_concurrency is in range 1..64."""
         return cls._validate_int_range(v, 1, 64, "vector_search_concurrency")
+
+    @field_validator("vector_refine_factor", mode="after")
+    @classmethod
+    def validate_vector_refine_factor(cls, v: int) -> int:
+        """Validate vector_refine_factor is in range 1..64."""
+        return cls._validate_int_range(v, 1, 64, "vector_refine_factor")
 
     @field_validator("search_semaphore_timeout_seconds", mode="after")
     @classmethod
