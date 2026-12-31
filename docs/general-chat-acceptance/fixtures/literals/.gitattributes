@@ -1,0 +1,2 @@
+*.txt -text
+powershell.txt whitespace=cr-at-eol

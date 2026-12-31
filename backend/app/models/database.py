@@ -672,6 +672,25 @@ CREATE INDEX IF NOT EXISTS idx_canvas_versions_artifact
 
 
 # Database schema definition
+_GENERAL_IDENTITY_DDL = """
+CREATE TABLE IF NOT EXISTS general_chat_installation (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    namespace TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    installed_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER))
+);
+CREATE TABLE IF NOT EXISTS general_chat_identities (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+    legacy INTEGER NOT NULL DEFAULT 0 CHECK(legacy IN (0,1))
+);
+-- New accounts cannot claim data addressed to a previously used numeric ID.
+CREATE TRIGGER IF NOT EXISTS general_chat_identity_on_user_insert
+AFTER INSERT ON users BEGIN
+    INSERT OR REPLACE INTO general_chat_identities(user_id) VALUES (NEW.id);
+END;
+"""
+
+
 _BASE_SCHEMA = """
 -- Vaults table: stores document collection vaults
 CREATE TABLE IF NOT EXISTS vaults (
@@ -1756,6 +1775,7 @@ SCHEMA = (
     # migrate_add_migration_journal (repo double-definition pattern).
     + MIGRATION_JOURNAL_DDL
     + _QUALITY_REPORTS_DDL
+    + _GENERAL_IDENTITY_DDL
 )  # SCHEMA concatenates module-level DDL literal constants
 
 
@@ -1831,9 +1851,29 @@ def init_db(sqlite_path: str) -> None:
                 conn.execute("ALTER TABLE memories ADD COLUMN vault_id INTEGER")
 
         conn.executescript(SCHEMA)
+        migrate_add_general_chat_identities(conn)
         conn.commit()
     finally:
         conn.close()
+
+
+def migrate_add_general_chat_identities(conn: sqlite3.Connection) -> None:
+    """Seed the pre-upgrade population only once, under the same writer lock.
+
+    run_migrations calls init_db on every boot. Reinstalling the trigger or
+    re-opening this database must never reclassify a new user as legacy.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not conn.execute("SELECT 1 FROM general_chat_installation").fetchone():
+            conn.execute(
+                "INSERT OR IGNORE INTO general_chat_identities(user_id, legacy) SELECT id, 1 FROM users"
+            )
+            conn.execute("INSERT INTO general_chat_installation(singleton) VALUES(1)")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _widen_files_hash_vault_unique_index(conn: sqlite3.Connection) -> None:

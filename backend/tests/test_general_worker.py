@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from general_chat import research_client, worker
-from general_chat.research import FetchedPage
+from general_chat.research import FetchedPage, SearchCandidate
 
 ENDPOINT = "http://donsetch:8081/mcp"
 REVISION = "0123456789abcdef0123456789abcdef"
@@ -136,6 +136,71 @@ async def test_worker_test_checks_supported_tools_for_matching_revision(monkeypa
         socket_path.unlink(missing_ok=True)
 
 
+@pytest.mark.asyncio
+async def test_public_probe_performs_search_and_fetch(monkeypatch):
+    calls = []
+
+    class PublicProbeClient:
+        def __init__(self, endpoint, *, api_key, config_guard):
+            assert endpoint == ENDPOINT
+            assert api_key == API_KEY
+            assert config_guard is None
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def check_tools(self):
+            calls.append("tools")
+            return True
+
+        async def search(self, query):
+            calls.append(("search", query))
+            return [SearchCandidate("Example Domain", "https://example.org/", "public page")]
+
+        async def fetch(self, url):
+            calls.append(("fetch", url))
+            return FetchedPage("Example Domain", url, "A useful public page. " * 8)
+
+    monkeypatch.setattr(worker, "DonsetchMCPClient", PublicProbeClient)
+    config = worker.PrivateConfig(ENDPOINT, API_KEY, REVISION)
+
+    assert await worker._probe_public_research(config, embedded=False) is True
+    assert calls == [
+        "tools",
+        ("search", "example.org Example Domain public page"),
+        ("fetch", "https://example.org/"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_probe_endpoint_uses_revision_and_reports_unusable_public_results(monkeypatch):
+    config = worker.PrivateConfig(ENDPOINT, API_KEY, REVISION)
+    lookups = []
+
+    async def resolve(endpoint):
+        lookups.append(endpoint)
+        return config if endpoint == REVISION else None
+
+    async def public_probe(current, *, embedded):
+        assert current is config
+        assert embedded is True
+        return False
+
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setattr(worker, "_configuration_for", resolve)
+    monkeypatch.setattr(worker, "_probe_public_research", public_probe)
+
+    result = await _post_worker("/probe", {"endpoint": REVISION})
+    stale = await _post_worker("/probe", {"endpoint": OTHER_REVISION})
+    extra = await _post_worker("/probe", {"endpoint": REVISION, "queries": ["private"]})
+
+    assert result.status_code == 503
+    assert stale.status_code == 503
+    assert extra.status_code == 422
+    assert lookups == [REVISION, OTHER_REVISION]
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="Private config socket requires Unix-domain sockets")
 async def test_research_job_requires_revision_and_redacts_private_key(monkeypatch, tmp_path):
@@ -303,5 +368,62 @@ async def test_research_client_uses_real_uds_and_maps_transport_errors(
             "endpoint": ENDPOINT,
             "queries": ["public warranty information"],
             "deep": False,
+            "freshness_required": False,
+            "as_of": None,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_worker_events_strip_internal_pages_and_redact_every_string(monkeypatch):
+    page = FetchedPage(
+        title="Private title",
+        url="https://example.org/private",
+        text=f"Private passage {API_KEY}",
+    )
+
+    async def research(**_kwargs):
+        yield {
+            "type": "source",
+            "id": 1,
+            "title": f"Private {API_KEY}",
+            "url": "https://example.org/private",
+            "passage": f"Private passage {API_KEY}",
+            "publisher": API_KEY,
+            "_page": page,
+        }
+
+    monkeypatch.setattr(worker, "run_public_research", research)
+    chunks = [
+        chunk
+        async for chunk in worker._events(
+            worker.Job(
+                endpoint=ENDPOINT,
+                queries=["public topic"],
+                deep=False,
+            ),
+            worker.PrivateConfig(ENDPOINT, API_KEY, REVISION),
+            embedded=False,
+        )
+    ]
+
+    serialized = chunks[0].decode("utf-8")
+    event = json.loads(serialized)
+    assert "_page" not in event
+    assert API_KEY not in serialized
+    assert event["title"] == "Private [redacted]"
+    assert event["passage"] == "Private passage [redacted]"
+    assert event["publisher"] == "[redacted]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queries", [["untrusted"] * 7, ["   "]])
+async def test_invalid_auto_queries_rejected_before_stream_or_lookup(monkeypatch, queries):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Invalid research requests must fail before resolving any service")
+
+    monkeypatch.setattr(worker, "_configuration_for", unexpected)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=worker.app), base_url="http://worker") as api:
+        response = await api.post("/research", json={"endpoint": ENDPOINT, "queries": queries, "deep": False})
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid research request"}

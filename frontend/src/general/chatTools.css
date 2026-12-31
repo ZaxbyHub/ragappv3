@@ -1,0 +1,90 @@
+.gc-has-tools { container: general-chat / inline-size; }
+.gc-has-tools .gc-sidebar { overflow-y: auto; scrollbar-width: thin; }
+.gc-has-tools .gc-sidebar > * { flex-shrink: 0; }
+.gc-has-tools .gc-thread-list { flex: 1 0 105px; }
+.gc-has-tools .gc-new-chat { margin-block: 18px 8px; }
+.gc-has-tools .gc-history-heading { margin-top: 16px; }
+.gc-has-tools .gc-topbar-left, .gc-has-tools .gc-topbar-right { min-width: 0; }
+.gc-temp-option { padding: 5px 9px; color: var(--gc-muted); font-size: 12px; line-height: 1.5; }
+.gc-temp-option summary, .gc-source-passage summary { cursor: pointer; }
+.gc-temp-option button, .gc-dialog button:not(.gc-icon-button), .gc-close-temporary {
+  display: inline-flex; align-items: center; justify-content: center; padding: 6px 10px; gap: 6px;
+  border: 1px solid #cddcd5; background: #fff; color: var(--gc-teal-dark); font-size: 12px;
+  border-radius: 8px; cursor: pointer; min-height: 32px;
+}
+.gc-dialog button:disabled, .gc-inline-button:disabled { cursor: default; opacity: .55; }
+.gc-project-slot { margin-block: 5px 12px; }
+.gc-project-slot .workspace-rail { padding: 10px 3px 0; font-size: 12px; }
+.gc-project-slot .workspace-rail p { margin: 5px 0; }
+.gc-project-slot .workspace-rail-title { letter-spacing: .02em; }
+.gc-project-slot .workspace-rail select, .gc-project-slot .workspace-rail input { font-size: 12px; }
+.gc-project-slot .workspace-rail-open { margin-top: 6px; color: var(--gc-teal-dark); }
+.gc-has-tools .gc-user-message { display: flex; flex-direction: column; align-items: flex-end; }
+.gc-has-tools .gc-user-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gc-answer-actions, .gc-action-row, .gc-context-line {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0;
+}
+.gc-answer-actions { margin-top: 8px; }
+.gc-inline-button, .gc-context-line button {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 7px; color: var(--gc-muted);
+  font: inherit; font-size: 12px; border: 1px solid transparent; border-radius: 6px;
+  cursor: pointer; background: transparent; overflow-wrap: anywhere; text-align: left;
+}
+.gc-inline-button:hover:not(:disabled), .gc-context-line button:hover { color: var(--gc-teal-dark); background: var(--gc-soft); }
+.gc-context-line { align-self: stretch; color: var(--gc-muted); font-size: 12px; padding-block: 3px; overflow-wrap: anywhere; }
+.gc-context-line button { border-color: var(--gc-line); }
+.gc-has-tools .gc-file-chip .gc-inspect-file {
+  display: inline-block; width: auto; min-width: 0; height: auto; max-width: 170px;
+  color: var(--gc-teal-dark); font-size: 12px; text-decoration: underline; text-underline-offset: 3px;
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden; border-radius: 3px; padding: 3px;
+}
+.gc-source-attribution { color: var(--gc-ink); font-size: 12px; }
+.gc-source-dates { display: flex; flex-wrap: wrap; gap: 3px 10px; color: var(--gc-muted); font-size: 11px; }
+.gc-source-passage { margin-top: 6px; font-size: 12px; line-height: 1.6; }
+.gc-source-passage blockquote { margin: 7px 0 0; padding: 2px 0 2px 10px; border-left: 3px solid #92bbad; white-space: pre-line; overflow-wrap: anywhere; }
+.gc-dialog {
+  background: white; color: var(--gc-ink); border: 1px solid var(--gc-line); border-radius: 16px;
+  width: min(460px, calc(100% - 24px)); max-height: calc(100dvh - 36px); margin: auto;
+  padding: 20px; overflow-y: auto; box-shadow: 0 14px 70px rgb(15 42 31 / 18%); font-size: 14px;
+}
+.gc-dialog::backdrop { background: rgb(12 24 20 / 45%); }
+.gc-dialog header, .gc-conversation-options form > div { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.gc-dialog h2 { margin: 0; font-size: 17px; }
+.gc-dialog p { margin: 12px 0 2px; color: var(--gc-muted); font-size: 13px; line-height: 1.6; }
+.gc-conversation-options form { margin: 14px 0; }
+.gc-conversation-options form label { display: block; margin-bottom: 5px; font-size: 12px; }
+.gc-conversation-options input { flex: 1; min-width: 0; border: 1px solid #cddcd5; border-radius: 8px; padding: 8px 10px; background: white; color: var(--gc-ink); }
+.gc-canvas-open .workspace { flex: 1 1 53%; max-width: 65%; min-width: 0; overflow: auto; }
+.gc-canvas-open .gc-main { flex: 1 1 47%; }
+.gc-canvas-open .gc-local-model, .gc-canvas-open .gc-private-pill { display: none; }
+.gc-canvas-open .gc-topbar, .gc-canvas-open .gc-composer-toolbar, .gc-canvas-open .gc-composer-tools { flex-wrap: wrap; }
+.gc-canvas-open .gc-composer-zone { padding-inline: 12px; }
+.gc-canvas-open .gc-message-list { padding-inline: 8px; }
+.gc-canvas-open .gc-code-toolbar, .gc-canvas-open .gc-code-actions { flex-wrap: wrap; }
+.gc-has-tools .gc-composer-zone { max-height: 60%; overflow-y: auto; scrollbar-width: thin; }
+.gc-has-tools .gc-file-tray { flex-shrink: 0; }
+@container general-chat (max-width: 1230px) {
+  .gc-canvas-open .gc-main { display: none; }
+  .gc-canvas-open .workspace { flex: 1 1 100%; max-width: none; }
+  .gc-has-tools .gc-local-model, .gc-has-tools .gc-private-pill { display: none; }
+}
+@container general-chat (max-width: 840px) {
+  .gc-has-tools .gc-topbar { flex-wrap: wrap; height: auto; gap: 6px; padding: 8px 12px; }
+  .gc-has-tools .gc-topbar-left { flex: 1 1 145px; }
+  .gc-has-tools .gc-topbar-right { gap: 6px; margin-left: auto; }
+  .gc-has-tools .gc-composer-toolbar, .gc-has-tools .gc-composer-tools { flex-wrap: wrap; gap: 4px; }
+  .gc-has-tools .gc-composer-tools { flex: 1 1 0; min-width: 0; }
+  .gc-has-tools .gc-title-block { min-width: 0; }
+  .gc-has-tools .gc-topbar .gc-title-line h1 { max-width: 100%; }
+  .gc-has-tools .gc-model-select-wrap { max-width: 124px; }
+  .gc-has-tools .gc-tool-button > span, .gc-has-tools .gc-tool-divider { display: none; }
+  .gc-has-tools .gc-answer-actions { gap: 3px; }
+  .gc-has-tools .gc-compose-footnote { font-size: 10px; }
+}
+@container general-chat (max-width: 480px) {
+  .gc-has-tools .gc-composer-zone { padding-inline: 8px; }
+  .gc-has-tools .gc-composer-footnote { flex-wrap: wrap; gap: 2px; }
+  .gc-has-tools .gc-composer { padding-inline: 8px; }
+  .gc-has-tools .gc-code-actions { flex-wrap: wrap; }
+  .gc-has-tools .gc-send-button { flex-shrink: 0; }
+}

@@ -10,11 +10,22 @@ from .research import DonsetchError, FetchedPage
 
 
 async def run_public_research(
-    *, donsetch_url: str, queries: list[str], deep: bool
+    *,
+    donsetch_url: str,
+    queries: list[str],
+    deep: bool,
+    freshness_required: bool = False,
+    as_of: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     socket = os.getenv("GENERAL_CHAT_RESEARCH_SOCKET", "/app/research/worker.sock")
     transport = httpx.AsyncHTTPTransport(uds=socket, trust_env=False)
-    payload = {"endpoint": donsetch_url, "queries": queries[:8], "deep": deep}
+    payload = {
+        "endpoint": donsetch_url,
+        "queries": queries[: (16 if deep else 6)],
+        "deep": deep,
+        "freshness_required": freshness_required,
+        "as_of": as_of,
+    }
     try:
         async with httpx.AsyncClient(
             transport=transport, trust_env=False, timeout=310, follow_redirects=False
@@ -34,7 +45,15 @@ async def run_public_research(
                         if event["type"] == "source":
                             event["_page"] = FetchedPage(
                                 title=event["title"], url=event["url"],
-                                text=event.pop("passage"),
+                                text=event["passage"],
+                                published_at=event.get("published_at", ""),
+                                updated_at=event.get("updated_at", ""),
+                                event_date=event.get("event_date", ""),
+                                publisher=event.get("publisher", ""),
+                                location=event.get("location", ""),
+                                retrieved_at=event.get("retrieved_at", ""),
+                                content_digest=event.get("content_digest", ""),
+                                source_group=event.get("source_group", ""),
                             )
                         yield event
                 if buffer:

@@ -5,13 +5,48 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 import threading
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-_grants: dict[bytes, tuple[str, float, str]] = {}
+
+@dataclass(frozen=True)
+class ChatIdentity:
+    owner: str
+    legacy_since: int | None = None
+
+
+@dataclass(frozen=True)
+class _Grant:
+    user_id: int
+    expiry: float
+    endpoint: str
+    identity: ChatIdentity
+
+
+def chat_identity(db: sqlite3.Connection, user_id: int) -> ChatIdentity | None:
+    """Read only the account binding. The isolated service never sees the account row."""
+    row = db.execute(
+        "SELECT i.namespace, a.generation, a.legacy, CAST(strftime('%s', u.created_at) AS INTEGER), i.installed_at "
+        "FROM general_chat_identities AS a JOIN users AS u ON u.id = a.user_id "
+        "JOIN general_chat_installation AS i ON i.singleton = 1 "
+        "WHERE a.user_id = ? AND u.is_active = 1", (user_id,),
+    ).fetchone()
+    if not row:
+        return None
+    # Pre-upgrade conversations last at most 24 hours. Never extend this
+    # migration window, even if someone restores an old isolated data volume.
+    since = None
+    if row[2] and row[3] is not None and 0 < row[3] <= row[4] and time.time() < row[4] + 86_400:
+        since = int(row[3])
+    return ChatIdentity(f"{row[0]}.{row[1]}", since)
+
+
+_grants: dict[bytes, _Grant] = {}
 _lock = threading.Lock()
 _generation = 0
 _last_global_revoke = 0
@@ -103,7 +138,9 @@ def launch_origin() -> str:
     return origin
 
 
-def issue(user_id: int, endpoint: str, expected_generation: int) -> str | None:
+def issue(
+    user_id: int, endpoint: str, expected_generation: int, *, identity: ChatIdentity | None = None,
+) -> str | None:
     token = secrets.token_urlsafe(32)
     now = time.monotonic()
     with _lock:
@@ -111,13 +148,15 @@ def issue(user_id: int, endpoint: str, expected_generation: int) -> str | None:
         # recent revocation with the pre-auth snapshot in constant time.
         if expected_generation < max(_last_global_revoke, _user_generations.get(user_id, 0)):
             return None
-        for key, (_, expiry, _) in list(_grants.items()):
-            if expiry <= now:
+        for key, grant in list(_grants.items()):
+            if grant.expiry <= now:
                 del _grants[key]
-        owned = [k for k, v in _grants.items() if v[0] == str(user_id)]
+        owned = [k for k, v in _grants.items() if v.user_id == user_id]
         for key in owned[:-7]:
             del _grants[key]
-        _grants[hashlib.sha256(token.encode()).digest()] = (str(user_id), now + 1800, endpoint)
+        _grants[hashlib.sha256(token.encode()).digest()] = _Grant(
+            user_id, now + 1800, endpoint, identity or ChatIdentity(str(user_id)),
+        )
     return token
 
 
@@ -131,16 +170,19 @@ def revoke(user_id: int | None = None) -> None:
             _user_generations.clear()
         else:
             _user_generations[user_id] = _generation
-        for key, (subject, _, _) in list(_grants.items()):
-            if user_id is None or subject == str(user_id):
+        for key, grant in list(_grants.items()):
+            if user_id is None or grant.user_id == user_id:
                 del _grants[key]
 
 
-def resolve_grant(digest: bytes) -> tuple[str, str] | None:
+def resolve_grant(digest: bytes) -> tuple[str, str] | tuple[str, str, str, int] | None:
     with _lock:
         grant = _grants.get(digest)
-        if grant and grant[1] > time.monotonic():
-            return grant[0], grant[2]
+        if grant and grant.expiry > time.monotonic():
+            identity = grant.identity
+            if identity.legacy_since is not None:
+                return identity.owner, grant.endpoint, str(grant.user_id), identity.legacy_since
+            return identity.owner, grant.endpoint
         return None
 
 

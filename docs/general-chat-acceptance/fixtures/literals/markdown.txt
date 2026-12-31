@@ -1,0 +1,7 @@
+Use `snake[0][1]` and [a literal label][1].
+
+```text
+[0] [1] [99]
+```
+
+[1]: #example

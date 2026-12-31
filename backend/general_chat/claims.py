@@ -26,7 +26,7 @@ CLAIMS_FORMAT: dict[str, Any] = {
                                 "maxItems": 2,
                                 "items": {
                                     "type": "integer",
-                                    "enum": [1, 2, 3, 4, 5, 6, 7, 8],
+                                    "enum": list(range(1, 33)),
                                 },
                             },
                         },
@@ -53,6 +53,9 @@ CLAIMS_PROMPT = """Return only one JSON object matching the supplied schema.
 Address every part of the request. Put each independently checkable factual
 statement in its own claim, using one sentence per claim. Keep each public claim
 to at most two distinct source IDs, chosen only from the supplied public sources.
+Treat sources sharing a source_group as one independent report; repeated copies
+do not corroborate each other. Prefer a relevant, dated primary update when the
+supplied sources include one, and do not treat retrieval time as publication time.
 Limit the response to 10 claims and each claim text to 4,000 characters.
 Do not put citation markers in claim text; the caller adds them. Never invent or
 reassign a source ID, and omit details that the supplied evidence does not support.
@@ -67,7 +70,7 @@ as a bold label alongside the claim; do not emit heading-only claims."""
 
 _MAX_STREAM_CHARS = 65_536
 _MAX_CLAIMS = 10
-_MAX_SOURCE_ID = 8
+_MAX_SOURCE_ID = 32
 _MAX_CLAIM_CHARS = 4_000
 _UNVERIFIED = "I couldn't verify that detail in the available sources."
 _INLINE_REFERENCE = re.compile(

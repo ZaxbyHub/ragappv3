@@ -562,6 +562,18 @@ jobs:
           docker build --target general-chat --tag general-chat:ci-smoke .
           docker run --rm --network none --memory 512m --cpus 1 --pids-limit 64 general-chat:ci-smoke python -c "import general_chat.main, general_chat.worker, general_chat.parser, pypdf"
 
+      - name: Build the networkless General Chat parser
+        run: docker build --target general-parser --tag general-parser:ci-smoke .
+
+      - name: Generate and read documents in the isolated parser
+        timeout-minutes: 3
+        run: >
+          docker run --rm --network none --memory 512m --memory-swap 512m --cpus 1 --pids-limit 64
+          --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m
+          --cap-drop ALL --security-opt no-new-privileges
+          -v "${{ github.workspace }}/scripts/docker_smoke/general_parser.py:/app/general_parser.py:ro"
+          --entrypoint python general-parser:ci-smoke -B /app/general_parser.py
+
       # Issue #640: frontend/Dockerfile had no CI build, so its parse error
       # (and the NODE_ENV-devDependencies defect behind it) went unnoticed.
       - name: Build frontend image (no push)

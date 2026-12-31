@@ -56,9 +56,11 @@ class TestTarget(Destination):
 
 class Job(Destination):
     queries: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(
-        min_length=1, max_length=8
+        min_length=1, max_length=16
     )
     deep: bool
+    freshness_required: bool = False
+    as_of: str | None = Field(default=None, max_length=80)
 
 
 async def _read_private_config() -> PrivateConfig | None:
@@ -138,6 +140,29 @@ async def _configuration_for(endpoint: str, *, discover: bool = False) -> Privat
     return None
 
 
+async def _probe_public_research(config: PrivateConfig, *, embedded: bool) -> bool:
+    """Confirm that public search and one useful public fetch both work.
+
+    The query is a fixed, harmless public probe. User content is never accepted
+    by this endpoint, and the probe remains separate from initialize/tools/list.
+    """
+    guard = _make_revision_guard(config) if embedded else None
+    async with asyncio.timeout(45):
+        async with DonsetchMCPClient(
+            config.endpoint, api_key=config.api_key, config_guard=guard
+        ) as client:
+            if not await client.check_tools():
+                return False
+            candidates = await client.search("example.org Example Domain public page")
+            for candidate in candidates[:2]:
+                if not candidate.title.strip():
+                    continue
+                page = await client.fetch(candidate.url)
+                if page is not None and page.title.strip() and len(page.text.strip()) >= 80:
+                    return True
+    return False
+
+
 def _make_revision_guard(expected: PrivateConfig) -> Callable[[], Awaitable[None]]:
     async def check() -> None:
         current = await _read_private_config()
@@ -166,7 +191,7 @@ async def _probe_tools(config: PrivateConfig, *, embedded: bool) -> bool:
 
 async def _events(job: Job, config: PrivateConfig, *, embedded: bool) -> AsyncIterator[bytes]:
     try:
-        async with asyncio.timeout(300 if job.deep else 90):
+        async with asyncio.timeout(300 if job.deep else 75):
             guard = _make_revision_guard(config) if embedded else None
             async for event in run_public_research(
                 donsetch_url=config.endpoint,
@@ -174,16 +199,20 @@ async def _events(job: Job, config: PrivateConfig, *, embedded: bool) -> AsyncIt
                 config_guard=guard,
                 queries=job.queries,
                 deep=job.deep,
+                freshness_required=job.freshness_required,
+                as_of=job.as_of,
             ):
                 passage = event.get("passage")
                 if isinstance(passage, str):
                     event["passage"] = passage[:8_000]
+                public_event = {
+                    key: value for key, value in event.items() if not key.startswith("_")
+                }
                 if config.api_key:
-                    for key in ("passage", "title", "url", "snippet", "description"):
-                        value = event.get(key)
+                    for key, value in public_event.items():
                         if isinstance(value, str):
-                            event[key] = value.replace(config.api_key, "[redacted]")
-                yield (json.dumps(event, ensure_ascii=False) + "\n").encode()
+                            public_event[key] = value.replace(config.api_key, "[redacted]")
+                yield (json.dumps(public_event, ensure_ascii=False) + "\n").encode()
     except DonsetchConfigurationChanged:
         yield b'{"type":"warning","text":"Research configuration changed; research stopped."}\n'
     except TimeoutError:
@@ -210,8 +239,25 @@ async def test(target: TestTarget):
     return Response(status_code=204)
 
 
+@app.post("/probe")
+async def probe(target: TestTarget):
+    """Run a bounded, harmless public search and fetch through the worker."""
+    embedded = os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
+    config = await _configuration_for(target.endpoint)
+    if config is None:
+        raise HTTPException(503, "Research unavailable")
+    try:
+        if not await _probe_public_research(config, embedded=embedded):
+            raise HTTPException(503, "Research unavailable")
+    except (DonsetchError, TimeoutError):
+        raise HTTPException(503, "Research unavailable") from None
+    return Response(status_code=204)
+
+
 @app.post("/research")
 async def research(job: Job):
+    if (not job.deep and len(job.queries) > 6) or any(not query.strip() for query in job.queries):
+        raise HTTPException(422, "Invalid research request")
     embedded = os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
     config = await _configuration_for(job.endpoint)
     if config is None:

@@ -360,6 +360,15 @@ async def test_auto_does_not_credit_a_date_only_source_for_an_unseen_subject(mon
         yield "They included the Carina Ne"
         yield "bula [1]."
 
+    async def check(**kwargs):
+        assert kwargs["verify"]
+        batch = json.loads(kwargs["messages"][-1]["content"])
+        assert len(batch["claims"]) == 1
+        assert "July 12, 2022" in batch["claims"][0]["statement"]
+        assert "Carina" not in str(batch)
+        return '["yes"]'
+
+    monkeypatch.setattr(engine, "_complete_once", check)
     monkeypatch.setattr(engine, "make_plan", plan)
     monkeypatch.setattr(engine, "run_public_research", worker)
     monkeypatch.setattr(engine, "_completion_deltas", answer)
@@ -538,6 +547,13 @@ async def test_run_turn_only_sends_safe_queries_and_allows_fetched_citation_ids(
     async def answer_with_bad_citation(**_kwargs):
         yield "The term is two years [1]. Unsupported source [9]."
 
+    async def check(**kwargs):
+        assert kwargs["verify"]
+        batch = json.loads(kwargs["messages"][-1]["content"])
+        assert [item["citations"] for item in batch["claims"]] == [[1]]
+        return '["yes"]'
+
+    monkeypatch.setattr(engine, "_complete_once", check)
     monkeypatch.setattr(engine, "make_plan", fake_plan)
     monkeypatch.setattr(engine, "run_public_research", fake_research)
     monkeypatch.setattr(engine, "_completion_deltas", answer_with_bad_citation)
@@ -656,6 +672,11 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
             )
         if payload["method"] == "notifications/initialized":
             return httpx.Response(202)
+        if payload["method"] == "tools/list":
+            return httpx.Response(200, json={
+                "jsonrpc": "2.0", "id": payload["id"],
+                "result": {"tools": [{"name": "web_search"}, {"name": "web_fetch"}]},
+            })
         assert payload["method"] == "tools/call"
         assert payload["params"]["name"] == "web_search"
         assert payload["params"]["arguments"]["intent"] == "web"
@@ -687,7 +708,10 @@ async def test_donsetch_streamable_http_uses_exact_endpoint_and_negotiated_heade
         with pytest.raises(research.DonsetchError, match="not enabled"):
             await client._call("web_screenshot", {"url": "https://example.com"})
 
-    assert [request.method for request in requests] == ["POST", "POST", "POST", "DELETE"]
+    assert [request.method for request in requests] == ["POST", "POST", "POST", "POST", "DELETE"]
+    assert [json.loads(r.content)["method"] for r in requests[:-1]] == [
+        "initialize", "notifications/initialized", "tools/list", "tools/call",
+    ]
     assert all(str(request.url) == endpoint for request in requests)
     assert requests[1].headers["mcp-session-id"] == "session-test"
     assert requests[1].headers["mcp-protocol-version"] == "2025-11-25"
@@ -911,7 +935,8 @@ async def test_json_truncation_is_rejected_for_plans_and_answers(monkeypatch):
         return httpx.Response(200, json={"choices": [choice]})
 
     def client_factory(**kwargs):
-        return original_client(transport=httpx.MockTransport(handler), **kwargs)
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(**kwargs)
 
     monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
     args = {"model": "local", "model_url": "http://model.example/v1", "messages": []}

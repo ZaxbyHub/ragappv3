@@ -1,0 +1,3 @@
+$item = $Rows[0]
+$first = $item.Values[1]
+$check = '[99]'

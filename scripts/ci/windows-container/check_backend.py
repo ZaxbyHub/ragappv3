@@ -13,12 +13,12 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,148 worker identities for the #1447 session-revocation branch (PR #1553):
-# the branch adds the session-revocation test files and their cases, so the suite
-# membership grew from the #1538 snapshot (15,736). Recomputed from the CI Linux
-# pair log of run 52951941610 (artifact ragapp-backend-linux-pair-1), which is the
-# authoritative worker record for this head.
-MEMBERSHIP = "8c89c3ccf1cfce3e16969662c7df9e3dcda51b2580a419d315a80a82d643daea"
+# 16,121 worker identities for #1546. Preserve matching Windows/Linux artifacts
+# 18210173757/18205466263 and add 20 feedback regressions. No skip approval.
+# NOTE (#1553): the #1447 session-revocation branch adds its own test files on top
+# of this base, so the merged suite membership is larger than this snapshot and
+# backend-linux-pair must be refreshed from the merged run's pair log before green.
+MEMBERSHIP = "40e1a547043e366f5912fff89650a39fa7dec4a47ca3187ffafed27a8c8ab0ce"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
@@ -29,6 +29,16 @@ XPASS = (
 def require(ok, detail):
     if not ok:
         raise SystemExit(f"REJECT Windows backend: {detail}")
+
+
+# pytest-xdist can append a warning to the PASSED line when a test emits
+# PytestUnraisableExceptionWarning during teardown:
+# " <path>.py:<line>: <WarningClass>: <message>". A node id never has this shape.
+_WARNING_SUFFIX = re.compile(r" (?=\S*\.py:\d+: \S*Warning: )")
+
+
+def _strip_warning_suffix(text):
+    return _WARNING_SUFFIX.split(text, maxsplit=1)[0]
 
 
 def check(xml, log):
@@ -130,6 +140,7 @@ def check(xml, log):
             subtests.extend(re.findall(r"(\d+) subtests passed in ", line))
             continue
         status, module, name = m.groups()
+        name = _strip_warning_suffix(name)
         cls = module.replace("/", ".")
         if "::" in name.partition("[")[0]:
             extra, name = name.split("::", 1)

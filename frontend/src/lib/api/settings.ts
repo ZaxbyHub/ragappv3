@@ -337,6 +337,14 @@ export async function testDonsetchConnection(): Promise<DonsetchTestResult> {
   return response.data;
 }
 
+/** Run the explicitly requested public search and page-read probe against saved Donsetch config. */
+export async function probeDonsetchPublicAccess(): Promise<DonsetchTestResult> {
+  const response = await apiClient.post<DonsetchTestResult>(
+    "/general-chat/probe-donsetch",
+  );
+  return response.data;
+}
+
 export async function updateSettings(
   request: UpdateSettingsRequest
 ): Promise<SettingsResponse> {

@@ -549,16 +549,16 @@ async def test_auto_does_not_search_a_missing_or_duplicate_second_query(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_auto_rejects_more_than_two_queries_before_connecting(monkeypatch):
+async def test_auto_rejects_more_than_six_queries_before_connecting(monkeypatch):
     client = _PublicResearchStub({})
     monkeypatch.setattr(research, "DonsetchMCPClient", lambda *_args, **_kwargs: client)
 
-    with pytest.raises(research.DonsetchError, match="at most two queries"):
+    with pytest.raises(research.DonsetchError, match="at most 6 queries"):
         [
             event
             async for event in research.run_public_research(
                 donsetch_url=ENDPOINT,
-                queries=["first topic", "second topic", "third topic"],
+                queries=[f"topic {index}" for index in range(7)],
                 deep=False,
             )
         ]

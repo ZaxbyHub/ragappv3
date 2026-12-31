@@ -15,6 +15,15 @@ CANARY = "tests.test_ci_hang_canary"
 CANARY_REASON = "hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021"
 CONTRACT = runpy.run_path(str(Path(__file__).with_name("check_backend.py")))
 
+# pytest-xdist writes a warning on the same line as the PASSED record when a
+# test emits PytestUnraisableExceptionWarning during teardown. The suffix is
+# " <path>.py:<line>: <WarningClass>: <message>"; a node id never has this shape.
+_WARNING_SUFFIX = re.compile(r" (?=\S*\.py:\d+: \S*Warning: )")
+
+
+def _strip_warning_suffix(node):
+    return _WARNING_SUFFIX.split(node, maxsplit=1)[0]
+
 
 def workers(lines):
     rows = {}
@@ -29,6 +38,7 @@ def workers(lines):
         if not m:
             raise ValueError(f"unexpected worker output: {line}")
         status, node = m.groups()
+        node = _strip_warning_suffix(node)
         if status.startswith("SUBPASSED"):
             subs.append(node)
         elif node in rows:

@@ -56,7 +56,7 @@ def _validate_model_request(
     *, op: str, digest: str, model: str, messages: list[dict[str, str]]
 ) -> dict[str, Any]:
     if (
-        op not in {"plan", "answer", "claims", "public_claims"}
+        op not in {"plan", "verify", "answer", "claims", "public_claims"}
         or not isinstance(model, str)
         or model not in _MODELS
     ):
@@ -204,10 +204,10 @@ async def _text_frames(
 
 
 async def embedded_plan(
-    *, digest: str, model: str, messages: list[dict[str, str]]
+    *, digest: str, model: str, messages: list[dict[str, str]], verify: bool = False,
 ) -> str:
     payload = _validate_model_request(
-        op="plan", digest=digest, model=model, messages=messages
+        op="verify" if verify else "plan", digest=digest, model=model, messages=messages
     )
     pieces: list[str] = []
     async with aclosing(_text_frames(payload, timeout=_PLAN_TIMEOUT)) as frames:

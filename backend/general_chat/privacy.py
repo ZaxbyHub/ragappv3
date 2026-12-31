@@ -99,6 +99,40 @@ def _value_parts(raw: str, *, split_commas: bool) -> list[str]:
     return [part for part in pieces if part]
 
 
+# Only the planner and the public query path use inferred workspace labels.
+# The assistant may still need the original name to edit a local file.
+_PROJECT_LABEL = re.compile(
+    r"""(?ix)
+    (?<![\w-])(?:project(?:[ \t]+(?:name|id|code(?:[ \t]*name)?))?|code[ \t]*name)
+    (?:[ \t]*[:=#][ \t]*|[ \t]+(?:is[ \t]+)?)
+    (?:
+        ["“'‘\x60]([^"”'’\x60\r\n]{1,200})["”'’\x60]
+        |([\w][\w-]{1,127})
+    )
+    """
+)
+
+
+def _project_labels(text: str, *, from_file: bool) -> list[str]:
+    values: set[str] = set()
+    for match in _PROJECT_LABEL.finditer(text):
+        quoted, word = match.groups()
+        if quoted:
+            values.add(quoted)
+        else:
+            marker = match.group(0)[:-len(word)].casefold()
+            # Avoid treating ordinary phrases like "project files" as names.
+            # Public questions about a named project can use that term unless
+            # it was supplied as a private label or in private file context.
+            named = "codename" in "".join(marker.split()) or "project name" in marker or "project id" in marker
+            if (named or any(char in marker for char in ":=#")
+                    or (from_file and (word[:1].isupper() or any(c.isdigit() for c in word)))):
+                values.add(word)
+        if len(values) > _MAX_PRIVATE_VALUES:
+            raise ValueError("too many project labels for a public query")
+    return sorted(values)
+
+
 def _extract_designated_values(text: str) -> list[str]:
     values: list[str] = []
     seen: set[str] = set()
@@ -279,7 +313,10 @@ class PrivacyFilter:
         self._keys = tuple(sorted(keys, key=lambda item: (-len(item), item)))
 
     @classmethod
-    def from_context(cls, message: Any, history: Any = (), files: Any = ()) -> PrivacyFilter:
+    def from_context(
+        cls, message: Any, history: Any = (), files: Any = (), *, for_query: bool = False,
+        project_name: str = "",
+    ) -> PrivacyFilter:
         values_by_key: dict[str, str] = {}
 
         def add_values(candidates: list[str]) -> None:
@@ -295,22 +332,29 @@ class PrivacyFilter:
                 if len(values_by_key) > _MAX_PRIVATE_VALUES:
                     raise ValueError("private context contains too many or too long values")
 
+        def add_text(text: str, *, from_file: bool = False) -> None:
+            add_values(_extract_designated_values(text))
+            if for_query:
+                add_values(_project_labels(text, from_file=from_file))
+
+        if for_query and project_name:
+            add_values([project_name])
         if isinstance(message, str):
-            add_values(_extract_designated_values(message))
+            add_text(message)
 
         for entry in _records(history):
             if isinstance(entry, str):
-                add_values(_extract_designated_values(entry))
+                add_text(entry)
             elif isinstance(entry, Mapping):
                 for text in _field(entry, {"content"}):
-                    add_values(_extract_designated_values(text))
+                    add_text(text)
 
         for entry in _records(files):
             if isinstance(entry, str):
-                add_values(_extract_designated_values(entry))
+                add_text(entry, from_file=True)
             elif isinstance(entry, Mapping):
                 for text in _field(entry, {"text", "name"}):
-                    add_values(_extract_designated_values(text))
+                    add_text(text, from_file=True)
                 if any(_is_private_flag(str(key), value) for key, value in entry.items()):
                     add_values(_field(entry, {"name"}))
         return cls(values_by_key.values())

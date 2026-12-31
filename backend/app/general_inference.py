@@ -70,6 +70,7 @@ def _parse(line: bytes) -> dict:
         raise ValueError("invalid fields")
     if request["op"] not in (
         "plan",
+        "verify",
         "answer",
         "claims",
         "public_claims",
@@ -176,17 +177,20 @@ async def _generate(request, writer, digest):
     factory = create_thinking_client if request["model"] == "Thinking" else create_instant_client
     client = factory()
     client.log_provider_error_bodies = False
+    client.local_inference_only = True
     try:
         await client.start()
         configured = getattr(client, "max_tokens", None)
         # Reasoning tokens share the answer budget. Leave room for a visible
         # cited answer while respecting smaller limits set in Models.
-        limit = 2048 if request["op"] == "plan" else 8192
+        op = request["op"]
+        limit = 2048 if op in ("plan", "verify") else 8192
         if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
             limit = min(limit, configured)
-        if request["op"] == "plan":
-            # Keep ordinary planning short. Retry only a starved, empty plan
-            # once, under the same admission, grant, model and time limit.
+        if op in ("plan", "verify"):
+            # Both short operations use the same approved local model. Reserve
+            # a single reasoning-starvation retry for planning. The verifier
+            # owns one bounded recheck of undecided claims at the caller.
             budget = min(limit, 600)
             while True:
                 metrics = {}
@@ -196,21 +200,20 @@ async def _generate(request, writer, digest):
                         metrics_sink=metrics, **_planner_options(client),
                     )
                 except (Exception, asyncio.CancelledError):
-                    _report_completion("plan", budget, getattr(client, "last_metrics", None) or {}, False)
+                    _report_completion(op, budget, getattr(client, "last_metrics", None) or {}, False)
                     raise
                 visible = bool(text.strip())
-                reason = _report_completion("plan", budget, metrics, visible)
+                reason = _report_completion(op, budget, metrics, visible)
                 if resolve_grant(digest) is None:
                     raise PermissionError
-                if visible or budget == limit or reason not in TRUNCATION_FINISH_REASONS:
+                if op == "verify" or visible or budget == limit or reason not in TRUNCATION_FINISH_REASONS:
                     break
                 budget = limit
             if reason in TRUNCATION_FINISH_REASONS:
-                raise ValueError("truncated plan")
+                raise ValueError(f"truncated {op}")
             await _text(writer, text, digest)
         else:
             visible = False
-            op = request["op"]
             stream_kwargs: dict[str, Any] = {"temperature": 0.2, "max_tokens": limit}
             if op == "claims":
                 stream_kwargs["response_format"] = CLAIMS_FORMAT

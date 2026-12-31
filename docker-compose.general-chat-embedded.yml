@@ -33,11 +33,13 @@ services:
       GENERAL_CHAT_PRIVATE_TERMS: ${GENERAL_CHAT_PRIVATE_TERMS:-}
       GENERAL_CHAT_GRANTS: /app/grants
       GENERAL_CHAT_DATA: /app/general-data
+      GENERAL_CHAT_DELETION_LEDGER: /app/general-deletions/ledger.sqlite3
       GENERAL_CHAT_PARSER_URL: unix:///app/parser/worker.sock
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - general_grants:/app/grants:ro
       - general_data:/app/general-data
+      - general_deletions:/app/general-deletions
       - general_api:/app/general-api
       - research_socket:/app/research:ro
       - parser_socket:/app/parser:ro
@@ -82,7 +84,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: general-chat
+      target: general-parser
     command: ["uvicorn", "general_chat.parser:app", "--uds", "/app/parser/worker.sock", "--workers", "1", "--no-access-log", "--limit-concurrency", "4", "--timeout-graceful-shutdown", "20"]
     stop_grace_period: 35s
     healthcheck:
@@ -95,10 +97,10 @@ services:
       - parser_socket:/app/parser
     network_mode: none
     read_only: true
-    tmpfs: ["/tmp:size=32m,mode=1777,noexec,nosuid"]
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 384m
+    mem_limit: 1g
     cpus: 1
     pids_limit: 32
     restart: unless-stopped
@@ -110,6 +112,7 @@ networks:
 volumes:
   general_grants:
   general_data:
+  general_deletions:
   general_api:
   general_donsetch:
   parser_socket:

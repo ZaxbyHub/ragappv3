@@ -178,6 +178,7 @@ async def test_boundary_ends_open_stream_on_failed_grant_check(monkeypatch, code
 
 @pytest.fixture
 def service(monkeypatch, tmp_path):
+    from general_chat import context
     from general_chat import files as general_files
     from general_chat import main as general_main
     from general_chat.auth import current_user
@@ -191,6 +192,7 @@ def service(monkeypatch, tmp_path):
         monkeypatch.setattr(settings, "parser_url", "http://parser.test")
 
     user = {"id": "alice"}
+    monkeypatch.setattr(context, "current_user", lambda _request: user["id"])
     app = FastAPI()
     app.include_router(general_main.router)
     app.dependency_overrides[current_user] = lambda: user["id"]
@@ -286,13 +288,19 @@ def test_config_and_thread_access_are_authenticated_and_owner_scoped(service):
     assert config.json() == {
         "models": ["test-model"], "web_available": True,
         "preference_key": config.json()["preference_key"],
+        "limits": {
+            "threads": 50, "messages": 100, "attachments": 8, "attachment_bytes": 5 * 1024**2,
+            "projects": 20, "files_per_project": 100, "project_bytes": 20 * 1024**2,
+            "revisions_per_project": 100,
+        },
     }
     assert len(config.json()["preference_key"]) == 64
 
     created = client.post("/api/general/threads", json={})
     assert created.status_code == 200
     thread = created.json()
-    assert set(thread) == {"id", "title", "mode", "updated_at"}
+    assert {"id", "title", "mode", "updated_at"} <= set(thread)
+    assert thread["saved"] and not thread["temporary"] and thread["project_id"] is None
     assert thread["mode"] == "auto"
     assert isinstance(thread["updated_at"], int)
 
@@ -301,34 +309,44 @@ def test_config_and_thread_access_are_authenticated_and_owner_scoped(service):
     assert client.delete(f"/api/general/threads/{thread['id']}").status_code == 404
 
 
-def test_file_upload_stores_only_extracted_text(service, monkeypatch):
+@pytest.mark.parametrize(("filename", "mime", "text"), [
+    ("notes.txt", "text/plain", "private source text"),
+    ("teams.csv", "text/csv", "team,hours\r\nprivate-team,5\r\n"),
+])
+def test_file_upload_keeps_original_in_owner_store_only(service, monkeypatch, filename, mime, text):
     client, _user, _main, general_files, data_dir = service
 
     async def extract(_parser_url, name, content):
-        assert name == "notes.txt"
-        assert content == b"private source text"
-        return "private source text"
+        assert name == filename
+        assert content == text.encode()
+        return text
 
     monkeypatch.setattr(general_files, "_extract_with_parser", extract)
     thread_id = client.post("/api/general/threads", json={}).json()["id"]
     uploaded = client.post(
         f"/api/general/threads/{thread_id}/files",
-        files={"file": ("notes.txt", b"private source text", "text/plain")},
+        files={"file": (filename, text.encode(), mime)},
     )
     assert uploaded.status_code == 200
     file_record = uploaded.json()
-    assert file_record["name"] == "notes.txt"
+    assert file_record["name"] == filename
     assert isinstance(file_record["id"], int)
 
     detail = client.get(f"/api/general/threads/{thread_id}").json()
     assert detail["files"] == [file_record]
-    assert "private source text" not in json.dumps(detail)
-    assert not list(data_dir.rglob("notes.txt"))
+    assert "private" not in json.dumps(detail)
+    assert not list(data_dir.rglob(filename))
+    download = f"/api/general/threads/{thread_id}/attachments/{file_record['id']}/download"
+    assert client.get(download).content == text.encode()
+    _user["id"] = "bob"
+    assert client.get(download).status_code == 404
+    _user["id"] = "alice"
 
     deleted = client.delete(
         f"/api/general/threads/{thread_id}/files/{file_record['id']}"
     )
     assert deleted.status_code == 200
+    assert client.get(download).status_code == 404
     assert client.get(f"/api/general/threads/{thread_id}").json()["files"] == []
 
 
@@ -410,8 +428,11 @@ def test_plan_and_turn_persist_ndjson_events(service, monkeypatch):
             "id": 7,
             "title": "Supplier price list",
             "url": "https://example.test/prices",
+            "stable_id": "src_1e7d63bf3f07399903e7c714",
         }
     ]
+    reloaded = client.get(f"/api/general/threads/{thread_id}").json()
+    assert reloaded["messages"][1]["sources"] == detail["messages"][1]["sources"]
     assert detail["messages"][1]["queries"] == ["supplier prices"]
 
 
@@ -494,7 +515,7 @@ async def test_deletion_cancels_planner_and_blocks_new_generation(monkeypatch, t
 
     monkeypatch.setattr(main, "make_plan", plan)
     body = main.PlanRequest(message="Compare", model="local", mode="deep")
-    request = Request({"type": "http"})
+    request = Request({"type": "http", "headers": []})
     task = asyncio.create_task(main.plan_thread(thread_id, body, request, "alice"))
     await asyncio.wait_for(started.wait(), 3)
     async with main._deletion("alice", thread_id):
@@ -611,7 +632,7 @@ async def test_cancelled_delete_blocks_planning_until_commit(monkeypatch):
         assert not deletion.done()
         body = main.PlanRequest(message="Compare", model="local", mode="deep")
         with pytest.raises(HTTPException) as busy:
-            await main.plan_thread("thread", body, Request({"type": "http"}), "alice")
+            await main.plan_thread("thread", body, Request({"type": "http", "headers": []}), "alice")
         assert busy.value.status_code == 409
     finally:
         release.set()

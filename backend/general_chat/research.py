@@ -7,13 +7,16 @@ conversation, attachment, model URL, or tool name from the caller.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
 from typing import Any
 from urllib.parse import urldefrag, urlsplit
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -26,6 +29,21 @@ _MAX_FETCH_CHARS = 8_000
 _ANSWER_PASSAGE_CHARS = 4_000
 _MAX_SEARCH_RESULTS = 7
 _MAX_PASSAGE_CHUNK_CHARS = 900
+# The dedicated worker has one event loop. Overlapping jobs and the Settings
+# probe must share its two read slots. A weak value releases the loop after
+# the last user leaves, including when a worker or a test loop is replaced.
+_FETCH_SLOTS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakValueDictionary()
+
+
+def _worker_fetch_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _FETCH_SLOTS.get(loop)
+    if slots is None:
+        slots = asyncio.Semaphore(2)
+        _FETCH_SLOTS[loop] = slots
+    return slots
+
+
 _QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _QUERY_STOP_WORDS = frozenset(
     """
@@ -60,6 +78,10 @@ class SearchCandidate:
     title: str
     url: str
     snippet: str = ""
+    published_at: str = ""
+    updated_at: str = ""
+    publisher: str = ""
+    location: str = ""
 
 
 @dataclass(frozen=True)
@@ -69,6 +91,113 @@ class FetchedPage:
     title: str
     url: str
     text: str
+    published_at: str = ""
+    updated_at: str = ""
+    event_date: str = ""
+    publisher: str = ""
+    location: str = ""
+    retrieved_at: str = ""
+    content_digest: str = ""
+    source_group: str = ""
+
+
+def _metadata_text(metadata: dict[str, Any], *keys: str) -> str:
+    nested = metadata.get("metadata")
+    layers = [metadata]
+    if isinstance(nested, dict):
+        layers.append(nested)
+    for layer in layers:
+        for key in keys:
+            value = layer.get(key)
+            if isinstance(value, str) and value.strip():
+                return " ".join(value.split())[:160]
+    return ""
+
+
+def _metadata_date(metadata: dict[str, Any], *keys: str) -> str:
+    raw = _metadata_text(metadata, *keys)
+    if not raw:
+        return ""
+    value = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        match = re.match(r"^(\d{4}-\d{2}-\d{2})\b", raw)
+        if not match:
+            return ""
+        try:
+            return datetime.fromisoformat(match.group(1)).date().isoformat()
+        except ValueError:
+            return ""
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return parsed.isoformat(timespec="seconds")
+
+
+def _content_digest(text: str) -> str:
+    normalized = " ".join(text.casefold().split())
+    return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _research_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        try:
+            return datetime.fromisoformat(value[:10]).date()
+        except ValueError:
+            return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.date()
+
+
+def _observation(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if len(value) == 10:
+            parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _after_cutoff(value: str, cutoff: datetime) -> bool:
+    if not value:
+        return False
+    try:
+        observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if observed.tzinfo is None:
+            # Day-only metadata has no timezone. Do not manufacture one.
+            return observed.date() > cutoff.date()
+        return observed > cutoff
+    except (ValueError, OverflowError):
+        return False
+
+
+def _refine(topic: str, qualifier: str) -> str:
+    return f"{topic[:255 - len(qualifier)].rstrip()} {qualifier}"
+
+
+def _dated_query(topic: str, cutoff: datetime | None, days: int) -> str:
+    day = (cutoff or datetime.now(timezone.utc)).date()
+    start = date.fromordinal(max(1, day.toordinal() - days))
+    return _refine(topic, f"official updates {start.isoformat()} to {day.isoformat()}")
+
+
+def _has_recent_publication(pages: list[tuple[SearchCandidate, FetchedPage]], as_of: str | None) -> bool:
+    observed = (_observation(as_of) or datetime.now(timezone.utc)).date()
+    cutoff = date.fromordinal(max(1, observed.toordinal() - 7))
+    for _, page in pages:
+        dates = [_research_date(page.published_at), _research_date(page.updated_at)]
+        if any(value is not None and cutoff <= value <= observed for value in dates):
+            return True
+    return False
 
 
 def _mcp_endpoint(value: str) -> str:
@@ -217,6 +346,16 @@ def _candidate_records(value: Any) -> list[SearchCandidate]:
                         title=str(title)[:240],
                         url=url,
                         snippet=str(snippet)[:1_000],
+                        published_at=_metadata_date(
+                            value, "published_at", "published", "datePublished", "published_date"
+                        ),
+                        updated_at=_metadata_date(
+                            value, "updated_at", "updated", "dateModified", "modified_date"
+                        ),
+                        publisher=_metadata_text(
+                            value, "publisher", "site_name", "source_name", "author"
+                        ),
+                        location=_metadata_text(value, "location", "place", "region"),
                     )
                 )
         for key in ("results", "sources", "pages", "items", "candidates"):
@@ -398,6 +537,7 @@ class DonsetchMCPClient:
         self._session_id: str | None = None
         self._protocol_version: str | None = None
         self._request_id = 0
+        self._intents: frozenset[str] | None = None
 
     async def __aenter__(self) -> DonsetchMCPClient:
         self._http = httpx.AsyncClient(
@@ -600,6 +740,7 @@ class DonsetchMCPClient:
         """Return whether the server publishes the two pinned read-only tools."""
         result = await self._rpc("tools/list")
         tools = result.get("tools")
+        self._intents = None
         if not isinstance(tools, list):
             return False
         names = {
@@ -607,7 +748,32 @@ class DonsetchMCPClient:
             for item in tools
             if isinstance(item, dict) and isinstance(item.get("name"), str)
         }
-        return self._ALLOWED_TOOLS <= names
+        if not self._ALLOWED_TOOLS <= names:
+            return False
+        # Inspect only the enum on the known argument. Descriptions and extra
+        # tools are untrusted and never become prompts or callable operations.
+        search = next(t for t in tools if isinstance(t, dict) and t.get("name") == "web_search")
+        values: Any = search
+        for key in ("inputSchema", "properties", "intent", "enum"):
+            values = values.get(key) if isinstance(values, dict) else None
+        self._intents = frozenset(
+            value for value in (values if isinstance(values, list) else [])
+            if isinstance(value, str) and value in {"news", "docs", "documentation", "web"}
+        )
+        return True
+
+    def _search_intent(self, query: str) -> str:
+        available = self._intents or frozenset()
+        if re.search(r"\b(?:api|sdk|reference|docs?|documentation|release notes?)\b", query, re.I):
+            for intent in ("documentation", "docs"):
+                if intent in available:
+                    return intent
+        if "news" in available and re.search(
+            r"\b(?:news|latest|today|breaking|recent|current events|official updates|independent reporting)\b",
+            query, re.I,
+        ):
+            return "news"
+        return "web"
 
     async def search(self, query: str) -> list[SearchCandidate]:
         """Search public web results using one bounded, typed call."""
@@ -615,11 +781,13 @@ class DonsetchMCPClient:
         query = " ".join(query.split())[:256]
         if not query:
             return []
+        if self._http is not None and self._intents is None and not await self.check_tools():
+            raise DonsetchError("Required public research tools are unavailable")
         result = await self._call(
             "web_search",
             {
                 "query": query,
-                "intent": "web",
+                "intent": self._search_intent(query),
                 "max_results": _MAX_SEARCH_RESULTS,
                 "deadline_ms": 20_000,
             },
@@ -643,26 +811,57 @@ class DonsetchMCPClient:
         }
         if focus:
             args["focus"] = " ".join(focus.split())[:256]
-        result = await self._call("web_fetch", args)
+        async with _worker_fetch_slots():
+            result = await self._call("web_fetch", args)
         text = _tool_text(result)
         meta, markdown = _split_meta(text)
         if _result_failed(result, meta) or not markdown.strip():
             return None
-        final_url = meta.get("url") or meta.get("final_url") or safe_url
-        final_url = _public_http_url(str(final_url))
-        if final_url is None:
+        structured = result.get("structuredContent")
+        structured = structured if isinstance(structured, dict) else {}
+        # Never silently fall back to the requested address when a returned
+        # destination is out of policy. A final URL takes precedence over a
+        # copy of the original URL in either representation.
+        final_url = safe_url
+        for field in ("url", "final_url"):
+            for record in (meta, structured):
+                value = record.get(field)
+                if value is None or value == "":
+                    continue
+                destination = _public_http_url(value) if isinstance(value, str) else None
+                if destination is None:
+                    return None
+                final_url = destination
+        title = structured.get("title") or meta.get("title") or urlsplit(final_url).hostname or final_url
+        passage = structured.get("markdown") or structured.get("text")
+        if isinstance(passage, str):
+            markdown = passage
+        if not markdown.strip():
             return None
-        title = meta.get("title") or urlsplit(final_url).hostname or final_url
-        if isinstance(result.get("structuredContent"), dict):
-            structured = result["structuredContent"]
-            title = structured.get("title") or title
-            final_url = _public_http_url(
-                str(structured.get("url") or structured.get("final_url") or final_url)
-            ) or final_url
-            passage = structured.get("markdown") or structured.get("text")
-            if isinstance(passage, str):
-                markdown = passage
-        return FetchedPage(str(title)[:240], final_url, markdown[:_MAX_FETCH_CHARS])
+        source_metadata = {**meta, **structured}
+        passage = markdown[:_MAX_FETCH_CHARS]
+        digest = _content_digest(passage)
+        return FetchedPage(
+            str(title)[:240],
+            final_url,
+            passage,
+            published_at=_metadata_date(
+                source_metadata, "published_at", "published", "datePublished", "published_date"
+            ),
+            updated_at=_metadata_date(
+                source_metadata, "updated_at", "updated", "dateModified", "modified_date"
+            ),
+            event_date=_metadata_date(
+                source_metadata, "event_date", "event_at", "eventDate", "occurred_at"
+            ),
+            publisher=_metadata_text(
+                source_metadata, "publisher", "site_name", "source_name", "author"
+            ) or (urlsplit(final_url).hostname or ""),
+            location=_metadata_text(source_metadata, "location", "place", "region"),
+            retrieved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            content_digest=digest,
+            source_group=digest[:20],
+        )
 
 
 def _passage_chunks(text: str) -> list[str]:
@@ -805,10 +1004,17 @@ async def _fetch_candidates(
         async with semaphore:
             page = await client.fetch(candidate.url, focus=focus)
             if page is not None:
-                page = FetchedPage(
-                    page.title,
-                    page.url,
-                    _select_relevant_passage(page.text, queries),
+                passage = _select_relevant_passage(page.text, queries)
+                digest = _content_digest(passage)
+                page = replace(
+                    page,
+                    text=passage,
+                    published_at=page.published_at or candidate.published_at,
+                    updated_at=page.updated_at or candidate.updated_at,
+                    publisher=page.publisher or candidate.publisher or (urlsplit(page.url).hostname or ""),
+                    location=page.location or candidate.location,
+                    content_digest=digest,
+                    source_group=digest[:20],
                 )
             return candidate, page
 
@@ -883,6 +1089,8 @@ async def run_public_research(
     deep: bool,
     api_key: str | None = None,
     config_guard: Callable[[], Awaitable[None]] | None = None,
+    freshness_required: bool = False,
+    as_of: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run public search with only query strings and Donsetch evidence.
 
@@ -891,152 +1099,111 @@ async def run_public_research(
     public evidence signals disagreement, searches contradictory evidence.
     """
 
-    normalized_queries = [" ".join(query.split())[:256] for query in queries if query.strip()]
-    if not deep and len(normalized_queries) > 2:
-        raise DonsetchError("Auto research accepts at most two queries")
-    initial_queries = normalized_queries[:8] if deep else normalized_queries[:1]
-    auto_followup_query = None
-    if not deep and len(normalized_queries) > 1:
-        candidate_followup = normalized_queries[1]
-        if candidate_followup.casefold() != normalized_queries[0].casefold():
-            auto_followup_query = candidate_followup
-    if not initial_queries:
+    normalized = [" ".join(query.split())[:256] for query in queries if query.strip()]
+    search_budget, read_budget = (16, 32) if deep else (6, 12)
+    if len(normalized) > search_budget:
+        raise DonsetchError(f"Research accepts at most {search_budget} queries")
+    if not normalized:
         yield {"type": "warning", "text": "No safe research query was available."}
         return
 
-    read_limit = 24 if deep else 8
-    initial_read_limit = min(18, read_limit) if deep else 5
-    source_id = 0
+    planned: list[str] = []
+    for query in normalized:
+        if query.casefold() not in {q.casefold() for q in planned}:
+            planned.append(query)
     pages: list[tuple[SearchCandidate, FetchedPage]] = []
-    seen_final_urls: set[str] = set()
-    failed = False
+    searched: set[str] = set()
+    attempted: set[str] = set()
+    seen_final: set[str] = set()
+    failed = excluded = False
+    cutoff = _observation(as_of)
+
+    def source_event(page: FetchedPage) -> dict[str, Any]:
+        digest = page.content_digest or _content_digest(page.text)
+        return {
+            "type": "source", "id": len(pages), "title": page.title,
+            "url": page.url, "passage": page.text,
+            "publisher": page.publisher or (urlsplit(page.url).hostname or ""),
+            "location": page.location, "published_at": page.published_at,
+            "updated_at": page.updated_at, "event_date": page.event_date,
+            "retrieved_at": page.retrieved_at, "content_digest": digest,
+            "source_group": page.source_group or digest[:20], "_page": page,
+        }
+
+    async def round_trip(client: DonsetchMCPClient, terms: list[str], reads: int) -> AsyncIterator[dict[str, Any]]:
+        nonlocal failed, excluded
+        limit = min(reads, read_budget - len(attempted))
+        if not terms or limit <= 0:
+            return
+        candidates: dict[str, SearchCandidate] = {}
+        focus = []
+        for term in terms:
+            if len(searched) >= search_budget:
+                break
+            query = " ".join(term.split())[:256]
+            if not query or query.casefold() in searched:
+                continue
+            # Reserve before dispatch. Failed requests consume the same budget.
+            searched.add(query.casefold())
+            focus.append(query)
+            yield {"type": "query", "text": query}
+            try:
+                hits = await client.search(query)
+            except DonsetchConfigurationChanged:
+                raise
+            except DonsetchError:
+                failed = True
+                continue
+            for candidate in hits:
+                key = candidate.url.rstrip("/").casefold()
+                if key not in attempted and key not in seen_final:
+                    candidates.setdefault(key, candidate)
+        if not candidates:
+            return
+        selected = _select_candidates(candidates.values(), focus, limit)[:limit]
+        attempted.update(item.url.rstrip("/").casefold() for item in selected)
+        fetched, read_failed = await _fetch_candidates(client, selected, queries=focus, limit=limit)
+        failed |= read_failed
+        for candidate, page in fetched:
+            key = page.url.rstrip("/").casefold()
+            if key in seen_final:
+                continue
+            seen_final.add(key)
+            # Do not give the writer a later revision of a page and ask it
+            # to guess which of its claims were knowable at the cutoff.
+            if cutoff and any(_after_cutoff(value, cutoff) for value in (page.published_at, page.updated_at)):
+                excluded = True
+                continue
+            pages.append((candidate, page))
+            yield source_event(page)
+
     try:
         async with DonsetchMCPClient(
             donsetch_url, api_key=api_key, config_guard=config_guard
         ) as client:
-            candidates_by_url: dict[str, SearchCandidate] = {}
-            for query in initial_queries:
-                yield {"type": "query", "text": query}
-                try:
-                    candidates = await client.search(query)
-                except DonsetchConfigurationChanged:
-                    raise
-                except DonsetchError:
-                    failed = True
-                    continue
-                for candidate in candidates:
-                    key = candidate.url.rstrip("/").casefold()
-                    candidates_by_url.setdefault(key, candidate)
-
-            initial_candidates = _select_candidates(
-                candidates_by_url.values(), initial_queries, initial_read_limit
-            )
-            if initial_candidates:
-                fetched, fetch_failed = await _fetch_candidates(
-                    client,
-                    initial_candidates,
-                    queries=initial_queries,
-                    limit=initial_read_limit,
-                )
-                failed = failed or fetch_failed
-                for candidate, page in fetched:
-                    if not deep:
-                        final_key = page.url.rstrip("/").casefold()
-                        if final_key in seen_final_urls:
-                            continue
-                        seen_final_urls.add(final_key)
-                    pages.append((candidate, page))
-                    source_id += 1
-                    yield {
-                        "type": "source",
-                        "id": source_id,
-                        "title": page.title,
-                        "url": page.url,
-                        "passage": page.text,
-                    }
-
+            initial = planned[:8] if deep else planned[:1]
+            async for event in round_trip(client, initial, 18 if deep else 5):
+                yield event
             if deep:
-                followups = _deep_followup_queries(initial_queries, pages)
-                remaining_reads = read_limit - len(pages)
-                followup_candidates: dict[str, SearchCandidate] = {}
-                for query in followups:
-                    if remaining_reads <= 0:
-                        break
-                    yield {"type": "query", "text": query}
-                    try:
-                        candidates = await client.search(query)
-                    except DonsetchConfigurationChanged:
-                        raise
-                    except DonsetchError:
-                        failed = True
-                        continue
-                    for candidate in candidates:
-                        key = candidate.url.rstrip("/").casefold()
-                        if key not in candidates_by_url:
-                            followup_candidates.setdefault(key, candidate)
-                if followup_candidates and remaining_reads > 0:
-                    fetched, fetch_failed = await _fetch_candidates(
-                        client,
-                        _select_candidates(
-                            followup_candidates.values(), followups, remaining_reads
-                        ),
-                        queries=followups,
-                        limit=remaining_reads,
-                    )
-                    failed = failed or fetch_failed
-                    for candidate, page in fetched:
-                        pages.append((candidate, page))
-                        source_id += 1
-                        yield {
-                            "type": "source",
-                            "id": source_id,
-                            "title": page.title,
-                            "url": page.url,
-                            "passage": page.text,
-                        }
-            elif auto_followup_query:
-                yield {"type": "query", "text": auto_followup_query}
-                try:
-                    candidates = await client.search(auto_followup_query)
-                except DonsetchConfigurationChanged:
-                    raise
-                except DonsetchError:
-                    failed = True
-                else:
-                    seen_candidate_urls = set(candidates_by_url)
-                    seen_candidate_urls.update(seen_final_urls)
-                    followup_candidates: dict[str, SearchCandidate] = {}
-                    for candidate in candidates:
-                        key = candidate.url.rstrip("/").casefold()
-                        if key not in seen_candidate_urls:
-                            followup_candidates.setdefault(key, candidate)
-                    followup_limit = min(3, read_limit - len(pages))
-                    if followup_candidates and followup_limit > 0:
-                        fetched, fetch_failed = await _fetch_candidates(
-                            client,
-                            _select_candidates(
-                                followup_candidates.values(),
-                                [auto_followup_query],
-                                followup_limit,
-                            ),
-                            queries=[auto_followup_query],
-                            limit=followup_limit,
-                        )
-                        failed = failed or fetch_failed
-                        for candidate, page in fetched:
-                            final_key = page.url.rstrip("/").casefold()
-                            if final_key in seen_final_urls:
-                                continue
-                            seen_final_urls.add(final_key)
-                            pages.append((candidate, page))
-                            source_id += 1
-                            yield {
-                                "type": "source",
-                                "id": source_id,
-                                "title": page.title,
-                                "url": page.url,
-                                "passage": page.text,
-                            }
+                followups = [*planned[8:], *_deep_followup_queries(initial, pages)]
+                async for event in round_trip(client, followups, read_budget):
+                    yield event
+            else:
+                # A planned second facet is a distinct request. If dates
+                # are weak, add a materially different time-bounded search.
+                stale = freshness_required and not _has_recent_publication(pages, as_of)
+                second = planned[1:2]
+                if stale:
+                    second.extend(planned[2:3] or [_dated_query(initial[0], cutoff, 7)])
+                async for event in round_trip(client, second, 3):
+                    yield event
+                if freshness_required and not _has_recent_publication(pages, as_of):
+                    # Only executed queries enter searched. Reuse untried
+                    # public facets before widening to a month of background.
+                    third = [*planned[2:], _dated_query(initial[0], cutoff, 30),
+                             _refine(initial[0], "independent reporting")]
+                    async for event in round_trip(client, third, read_budget):
+                        yield event
     except DonsetchConfigurationChanged:
         raise
     except DonsetchError:
@@ -1044,9 +1211,11 @@ async def run_public_research(
         yield {"type": "warning", "text": "Donsetch public research is unavailable."}
 
     if not pages:
-        yield {"type": "warning", "text": "No usable public source passages were returned."}
+        yield {"type": "warning", "text": (
+            "The available pages were published or updated after the requested cutoff."
+            if excluded else "No usable public source passages were returned."
+        )}
+    elif freshness_required and not _has_recent_publication(pages, as_of):
+        yield {"type": "warning", "text": "I found background but could not confirm a recent update."}
     elif failed:
-        yield {
-            "type": "warning",
-            "text": "Some public searches or reads failed; the evidence may have gaps.",
-        }
+        yield {"type": "warning", "text": "Some public searches or reads failed; the evidence may have gaps."}

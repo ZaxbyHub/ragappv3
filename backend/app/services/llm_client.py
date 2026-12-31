@@ -926,14 +926,19 @@ class LLMClient:
         # defaults.
         from app.services.ssrf_transport import SSRFSafeTransport
 
+        if getattr(self, "local_inference_only", False):
+            from general_chat.local_model import LocalModelTransport
+
+            transport = LocalModelTransport(limits=limits, trust_env=False)
+        else:
+            transport = httpx.AsyncHTTPTransport(limits=limits)
+
         self._owner_loop = asyncio.get_running_loop()
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
             headers=headers,
             follow_redirects=False,
-            transport=SSRFSafeTransport(
-                transport=httpx.AsyncHTTPTransport(limits=limits)
-            ),
+            transport=SSRFSafeTransport(transport=transport),
         )
 
     async def __aenter__(self):

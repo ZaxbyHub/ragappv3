@@ -8,6 +8,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .auth import current_user
+from .protocol import body_limit
 
 GRANT_AUTH_POLL_SECONDS = 0.05
 GRANT_RECHECK_SECONDS = 0.5
@@ -36,7 +37,7 @@ class ChatBoundary:
                 headers["X-Content-Type-Options"] = "nosniff"
                 headers["Content-Security-Policy"] = (
                     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                    "connect-src 'self'; img-src 'self' data:; font-src 'self'; "
+                    "connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
                 )
             elif message["type"] == "http.response.body" and streaming:
@@ -57,7 +58,8 @@ class ChatBoundary:
 
         request = Request(scope)
         if request.method == "POST":
-            limit = 6 * 1024 * 1024 if request.url.path.endswith("/files") else 512 * 1024
+            path = request.url.path.removeprefix("/api/general/")
+            limit = body_limit(path)
             length = request.headers.get("content-length", "")
             if not length.isdecimal() or len(length) > 9 or int(length) > limit:
                 return await JSONResponse({"detail": "Invalid request size"}, 413)(
@@ -94,7 +96,8 @@ class ChatBoundary:
                     return False
                 return True
 
-        if request.url.path.endswith(("/turn", "/plan")):
+        if (request.url.path.endswith(("/turn", "/plan"))
+                or request.url.path.startswith("/api/general/")):
             task = asyncio.create_task(self.app(scope, receive, protected_send))
             watcher = asyncio.create_task(monitor(task))
             try:

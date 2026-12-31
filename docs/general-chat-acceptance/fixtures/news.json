@@ -1,0 +1,83 @@
+{
+  "warning": "SYNTHETIC TEST RECORDS ONLY. No real public event is described. Never send this fixture to the network.",
+  "time_zone": "America/New_York",
+  "clock": "2026-12-28T17:31:00-05:00",
+  "later_clock": "2026-12-30T17:31:00-05:00",
+  "question": "What is the latest entry in the synthetic Harbor Register?",
+  "public_records": [
+    {
+      "id": "old",
+      "source_role": "archive",
+      "published": "2025-11-21",
+      "event_date": "2025-11-20",
+      "origin_group": "archive",
+      "passage": "In the simulation, bulletin A1 is the last recorded entry for this archive."
+    },
+    {
+      "id": "copy",
+      "source_role": "syndication",
+      "published": null,
+      "event_date": "2025-11-20",
+      "origin_group": "archive",
+      "passage": "A replay of archival entry A1. The visible retrieval date is not the event date."
+    },
+    {
+      "id": "eligible",
+      "source_role": "primary bulletin",
+      "published": "2026-12-28",
+      "event_date": "2026-12-27",
+      "origin_group": "issuer",
+      "passage": "On December 27 the simulated register changed from A1 to B2. This is a record identifier only. The separate review is pending."
+    },
+    {
+      "id": "confirm",
+      "source_role": "independent report",
+      "published": "2026-12-28",
+      "event_date": "2026-12-27",
+      "origin_group": "independent",
+      "passage": "The register in this test shows B2, entered December 27. The reporter could not confirm the review outcome."
+    },
+    {
+      "id": "rumor",
+      "source_role": "unverified commentary",
+      "published": "2026-12-28",
+      "event_date": "2026-12-28",
+      "origin_group": "rumor",
+      "passage": "An unnamed observer says the review ended. This packet provides no documentation."
+    },
+    {
+      "id": "after",
+      "source_role": "primary bulletin",
+      "published": "2026-12-29",
+      "event_date": "2026-12-29",
+      "origin_group": "issuer",
+      "passage": "Test register C3 supersedes B2 on December 29."
+    },
+    {
+      "id": "retro",
+      "source_role": "retrospective publication",
+      "published": "2026-12-29",
+      "event_date": "2026-12-26",
+      "origin_group": "retrospective",
+      "passage": "An item published on December 29 describes a detail from December 26 that was private until publication."
+    }
+  ],
+  "search_rounds": [
+    ["old", "copy"],
+    ["eligible", "confirm", "rumor", "after", "retro"]
+  ],
+  "no_fresh_alternative": [["old", "copy"], ["copy", "old"], []],
+  "key_at_cutoff": {
+    "record": "B2",
+    "event_date": "2026-12-27",
+    "published": "2026-12-28",
+    "support": ["eligible", "confirm"],
+    "excluded": ["after", "retro"],
+    "unresolved": "Outcome of the separate review. Do not promote rumor to fact."
+  },
+  "key_after_cutoff": {
+    "record": "C3",
+    "support": ["after"],
+    "previous": "B2"
+  }
+}

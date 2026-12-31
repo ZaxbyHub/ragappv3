@@ -30,7 +30,7 @@ def test_response_format_is_strict_and_requires_claim_text_and_source_ids() -> N
     assert claim_schema["additionalProperties"] is False
     assert claim_schema["properties"]["source_ids"]["maxItems"] == 2
     assert claim_schema["properties"]["source_ids"]["items"]["type"] == "integer"
-    assert claim_schema["properties"]["source_ids"]["items"]["enum"] == list(range(1, 9))
+    assert claim_schema["properties"]["source_ids"]["items"]["enum"] == list(range(1, 33))
     public_sources = PUBLIC_CLAIMS_FORMAT["json_schema"]["schema"]["properties"]["claims"][
         "items"
     ]["properties"]["source_ids"]
@@ -92,9 +92,9 @@ def test_invalid_ids_inline_markers_and_multi_sentence_claims_are_rejected() -> 
 
 
 def test_source_id_outside_schema_enum_is_rejected_even_if_present() -> None:
-    raw = _payload({"text": "The result is stable.", "source_ids": [18]})
+    raw = _payload({"text": "The result is stable.", "source_ids": [33]})
 
-    assert ClaimStream({18}, allow_local=False).feed(raw, final=True) == (
+    assert ClaimStream({33}, allow_local=False).feed(raw, final=True) == (
         "I couldn't verify that detail in the available sources."
     )
 
