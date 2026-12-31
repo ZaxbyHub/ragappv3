@@ -13,9 +13,12 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 15,736 worker identities for #1538. Add the five B1222 cases observed in
-# artifact 17891412794 to the paired base artifacts 17976984173/17972772789.
-MEMBERSHIP = "e7a6115a4e92b78ade1e5ee21b3c25f42d7ed192e14b77a87df771818bcaff75"
+# 16,148 worker identities for the merged #1447 + #1546 tree (PR #1553). The
+# #1447 session-revocation branch adds its test files on top of master's #1546
+# base; recomputed from the merged head's CI Linux pair log (run 52967737805,
+# artifact ragapp-backend-linux-pair-1 id 18331902244), the authoritative worker
+# record for this head. No skip approval.
+MEMBERSHIP = "8c89c3ccf1cfce3e16969662c7df9e3dcda51b2580a419d315a80a82d643daea"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
@@ -26,6 +29,16 @@ XPASS = (
 def require(ok, detail):
     if not ok:
         raise SystemExit(f"REJECT Windows backend: {detail}")
+
+
+# pytest-xdist can append a warning to the PASSED line when a test emits
+# PytestUnraisableExceptionWarning during teardown:
+# " <path>.py:<line>: <WarningClass>: <message>". A node id never has this shape.
+_WARNING_SUFFIX = re.compile(r" (?=\S*\.py:\d+: \S*Warning: )")
+
+
+def _strip_warning_suffix(text):
+    return _WARNING_SUFFIX.split(text, maxsplit=1)[0]
 
 
 def check(xml, log):
@@ -127,6 +140,7 @@ def check(xml, log):
             subtests.extend(re.findall(r"(\d+) subtests passed in ", line))
             continue
         status, module, name = m.groups()
+        name = _strip_warning_suffix(name)
         cls = module.replace("/", ".")
         if "::" in name.partition("[")[0]:
             extra, name = name.split("::", 1)
