@@ -543,21 +543,23 @@ describe("DraftWorkspace inspector resize (issue #1258)", () => {
     expect(separator).toHaveAttribute("aria-valuenow", "360");
 
     await user.click(separator);
-    await user.keyboard("{ArrowRight}");
+    // ArrowLeft moves the separator left: the inspector widens.
+    await user.keyboard("{ArrowLeft}");
     expect(separator).toHaveAttribute("aria-valuenow", "392");
     expect(useDraftRoomUiStore.getState().inspectorWidth).toBe(392);
     expect(document.querySelector('[style*="392px"]')).not.toBeNull();
 
-    await user.keyboard("{ArrowRight}");
-    expect(separator).toHaveAttribute("aria-valuenow", "424");
     await user.keyboard("{ArrowLeft}");
+    expect(separator).toHaveAttribute("aria-valuenow", "424");
+    // ArrowRight moves the separator right: the inspector narrows.
+    await user.keyboard("{ArrowRight}");
     expect(separator).toHaveAttribute("aria-valuenow", "392");
 
     // Clamp at the maximum.
-    for (let i = 0; i < 20; i += 1) await user.keyboard("{ArrowRight}");
+    for (let i = 0; i < 20; i += 1) await user.keyboard("{ArrowLeft}");
     expect(separator).toHaveAttribute("aria-valuenow", "640");
     // Clamp at the minimum.
-    for (let i = 0; i < 20; i += 1) await user.keyboard("{ArrowLeft}");
+    for (let i = 0; i < 20; i += 1) await user.keyboard("{ArrowRight}");
     expect(separator).toHaveAttribute("aria-valuenow", "320");
   });
 
@@ -566,7 +568,7 @@ describe("DraftWorkspace inspector resize (issue #1258)", () => {
     const first = renderWorkspace();
     const separator = await screen.findByRole("separator", { name: "Resize inspector" });
     await user.click(separator);
-    await user.keyboard("{ArrowRight}");
+    await user.keyboard("{ArrowLeft}");
     expect(separator).toHaveAttribute("aria-valuenow", "392");
     first.unmount();
 

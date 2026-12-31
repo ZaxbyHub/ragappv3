@@ -619,12 +619,16 @@ describe("DraftWorkspace stepper (issue #1258)", () => {
     const user = userEvent.setup();
     renderWorkspace();
     const nav = await screen.findByRole("navigation", { name: "Draft stages" });
-    await user.click(within(nav).getByRole("button", { name: /^Assignment,/ }));
-    expect(await screen.findByTestId("assignment-form")).toBeInTheDocument();
-
+    // Visit Sources first so the Assignment click below can actually fail
+    // if the intake branch stops selecting the assignment tab (the store
+    // default is already "assignment").
     await user.click(within(nav).getByRole("button", { name: /^Sources\b/ }));
     expect(useDraftRoomUiStore.getState().workspaceTab).toBe("sources");
     expect(await screen.findByTestId("source-list")).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole("button", { name: /^Assignment,/ }));
+    expect(useDraftRoomUiStore.getState().workspaceTab).toBe("assignment");
+    expect(await screen.findByTestId("assignment-form")).toBeInTheDocument();
 
     await user.click(within(nav).getByRole("button", { name: /^Draft,/ }));
     expect(useDraftRoomUiStore.getState().workspaceTab).toBe("draft");

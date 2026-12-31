@@ -606,6 +606,15 @@ export const DraftWorkspace = forwardRef<
     }
   }
 
+  // Stable identity: a fresh array every render would recompute the rail's
+  // combined step list and reset its roving tab stop on every parent render.
+  const insertedSteps = useMemo(
+    () => [
+      { id: "sources", label: `Sources (${detail.inputs.length})`, after: "intake" },
+    ],
+    [detail.inputs.length],
+  );
+
   const selectedStep: string | null =
     workspaceTab === "assignment"
       ? "intake"
@@ -623,10 +632,13 @@ export const DraftWorkspace = forwardRef<
   function handleInspectorSeparatorKeyDown(
     event: React.KeyboardEvent<HTMLElement>,
   ) {
-    if (event.key === "ArrowRight") {
+    // The separator sits on the inspector's left edge: ArrowLeft moves it
+    // left (inspector widens), ArrowRight moves it right (inspector
+    // narrows) — the same direction as the pointer drag. AC6.
+    if (event.key === "ArrowLeft") {
       event.preventDefault();
       setInspectorWidth(clampInspectorWidth(inspectorWidth + 32));
-    } else if (event.key === "ArrowLeft") {
+    } else if (event.key === "ArrowRight") {
       event.preventDefault();
       setInspectorWidth(clampInspectorWidth(inspectorWidth - 32));
     } else if (event.key === "Home") {
@@ -1525,9 +1537,7 @@ export const DraftWorkspace = forwardRef<
         jobStatus={relevantJobStatus}
         blockerCountsByStage={blockerCountsByStage}
         warningCountsByStage={warningCountsByStage}
-        insertedSteps={[
-          { id: "sources", label: `Sources (${detail.inputs.length})`, after: "intake" },
-        ]}
+        insertedSteps={insertedSteps}
         navLabel="Draft stages"
         selectedStep={selectedStep}
         onSelectStep={handleSelectStep}
