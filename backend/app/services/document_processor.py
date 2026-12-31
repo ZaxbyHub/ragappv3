@@ -124,6 +124,18 @@ def _new_stage_timings() -> dict[str, float]:
     return {field: 0.0 for field in _STAGE_TIMING_FIELDS}
 
 
+def _element_searchable_text(element) -> str:
+    """Searchable text for one parsed element.
+
+    Table elements with parser HTML render one row per line (issue
+    #1515), so parent-window offsets locate the same rendered rows
+    the chunker emits; every other element keeps its present text
+    byte-for-byte.
+    """
+    rendered = render_element_table_text(element)
+    return rendered[0] if rendered is not None else str(element)
+
+
 def _parser_version() -> str:
     """Best-effort version of the installed Unstructured parser.
 
@@ -4497,10 +4509,6 @@ class DocumentProcessor:
         # (issue #1515), so parent-window offsets locate the same rendered
         # rows the chunker emits; every other element keeps its present
         # text byte-for-byte.
-        def _element_searchable_text(element):
-            rendered = render_element_table_text(element)
-            return rendered[0] if rendered is not None else str(element)
-
         document_text = "\n".join(
             _element_searchable_text(element) for element in elements
         )

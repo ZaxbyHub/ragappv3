@@ -18,6 +18,7 @@ from app.services.chunking import (
     render_element_table_text,
     render_table_rows,
 )
+from app.services.document_processor import _element_searchable_text
 
 HEADER_HTML = (
     "<table><tr><th>Item</th><th>Qty</th><th>Price</th></tr>"
@@ -126,6 +127,30 @@ def test_parent_window_keeps_rows():
     assert "Item | Qty | Price" in window
 
 
+def test_parent_window_keeps_rows_via_processor_join():
+    # AC5 wiring: document_text is built by the processor's own join
+    # over _element_searchable_text, not hand-assembled here, so the
+    # parent window locates the rendered rows the chunker emits.
+    table = Table(HEADER_FLAT, HEADER_HTML)
+    prose = NarrativeText("Following paragraph about widgets.")
+    document_text = "\n".join(
+        _element_searchable_text(element) for element in [table, prose]
+    )
+    assert "Widget |  | 9.50" in document_text
+    assert "Item Qty Price Widget 9.50" not in document_text
+    assert _element_searchable_text(prose) == "Following paragraph about widgets."
+    chunk = ProcessedChunk(
+        text=document_text.split("\n")[0] + "\n" + "Widget |  | 9.50",
+        metadata={"element_type": "Table"},
+        chunk_index=0,
+    )
+    compute_parent_windows([chunk], document_text, window_chars=6000)
+    assert chunk.parent_window_start is not None
+    window = document_text[chunk.parent_window_start : chunk.parent_window_end]
+    assert "Widget |  | 9.50" in window
+    assert "Item | Qty | Price" in window
+
+
 def test_parent_window_finds_split_part():
     # The second part repeats the header, so its full text is not
     # contiguous in document_text (header appears once); the window
@@ -219,7 +244,9 @@ def test_split_part_keeps_present_text_when_header_would_overflow(monkeypatch):
             TableChunk("Gadget 2 17.25", part2),
         ]
     )
-    # Header + first data row exceed the 30-char limit: present text.
+    # Header + first data row exceed the 30-char limit: present text
+    # for both the header-first part and the data-row part.
+    assert chunks[0].text == "Item Qty Price Widget 4 9.50"
     assert chunks[1].text == "Gadget 2 17.25"
 
 

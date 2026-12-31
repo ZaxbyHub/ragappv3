@@ -454,7 +454,10 @@ class SemanticChunker:
                 rows = table_text.split("\n")
                 if first_row_is_header:
                     table_header = rows[0] if rows else table_header
-                    chunk_text = table_text
+                    if len(table_text) <= self.max_characters:
+                        chunk_text = table_text
+                    # else: keep the present text of this part (the
+                    # header is still recorded for following parts)
                 elif table_header is not None and rows:
                     candidate = table_header + "\n" + table_text
                     if len(candidate) <= self.max_characters:
