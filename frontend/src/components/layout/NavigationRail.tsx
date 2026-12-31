@@ -95,30 +95,10 @@ const themeOptions: { value: Theme; label: string }[] = [
   { value: "high-contrast", label: "High contrast" },
 ];
 
-// Unified discovery search (issue #515 / PRODUCT-ENH-11). The entity-type ids
-// mirror the backend GET /search/unified `types` contract (document, wiki,
-// kms, chat); kept local so the shell renders without importing the API layer.
-// Accessible names are prefixed with "Search " so they never collide with the
+// Unified discovery search (issue #515 / PRODUCT-ENH-11). The shell renders
+// a single search field; type filtering lives only on /search (issue #1258).
+// Accessible name is prefixed with "Search " so it never collides with the
 // identically-named navigation items in getByLabelText-style queries.
-type GlobalSearchTypeId = "document" | "wiki" | "kms" | "chat";
-
-const GLOBAL_SEARCH_TYPE_OPTIONS: Array<{
-  id: GlobalSearchTypeId;
-  short: string;
-  a11y: string;
-}> = [
-  { id: "document", short: "Docs", a11y: "Search documents" },
-  { id: "wiki", short: "Wiki", a11y: "Search wiki" },
-  { id: "kms", short: "KMS", a11y: "Search KMS" },
-  { id: "chat", short: "Chat", a11y: "Search chat" },
-];
-
-const DEFAULT_GLOBAL_SEARCH_TYPES: Record<GlobalSearchTypeId, boolean> = {
-  document: true,
-  wiki: true,
-  kms: true,
-  chat: true,
-};
 
 // Hugeicons icons are IconSvgElement arrays; everything else (lucide icons,
 // etc.) is a React component. lucide icons are forwardRef OBJECTS, not
@@ -175,25 +155,16 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
   const generalChatVisible = useGeneralChatVisible();
 
   // Global search state (issue #515 / PRODUCT-ENH-11) — submitting routes to
-  // the /search results page, which owns the unified API call.
+  // the /search results page, which owns the unified API call and the type
+  // filters (issue #1258: one field, no shell-side type state).
   const [globalQuery, setGlobalQuery] = useState("");
-  const [globalSearchTypes, setGlobalSearchTypes] = useState<Record<GlobalSearchTypeId, boolean>>(
-    () => ({ ...DEFAULT_GLOBAL_SEARCH_TYPES })
-  );
 
   const submitGlobalSearch = () => {
     const query = globalQuery.trim();
-    if (!query) return;
-    const activeTypes = GLOBAL_SEARCH_TYPE_OPTIONS.filter(
-      (option) => globalSearchTypes[option.id]
-    ).map((option) => option.id);
-    const search = new URLSearchParams({ q: query });
-    // Omit `types` when every entity kind is selected — the backend default
-    // for an absent parameter is "search everything".
-    if (activeTypes.length > 0 && activeTypes.length < GLOBAL_SEARCH_TYPE_OPTIONS.length) {
-      search.set("types", activeTypes.join(","));
-    }
-    navigate({ pathname: "/search", search: search.toString() });
+    navigate({
+      pathname: "/search",
+      search: query ? new URLSearchParams({ q: query }).toString() : "",
+    });
   };
 
   const [isExpanded, setIsExpanded] = useState(() => {
@@ -298,33 +269,6 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
                 aria-label="Search across everything"
                 className="flex h-8 w-full min-w-0 rounded-sm border border-border bg-background px-2.5 text-xs text-foreground transition-colors placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
               />
-              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5">
-                {GLOBAL_SEARCH_TYPE_OPTIONS.map((option) => (
-                  <div
-                    key={option.id}
-                    className="flex items-center gap-1.5 rounded-sm px-1 py-0.5 min-w-0"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={globalSearchTypes[option.id]}
-                      onChange={(e) =>
-                        setGlobalSearchTypes((prev) => ({
-                          ...prev,
-                          [option.id]: e.target.checked,
-                        }))
-                      }
-                      aria-label={option.a11y}
-                      className="size-3.5 shrink-0 accent-primary"
-                    />
-                    <span
-                      className="text-[11px] text-muted-foreground truncate select-none"
-                      aria-hidden="true"
-                    >
-                      {option.short}
-                    </span>
-                  </div>
-                ))}
-              </div>
             </div>
           ) : (
             <div className="pt-2 pb-1 flex justify-center">

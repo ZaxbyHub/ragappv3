@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { MessageSquare, FileText, Brain, MoreHorizontal, Database, Settings, Users, User, Building2, UserCog, BookOpen, BookCheck, Library, LogOut, PenLine } from "lucide-react";
+import { MessageSquare, FileText, Brain, MoreHorizontal, Database, Settings, Users, User, Building2, UserCog, BookOpen, BookCheck, Library, LogOut, PenLine, Search as SearchIcon } from "lucide-react";
 import {
   Sheet,
   SheetContent,
@@ -11,7 +11,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { captureAuthOwner, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, NavLink } from "react-router-dom";
 import type { NavItemId } from "./navigationTypes";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
 import { DRAFT_ROOM_NAV_LABEL } from "@/components/draft-room/labels";
@@ -167,6 +167,25 @@ export function MobileBottomNav({ activeItem, onItemSelect }: MobileBottomNavPro
             </SheetHeader>
 
             <div className="grid flex-1 grid-cols-2 content-start gap-3 overflow-y-auto">
+              {/* Issue #1258: /search has no NavItemId (#779), so this entry
+                  is a plain NavLink rendered outside moreNavItems. */}
+              <NavLink
+                to="/search"
+                onClick={() => setMoreOpen(false)}
+                className={cn(
+                  "flex flex-col items-center gap-3 p-4 rounded-xl border border-border transition-all duration-200",
+                  "hover:bg-secondary focus:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                )}
+                aria-label="Search"
+              >
+                <SearchIcon
+                  className="w-6 h-6 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <span className="text-sm font-medium transition-colors text-foreground">
+                  Search
+                </span>
+              </NavLink>
               {moreNavItems
                 .filter((item) => (!item.adminOnly || isAdmin) && (!item.capabilityGated || draftRoomVisible) && (item.id !== "generalChat" || generalChatVisible))
                 .map((item) => {

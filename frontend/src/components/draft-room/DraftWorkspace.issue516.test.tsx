@@ -1010,9 +1010,9 @@ describe("DraftWorkspace (issue #516)", () => {
 
       // …and the artifact rendered for the research stage is the FAILED
       // job's stage (job 12 with its error), not the old job's.
-      const activePanel = document.querySelector(
-        '[role="tabpanel"][data-state="active"]',
-      ) as HTMLElement;
+      // AMEND (issue #1258): the "Draft sections" tab bar is gone; the
+      // active step renders as a region named "<label> step" instead.
+      const activePanel = screen.getByRole("region", { name: "Research step" });
       const artifact = within(activePanel).getByTestId("stage-artifact");
       expect(artifact).toHaveTextContent("stage:research");
       expect(artifact).toHaveTextContent("job:12");

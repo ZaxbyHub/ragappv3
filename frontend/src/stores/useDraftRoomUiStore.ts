@@ -15,9 +15,11 @@ export type WorkspaceTab =
   | "research"
   | "outline"
   | "draft"
+  | "lint"
   | "copy"
   | "standards"
-  | "fact";
+  | "fact"
+  | "assemble";
 
 export type EditorTab = "editor" | "preview" | "compare";
 
@@ -33,6 +35,10 @@ interface DraftRoomUiState {
   sourcesSheetOpen: boolean;
   inspectorOpen: boolean;
   draftText: Record<number, string>;
+  /** Inspector column width in px (issue #1258). Session memory only:
+   *  survives `resetForDraft`, deliberately excluded from
+   *  DEFAULT_SELECTION_STATE. */
+  inspectorWidth: number;
   findingSeverityFilter: string | null;
   findingStatusFilter: string | null;
   claimStatusFilter: string | null;
@@ -48,6 +54,7 @@ interface DraftRoomUiState {
   setFindingSeverityFilter(v: string | null): void;
   setFindingStatusFilter(v: string | null): void;
   setClaimStatusFilter(v: string | null): void;
+  setInspectorWidth(width: number): void;
   resetForDraft(draftId: number): void;
   /**
    * Identity-boundary reset (issue #1032): `draftText` is user-authored
@@ -79,6 +86,7 @@ const DEFAULT_SELECTION_STATE = {
 export const useDraftRoomUiStore = create<DraftRoomUiState>((set) => ({
   ...DEFAULT_SELECTION_STATE,
   draftText: {},
+  inspectorWidth: 360,
   setWorkspaceTab: (t) => set({ workspaceTab: t }),
   setEditorTab: (t) => set({ editorTab: t }),
   setInspectorTab: (t) => set({ inspectorTab: t }),
@@ -99,6 +107,7 @@ export const useDraftRoomUiStore = create<DraftRoomUiState>((set) => ({
   setFindingSeverityFilter: (v) => set({ findingSeverityFilter: v }),
   setFindingStatusFilter: (v) => set({ findingStatusFilter: v }),
   setClaimStatusFilter: (v) => set({ claimStatusFilter: v }),
+  setInspectorWidth: (width) => set({ inspectorWidth: width }),
   resetForDraft: () => set({ ...DEFAULT_SELECTION_STATE }),
   resetForIdentitySwitch: () => set({ draftText: {} }),
 }));
