@@ -6,13 +6,14 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .research import (
     DonsetchConfigurationChanged,
@@ -61,6 +62,23 @@ class Job(Destination):
     deep: bool
     freshness_required: bool = False
     as_of: str | None = Field(default=None, max_length=80)
+    since: str | None = Field(default=None, max_length=80)
+
+    @field_validator("since")
+    @classmethod
+    def validate_since(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except (TypeError, ValueError):
+            raise ValueError("since must be an ISO datetime") from None
+        if "T" not in value and "t" not in value:
+            raise ValueError("since must be an ISO datetime")
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc).isoformat()
+        return parsed.isoformat()
 
 
 async def _read_private_config() -> PrivateConfig | None:
@@ -201,6 +219,7 @@ async def _events(job: Job, config: PrivateConfig, *, embedded: bool) -> AsyncIt
                 deep=job.deep,
                 freshness_required=job.freshness_required,
                 as_of=job.as_of,
+                since=job.since,
             ):
                 passage = event.get("passage")
                 if isinstance(passage, str):
@@ -217,6 +236,8 @@ async def _events(job: Job, config: PrivateConfig, *, embedded: bool) -> AsyncIt
         yield b'{"type":"warning","text":"Research configuration changed; research stopped."}\n'
     except TimeoutError:
         yield b'{"type":"warning","text":"Research timed out. Evidence may be incomplete."}\n'
+    except DonsetchError:
+        yield b'{"type":"warning","text":"Research window is invalid or unavailable."}\n'
 
 
 @app.post("/ready")

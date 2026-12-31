@@ -70,6 +70,7 @@ def _parse(line: bytes) -> dict:
         raise ValueError("invalid fields")
     if request["op"] not in (
         "plan",
+        "auto_plan",
         "verify",
         "answer",
         "claims",
@@ -184,14 +185,14 @@ async def _generate(request, writer, digest):
         # Reasoning tokens share the answer budget. Leave room for a visible
         # cited answer while respecting smaller limits set in Models.
         op = request["op"]
-        limit = 2048 if op in ("plan", "verify") else 8192
+        limit = 2048 if op in ("plan", "auto_plan", "verify") else 8192
         if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
             limit = min(limit, configured)
-        if op in ("plan", "verify"):
-            # Both short operations use the same approved local model. Reserve
-            # a single reasoning-starvation retry for planning. The verifier
-            # owns one bounded recheck of undecided claims at the caller.
-            budget = min(limit, 600)
+        if op in ("plan", "auto_plan", "verify"):
+            # Auto owns the one recheck across the entire turn. Start with its
+            # complete planning budget so a broker retry cannot multiply calls.
+            # Only a standalone Deep preview may retry an invisible completion.
+            budget = limit if op == "auto_plan" else min(limit, 600)
             while True:
                 metrics = {}
                 try:
@@ -210,6 +211,8 @@ async def _generate(request, writer, digest):
                     break
                 budget = limit
             if reason in TRUNCATION_FINISH_REASONS:
+                if op in ("plan", "auto_plan"):
+                    raise _PlanLimitReached("truncated plan")
                 raise ValueError(f"truncated {op}")
             await _text(writer, text, digest)
         else:
@@ -238,6 +241,10 @@ async def _generate(request, writer, digest):
         await _send(writer, {"done": True})
     finally:
         await asyncio.wait_for(client.close(), 5)
+
+
+class _PlanLimitReached(ValueError):
+    """Local planning exhausted the configured model's completion budget."""
 
 
 async def _admitted_generation(request, writer, digest):
@@ -294,12 +301,13 @@ async def handle_inference(reader, writer):
             for child in (generation, watch):
                 child.cancel()
             await asyncio.gather(generation, watch, return_exceptions=True)
-    except Exception:
+    except Exception as exc:
         with suppress(Exception):
             # Provider PermissionError is not proof of revocation. Conversely,
             # provider cleanup can mask an earlier failed grant check.
             revoked = digest is not None and resolve_grant(digest) is None
-            await _send(writer, {"error": "unauthorized" if revoked else "unavailable"})
+            failure = "plan_limit" if isinstance(exc, _PlanLimitReached) else "unavailable"
+            await _send(writer, {"error": "unauthorized" if revoked else failure})
     finally:
         if reserved:
             _active[digest] -= 1

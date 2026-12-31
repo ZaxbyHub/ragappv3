@@ -1,0 +1,356 @@
+"""Control tests for relative and explicit research time windows."""
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from general_chat import research, temporal
+from general_chat.worker import Job
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("show me events from the last several months", "2024-02-29T00:00:00-08:00"),
+        ("several months of events", "2024-02-29T00:00:00-08:00"),
+        ("a couple months of events", "2024-06-30T00:00:00-07:00"),
+        ("past two months", "2024-06-30T00:00:00-07:00"),
+        ("last couple of weeks", "2024-08-17T00:00:00-07:00"),
+        ("last day, actually the last twelve days", "2024-08-19T00:00:00-07:00"),
+        ("a few weeks of reporting", "2024-08-10T00:00:00-07:00"),
+        ("last 6 months, actually last 2 months", "2024-06-30T00:00:00-07:00"),
+        ("show me events from a few months", "2024-05-31T00:00:00-07:00"),
+    ],
+)
+def test_research_clock_resolves_month_windows_in_user_zone(message, expected):
+    clock = temporal.research_clock(
+        "America/Los_Angeles",
+        message,
+        observed=datetime(2024, 8, 31, 15, 0, tzinfo=ZoneInfo("UTC")),
+    )
+
+    assert clock.requested_since == datetime.fromisoformat(expected)
+    assert clock.requested_until is None
+
+
+@pytest.mark.parametrize("question", [
+    "How do I get the last day of the month in Python?",
+    "How can I calculate the last 3 days of the month?",
+    "Calculate the previous day's date.",
+    "Find the previous day’s timestamp in the logs.",
+])
+def test_calendar_arithmetic_is_not_a_research_window(question):
+    clock = temporal.research_clock("UTC", question)
+    assert clock.requested_since is None
+
+
+def test_research_clock_keeps_explicit_until_with_since_window():
+    clock = temporal.research_clock(
+        "America/Los_Angeles",
+        "Show me events from the last several months through 2024-08-15",
+        "2024-08-31T15:00:00+00:00",
+        observed=datetime(2024, 8, 31, 15, 0, tzinfo=ZoneInfo("UTC")),
+    )
+
+    zone = ZoneInfo("America/Los_Angeles")
+    assert clock.requested_since == datetime(2024, 2, 15, tzinfo=zone)
+    assert clock.requested_until == datetime(2024, 8, 15, 23, 59, 59, 999999, tzinfo=zone)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("last 2 weeks", "2024-08-17T00:00:00-07:00"),
+        ("últimos meses", "2024-02-29T00:00:00-08:00"),
+        ("past 1 year", "2023-08-31T00:00:00-07:00"),
+    ],
+)
+def test_research_clock_handles_numeric_and_spanish_relative_windows(message, expected):
+    clock = temporal.research_clock(
+        "America/Los_Angeles",
+        message,
+        observed=datetime(2024, 8, 31, 15, 0, tzinfo=ZoneInfo("UTC")),
+    )
+
+    assert clock.requested_since == datetime.fromisoformat(expected)
+
+
+@pytest.mark.parametrize("when", [
+    "for the next few days", "in a few days", "in several weeks", "within a few days",
+    "a few days from now", "for the few days ahead", "several weeks later", "a few days out",
+])
+def test_future_window_does_not_set_a_historical_cutoff(when):
+    clock = temporal.research_clock(
+        "UTC",
+        f"What is the weather forecast {when}?",
+        observed=datetime(2024, 8, 31, 15, 0, tzinfo=ZoneInfo("UTC")),
+    )
+
+    assert clock.requested_since is None
+    assert clock.requested_until is None
+    assert "forecast window" in clock.prompt_context().lower()
+
+
+def test_research_clock_anchors_since_to_historical_until_and_keeps_server_ceiling():
+    clock = temporal.research_clock(
+        "America/Los_Angeles",
+        "last several months through 2024-02-15",
+        "2024-02-15",
+        observed=datetime(2024, 8, 31, 15, 0, tzinfo=ZoneInfo("UTC")),
+    )
+
+    assert clock.requested_since == datetime(2023, 8, 15, tzinfo=ZoneInfo("America/Los_Angeles"))
+    assert clock.requested_until.date().isoformat() == "2024-02-15"
+    assert clock.evidence_until.date().isoformat() == "2024-02-15"
+
+
+def test_numeric_window_respects_calendar_bounds_and_ignores_unbounded_counts():
+    clock = temporal.research_clock("UTC", "last " + "9" * 5000 + " months")
+    assert clock.requested_since is None
+    earliest = temporal.research_clock("UTC", "last 4 weeks through 0001-01-02")
+    assert earliest.requested_since.date().isoformat() == "0001-01-01"
+    earliest = temporal.research_clock("UTC", "last 2 years through 0001-01-02")
+    assert earliest.requested_since.date().isoformat() == "0001-01-01"
+
+
+def test_worker_job_accepts_optional_since_iso_datetime():
+    job = Job(
+        endpoint="https://donsetch.example/mcp",
+        queries=["recent climate event"],
+        deep=False,
+        since="2024-02-29T00:00:00-08:00",
+    )
+
+    assert job.since == "2024-02-29T00:00:00-08:00"
+    assert Job(
+        endpoint="https://donsetch.example/mcp",
+        queries=["recent climate event"],
+        deep=False,
+    ).since is None
+
+
+def test_worker_job_rejects_non_iso_since():
+    with pytest.raises(ValueError, match="ISO datetime"):
+        Job(
+            endpoint="https://donsetch.example/mcp",
+            queries=["recent climate event"],
+            deep=False,
+            since="not-a-date",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", [None, "2024-02-29T00:00:00-08:00"])
+async def test_research_transport_forwards_since_only_when_present(monkeypatch, since):
+    from general_chat import research_client
+
+    captured = {}
+
+    class _Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def aiter_bytes(self):
+            yield b'{"type":"warning","text":"done"}\n'
+
+    class _Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def stream(self, _method, _url, *, json):
+            captured.update(json)
+            return _Response()
+
+    monkeypatch.setattr(research_client.httpx, "AsyncClient", _Client)
+    events = [
+        event
+        async for event in research_client.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=["recent climate event"],
+            deep=False,
+            since=since,
+        )
+    ]
+
+    assert events == [{"type": "warning", "text": "done"}]
+    assert captured.get("since") == since
+    assert ("since" in captured) is (since is not None)
+
+
+@pytest.mark.asyncio
+async def test_public_research_rejects_future_since_before_search():
+    with pytest.raises(research.DonsetchError, match="after its observation cutoff"):
+        _ = [
+            event
+            async for event in research.run_public_research(
+                donsetch_url="https://donsetch.example/mcp",
+                queries=["future climate event"],
+                deep=False,
+                since="2099-01-01T00:00:00+00:00",
+                as_of="2024-08-31T15:00:00+00:00",
+            )
+        ]
+
+
+class _FakeDonsetch:
+    """Small in-process stand-in for the public Donsetch search/fetch pair."""
+
+    searches = []
+    fetches = []
+    pages_by_url = {}
+
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def search(self, query):
+        self.searches.append(query)
+        pages = [candidate for candidate, _page in self.pages_by_url.values()]
+        start = (len(self.searches) - 1) * 4
+        return pages[start:start + 4] if len(pages) > 4 else pages
+
+    async def fetch(self, url, *, focus=""):
+        self.fetches.append(url)
+        return self.pages_by_url[url][1]
+
+
+async def _run_with_pages(monkeypatch, pages, *, since, as_of="2024-08-31T15:00:00+00:00"):
+    _FakeDonsetch.searches = []
+    _FakeDonsetch.fetches = []
+    _FakeDonsetch.pages_by_url = {candidate.url: (candidate, page) for candidate, page in pages}
+    monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
+    return [
+        event
+        async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=["climate event report"],
+            deep=False,
+            freshness_required=True,
+            since=since,
+            as_of=as_of,
+        )
+    ]
+
+
+def test_current_overview_does_not_treat_republished_old_news_as_recent():
+    candidate = research.SearchCandidate("Report", "https://example.org/report")
+    page = research.FetchedPage(
+        candidate.title, candidate.url, "Historical event.",
+        published_at="2024-08-29", updated_at="2024-08-30", event_date="2020-07-12",
+    )
+    assert not research._has_recent_publication([(candidate, page)], "2024-08-31T01:00:00Z")
+
+
+def test_window_keeps_both_local_dates_when_offsets_change():
+    start = "2024-02-29T00:00:00-08:00"
+    end = "2024-08-31T00:15:00-07:00"
+    candidate = research.SearchCandidate("Report", "https://example.org/report")
+    page = research.FetchedPage(candidate.title, candidate.url, "Report.", event_date="2024-08-31")
+
+    assert research._has_window_evidence([(candidate, page)], start, end)
+    assert research._window_query("topic", start, end).endswith("2024-02-29 through 2024-08-31")
+    later = research.FetchedPage(
+        candidate.title, candidate.url, "Report.", event_date="2024-08-31T07:16:00Z",
+    )
+    assert not research._has_window_evidence([(candidate, later)], start, end)
+
+
+@pytest.mark.asyncio
+async def test_edited_page_about_old_event_does_not_satisfy_since_window(monkeypatch):
+    candidate = research.SearchCandidate("Climate event report", "https://news.example/old-event")
+    page = research.FetchedPage(
+        "Climate event report",
+        candidate.url,
+        "A substantial report about the event and its effects. " * 8,
+        published_at="2024-08-25T10:00:00+00:00",
+        updated_at="2024-08-30T10:00:00+00:00",
+        event_date="2023-12-15",
+    )
+
+    events = await _run_with_pages(
+        monkeypatch,
+        [(candidate, page)],
+        since="2024-02-29T00:00:00-08:00",
+    )
+
+    assert any(event["type"] == "source" for event in events)  # useful background remains available
+    assert len(_FakeDonsetch.searches) > 1  # the recent edit did not satisfy the event window
+
+
+@pytest.mark.asyncio
+async def test_recent_event_in_since_window_stops_stale_followup_searches(monkeypatch):
+    candidate = research.SearchCandidate("Climate event report", "https://news.example/recent-event")
+    page = research.FetchedPage(
+        "Climate event report",
+        candidate.url,
+        "A substantial report about the event and its effects. " * 8,
+        published_at="2024-03-01T10:00:00+00:00",
+        updated_at="2024-03-02T10:00:00+00:00",
+        event_date="2024-08-20",
+    )
+
+    events = await _run_with_pages(
+        monkeypatch,
+        [(candidate, page)],
+        since="2024-02-29T00:00:00-08:00",
+    )
+
+    assert any(event["type"] == "source" for event in events)
+    assert len(_FakeDonsetch.searches) == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_research_keeps_six_search_and_twelve_fetch_limits(monkeypatch):
+    candidates_and_pages = []
+    for index in range(24):
+        candidate = research.SearchCandidate(
+            f"Climate event report {index}", f"https://news{index}.example/report"
+        )
+        page = research.FetchedPage(
+            candidate.title,
+            candidate.url,
+            f"Report number {index} about a climate event and its effects. " * 8,
+            published_at="2024-03-01T10:00:00+00:00",
+            event_date="2024-08-20",
+        )
+        candidates_and_pages.append((candidate, page))
+
+    _FakeDonsetch.searches = []
+    _FakeDonsetch.fetches = []
+    _FakeDonsetch.pages_by_url = {
+        candidate.url: (candidate, page) for candidate, page in candidates_and_pages
+    }
+    monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
+    events = [
+        event
+        async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=[f"climate event report facet {index}" for index in range(6)],
+            deep=False,
+            freshness_required=True,
+            since="2024-02-29T00:00:00-08:00",
+            as_of="2024-08-31T15:00:00+00:00",
+        )
+    ]
+
+    assert 1 <= len(_FakeDonsetch.searches) <= 6
+    assert 1 <= len(_FakeDonsetch.fetches) <= 12
+    assert 1 <= sum(event["type"] == "source" for event in events) <= 12

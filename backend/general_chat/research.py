@@ -139,22 +139,6 @@ def _content_digest(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _research_date(value: str | None) -> date | None:
-    if not value:
-        return None
-    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        try:
-            return datetime.fromisoformat(value[:10]).date()
-        except ValueError:
-            return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc)
-    return parsed.date()
-
-
 def _observation(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -190,15 +174,43 @@ def _dated_query(topic: str, cutoff: datetime | None, days: int) -> str:
     return _refine(topic, f"official updates {start.isoformat()} to {day.isoformat()}")
 
 
-def _has_recent_publication(pages: list[tuple[SearchCandidate, FetchedPage]], as_of: str | None) -> bool:
-    observed = (_observation(as_of) or datetime.now(timezone.utc)).date()
-    cutoff = date.fromordinal(max(1, observed.toordinal() - 7))
-    for _, page in pages:
-        dates = [_research_date(page.published_at), _research_date(page.updated_at)]
-        if any(value is not None and cutoff <= value <= observed for value in dates):
-            return True
-    return False
+def _page_in_interval(page: FetchedPage, start: datetime, end: datetime) -> bool:
+    """A recent revision cannot make a dated historical event current."""
+    value = page.event_date or page.published_at
+    if not value:
+        return False
+    try:
+        observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        return False
+    if observed.tzinfo is None:
+        # A calendar date carries no offset. Each end of the user's window
+        # keeps its own date, even when the UTC offset changed at DST.
+        return start.date() <= observed.date() <= end.date()
+    return start <= observed <= end
 
+
+def _has_recent_publication(pages: list[tuple[SearchCandidate, FetchedPage]], as_of: str | None) -> bool:
+    end = _observation(as_of) or datetime.now(timezone.utc)
+    start_day = date.fromordinal(max(1, end.date().toordinal() - 7))
+    start = datetime.combine(start_day, datetime.min.time(), tzinfo=end.tzinfo)
+    return any(_page_in_interval(page, start, end) for _, page in pages)
+
+
+def _has_window_evidence(
+    pages: list[tuple[SearchCandidate, FetchedPage]], since: str, as_of: str | None
+) -> bool:
+    start = _observation(since)
+    end = _observation(as_of) or datetime.now(timezone.utc)
+    if start is None or start > end:
+        return False
+    return any(_page_in_interval(page, start, end) for _, page in pages)
+
+
+def _window_query(topic: str, since: str, as_of: str | None) -> str:
+    end = _observation(as_of) or datetime.now(timezone.utc)
+    start = _observation(since) or end
+    return _refine(topic, f"events from {start.date().isoformat()} through {end.date().isoformat()}")
 
 def _mcp_endpoint(value: str) -> str:
     if not isinstance(value, str) or value != value.strip():
@@ -1091,6 +1103,7 @@ async def run_public_research(
     config_guard: Callable[[], Awaitable[None]] | None = None,
     freshness_required: bool = False,
     as_of: str | None = None,
+    since: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run public search with only query strings and Donsetch evidence.
 
@@ -1107,6 +1120,18 @@ async def run_public_research(
         yield {"type": "warning", "text": "No safe research query was available."}
         return
 
+    server_now = datetime.now(timezone.utc)
+    requested_until = _observation(as_of)
+    cutoff = min(requested_until, server_now) if requested_until is not None else server_now
+    evidence_until = cutoff.isoformat(timespec="seconds")
+
+    if since is not None:
+        requested_start = _observation(since)
+        if requested_start is None:
+            raise DonsetchError("Research start date is invalid")
+        if requested_start > cutoff:
+            raise DonsetchError("Research start date is after its observation cutoff")
+
     planned: list[str] = []
     for query in normalized:
         if query.casefold() not in {q.casefold() for q in planned}:
@@ -1116,8 +1141,6 @@ async def run_public_research(
     attempted: set[str] = set()
     seen_final: set[str] = set()
     failed = excluded = False
-    cutoff = _observation(as_of)
-
     def source_event(page: FetchedPage) -> dict[str, Any]:
         digest = page.content_digest or _content_digest(page.text)
         return {
@@ -1174,6 +1197,10 @@ async def run_public_research(
             if cutoff and any(_after_cutoff(value, cutoff) for value in (page.published_at, page.updated_at)):
                 excluded = True
                 continue
+            if _after_cutoff(page.event_date, cutoff):
+                # A future event cannot support a claim about what has happened.
+                excluded = True
+                continue
             pages.append((candidate, page))
             yield source_event(page)
 
@@ -1188,22 +1215,24 @@ async def run_public_research(
                 followups = [*planned[8:], *_deep_followup_queries(initial, pages)]
                 async for event in round_trip(client, followups, read_budget):
                     yield event
-            else:
-                # A planned second facet is a distinct request. If dates
-                # are weak, add a materially different time-bounded search.
-                stale = freshness_required and not _has_recent_publication(pages, as_of)
-                second = planned[1:2]
-                if stale:
-                    second.extend(planned[2:3] or [_dated_query(initial[0], cutoff, 7)])
-                async for event in round_trip(client, second, 3):
-                    yield event
-                if freshness_required and not _has_recent_publication(pages, as_of):
-                    # Only executed queries enter searched. Reuse untried
-                    # public facets before widening to a month of background.
-                    third = [*planned[2:], _dated_query(initial[0], cutoff, 30),
-                             _refine(initial[0], "independent reporting")]
-                    async for event in round_trip(client, third, read_budget):
+            elif since is not None:
+                if not _has_window_evidence(pages, since, evidence_until):
+                    # This follow-up is built from the user's query and the
+                    # trusted interval only; fetched page text stays evidence.
+                    targeted = _window_query(initial[0], since, evidence_until)
+                    async for event in round_trip(client, [targeted], 3):
                         yield event
+            else:
+                # Choose all follow-up facets once. The first five reads can
+                # trigger one bounded retry, never a new decision per failure.
+                stale = freshness_required and not _has_recent_publication(pages, evidence_until)
+                followups = planned[1:] if stale else planned[1:2]
+                if stale and len(followups) < 2:
+                    followups.append(_dated_query(initial[0], cutoff, 7))
+                if stale and len(followups) < 2:
+                    followups.append(_refine(initial[0], "independent reporting"))
+                async for event in round_trip(client, followups, read_budget if stale else 3):
+                    yield event
     except DonsetchConfigurationChanged:
         raise
     except DonsetchError:
@@ -1212,10 +1241,12 @@ async def run_public_research(
 
     if not pages:
         yield {"type": "warning", "text": (
-            "The available pages were published or updated after the requested cutoff."
+            "The available pages were outside the requested interval or after its cutoff."
             if excluded else "No usable public source passages were returned."
         )}
-    elif freshness_required and not _has_recent_publication(pages, as_of):
+    elif since is not None and not _has_window_evidence(pages, since, evidence_until):
+        yield {"type": "warning", "text": "I found useful background but could not confirm an event inside the requested window."}
+    elif since is None and freshness_required and not _has_recent_publication(pages, evidence_until):
         yield {"type": "warning", "text": "I found background but could not confirm a recent update."}
     elif failed:
         yield {"type": "warning", "text": "Some public searches or reads failed; the evidence may have gaps."}

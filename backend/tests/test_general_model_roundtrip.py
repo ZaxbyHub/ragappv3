@@ -42,7 +42,7 @@ def provider(monkeypatch):
     def respond(request):
         body = json.loads(request.content)
         calls.append((request.url.host, request.headers.get("authorization"), body))
-        if "Webb fixture" in body["messages"][-1]["content"]:
+        if any("When did Webb launch?" in item["content"] for item in body["messages"]):
             if not body["stream"]:
                 starved = body["max_tokens"] < 1024
                 return httpx.Response(200, json={"choices": [{
@@ -234,13 +234,15 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
         }
     ]
     expected = 8192 if model == "Thinking" else 4096
-    assert [body["max_tokens"] for _, _, body in provider] == [600, 2048, expected]
+    assert [body["max_tokens"] for _, _, body in provider] == [2048, expected]
     assert all("response_format" not in body for _, _, body in provider[:-1])
     assert provider[-1][2]["response_format"] == PUBLIC_CLAIMS_FORMAT
+    for _, _, body in provider[:-1]:
+        assert "Webb fixture" not in str(body["messages"])
+    assert "Webb fixture" in str(provider[-1][2]["messages"])
     for _, _, body in provider:
-        assert "Webb fixture" in str(body["messages"])
         assert "PRIVATE_CANARY" not in str(body["messages"])
         assert "launched in 2021" in str(body["messages"])
-    assert "op=plan max_tokens=600 finish_reason=length visible=False" in caplog.text
+    assert "op=auto_plan max_tokens=2048 finish_reason=stop visible=True" in caplog.text
     assert f"op=public_claims max_tokens={expected} finish_reason=stop visible=True" in caplog.text
     assert "PRIVATE_CANARY" not in caplog.text

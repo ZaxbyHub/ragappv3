@@ -332,7 +332,7 @@ def test_planner_policy_overrides_and_empty_environment(monkeypatch):
     }
 
 
-def test_truncated_plan_is_unavailable(monkeypatch):
+def test_truncated_plan_has_an_explicit_limit_error(monkeypatch):
     class Client:
         max_tokens = None
 
@@ -351,7 +351,7 @@ def test_truncated_plan_is_unavailable(monkeypatch):
     monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
     monkeypatch.setattr(inference, "create_thinking_client", Client)
     monkeypatch.setattr(inference, "no_think_call_kwargs", lambda _: {})
-    assert asyncio.run(invoke(request("plan"))) == [{"error": "unavailable"}]
+    assert asyncio.run(invoke(request("plan"))) == [{"error": "plan_limit"}]
 
 
 @pytest.mark.parametrize("capacity,valid,budgets", [
@@ -379,8 +379,33 @@ def test_empty_plan_retry_respects_grant_and_budget(monkeypatch, capacity, valid
     monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "") if valid or not calls else None)
     monkeypatch.setattr(inference, "create_thinking_client", Client)
     result = asyncio.run(invoke(request("plan")))
-    assert result == [{"error": "unavailable" if valid else "unauthorized"}]
+    assert result == [{"error": "plan_limit" if valid else "unauthorized"}]
     assert calls == budgets
+
+
+def test_auto_plan_cannot_spend_a_second_attempt_inside_the_broker(monkeypatch):
+    budgets = []
+
+    class Client:
+        max_tokens = 8192
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion(self, messages, **kwargs):
+            budgets.append(kwargs["max_tokens"])
+            kwargs["metrics_sink"]["finish_reason"] = "length"
+            return ""
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", ""))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    assert asyncio.run(invoke(request("auto_plan"))) == [{"error": "plan_limit"}]
+    assert budgets == [2048]
 
 
 def test_truncated_answer_diagnostics_exclude_provider_text(monkeypatch, caplog):

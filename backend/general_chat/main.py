@@ -30,9 +30,13 @@ from .context import (
     saved_store,
     web_preference,
 )
-from .engine import make_plan, run_turn
+from .engine import InvalidPlan, NoPublicQuery, make_plan, preview_plan, run_turn
 from .files import MAX_FILE_BYTES, MAX_FILES_PER_THREAD, save_attachment
-from .inference_client import InferenceUnauthorized, InferenceUnavailable
+from .inference_client import (
+    InferenceUnauthorized,
+    InferenceUnavailable,
+    PlanLimitReached,
+)
 from .media_router import router as media_router
 from .project_store import (
     MAX_BYTES,
@@ -421,7 +425,7 @@ async def plan_thread(
     body: PlanRequest,
     request: Request,
     owner: str = Depends(current_user),
-) -> dict[str, str]:
+) -> dict[str, Any]:
     message = _nonblank_message(body.message)
     model = await _validated_request_model(body.model)
     grant_digest = _grant_digest(request)
@@ -441,11 +445,12 @@ async def plan_thread(
             attach_project, store, owner, thread, body.project_revision, body.selected_paths,
         )
         body.append_selection(context, project_id)
-        return await make_plan(
+        files = [*thread["_file_context"], *context]
+        result = await make_plan(
             deep=True,
             message=message,
             history=thread["messages"],
-            files=[*thread["_file_context"], *context],
+            files=files,
             project_name=project_name,
             model=model,
             model_url=settings.model_url,
@@ -453,6 +458,7 @@ async def plan_thread(
             timezone=body.timezone,
             as_of=body.as_of,
         )
+        return preview_plan(result, message, thread["messages"], files, project_name)
 
     async with _active_turns_lock:
         if key in _active_turns or key in _deleting or (owner, project_id) in _deleting_projects:
@@ -466,9 +472,15 @@ async def plan_thread(
         plan = await task
         if session.cancelled:
             raise HTTPException(409, "Plan cancelled")
-        return {"plan": str(plan)}
+        return plan
     except InferenceUnauthorized as exc:
         raise HTTPException(status_code=401, detail="Reopen General Chat from Meridian") from exc
+    except PlanLimitReached as exc:
+        raise HTTPException(502, "The research planner reached its response limit. Try a shorter request.") from exc
+    except NoPublicQuery as exc:
+        raise HTTPException(422, "Name a public topic to research without private details.") from exc
+    except InvalidPlan as exc:
+        raise HTTPException(502, "The planner did not return a usable research plan.") from exc
     except (ValueError, httpx.HTTPError) as exc:
         raise HTTPException(502, "The planner could not complete the plan") from exc
     except asyncio.CancelledError:
@@ -609,6 +621,19 @@ async def _turn_events(
                 return
             if event_type in {"progress", "warning"}:
                 yield emit({"type": event_type, "text": text[:2_000]})
+            elif event_type == "research_status":
+                status = {
+                    "type": "research_status", "code": str(raw.get("code", ""))[:40],
+                    "text": text[:500], "retryable": raw.get("retryable") is True,
+                }
+                for field in ("changed", "dropped"):
+                    count = raw.get(field)
+                    if type(count) is int and 0 <= count <= 100_000:
+                        status[field] = count
+                for field in ("since", "until"):
+                    if isinstance(raw.get(field), str):
+                        status[field] = raw[field][:10]
+                yield emit(status)
             elif event_type == "query":
                 if len(queries) >= 24:
                     continue

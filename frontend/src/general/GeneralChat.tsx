@@ -29,6 +29,7 @@ import type {
   GeneralFile,
   GeneralMessage,
   GeneralMode,
+  GeneralPlanScreening,
   GeneralSource,
   GeneralThread,
   GeneralThreadDetails,
@@ -50,6 +51,9 @@ interface ChatMessage extends GeneralMessage {
   status?: 'streaming' | 'complete' | 'stopped' | 'error'
   warnings?: string[]
   failureMessage?: string
+  researchStatus?: Extract<GeneralTurnEvent, { type: 'research_status' }>
+  recoveryText?: string
+  recoveryUsed?: boolean
 }
 
 interface PendingPlan {
@@ -57,6 +61,7 @@ interface PendingPlan {
   message: string
   model: string
   plan: string
+  screening?: GeneralPlanScreening
   context?: ChatContext
 }
 
@@ -221,6 +226,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [reconnecting, setReconnecting] = useState(false)
   const sessionExpiredRef = useRef(false)
   const streamController = useRef<AbortController | null>(null)
+  const publicTurn = useRef<AbortController | null>(null)
   const threadLoadSequence = useRef(0)
   const fileInput = useRef<HTMLInputElement | null>(null)
   const transcript = useRef<HTMLDivElement | null>(null)
@@ -388,7 +394,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const key = config?.preference_key ? `gc-web-off:${config.preference_key}` : null
     const changed = (event: StorageEvent) => {
       if (key && event.key === key && event.newValue === '1') {
-        streamController.current?.abort()
+        publicTurn.current?.abort()
         planController.current?.abort()
         setMode('off')
         setPendingPlan(null)
@@ -447,6 +453,8 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         setReconnecting(false)
         setConfig(toGeneralChatConfigView(next))
         if (next.web_off) {
+          publicTurn.current?.abort()
+          planController.current?.abort()
           setMode('off')
           setPendingPlan(null)
         }
@@ -747,7 +755,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   async function changeMode(next: GeneralMode) {
     if (!config || savingMode || ((sending || planning) && next !== 'off')) return
     if (next === 'off') {
-      streamController.current?.abort()
+      publicTurn.current?.abort()
       planController.current?.abort()
     }
     setPendingPlan(null)
@@ -826,9 +834,24 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       const context = transport ? chatContext() : undefined
       const result = transport ? await api.plan(id, message, model, controller.signal, context) : await api.plan(id, message, model)
       if (sessionExpiredRef.current || controller.signal.aborted) return
-      setPendingPlan({ threadId: id, message, model, plan: result.plan, context })
+      const plan = typeof result?.plan === 'string' ? result.plan.trim() : ''
+      if (/^research:\s*no$/i.test(plan)) {
+        setError('The planner found no public lookup to run. Add a public topic or choose Web off to answer locally.')
+        return
+      }
+      const screening = result?.screening
+      if (!plan || (screening && (
+        !isNonNegativeSafeInteger(screening.changed) ||
+        !isNonNegativeSafeInteger(screening.dropped)
+      ))) {
+        setError('No usable research plan was returned. Edit your question and try again; nothing was sent.')
+        return
+      }
+      setPendingPlan({ threadId: id, message, model, plan, ...(screening ? { screening } : {}), context })
     } catch (planError: unknown) {
-      if (!controller.signal.aborted) reportApiError(planError, 'A research plan could not be created.')
+      if (!controller.signal.aborted && planError instanceof GeneralChatApiError && (planError.status === 422 || planError.status === 502)) {
+        setError(`${errorMessage(planError, 'A research plan could not be created.')} Edit your question and retry the plan; no search was started.`)
+      } else if (!controller.signal.aborted) reportApiError(planError, 'A research plan could not be created.')
     } finally {
       if (planController.current === controller) planController.current = null
       setPlanning(false)
@@ -838,6 +861,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
 
   async function runTurn(id: string, message: string, turnMode: GeneralMode, plan?: string) {
     if (sessionExpiredRef.current || sending || planning || savingMode) return
+    if (turnMode === 'deep' && !plan?.trim()) {
+      setError('Add a research plan before starting research. Edit the plan or try planning again; nothing was sent.')
+      return
+    }
     if (!config?.web_available && turnMode !== 'off') {
       setError('Web research is unavailable right now. Choose Web off or try again later.')
       return
@@ -851,6 +878,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     setDraft('')
     const controller = new AbortController()
     streamController.current = controller
+    publicTurn.current = turnMode === 'off' ? null : controller
     restoreComposerFocus.current = true
     setResponseComplete(false)
     setSending(true)
@@ -892,7 +920,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
           }
           streamReportedError = true
         }
-        handleTurnEvent(id, answer.key, event)
+        handleTurnEvent(id, answer.key, event, message)
       })
       if (sessionExpiredRef.current) return
       setDetail((previous) => previous?.id === id
@@ -949,12 +977,13 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       if (!stopped) setError(failureMessage)
     } finally {
       if (streamController.current === controller) streamController.current = null
+      if (publicTurn.current === controller) publicTurn.current = null
       setSending(false)
       setProgress('')
     }
   }
 
-  function handleTurnEvent(id: string, key: string, event: GeneralTurnEvent) {
+  function handleTurnEvent(id: string, key: string, event: GeneralTurnEvent, originalMessage?: string) {
     if (event.type === 'progress') {
       setProgress(event.text)
       return
@@ -967,6 +996,13 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         return { ...current, sources: current.sources.some((item) => item.id === source.id) ? current.sources : [...current.sources, source] }
       }
       if (event.type === 'warning') return { ...current, warnings: [...(current.warnings ?? []), event.text] }
+      if (event.type === 'research_status') return {
+        ...current,
+        researchStatus: event,
+        ...(event.retryable && originalMessage && !current.recoveryUsed
+          ? { recoveryText: current.recoveryText ?? originalMessage }
+          : {}),
+      }
       if (event.type === 'error') return { ...current, status: 'error', failureMessage: event.text || 'The response could not be completed.' }
       if (event.type === 'done') return {
         ...current,
@@ -975,6 +1011,20 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       }
       return current
     }) : previous)
+  }
+
+  function restoreResearchQuestion(key: string, originalMessage: string) {
+    if (draft.trim() && draft.trim() !== originalMessage.trim()) {
+      setError('Your draft is still here. Copy or clear it before editing the earlier question.')
+      composer.current?.focus()
+      return
+    }
+    setError('')
+    setDraft(originalMessage)
+    setDetail((previous) => previous?.id === selectedId
+      ? updateAnswer(previous, key, (current) => ({ ...current, recoveryUsed: true }))
+      : previous)
+    requestAnimationFrame(() => composer.current?.focus())
   }
 
   function stopTurn() {
@@ -1213,6 +1263,20 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
                       {message.status === 'stopped' && <div className="gc-stopped-note" role="status" aria-live="polite">Response stopped.</div>}
                       {message.status === 'error' && <div className="gc-stopped-note" role="status" aria-live="polite">{message.failureMessage || 'The response ended early. You can try again.'}</div>}
                       {message.warnings?.map((warning, index) => <div className="gc-warning-note" key={`${warning}-${index}`}>{warning}</div>)}
+                      {message.researchStatus && <div className="gc-research-status" role="status" aria-live="polite">
+                        <p>{message.researchStatus.text || 'No web lookup was performed.'}</p>
+                        {(isNonNegativeSafeInteger(message.researchStatus.changed) || isNonNegativeSafeInteger(message.researchStatus.dropped)) && (
+                          <p className="gc-research-screening">Plan screening · {isNonNegativeSafeInteger(message.researchStatus.changed) ? `${message.researchStatus.changed} changed` : 'change count unavailable'} · {isNonNegativeSafeInteger(message.researchStatus.dropped) ? `${message.researchStatus.dropped} removed` : 'removal count unavailable'}. Removed text is not shown.</p>
+                        )}
+                        {(message.researchStatus.since || message.researchStatus.until) && (
+                          <p className="gc-research-window">Coverage window: {message.researchStatus.since || 'unknown'} – {message.researchStatus.until || 'now'}.</p>
+                        )}
+                        {message.researchStatus.retryable === true && message.recoveryText && !message.recoveryUsed && (
+                          <button className="gc-inline-button gc-research-recover" type="button" disabled={busy || !!pendingPlan} onClick={() => restoreResearchQuestion(message.key, message.recoveryText!)}>
+                            <PenLine size={12} /> Edit original question
+                          </button>
+                        )}
+                      </div>}
                       {message.queries.length > 0 && <details className="gc-research-activity">
                         <summary><span className="gc-activity-pulse" /> Research activity <span className="gc-activity-count">{message.queries.length} {message.queries.length === 1 ? 'query' : 'queries'}</span><ChevronDown size={14} className="gc-details-chevron" /></summary>
                         <div className="gc-query-list">{message.queries.map((query, index) => <div className="gc-query-row" key={`${query}-${index}`}><Search size={13} /><span>{query}</span></div>)}</div>
@@ -1276,7 +1340,10 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
               <section ref={planPanel} className="gc-plan-panel" aria-label="Research plan" tabIndex={-1}>
                 <div className="gc-plan-heading"><div className="gc-plan-icon"><Search size={16} /></div><div><strong>Review the research plan</strong><span>Edit the scope before the search begins.</span></div><button className="gc-icon-button" type="button" aria-label="Discard plan" onClick={() => setPendingPlan(null)}><X size={17} /></button></div>
                 <textarea aria-label="Edit research plan" value={pendingPlan.plan} onChange={(event) => setPendingPlan({ ...pendingPlan, plan: event.target.value })} rows={4} />
-                <div className="gc-plan-actions"><span>Only focused search queries leave this workspace.</span><button type="button" className="gc-plan-start" disabled={!config?.web_available} onClick={() => {
+                {pendingPlan.screening && <p className="gc-plan-screening" role="status" aria-live="polite">
+                  Plan screening · {pendingPlan.screening.changed} changed · {pendingPlan.screening.dropped} removed. Removed text is not shown.
+                </p>}
+                <div className="gc-plan-actions"><span>Only focused search queries leave this workspace.</span><button type="button" className="gc-plan-start" disabled={!config?.web_available || mode !== 'deep' || !pendingPlan.plan.trim()} onClick={() => {
                   void runTurn(pendingPlan.threadId, pendingPlan.message, 'deep', pendingPlan.plan)
                 }}><Search size={15} /> Start research</button></div>
               </section>
@@ -1411,4 +1478,8 @@ function errorName(error: unknown): string {
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0
 }

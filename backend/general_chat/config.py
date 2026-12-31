@@ -76,6 +76,9 @@ class Config:
         if name.strip()
     )
     private_terms: tuple[str, ...] = _private_terms_from_env()
+    auto_policy: str = _optional_choice(
+        "GENERAL_CHAT_AUTO_POLICY", {"search-first", "classic"}
+    ) or "search-first"
     endpoints: tuple[str, ...] = tuple(os.getenv("GENERAL_CHAT_MCP_ENDPOINTS", "").split(","))
     donsetch_url: str = ""
 

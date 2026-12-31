@@ -1,8 +1,4 @@
-"""Choose whole, pre-screened public proposals for an automatic lookup.
-
-The local planner can resolve a public reference. Matching words across the
-whole thread is not authority to combine names from unrelated parts of it.
-"""
+"""Match screened suggestions to one user-attested subject, independently of routing."""
 
 from __future__ import annotations
 
@@ -13,60 +9,268 @@ from datetime import datetime
 from .research import query_terms
 
 _WORD = re.compile(r"[^\W_]+")
-# Source types, dates and request verbs may refine a match but cannot establish
-# that two queries refer to the same subject.
-_REFINEMENTS = frozenset(
-    "latest current today recent new news public updates status official sources "
-    "documentation docs api release notes stable version effective date history".split()
+# Remove action and time modifiers, never substrings of topic words. In
+# particular, "web" in "web standards" names a subject.
+_SEARCH_ACTION = re.compile(
+    r"\b(?:(?:do|run|perform)\s+(?:a\s+)?)?web\s+search\b|"
+    r"\bsearch\s+(?:the\s+)?web\b|\b(?:on|en)\s+(?:the|la)\s+web\b|"
+    r"\b(?:you\s+have\s+)?access\s+to\b|\blook\s+(?:it|this|that|them)\s+up\b",
+    re.I,
 )
-_INSTRUCTIONS = frozenset(
-    "give tell me find search research verify check cite online look up attached file document".split()
+_MODIFIERS = frozenset("""
+    give tell me show find search research verify check cite online look up attached
+    attachment file files document uploaded supplied available update updates status
+    latest current currently today yesterday recent recently new news public official
+    information documentation docs api release notes stable version effective date
+    last past previous several few month months week weeks day days year years changed
+    changes more again access now sources term terms since until period lately
+    busca buscalo buscar en la el los las de del que ha ultimos ultimas meses mes
+    anos se cambiado cambios por favor
+""".split())
+_GENERIC = frozenset("relations relationship relationships ties topic issue question subject situation".split())
+_REFERS = re.compile(
+    r"\b(it|its|that|this|they|their|those|them|these|previous|same|again|"
+    r"what about|tell me more|look it up|buscalo|latest|current|as of|last|past)\b", re.I,
 )
-_REFERENCE = re.compile(r"\b(it|its|that|this|they|their|those|them|these|previous|same|again)\b", re.I)
+# Canonical spellings supplement initials derived from the actual user turn.
+# They confer no permission to add a country or otherwise change the topic.
+_ALIASES = (
+    (re.compile(r"\b(?:united states(?: of america)?|u\.\s*s(?:\.\s*a)?\.?|usa)\b", re.I), "US"),
+    (re.compile(r"\bunited kingdom\b", re.I), "UK"),
+    (re.compile(r"\beuropean union\b", re.I), "EU"),
+    (re.compile(r"\bunited nations\b", re.I), "UN"),
+    (re.compile(r"\bworld health organization\b", re.I), "WHO"),
+)
+_RELATION = re.compile(r"\b(?:relations?|relationships?|ties|bilateral|diplomacy)\b", re.I)
+_SPLIT = re.compile(r"\b(?:and|or|also|y|o)\b|[;\n]", re.I)
+_NEW_TOPIC = re.compile(r"\b(?:change|switch|new|different|another)\s+topics?\b", re.I)
+# A greeting that occupies its own clause is not the first named party in
+# a comparison. Leave names such as "Hello Kitty" and literal queries intact.
+_OPENING_COURTESY = re.compile(
+    r"^\s*(?:hi|hey|hello|greetings|hola|bonjour|thanks|thank you|gracias|merci|"
+    r"good (?:morning|afternoon|evening))(?: there)?[.!?,]+\s+(?=\S+\s+\S)", re.I,
+)
+_TASK_BREAK = re.compile(r"\b(?:and|also|then|y|también)\b|[;?!\n]|\.(?=\s)", re.I)
 
 
-def _words(text: str) -> list[str]:
-    return _WORD.findall(unicodedata.normalize("NFKC", text))
+def _fold(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value)
+    return "".join(c for c in normalized if not unicodedata.combining(c)).casefold()
 
 
-def _aliases(words: list[str], candidates: list[str]) -> set[str]:
-    """Recognize literal substrings in unspaced scripts and attested initials."""
-    text = " ".join(words).casefold()
-    initials = "".join(word[0] for word in words).casefold()
-    result: set[str] = set()
-    for word in _words(" ".join(candidates)):
-        key = word.casefold()
-        if (2 <= len(word) <= 8 and word.isalpha() and word.isupper() and key in initials) or (
-            len(word) >= 2 and key in text and any(unicodedata.east_asian_width(c) in "WF" for c in word)
-        ):
-            result.add(key)
-    return result
+def _canonical(value: str) -> str:
+    for pattern, name in _ALIASES:
+        value = pattern.sub(name, value)
+    return value
 
 
-def _coherent_subject(
-    query: str, inherited: set[str], topic: set[str], sources: list[str],
-) -> bool:
-    # Only one leading subject, attested together in one turn or one selected
-    # file. Joining names on different sides of "and" is not a supported span.
-    parts: list[str] = []
-    seen_topic = False
-    for word in _words(query.casefold()):
-        if word in topic:
-            seen_topic = True
-        elif word in inherited:
-            if seen_topic:
-                return False
-            parts.append(word)
-    phrase = " " + " ".join(parts) + " "
-    if parts and any(phrase in source for source in sources):
-        return True
-    # A date-only correction can restate the complete preceding lookup in
-    # keyword order. Never pool multiple sources or combine referred tasks.
-    return not topic and any(
-        not re.search(r"\b(?:and|or|also)\b", source)
-        and inherited == query_terms(source) - _INSTRUCTIONS - _REFINEMENTS
-        for source in sources
+def _terms(text: str) -> set[str]:
+    canonical = _canonical(text)
+    # A closing courtesy is not an additional named party. Keep a title
+    # containing the same word when it is actually part of the subject.
+    canonical = re.sub(
+        r"(?<=[?!.])\s+(?:thank\s+you|thanks|gracias|merci)(?:\s+in\s+advance)?[.! ]*$",
+        "", canonical, flags=re.I,
     )
+    canonical = re.sub(
+        r"\s+in\s+(?:simple|plain|lay(?:man['’]s)?)\s+(?:words|language|terms|english)[.!? ]*$",
+        "", canonical, flags=re.I,
+    )
+    # WHO is often filtered as a question word. Preserve an attested acronym.
+    terms = query_terms(_SEARCH_ACTION.sub(" ", _fold(canonical))) - _MODIFIERS
+    if re.search(r"\bWHO\b", canonical):
+        terms.add("who")
+    return terms
+
+
+def _anchors(text: str, terms: set[str], *, include_initial: bool = False) -> set[str]:
+    """Names and parties are stronger evidence than common task words."""
+    if "web" in terms and len(terms) > 1:
+        return {"web"}
+    if _RELATION.search(text):
+        return terms - _GENERIC - {
+            "state", "political", "diplomatic", "diplomacy", "foreign", "bilateral", "trade",
+            "situation", "development", "developments", "explain", "give", "overview",
+        }
+    words = _WORD.findall(_canonical(text))
+    emphatic = {_fold(word) for word in words if any(c.isupper() for c in word[1:])} & terms
+    start = 0 if include_initial else 1
+    names = {_fold(word) for word in words[start:] if word.istitle()} & terms
+    # A name written in capitals should not displace a second requested party.
+    # Keep the first word of a bare list ("Tesla and NVIDIA") too.
+    first_part = _TASK_BREAK.split(text, maxsplit=1)[0].strip()
+    if first_part.istitle() and first_part in words:
+        names.update({_fold(first_part)} & terms)
+    return names | emphatic
+
+
+_OUTPUT_INSTRUCTION = re.compile(
+    r"^\s*(?:(?:please|then)\s+)?(?:draft|compose|make|write|give|produce|provide|generate|"
+    r"format|reply|answer|return|respond|present|output)\s+"
+    r"(?:[\w-]+\s+){0,7}(?:summary|translation|email|letter|chart|table|outline|bullet\s+points?|"
+    r"presentation|slides?|brief|paragraph|poem|script|game|example|reply|response|"
+    r"json|csv|yaml|xml|html|markdown|plain\s+text)"
+    r"(?:\s+(?:of|about|for)\s+(?:it|that|them|this))?(?:\s+in\s+[\w-]+)?\s*[.,:]?\s*$",
+    re.I,
+)
+
+
+_DETAIL_INSTRUCTION = re.compile(
+    r"^\s*(?:please\s+)?(?:cite|name|list|identify|include|give|mention)\s+"
+    r"(?:(?:a|an|one|two|three|some|several|\d+)\s+)?"
+    r"(?:subjects?|examples?|sources?|details?|facts?|reasons?|instances?)\s*[.,:]?\s*$",
+    re.I,
+)
+
+
+def _is_output_request(part: str) -> bool:
+    return bool(_OUTPUT_INSTRUCTION.fullmatch(part) or _DETAIL_INSTRUCTION.fullmatch(part))
+
+
+def _only_output_terms(message: str) -> set[str]:
+    """Separate a requested format from the subject shared by the other clauses."""
+    parts = [part for part in _TASK_BREAK.split(message) if part.strip()]
+    if len(parts) < 2:
+        return set()
+    outputs: set[str] = set()
+    subjects: set[str] = set()
+    for part in parts:
+        target = outputs if _is_output_request(part) else subjects
+        target.update(_terms(part))
+    return outputs - subjects if subjects - _GENERIC else set()
+
+
+def _matches_subtask(message: str, anchors: set[str], terms: set[str]) -> bool:
+    """Recognize one subject of a compound request without splitting a relationship."""
+    if _RELATION.search(message):
+        return False
+    parts = [part for part in _TASK_BREAK.split(message) if part.strip()]
+    if len(parts) < 2:
+        return False
+    for index, part in enumerate(parts):
+        if _is_output_request(part):
+            continue
+        words = _terms(part)
+        # A clause naming just one party can also start a bare list of names.
+        names = _anchors(part, words, include_initial=index > 0 or len(words) == 1) & anchors
+        if names and names <= terms:
+            return True
+        # A component may be identified by descriptive words even if
+        # the proposal names no product. Never accept part of a name.
+        if not terms & anchors and len((terms & words) - _GENERIC) >= 2:
+            return True
+    return False
+
+
+def separate_tasks(message: str, primary: str, candidate: str) -> bool:
+    """Identify distinct requested subjects among already screened, ranked queries."""
+    if _RELATION.search(message):
+        return False
+    first = _terms(primary) - _GENERIC
+    second = _terms(candidate) - _GENERIC
+    if not first or not second or first & second:
+        return False
+    saw_first = saw_second = False
+    for part in _TASK_BREAK.split(message):
+        if _is_output_request(part):
+            continue
+        terms = _terms(part)
+        if terms & first and not terms & second:
+            saw_first = True
+        if terms & second and not terms & first:
+            saw_second = True
+        if saw_first and saw_second:
+            return True
+    return False
+
+
+def has_multiple_tasks(message: str) -> bool:
+    """Check for the same independent-task boundaries used by query screening."""
+    if _RELATION.search(message):
+        return False
+    # A request to search/cite or a date refinement is not a second
+    # question. Count substantive clauses, including dependent details
+    # such as "and a subject", without treating them as new named topics.
+    return sum(
+        bool(_terms(part)) for part in _TASK_BREAK.split(message) if not _is_output_request(part)
+    ) > 1
+
+
+def _aliases(source: str, proposals: list[str]) -> set[str]:
+    """Accept acronyms attested by contiguous initials and unspaced script terms."""
+    words = _WORD.findall(source)
+    initials = "".join(word[0] for word in words).casefold()
+    significant = "".join(word[0] for word in words if word.casefold() not in {"of", "the", "and"}).casefold()
+    results = set()
+    folded = source.casefold()
+    for word in _WORD.findall(" ".join(proposals)):
+        key = word.casefold()
+        if (2 <= len(word) <= 8 and word.isalpha() and word.isupper()
+                and (key in initials or key in significant)) or (
+            len(word) >= 2 and key in folded and any(unicodedata.east_asian_width(c) in "WF" for c in word)
+        ):
+            results.add(key)
+    return results
+
+
+def _refinement(text: str) -> bool:
+    words = _terms(text)
+    if not words - _GENERIC:
+        return True
+    return bool(re.match(r"^\s*(?:as of|through|no later than)\b", text, re.I))
+
+
+def subject_context(message: str, history: list[str]) -> list[str]:
+    """Only the nearest subject and its subsequent date or action corrections."""
+    message = _OPENING_COURTESY.sub("", message, count=1)
+    if not history or _NEW_TOPIC.search(message):
+        return []
+    if not _refinement(message) and (
+        _anchors(message, _terms(message)) or not _REFERS.search(_fold(message))
+    ):
+        return []
+    for index in range(len(history) - 1, -1, -1):
+        if not _refinement(history[index]):
+            return history[index:]
+    return []
+
+
+def _clauses(source: str) -> list[str]:
+    # A bilateral relationship is one subject, including both parties. Do
+    # not turn a list of unrelated names into a new composite search term.
+    if _RELATION.search(source):
+        return [source]
+    return [part for part in _SPLIT.split(source) if part.strip()]
+
+
+def _file_subjects(text: str) -> list[str]:
+    """Expose a referenced dependency or concept, not an arbitrary file vocabulary."""
+    subjects = []
+    for line in text[:4_000].splitlines()[:80]:
+        if _RELATION.search(line):
+            subjects.append(line)
+        for match in re.finditer(
+            r"\b(?:uses?|using|import|from|library|package|framework|dependency|requires?)"
+            r"[\s:=]+[\"']?([\w@][\w@.+/-]{1,79})", line, re.I,
+        ):
+            subjects.append(match[1].strip("."))
+    return subjects
+
+
+def _source_match(
+    subject: str, inherited: set[str], terms: set[str], query: str, *, whole: bool,
+) -> bool:
+    aliases = _aliases(subject, [query])
+    required = _anchors(subject, _terms(subject) - _only_output_terms(subject))
+    if whole and required and not required <= terms and (
+        _RELATION.search(subject) or not aliases.intersection(terms)
+    ):
+        return False
+    for clause in _clauses(subject):
+        present = _terms(clause) | _aliases(clause, [query])
+        if inherited <= present and (not whole or terms.intersection(present - _GENERIC)):
+            return True
+    return False
 
 
 def rank_auto_queries(
@@ -77,36 +281,31 @@ def rank_auto_queries(
     local_texts: list[str],
     file_reference: bool,
     cutoff: datetime | None,
+    file_context: list[str] | None = None,
 ) -> list[str]:
-    """Order bounded candidates without copying any words into a query."""
+    """Accept reformulations of a supported subject without replaying private text."""
     if not safe:
         return []
-    words = _words(message)
-    current = query_terms(message) - _INSTRUCTIONS
-    refinements = _REFINEMENTS
-    if cutoff is not None:
-        refinements = (
-            refinements | query_terms(cutoff.strftime("%Y-%m-%d %B %b"))
-            | {f"{cutoff.day}{suffix}" for suffix in ("", "st", "nd", "rd", "th")}
-        )
-    aliases = _aliases(words, safe)
-    topic = (current | aliases) - refinements
-    anchors = {
-        word.casefold() for word in words
-        if len(word) > 1 and any(char.isupper() for char in word[1:])
-    } & topic
-    # Preserve a distinct proper name even when the query and request share
-    # task words such as "timetable". Multiple ordinary title-case words may
-    # instead be a title, heading or a description of the requested work.
-    names = {word.casefold() for word in words[1:] if word.istitle()} & topic
-    if not anchors and len(names) == 1:
-        anchors = names
-    if aliases:
-        anchors.update(aliases)
-
-    # Only retain potential matches from the capped proposals, never a second
-    # vocabulary of all the files in the conversation.
-    proposed = query_terms(" ".join(safe)) - current - refinements
+    message = _OPENING_COURTESY.sub("", message, count=1)
+    dates = set()
+    if cutoff:
+        dates = query_terms(cutoff.strftime("%Y-%m-%d %B %b"))
+        dates.update(f"{cutoff.day}{suffix}" for suffix in ("", "st", "nd", "rd", "th"))
+    output_only = _only_output_terms(message)
+    current = _terms(message) - dates - output_only
+    aliases = _aliases(message, safe) - output_only
+    anchors = _anchors(message, current)
+    topic = current | aliases
+    # A correction can have no subject of its own. A referenced document
+    # and user history are independent, never a single word pool.
+    previous = subject_context(message, context)
+    if not previous and context and not anchors and not _NEW_TOPIC.search(message):
+        previous = subject_context("search the web", context)
+    sources = previous[:1]
+    if file_reference:
+        for text in file_context or []:
+            sources.extend(_file_subjects(text))
+    proposed = set().union(*(_terms(query) for query in safe)) - topic - dates
     local: set[str] = set()
     for part in local_texts:
         if local == proposed:
@@ -115,30 +314,45 @@ def rank_auto_queries(
             word for match in _WORD.finditer(part)
             if (word := match.group().casefold()) in proposed
         )
-    sources = [" " + " ".join(_words(part[:4000].casefold())) + " " for part in context]
-    reference = file_reference or not topic or bool(_REFERENCE.search(message))
-    ranked: list[tuple[tuple[int, int, int], str, frozenset[str]]] = []
-    for query in safe:
-        terms = query_terms(query) - _INSTRUCTIONS
-        subjects = terms - refinements
-        if anchors and not subjects.intersection(anchors):
+    ranked = []
+    for index, query in enumerate(safe):
+        terms = _terms(query) - dates
+        if not terms - _GENERIC:
             continue
-        extra = subjects - topic
+        if terms & output_only:
+            continue
+        if anchors and not anchors <= terms and (
+            _RELATION.search(message) or not terms.intersection(aliases)
+        ) and not _matches_subtask(message, anchors, terms):
+            continue
+        extra = terms - topic
         inherited = extra & local
-        if inherited and (anchors or not _coherent_subject(query, inherited, topic, sources)):
+        whole = not (topic - _GENERIC)
+        # Only proposed terms are inspected. An alias can be absent literally
+        # from all private text and still be supported by one user turn.
+        if not anchors:
+            for source in sources:
+                inherited |= extra & (_terms(source) | _aliases(source, [query]))
+        if not terms.intersection(topic - _GENERIC) and not inherited:
             continue
-        if not subjects.intersection(topic) and not (reference and inherited):
+        if inherited and (anchors or not any(
+            _source_match(source, inherited, terms, query, whole=whole) for source in sources
+        )):
             continue
-        # Leave room for one qualifier such as an issuer. Additional unasked
-        # details require a narrower local plan before any network request.
-        if len(extra - inherited) > 1:
+        # A reformulation can add one public qualifier (e.g. an issuing
+        # agency). A new name plus a different task is a different subject.
+        unknown = extra - inherited
+        if unknown and _RELATION.search(message) and any(
+            word[0].isupper() and _fold(word) in unknown for word in _WORD.findall(_canonical(query))
+        ):
+            continue
+        if len(unknown) > 1 or (whole and unknown):
+            continue
+        if not inherited and not terms.intersection(topic):
             continue
         score = len(terms & anchors), len(terms & current), -len(extra)
-        ranked.append((score, query, frozenset(inherited)))
-
-    # An extra suggestion cannot silently introduce a different subject from
-    # history. A retry can narrow the plan when two resolutions compete.
-    resolutions = {subject for _, _, subject in ranked}
+        ranked.append((score, index, query, frozenset(inherited)))
+    resolutions = {entry[3] for entry in ranked if entry[3]}
     if len(resolutions) > 1:
-        ranked = [entry for entry in ranked if not entry[2]]
-    return [query for _, query, _ in sorted(ranked, key=lambda row: row[0], reverse=True)]
+        return []
+    return [entry[2] for entry in sorted(ranked, key=lambda row: row[0], reverse=True)]
