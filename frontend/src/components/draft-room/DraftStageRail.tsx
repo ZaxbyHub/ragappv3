@@ -257,7 +257,7 @@ export function DraftStageRail({
                     className={cn(
                       "flex flex-col items-center gap-1 rounded-sm border bg-background px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
                       "text-muted-foreground border-border",
-                      step.id === currentStep && "bg-accent",
+                      step.id === currentStep && "bg-accent text-accent-foreground",
                     )}
                   >
                     <span>{step.label}</span>
@@ -292,7 +292,7 @@ export function DraftStageRail({
                   className={cn(
                     "flex flex-col items-center gap-1 rounded-sm border bg-background px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
                     STATE_CLASSES[state],
-                    step.id === currentStep && "bg-accent text-foreground",
+                    step.id === currentStep && "bg-accent text-accent-foreground",
                   )}
                 >
                   <Icon

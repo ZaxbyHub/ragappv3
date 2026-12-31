@@ -1607,7 +1607,7 @@ export const DraftWorkspace = forwardRef<
           onKeyDown={handleInspectorSeparatorKeyDown}
           onPointerDown={(event) => {
             dragStartRef.current = { x: event.clientX, width: inspectorWidth };
-            event.currentTarget.setPointerCapture(event.pointerId);
+            event.currentTarget.setPointerCapture?.(event.pointerId);
           }}
           onPointerMove={(event) => {
             const start = dragStartRef.current;

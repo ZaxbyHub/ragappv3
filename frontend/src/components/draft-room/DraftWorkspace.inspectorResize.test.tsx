@@ -8,6 +8,7 @@ import {
   screen,
   waitFor,
   within,
+  fireEvent,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -572,5 +573,34 @@ describe("DraftWorkspace inspector resize (issue #1258)", () => {
     renderWorkspace();
     const remounted = await screen.findByRole("separator", { name: "Resize inspector" });
     expect(remounted).toHaveAttribute("aria-valuenow", "392");
+  });
+
+  it("Home and End jump the inspector to the bounds", async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+    const separator = await screen.findByRole("separator", { name: "Resize inspector" });
+    await user.click(separator);
+    await user.keyboard("{End}");
+    expect(separator).toHaveAttribute("aria-valuenow", "640");
+    expect(useDraftRoomUiStore.getState().inspectorWidth).toBe(640);
+    await user.keyboard("{Home}");
+    expect(separator).toHaveAttribute("aria-valuenow", "320");
+    expect(useDraftRoomUiStore.getState().inspectorWidth).toBe(320);
+  });
+
+  it("dragging the separator widens and narrows the inspector", async () => {
+    renderWorkspace();
+    const separator = await screen.findByRole("separator", { name: "Resize inspector" });
+    fireEvent.pointerDown(separator, { clientX: 500, pointerId: 1 });
+    // Dragging left widens the inspector (the drag is measured from the
+    // separator's start position).
+    fireEvent.pointerMove(separator, { clientX: 468, pointerId: 1 });
+    expect(separator).toHaveAttribute("aria-valuenow", "392");
+    fireEvent.pointerMove(separator, { clientX: 500, pointerId: 1 });
+    expect(separator).toHaveAttribute("aria-valuenow", "360");
+    fireEvent.pointerUp(separator, { clientX: 500, pointerId: 1 });
+    // After pointerup, further moves do not resize.
+    fireEvent.pointerMove(separator, { clientX: 468, pointerId: 1 });
+    expect(separator).toHaveAttribute("aria-valuenow", "360");
   });
 });
