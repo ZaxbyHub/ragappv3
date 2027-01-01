@@ -243,24 +243,55 @@ class GroundingFilter:
         return sentence
 
     def feed(self, text: str, final: bool = False) -> str:
-        self._pending += text
+        pending = self._pending + text
         out = []
-        while self._pending:
-            boundary = _next_boundary(self._pending)
-            if boundary:
-                end = boundary.end()
-            elif len(self._pending) > _MAX_BUFFER:
+        protected = sorted(
+            span
+            for pattern in (_DATE, _INITIAL_NAME, _ABBREVIATION)
+            for match in pattern.finditer(pending)
+            for span in (match.span(),)
+        )
+        protected_index = 0
+        pos = 0
+        while pos < len(pending):
+            row_start = pos
+            while row_start < len(pending) and pending[row_start] in " \t":
+                row_start += 1
+            boundary_end = None
+            if pending.startswith("|", row_start):
+                newline = pending.find("\n", pos)
+                if newline >= 0:
+                    boundary_end = newline + 1
+            else:
+                boundary = _BOUNDARY.search(pending, pos)
+                while boundary and pending[boundary.start()] == ".":
+                    while (protected_index < len(protected)
+                           and (protected[protected_index][1] <= boundary.start()
+                                or protected[protected_index][0] < pos)):
+                        protected_index += 1
+                    if (protected_index < len(protected)
+                            and protected[protected_index][0] <= boundary.start() < protected[protected_index][1]):
+                        boundary = _BOUNDARY.search(pending, boundary.end())
+                    else:
+                        break
+                if boundary:
+                    boundary_end = boundary.end()
+            if boundary_end is not None:
+                end = boundary_end
+            elif len(pending) - pos > _MAX_BUFFER:
                 if not self._discarding:
                     out.append(_UNVERIFIED)
                 self._discarding = True
-                self._pending = self._pending[-1:]
+                pos = len(pending) - 1
                 break
             elif final:
-                end = len(self._pending)
+                end = len(pending)
             else:
                 break
-            sentence, self._pending = self._pending[:end], self._pending[end:]
+            sentence = pending[pos:end]
             if not self._discarding:
                 out.append(self._check(sentence))
             self._discarding = False
+            pos = end
+        self._pending = pending[pos:]
         return "".join(out)
