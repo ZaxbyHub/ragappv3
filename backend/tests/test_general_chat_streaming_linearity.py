@@ -311,6 +311,7 @@ def test_grounding_matches_legacy_for_tables_protected_periods_and_discard():
         ["No boundary " + "x" * (_MAX_BUFFER + 1), "continued", " after. [1]"],
         ["No boundary " + "x" * (_MAX_BUFFER + 1), ". final flush"],
         ["x" * (_MAX_BUFFER + 1), "y" * (_MAX_BUFFER + 1), ". end. [1]"],
+        ["x " * 2_100, "Dr. " * 1_100, ". end. [1]"],
         ["5 Jan.\n2026. Then", " next. [1]"],
         ["5 Jan.\n2026.\nThen", " next. [1]"],
         ["One. Two", " final"],
@@ -386,6 +387,18 @@ def test_grounding_sentence_flood_scales_linearly():
     large = _timed(lambda: run(1_000))
     assert large < small * 7 + 0.05
     assert large / 4_000 < 0.00015
+
+
+def test_grounding_fragmented_no_boundary_stays_linear():
+    def run(count):
+        filt = GroundingFilter(_source())
+        for _ in range(count):
+            assert filt.feed("word ") == ""
+
+    small = _timed(lambda: run(200))
+    large = _timed(lambda: run(800))
+    assert large < small * 7 + 0.05
+    assert large / 4_000 < 0.00005
 
 
 def test_claim_stream_partial_json_updates_scale_linearly():

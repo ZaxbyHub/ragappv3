@@ -190,7 +190,9 @@ class GroundingFilter:
         self._local = [_words(text) for text in local_evidence or []]
         self._raw_passages = {i: page.text for i, page in sources}
         self._raw_local = local_evidence or []
-        self._pending = ""
+        self._pending_parts: list[str] = []
+        self._pending_len = 0
+        self._pending_plain = True
         self._discarding = False
 
     def _check(self, sentence: str) -> str:
@@ -243,7 +245,24 @@ class GroundingFilter:
         return sentence
 
     def feed(self, text: str, final: bool = False) -> str:
-        pending = self._pending + text
+        plain_text = not any(char in text for char in ".!?\n")
+        if not final and self._pending_plain and plain_text:
+            total = self._pending_len + len(text)
+            if total > _MAX_BUFFER:
+                result = "" if self._discarding else _UNVERIFIED
+                self._discarding = True
+                last = text[-1] if text else (
+                    self._pending_parts[-1][-1] if self._pending_parts and self._pending_parts[-1] else ""
+                )
+                self._pending_parts = [last] if last else []
+                self._pending_len = len(last)
+                self._pending_plain = True
+                return result
+            if text:
+                self._pending_parts.append(text)
+                self._pending_len = total
+            return ""
+        pending = "".join(self._pending_parts) + text
         out = []
         protected = sorted(
             span
@@ -293,5 +312,8 @@ class GroundingFilter:
                 out.append(self._check(sentence))
             self._discarding = False
             pos = end
-        self._pending = pending[pos:]
+        remaining = pending[pos:]
+        self._pending_parts = [remaining] if remaining else []
+        self._pending_len = len(remaining)
+        self._pending_plain = not any(char in remaining for char in ".!?\n")
         return "".join(out)
