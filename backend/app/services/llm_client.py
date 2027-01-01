@@ -120,10 +120,10 @@ _THINKING_PROCESS_MARKER = "Thinking Process:"
 _PREFIX_HOLD_LIMIT = 4096
 
 
-def _find_think_open(text: str) -> Optional[tuple[int, int]]:
+def _find_think_open(text: str, start: int = 0) -> Optional[tuple[int, int]]:
     """Bounds of the first complete ``<think ...>`` opener, as
     ``<think(?:\\s[^>]*)?>`` matches it, in time linear in ``len(text)`` (issue #1305)."""
-    search_pos = 0
+    search_pos = start
     while (head := _THINK_OPEN_HEAD_RE.search(text, search_pos)) is not None:
         start, end = head.start(), head.end()
         if end < len(text):
@@ -158,93 +158,173 @@ class _ThinkStreamFilter:
     """
 
     def __init__(self) -> None:
-        self.buffer = ""
+        self._buffer = ""
+        self._think_chunks: List[str] = []
+        self._think_len = 0
+        self._think_tail = ""
         self._mode = "prefix"
         self._opener: Optional[str] = None
         # Set once non-whitespace answer text has been returned.
         self._shown = False
 
-    def _open(self, opener: str, end: int) -> None:
+    @property
+    def buffer(self) -> str:
+        if self._mode == "thinking":
+            return "".join(self._think_chunks)
+        return self._buffer
+
+    @buffer.setter
+    def buffer(self, value: str) -> None:
+        self._buffer = value
+
+    @property
+    def buffer_length(self) -> int:
+        return self._think_len if self._mode == "thinking" else len(self._buffer)
+
+    def _append_thinking(self, text: str) -> None:
+        if text:
+            self._think_chunks.append(text)
+            self._think_len += len(text)
+
+    def _trim_thinking(self) -> None:
+        if self._think_len > _MAX_THINKING_BUFFER // 2:
+            kept = "".join(self._think_chunks)[-256:]
+            self._think_chunks = [kept] if kept else []
+            self._think_len = len(kept)
+            overlap = 3 if self._opener == "lhs" else 7
+            self._think_tail = kept[-overlap:]
+
+    def _open(self, opener: str) -> None:
         self._mode = "thinking"
         self._opener = opener
-        self.buffer = self.buffer[end:]
+        self._think_chunks.clear()
+        self._think_len = 0
+        self._think_tail = ""
+        self._buffer = ""
 
     def feed(self, text: str) -> str:
-        self.buffer += text
+        pending = self._buffer + text
+        self._buffer = ""
+        cursor = 0
         out: List[str] = []
-        while self.buffer:
+        out_has_text = False
+        while cursor < len(pending) or self._mode == "thinking":
             if self._mode == "thinking":
-                if self._opener == "lhs":
-                    idx = self.buffer.find("_rhs")
-                    close_end = idx + len("_rhs") if idx >= 0 else -1
+                close_tag = "_rhs" if self._opener == "lhs" else "</think>"
+                overlap = len(close_tag) - 1
+                if self._think_tail:
+                    new_text = pending[cursor:]
+                    window = self._think_tail + new_text
+                    if self._opener == "lhs":
+                        close_start = window.find(close_tag)
+                        close_end = (
+                            close_start + len(close_tag) if close_start >= 0 else -1
+                        )
+                    else:
+                        close_match = _THINK_CLOSE_RE.search(window)
+                        close_end = close_match.end() if close_match else -1
+                    if close_end < 0:
+                        self._append_thinking(new_text)
+                        self._think_tail = window[-overlap:]
+                        self._trim_thinking()
+                        break
+                    newly_consumed = max(0, close_end - len(self._think_tail))
+                    cursor += newly_consumed
                 else:
-                    close_match = _THINK_CLOSE_RE.search(self.buffer)
-                    close_end = close_match.end() if close_match else -1
-                if close_end < 0:
-                    # Still inside the block: drop accumulated reasoning
-                    # periodically so the buffer cap protects against
-                    # runaway thinking blocks.
-                    if len(self.buffer) > _MAX_THINKING_BUFFER // 2:
-                        self.buffer = self.buffer[-256:]
-                    break
-                # No answer text yet: stay in the prefix region so a second
-                # block whose ``<think`` is split across chunks is still held.
-                shown = self._shown or any(s.strip() for s in out)
+                    if self._opener == "lhs":
+                        close_start = pending.find(close_tag, cursor)
+                        close_end = (
+                            close_start + len(close_tag) if close_start >= 0 else -1
+                        )
+                    else:
+                        close_match = _THINK_CLOSE_RE.search(pending, cursor)
+                        close_end = close_match.end() if close_match else -1
+                    if close_end < 0:
+                        new_text = pending[cursor:]
+                        self._append_thinking(new_text)
+                        self._think_tail = new_text[-overlap:]
+                        self._trim_thinking()
+                        break
+                    cursor = close_end
+                shown = self._shown or out_has_text
                 self._mode = "content" if shown else "prefix"
                 self._opener = None
-                self.buffer = self.buffer[close_end:]
+                self._think_chunks.clear()
+                self._think_len = 0
+                self._think_tail = ""
             elif self._mode == "prefix":
-                stripped = self.buffer.lstrip()
-                ws = len(self.buffer) - len(stripped)
-                open_match = _find_think_open(stripped)
-                if stripped.startswith("_lhs"):
+                ws = cursor
+                while ws < len(pending) and _WHITESPACE_RE.match(pending, ws):
+                    ws += 1
+                if pending.startswith("_lhs", ws):
                     logger.debug(
                         "Filtering thinking content from model response (_lhs/_rhs pattern)"
                     )
-                    out.append(self.buffer[:ws])
-                    self._open("lhs", ws + len("_lhs"))
-                elif stripped.startswith(_THINKING_PROCESS_MARKER):
+                    piece = pending[cursor:ws]
+                    out.append(piece)
+                    out_has_text = out_has_text or bool(piece.strip())
+                    cursor = ws + len("_lhs")
+                    self._open("lhs")
+                elif pending.startswith(_THINKING_PROCESS_MARKER, ws):
                     logger.debug(
                         "Filtering thinking content from model response (Thinking Process pattern)"
                     )
-                    out.append(self.buffer[:ws])
-                    self._open("process", ws + len(_THINKING_PROCESS_MARKER))
-                elif open_match is not None and open_match[0] == 0:
-                    logger.debug(
-                        "Filtering thinking content from model response (<think> pattern)"
-                    )
-                    out.append(self.buffer[:ws])
-                    self._open("think", ws + open_match[1])
-                elif (
-                    "<think".startswith(stripped.lower())
-                    or _THINKING_PROCESS_MARKER.startswith(stripped)
-                    or "_lhs".startswith(stripped)
-                    or _THINK_PARTIAL_ATTR_RE.match(stripped)
-                ) and len(self.buffer) <= _PREFIX_HOLD_LIMIT:
-                    # A marker may still be streaming in: hold (leading
-                    # whitespace included) until it completes or diverges.
-                    break
+                    piece = pending[cursor:ws]
+                    out.append(piece)
+                    out_has_text = out_has_text or bool(piece.strip())
+                    cursor = ws + len(_THINKING_PROCESS_MARKER)
+                    self._open("process")
                 else:
+                    open_match = _find_think_open(pending, ws)
+                    if open_match is not None and open_match[0] == ws:
+                        logger.debug(
+                            "Filtering thinking content from model response (<think> pattern)"
+                        )
+                        piece = pending[cursor:ws]
+                        out.append(piece)
+                        out_has_text = out_has_text or bool(piece.strip())
+                        cursor = open_match[1]
+                        self._open("think")
+                        continue
+                    prefix = pending[ws:]
+                    remaining_len = len(pending) - cursor
+                    if (
+                        "<think".startswith(prefix.lower())
+                        or _THINKING_PROCESS_MARKER.startswith(prefix)
+                        or "_lhs".startswith(prefix)
+                        or _THINK_PARTIAL_ATTR_RE.match(prefix)
+                    ) and remaining_len <= _PREFIX_HOLD_LIMIT:
+                        self._buffer = pending[cursor:]
+                        break
                     self._mode = "content"
             else:
-                open_match = _find_think_open(self.buffer)
+                open_match = _find_think_open(pending, cursor)
                 if open_match is None:
-                    out.append(self.buffer)
-                    self.buffer = ""
+                    piece = pending[cursor:]
+                    out.append(piece)
+                    out_has_text = out_has_text or bool(piece.strip())
+                    cursor = len(pending)
                     break
                 logger.debug(
                     "Filtering thinking content from model response (<think> pattern)"
                 )
-                out.append(self.buffer[: open_match[0]])
-                self._open("think", open_match[1])
+                piece = pending[cursor:open_match[0]]
+                out.append(piece)
+                out_has_text = out_has_text or bool(piece.strip())
+                cursor = open_match[1]
+                self._open("think")
         result = "".join(out)
-        if result.strip():
+        if out_has_text:
             self._shown = True
         return result
 
     def finish(self) -> str:
         held = "" if self._mode == "thinking" else self.buffer
-        self.buffer = ""
+        self._buffer = ""
+        self._think_chunks.clear()
+        self._think_len = 0
+        self._think_tail = ""
+        self._opener = None
         return held
 
 # Legacy hardcoded generation budget; still the signature default of
@@ -1766,7 +1846,7 @@ class LLMClient:
                             continue
 
                         if (
-                            len(_think_filter.buffer) + len(content)
+                            _think_filter.buffer_length + len(content)
                             > _MAX_THINKING_BUFFER
                         ):
                             logger.error(
