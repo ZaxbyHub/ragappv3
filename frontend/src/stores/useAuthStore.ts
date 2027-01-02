@@ -37,7 +37,7 @@ import {
   activateGeneralChatSession,
   beginGeneralChatSignOut,
   finishGeneralChatSignOut,
-  getIncompleteGeneralChatSignOut,
+  getRecoverableGeneralChatSignOut,
   hasIncompleteGeneralChatSignOut,
 } from "@/lib/general-chat-signout";
 
@@ -710,7 +710,7 @@ export const useAuthStore = create<AuthState>()(
         // clears the token, and resets CSRF, after which any flushed delete
         // would 401 and the intent would be lost with a spurious toast on
         // the login screen.
-        const logoutUserId = get().user?.id ?? getIncompleteGeneralChatSignOut()?.userId;
+        const logoutUserId = get().user?.id ?? getRecoverableGeneralChatSignOut()?.userId;
         const sessionOwner = flight.owner;
         window.dispatchEvent(new Event("ragapp:before-logout"));
         if (!isCurrentAuthOwner(sessionOwner)) throw new StaleAuthOwnerError();
@@ -743,7 +743,13 @@ export const useAuthStore = create<AuthState>()(
             timeoutFailure = error;
           }
           if (error instanceof StaleAuthOwnerError) throw error;
-          console.error("Logout request failed");
+          // The transport error can carry request headers, response data and
+          // user-controlled text. Only report a fixed category or HTTP status.
+          const status = (error as { response?: { status?: unknown } } | null)?.response?.status;
+          const reason = timeoutFailure ? "timeout"
+            : typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599
+              ? `HTTP ${status}` : "transport";
+          console.error("Logout request failed", reason);
         }
         if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
         if (signOutTicket && !finishGeneralChatSignOut(owner, signOutTicket, generalChatRevoked)) {

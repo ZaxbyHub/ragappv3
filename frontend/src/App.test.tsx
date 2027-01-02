@@ -8,7 +8,7 @@ const peer = vi.hoisted(() => ({
   userId: 41,
   owner: new AbortController(),
   listener: null as ((event: GeneralChatSignOutEvent) => void) | null,
-  remember: vi.fn(), bind: vi.fn(), logout: vi.fn(),
+  remember: vi.fn(), bind: vi.fn(), logout: vi.fn(), persisted: vi.fn(),
   toast: { loading: vi.fn(), error: vi.fn(), success: vi.fn(), dismiss: vi.fn() },
 }));
 vi.mock("sonner", () => ({ toast: peer.toast }));
@@ -18,6 +18,7 @@ vi.mock("@/lib/api/auth-lifecycle", () => ({
 }));
 vi.mock("@/lib/general-chat-signout", () => ({
   bindGeneralChatSession: peer.bind,
+  getIncompleteGeneralChatSignOut: peer.persisted,
   rememberGeneralChatSignOut: peer.remember,
   subscribeGeneralChatSignOut: (callback: (event: GeneralChatSignOutEvent) => void) => {
     peer.listener = callback;
@@ -52,6 +53,7 @@ describe("General Chat sign-out feedback in the app shell", () => {
     vi.clearAllMocks();
     peer.userId = 41;
     peer.owner = new AbortController();
+    peer.persisted.mockReturnValue(null);
     peer.logout.mockResolvedValue(undefined);
   });
 
@@ -76,6 +78,16 @@ describe("General Chat sign-out feedback in the app shell", () => {
     expect(peer.toast.success).toHaveBeenCalledOnce();
     expect(peer.toast.success.mock.calls[0][1]).toMatchObject({ ...notice, duration: Infinity });
     expect(peer.logout).not.toHaveBeenCalled();
+  });
+
+  it("restores an incomplete notice on a route opened after the peer event", () => {
+    peer.persisted.mockReturnValue({ ...pending(), status: "incomplete" });
+    render(app());
+    expect(peer.persisted).toHaveBeenCalledWith(41);
+    expect(peer.toast.error).toHaveBeenCalledWith(
+      expect.stringContaining("could not be confirmed"),
+      expect.objectContaining({ action: expect.objectContaining({ label: "Retry sign-out" }) }),
+    );
   });
 
   it("cancels the pending notice and cannot act on the next account", () => {

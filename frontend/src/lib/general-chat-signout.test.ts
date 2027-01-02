@@ -7,6 +7,7 @@ import {
   finishGeneralChatSignOut,
   generalChatSignOutChannel,
   getIncompleteGeneralChatSignOut,
+  getRecoverableGeneralChatSignOut,
   isGeneralChatSignedOut,
   rememberGeneralChatSignOut,
   subscribeGeneralChatSignOut,
@@ -59,10 +60,17 @@ function dispatchStorageEvent(event: GeneralChatSignOutEvent): void {
 }
 
 function installPersistentStorage(): Storage {
-  // The shared localStorage stub discards writes. Use a real, test-owned
-  // Storage instance that survives a fresh module import.
-  const storage = window.sessionStorage;
-  storage.clear();
+  // The shared localStorage stub discards writes. Keep a test-owned store
+  // that survives a fresh module import and has independently mockable methods.
+  const entries = new Map<string, string>();
+  const storage: Storage = {
+    get length() { return entries.size; },
+    clear: () => entries.clear(),
+    getItem: (key) => entries.get(key) ?? null,
+    key: (index) => [...entries.keys()][index] ?? null,
+    removeItem: (key) => { entries.delete(key); },
+    setItem: (key, value) => { entries.set(key, value); },
+  };
   vi.stubGlobal("localStorage", storage);
   expect(window.localStorage).toBe(storage);
   return storage;
@@ -79,6 +87,119 @@ describe("General Chat cross-tab sign-out feedback", () => {
     vi.restoreAllMocks();
     localStorage.clear();
     vi.unstubAllGlobals();
+  });
+
+  it("restores only this tab's recovery account after a fresh module load", async () => {
+    installPersistentStorage();
+    const owner = createOwner();
+    const userId = nextUserId++;
+    activateGeneralChatSession(owner, userId);
+    const ticket = beginGeneralChatSignOut(owner, userId)!;
+    finishGeneralChatSignOut(owner, ticket, false);
+    expect(getRecoverableGeneralChatSignOut()?.eventId).toBe(ticket.eventId);
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    expect(fresh.getRecoverableGeneralChatSignOut()?.eventId).toBe(ticket.eventId);
+    fresh.activateGeneralChatSession(createOwner(), nextUserId++);
+    expect(fresh.getRecoverableGeneralChatSignOut()).toBeNull();
+  });
+
+  it("prunes expired replacement markers without reviving a delayed delivery or losing concurrent attempts", async () => {
+    const storage = installPersistentStorage();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000_000_000);
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    const userId = nextUserId++;
+    const owner = createOwner();
+    fresh.activateGeneralChatSession(owner, userId);
+    const first = fresh.beginGeneralChatSignOut(owner, userId)!;
+    const concurrent = fresh.beginGeneralChatSignOut(owner, userId)!;
+    expect(concurrent.retryOf).toBeUndefined();
+    fresh.finishGeneralChatSignOut(createOwner(), first, false);
+    const retry = fresh.beginGeneralChatSignOut(createOwner(), userId)!;
+    expect(retry.retryOf).toBe(first.eventId);
+    fresh.finishGeneralChatSignOut(createOwner(), retry, true);
+    expect(fresh.getIncompleteGeneralChatSignOut(userId)?.eventId).toBe(concurrent.eventId);
+
+    clock.mockReturnValue(first.startedAt! + 24 * 60 * 60 * 1000 + 1);
+    const next = fresh.beginGeneralChatSignOut(createOwner(), userId)!;
+    expect(next.retryOf).toBe(concurrent.eventId);
+    fresh.finishGeneralChatSignOut(createOwner(), next, false);
+    const last = fresh.beginGeneralChatSignOut(createOwner(), userId)!;
+    fresh.finishGeneralChatSignOut(createOwner(), last, true);
+    const markerKey = `${fresh.generalChatSignOutChannel()}:replaced:${userId}:${first.eventId}`;
+    expect(storage.getItem(markerKey)).toBeNull();
+    const listener = vi.fn();
+    const stop = fresh.subscribeGeneralChatSignOut(listener, createOwner(), userId);
+    try {
+      dispatchStorageEvent({ ...first, type: "account-signout", phase: "pending" });
+      dispatchStorageEvent({ ...first, type: "account-signout", phase: "final", generalChatRevoked: false });
+      expect(fresh.finishGeneralChatSignOut(createOwner(), first, false)).toBe(false);
+      expect(fresh.getIncompleteGeneralChatSignOut(userId)).toBeNull();
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+    clock.mockReturnValue(first.startedAt!);
+    vi.resetModules();
+    const reloaded = await import("./general-chat-signout");
+    const afterReload = vi.fn();
+    const stopReloaded = reloaded.subscribeGeneralChatSignOut(afterReload);
+    try {
+      dispatchStorageEvent({ ...first, type: "account-signout", phase: "final", generalChatRevoked: false });
+      expect(afterReload).not.toHaveBeenCalled();
+      expect(reloaded.getIncompleteGeneralChatSignOut(userId)).toBeNull();
+    } finally {
+      stopReloaded();
+    }
+  });
+
+  it("expires old replacement markers across repeated retry windows", async () => {
+    const storage = installPersistentStorage();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000_000_000);
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    const userId = nextUserId++;
+    const owner = createOwner();
+    fresh.activateGeneralChatSession(owner, userId);
+    for (let index = 0; index < 4; index += 1) {
+      const failed = fresh.beginGeneralChatSignOut(owner, userId)!;
+      fresh.finishGeneralChatSignOut(createOwner(), failed, false);
+      const retry = fresh.beginGeneralChatSignOut(createOwner(), userId)!;
+      expect(retry.retryOf).toBe(failed.eventId);
+      fresh.finishGeneralChatSignOut(createOwner(), retry, true);
+      clock.mockReturnValue(failed.startedAt! + 24 * 60 * 60 * 1000 + 1);
+    }
+    const prefix = `${fresh.generalChatSignOutChannel()}:replaced:${userId}:`;
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    expect(keys.filter(key => key?.startsWith(prefix))).toHaveLength(1);
+  });
+
+  it("retains an expired replacement when its old stored attempt cannot be removed", async () => {
+    const storage = installPersistentStorage();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000_000_000);
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    const userId = nextUserId++;
+    const owner = createOwner();
+    fresh.activateGeneralChatSession(owner, userId);
+    const old = fresh.beginGeneralChatSignOut(owner, userId)!;
+    fresh.finishGeneralChatSignOut(createOwner(), old, false);
+    const oldKey = `${fresh.generalChatSignOutChannel()}:incomplete:${userId}:${old.eventId}`;
+    const originalRemove = storage.removeItem;
+    vi.spyOn(storage, "removeItem").mockImplementation((key) => {
+      if (key === oldKey) throw new DOMException("denied", "SecurityError");
+      originalRemove(key);
+    });
+    const retry = fresh.beginGeneralChatSignOut(owner, userId)!;
+    fresh.finishGeneralChatSignOut(createOwner(), retry, true);
+    clock.mockReturnValue(old.startedAt! + 24 * 60 * 60 * 1000 + 1);
+    const next = fresh.beginGeneralChatSignOut(owner, userId)!;
+    fresh.finishGeneralChatSignOut(createOwner(), next, false);
+    fresh.beginGeneralChatSignOut(owner, userId);
+    expect(storage.getItem(oldKey)).not.toBeNull();
+    expect(storage.getItem(`${fresh.generalChatSignOutChannel()}:replaced:${userId}:${old.eventId}`)).not.toBeNull();
+    expect(fresh.getIncompleteGeneralChatSignOut(userId)?.eventId).not.toBe(old.eventId);
   });
 
   it("publishes correlated pending and final outcomes without credentials", () => {
@@ -256,9 +377,10 @@ describe("General Chat cross-tab sign-out feedback", () => {
     const userId = nextUserId++;
     const owner = createOwner();
     activateGeneralChatSession(owner, userId);
-    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const initialTime = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(initialTime);
     const first = beginGeneralChatSignOut(owner, userId)!;
-    clock.mockReturnValue(1_015_001);
+    clock.mockReturnValue(initialTime + 15_001);
     const retry = beginGeneralChatSignOut(createOwner(), userId)!;
     expect(retry.retryOf).toBe(first.eventId);
     expect(finishGeneralChatSignOut(createOwner(), retry, true)).toBe(true);
@@ -310,11 +432,12 @@ describe("General Chat cross-tab sign-out feedback", () => {
   });
 
   it("keeps a new login current when the previous epoch is readable but writes are denied", () => {
+    installPersistentStorage();
     const userId = nextUserId++;
     const earlier = createOwner();
     activateGeneralChatSession(earlier, userId);
     const delayed = beginGeneralChatSignOut(earlier, userId)!;
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    vi.spyOn(localStorage, "setItem").mockImplementation(() => {
       throw new DOMException("write denied", "QuotaExceededError");
     });
     const next = createOwner();
@@ -328,8 +451,8 @@ describe("General Chat cross-tab sign-out feedback", () => {
 
   it("delivers between separate tabs through BroadcastChannel when storage is denied", async () => {
     const denied = () => { throw new DOMException("Storage blocked", "SecurityError"); };
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied);
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied);
+    vi.spyOn(localStorage, "getItem").mockImplementation(denied);
+    vi.spyOn(localStorage, "setItem").mockImplementation(denied);
     const userId = nextUserId++;
     const owner = createOwner();
     const firstEpoch = bindGeneralChatSession(owner, userId);
@@ -393,9 +516,14 @@ describe("General Chat cross-tab sign-out feedback", () => {
     const userId = nextUserId++;
     const owner = createOwner();
     const denied = () => { throw new DOMException("blocked", "SecurityError"); };
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied);
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied);
-    vi.spyOn(Storage.prototype, "length", "get").mockImplementation(denied);
+    vi.stubGlobal("localStorage", {
+      getItem: denied,
+      setItem: denied,
+      removeItem: denied,
+      key: denied,
+      get length() { return denied(); },
+      clear: vi.fn(),
+    });
     const epoch = activateGeneralChatSession(owner, userId);
     const listener = vi.fn<(event: GeneralChatSignOutEvent) => void>();
     const unsubscribe = subscribeGeneralChatSignOut(listener, owner, userId);

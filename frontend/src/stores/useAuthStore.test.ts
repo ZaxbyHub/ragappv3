@@ -48,7 +48,7 @@ vi.mock("@/lib/general-chat-signout", () => ({
   beginGeneralChatSignOut: mockBeginGeneralChatSignOut,
   finishGeneralChatSignOut: mockFinishGeneralChatSignOut,
   activateGeneralChatSession: mockActivateGeneralChatSession,
-  getIncompleteGeneralChatSignOut: mockGetIncompleteGeneralChatSignOut,
+  getRecoverableGeneralChatSignOut: mockGetIncompleteGeneralChatSignOut,
   hasIncompleteGeneralChatSignOut: mockHasIncompleteGeneralChatSignOut,
 }));
 
@@ -414,6 +414,18 @@ describe("useAuthStore", () => {
       expect(useAuthStore.getState().user).toBeNull();
     });
 
+    it("does not confirm sign-out when a newer ticket supersedes the server response", async () => {
+      useAuthStore.setState({ user: mockUser, accessToken: "jwt123", isAuthenticated: true, authMode: "jwt" });
+      mockPost.mockResolvedValueOnce({ data: { general_chat_revoked: true } });
+      mockFinishGeneralChatSignOut.mockReturnValueOnce(false);
+
+      await expect(useAuthStore.getState().logout()).resolves.toEqual({ generalChatRevoked: false });
+      expect(mockFinishGeneralChatSignOut).toHaveBeenCalledWith(
+        expect.anything(), expect.objectContaining({ userId: mockUser.id }), true,
+      );
+      expect(useAuthStore.getState().user).toBeNull();
+    });
+
     it("coalesces rapid same-owner logout calls and permits a later retry after an incomplete result", async () => {
       useAuthStore.setState({
         user: mockUser,
@@ -536,7 +548,7 @@ describe("useAuthStore", () => {
       const result = await logout();
       const observed = notices.mock.calls.map(args => args.slice());
       notices.mockRestore();
-      expect(observed).toEqual([["Logout request failed"]]);
+      expect(observed).toEqual([["Logout request failed", "transport"]]);
 
       const state = useAuthStore.getState();
       expect(state.user).toBeNull();
@@ -547,6 +559,20 @@ describe("useAuthStore", () => {
   });
 
   // =============================================================================
+  it("reports the sign-out HTTP status without logging request or response details", async () => {
+    useAuthStore.setState({ user: mockUser, accessToken: "jwt123", isAuthenticated: true, authMode: "jwt" });
+    mockPost.mockRejectedValueOnce({
+      response: { status: 503, data: "private body" }, config: { headers: { Authorization: "private header" } },
+    });
+    const notices = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(useAuthStore.getState().logout()).resolves.toEqual({ generalChatRevoked: false });
+      expect(notices.mock.calls).toEqual([["Logout request failed", "HTTP 503"]]);
+    } finally {
+      notices.mockRestore();
+    }
+  });
+
   // Subpath refresh diagnostic lifecycle (PR #626 review round): session
   // boundaries start a new diagnostic burst.
   // =============================================================================

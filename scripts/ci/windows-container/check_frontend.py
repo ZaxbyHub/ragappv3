@@ -5,10 +5,10 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,387 Vitest identities in 667 files for PR #1559.
-# Keep all 4,349 master cases and add 38 sign-out tests. Reconciled the 46
-# changed or exercised files with both baseline reports, preserving repeated titles.
-MEMBERSHIP = "806a784e214587884c8c3f10e2f6d5d83671438c9c353b15215147a62e563512"
+# 4,401 Vitest identities in 667 files for PR #1559.
+# Keep all 4,349 master cases and add 52 sign-out tests, including
+# account replacement, delayed recovery and shared logout controls.
+MEMBERSHIP = "f55e5d055269baf2ef9ddf1a8817b3da2dfe34ea514d7e32ffaa6f8a1bed3ab0"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

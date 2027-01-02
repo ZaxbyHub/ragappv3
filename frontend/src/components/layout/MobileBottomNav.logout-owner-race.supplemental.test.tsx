@@ -20,7 +20,8 @@ vi.mock("@/stores/useAuthStore", () => ({
   ),
 }));
 
-vi.mock("@/lib/api/auth-lifecycle", () => ({
+vi.mock("@/lib/api/auth-lifecycle", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api/auth-lifecycle")>(),
   captureAuthOwner: () => harness.owner,
   isCurrentAuthOwner: (owner: object) => owner === harness.owner,
 }));
@@ -113,13 +114,14 @@ describe("MobileBottomNav logout completion ownership", () => {
   });
 
   it("consumes a rejected logout without navigating", async () => {
-    harness.logout.mockReturnValue(Promise.reject(new Error("stale owner")));
+    harness.logout.mockRejectedValue(new Error("stale owner"));
     renderNav();
 
     clickLogout();
 
-    await waitFor(() => expect(harness.logout).toHaveBeenCalledOnce());
-    await act(async () => { await Promise.resolve(); });
+    await waitFor(() => expect(harness.error).toHaveBeenCalledWith(expect.stringContaining("Sign-out is incomplete")));
+    expect(harness.logout).toHaveBeenCalledOnce();
+    expect(harness.success).not.toHaveBeenCalled();
     expect(harness.navigate).not.toHaveBeenCalled();
   });
 });

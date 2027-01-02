@@ -13,10 +13,10 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,183 backend identities for PR #1559.
-# Preserve all 16,148 master cases and add 34 logout tests and one General
+# 16,184 backend identities for PR #1559.
+# Preserve all 16,148 master cases and add 35 logout tests and one General
 # Chat grant test. The cleanup-on-failure case now requires a retry.
-MEMBERSHIP = "4da5a543f2a682bb0775efe90fe22603db4bb90f61733eb464d905e2d1ae6290"
+MEMBERSHIP = "76d554f9a6742d0f8f064f4074dba25d501c16abb95574484c65dd5eee34235f"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",

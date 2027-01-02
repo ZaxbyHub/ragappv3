@@ -230,7 +230,7 @@ def decode_access_token(token: str) -> dict:
 def expired_access_matches_session(
     token: str, session_user_id: int, session_id: int | None = None,
 ) -> bool:
-    """Compare a signed, expired subject to an independently verified session.
+    """Match both the subject and session of an expired access token.
 
     This returns no identity or claims. Only a current refresh session may
     authorize logout here. Never use an expired token as a credential.
@@ -255,7 +255,7 @@ def expired_access_matches_session(
     sid = claims.get("sid")
     return (
         claims["type"] == "access" and claims["sub"] == str(session_user_id)
-        and (sid is None or (type(sid) is int and sid == session_id))
+        and type(sid) is int and type(session_id) is int and sid == session_id
     )
 
 

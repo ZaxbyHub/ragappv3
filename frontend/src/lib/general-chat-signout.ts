@@ -14,6 +14,7 @@ export interface GeneralChatSignOutTicket {
   readonly startedAt?: number;
   readonly unsharedEpoch?: true;
   readonly retryOf?: string;
+  readonly retryOfStartedAt?: number;
 }
 
 export type GeneralChatSignOutEvent = GeneralChatSignOutTicket & (
@@ -36,11 +37,30 @@ interface Subscription {
 }
 
 const activeEpochs = new Map<number, string>();
+let recoveryPrincipal: { userId: number; sessionEpoch: string } | null = null;
+
+function selectRecoveryPrincipal(userId: number, sessionEpoch: string): void {
+  recoveryPrincipal = { userId, sessionEpoch };
+  try {
+    window.sessionStorage.setItem(`${generalChatSignOutChannel()}:recovery`, JSON.stringify(recoveryPrincipal));
+  } catch {
+    // Recovery remains available for the lifetime of this tab.
+  }
+}
+
+function clearRecoveryPrincipal(): void {
+  recoveryPrincipal = null;
+  try {
+    window.sessionStorage.removeItem(`${generalChatSignOutChannel()}:recovery`);
+  } catch {
+    // Storage can be unavailable in private browsing.
+  }
+}
 // A failed epoch write may leave a readable but superseded value in storage.
 const supersededEpochs = new Map<number, string>();
 // Transport echoes can outlive a route and its subscription.
 const settledDeliveries = new Set<string>();
-const supersededAttempts = new Set<string>();
+const supersededAttempts = new Map<string, number | null>();
 const ownerEpochs = new WeakMap<AuthOwner, Map<number, string>>();
 const blockedOwners = new WeakMap<AuthOwner, Set<number>>();
 const signedOutEpochs = new Map<number, Set<string>>();
@@ -52,6 +72,20 @@ const subscriptions = new Set<Subscription>();
 let fallbackId = 0;
 
 const MAX_EVENT_IDS = 256;
+// Old delivery cannot recreate a retired ticket after its replacement marker
+// expires. Existing incomplete records are intentionally not expired.
+const DELIVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
+let observedTime = 0;
+
+function deliveryTime(): number {
+  const stored = Number(readStorageItem(`${generalChatSignOutChannel()}:delivery-clock`));
+  observedTime = Math.max(observedTime, Date.now(), Number.isSafeInteger(stored) && stored >= 0 ? stored : 0);
+  return observedTime;
+}
+
+function deliveryExpired(ticket: GeneralChatSignOutTicket): boolean {
+  return ticket.startedAt !== undefined && deliveryTime() - ticket.startedAt > DELIVERY_WINDOW_MS;
+}
 
 export function rememberGeneralChatSignOut(owner: AuthOwner, userId: number, sessionEpoch?: string): void {
   if (!isValidUserId(userId)) return;
@@ -97,6 +131,7 @@ export function bindGeneralChatSession(owner: AuthOwner, userId: number): string
 
 /** Start a new interactive session only after its login has fully succeeded. */
 export function activateGeneralChatSession(owner: AuthOwner, userId: number): string {
+  clearRecoveryPrincipal();
   const epoch = createOpaqueId();
   lastInteractiveLogin.set(userId, Date.now());
   writeSessionEpoch(userId, epoch);
@@ -117,19 +152,20 @@ export function activateGeneralChatSession(owner: AuthOwner, userId: number): st
 export function beginGeneralChatSignOut(owner: AuthOwner, userId: number): GeneralChatSignOutTicket | null {
   if (!isValidUserId(userId)) return null;
   const sessionEpoch = bindGeneralChatSession(owner, userId);
+  selectRecoveryPrincipal(userId, sessionEpoch);
   const prior = getIncompleteGeneralChatSignOut(userId);
-  const startedAt = Date.now();
+  const startedAt = deliveryTime();
   // Retry a failed attempt, or one whose sender disappeared before
   // reporting a result. Leave live peers' tickets intact.
   const retry = prior && (prior.status === "incomplete" ||
-    (prior.startedAt !== undefined && startedAt - prior.startedAt >= 15_000));
+    (prior.startedAt === undefined || startedAt - prior.startedAt >= 15_000));
   const ticket: GeneralChatSignOutTicket = {
     eventId: createOpaqueId(),
     userId,
     sessionEpoch,
     startedAt,
     ...(readStorageItem(sessionEpochKey(userId)) !== sessionEpoch ? { unsharedEpoch: true } : {}),
-    ...(retry ? { retryOf: prior.eventId } : {}),
+    ...(retry ? { retryOf: prior.eventId, ...(prior.startedAt !== undefined ? { retryOfStartedAt: prior.startedAt } : {}) } : {}),
   };
   rememberAttempt(ticket, "pending");
   supersedePriorAttempt(ticket);
@@ -144,7 +180,7 @@ export function finishGeneralChatSignOut(
   ticket: GeneralChatSignOutTicket,
   generalChatRevoked: boolean,
 ): boolean {
-  if (owner.signal.aborted || !isValidTicket(ticket)) return false;
+  if (owner.signal.aborted || !isValidTicket(ticket) || deliveryExpired(ticket)) return false;
   if (getCurrentSessionEpoch(ticket.userId) !== ticket.sessionEpoch || isSupersededAttempt(ticket)) return false;
 
   if (generalChatRevoked) removeAttempt(ticket.userId, ticket.eventId);
@@ -171,6 +207,25 @@ export function getIncompleteGeneralChatSignOut(userId?: number): IncompleteGene
 
 export function hasIncompleteGeneralChatSignOut(userId?: number): boolean {
   return getIncompleteGeneralChatSignOut(userId) !== null;
+}
+
+/** Only recover the account this tab signed out, never an unrelated stored marker. */
+export function getRecoverableGeneralChatSignOut(): IncompleteGeneralChatSignOut | null {
+  let principal = recoveryPrincipal;
+  if (!principal) {
+    try {
+      const value: unknown = JSON.parse(window.sessionStorage.getItem(`${generalChatSignOutChannel()}:recovery`) ?? "null");
+      if (value && typeof value === "object" && "userId" in value && "sessionEpoch" in value &&
+          isValidUserId(value.userId) && isValidOpaqueId(value.sessionEpoch)) {
+        principal = { userId: value.userId, sessionEpoch: value.sessionEpoch };
+      }
+    } catch {
+      // A missing or malformed tab-local selection cannot identify an account.
+    }
+  }
+  if (!principal) return null;
+  const record = getIncompleteGeneralChatSignOut(principal.userId);
+  return record?.sessionEpoch === principal.sessionEpoch ? record : null;
 }
 
 /** Backwards-compatible entry point for callers that only need to signal start. */
@@ -267,6 +322,7 @@ function publishEvent(event: GeneralChatSignOutEvent): void {
 function receiveFor(subscription: Subscription, value: unknown, local = false, broadcast = false): void {
   const incoming = typeof value === "string" ? parseMessage(value) : value;
   if (!isGeneralChatSignOutEvent(incoming)) return;
+  if (incoming.phase !== "session-started" && deliveryExpired(incoming)) return;
   const current = getCurrentSessionEpoch(incoming.userId);
   let event = incoming;
   if (current !== incoming.sessionEpoch) {
@@ -326,7 +382,9 @@ function isGeneralChatSignOutEvent(value: unknown): value is GeneralChatSignOutE
     !isValidOpaqueId(candidate.eventId) ||
     (candidate.startedAt !== undefined && (!Number.isSafeInteger(candidate.startedAt) || candidate.startedAt < 0)) ||
     (candidate.unsharedEpoch !== undefined && candidate.unsharedEpoch !== true) ||
-    (candidate.retryOf !== undefined && !isValidOpaqueId(candidate.retryOf))
+    (candidate.retryOf !== undefined && !isValidOpaqueId(candidate.retryOf)) ||
+    (candidate.retryOfStartedAt !== undefined &&
+      (!candidate.retryOf || !Number.isSafeInteger(candidate.retryOfStartedAt) || candidate.retryOfStartedAt < 0))
   ) return false;
   if (candidate.phase === "pending" || candidate.phase === "session-started") return true;
   return candidate.phase === "final" && typeof candidate.generalChatRevoked === "boolean";
@@ -478,19 +536,54 @@ function supersededPrefix(userId: number): string {
 
 function isSupersededAttempt(ticket: GeneralChatSignOutTicket): boolean {
   const key = supersededPrefix(ticket.userId) + ticket.eventId;
+  const stored = readStorageItem(key);
+  const marker = stored ? parseMessage(stored) as { epoch?: unknown } | null : null;
   return supersededAttempts.has(JSON.stringify([key, ticket.sessionEpoch])) ||
-    readStorageItem(key) === ticket.sessionEpoch;
+    stored === ticket.sessionEpoch || marker?.epoch === ticket.sessionEpoch;
+}
+
+function pruneReplacementMarkers(userId: number): void {
+  const now = deliveryTime();
+  for (const [key, expiresAt] of supersededAttempts) {
+    if (expiresAt !== null && expiresAt < now) supersededAttempts.delete(key);
+  }
+  const storage = getLocalStorage();
+  if (!storage) return;
+  const clockKey = `${generalChatSignOutChannel()}:delivery-clock`;
+  try {
+    // Do not remove durable protection unless the expiry cutoff is durable.
+    if (Number(storage.getItem(clockKey)) < now) storage.setItem(clockKey, String(now));
+    if (Number(storage.getItem(clockKey)) < now) return;
+    for (const key of storedKeys(storage, supersededPrefix(userId))) {
+      const raw = storage.getItem(key);
+      const marker = raw ? parseMessage(raw) as { expiresAt?: unknown } | null : null;
+      if (typeof marker?.expiresAt === "number" && Number.isSafeInteger(marker.expiresAt) && marker.expiresAt < now) {
+        const eventId = key.slice(supersededPrefix(userId).length);
+        const attemptKey = incompleteKey(userId, eventId);
+        storage.removeItem(attemptKey);
+        if (storage.getItem(attemptKey) !== null) continue;
+        storage.removeItem(key);
+      }
+    }
+  } catch {
+    // Retain markers if the clock or marker deletion cannot be persisted.
+  }
 }
 
 function supersedePriorAttempt(ticket: GeneralChatSignOutTicket): void {
   const { userId, sessionEpoch, retryOf } = ticket;
   if (!isValidOpaqueId(retryOf) || retryOf === ticket.eventId) return;
+  pruneReplacementMarkers(userId);
   // Keep each replacement independent. A delayed failure must not recreate the
   // old record after a successful retry, even across a reload or route change.
   const key = supersededPrefix(userId) + retryOf;
-  rememberEventId(supersededAttempts, JSON.stringify([key, sessionEpoch]));
+  const expiresAt = ticket.retryOfStartedAt === undefined ? undefined : ticket.retryOfStartedAt + DELIVERY_WINDOW_MS;
+  supersededAttempts.set(JSON.stringify([key, sessionEpoch]),
+    expiresAt !== undefined && Number.isSafeInteger(expiresAt) ? expiresAt : null);
   try {
-    getLocalStorage()?.setItem(key, sessionEpoch);
+    getLocalStorage()?.setItem(key, expiresAt !== undefined && Number.isSafeInteger(expiresAt)
+      ? JSON.stringify({ epoch: sessionEpoch, expiresAt })
+      : sessionEpoch);
   } catch {
     // The bounded in-memory record still protects this tab.
   }
@@ -505,7 +598,9 @@ function clearStaleIncompleteForUser(userId: number, currentEpoch: string): void
   const prefix = supersededPrefix(userId);
   try {
     for (const key of storedKeys(storage, prefix)) {
-      if (readStorageItem(key) !== currentEpoch) storage?.removeItem(key);
+      const raw = readStorageItem(key);
+      const marker = raw ? parseMessage(raw) as { epoch?: unknown } | null : null;
+      if (raw !== currentEpoch && marker?.epoch !== currentEpoch) storage?.removeItem(key);
     }
   } catch {
     // Old markers are scoped to their epoch and cannot affect a new login.

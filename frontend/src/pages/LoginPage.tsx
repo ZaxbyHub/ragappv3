@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate, Navigate, Link, useLocation } from "react-router-dom";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { hasIncompleteGeneralChatSignOut } from "@/lib/general-chat-signout";
+import { getRecoverableGeneralChatSignOut, subscribeGeneralChatSignOut } from "@/lib/general-chat-signout";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,7 +37,9 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
 
   const { login, needsSetup, isLoading, authMode, initializationFailed } = useAuthStore();
-  const hasIncompleteSignOut = hasIncompleteGeneralChatSignOut();
+  const [recovery, setRecovery] = useState(getRecoverableGeneralChatSignOut);
+  const [recoveryNow, setRecoveryNow] = useState(Date.now);
+  const [peerFailure, setPeerFailure] = useState<number | null>(null);
   const init = useAuthStore((state) => state.init);
   const mountedRef = useRef(true);
   const activeLoginInvocationRef = useRef(0);
@@ -51,6 +53,35 @@ export default function LoginPage() {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+
+  useEffect(() => {
+    const refresh = () => {
+      setRecovery(getRecoverableGeneralChatSignOut());
+      setRecoveryNow(Date.now());
+    };
+    const unsubscribe = subscribeGeneralChatSignOut((event) => {
+      refresh();
+      if (event.phase === "final" && !event.generalChatRevoked && !getRecoverableGeneralChatSignOut()) {
+        setPeerFailure(event.userId);
+      } else if (event.phase === "session-started" || (event.phase === "final" && event.generalChatRevoked)) {
+        setPeerFailure((current) => current === event.userId ? null : current);
+      }
+    });
+    refresh();
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (recovery?.status !== "pending" || recovery.startedAt === undefined) return;
+    const remaining = recovery.startedAt + 15_000 - Date.now();
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setRecoveryNow(Date.now()), remaining);
+    return () => window.clearTimeout(timer);
+  }, [recovery]);
+
+  const canRetrySignOut = recovery !== null &&
+    (recovery.status === "incomplete" || recovery.startedAt === undefined ||
+      recoveryNow - recovery.startedAt >= 15_000);
 
   // Initialize auth store on mount (skip in test mode)
   useEffect(() => {
@@ -223,7 +254,12 @@ export default function LoginPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {hasIncompleteSignOut && (
+          {!canRetrySignOut && peerFailure !== null && (
+            <div role="status" className="mb-4 rounded-md border border-destructive/40 p-3 text-sm">
+              A General Chat sign-out in another tab could not be confirmed.
+            </div>
+          )}
+          {canRetrySignOut && (
             <div role="alert" className="mb-4 rounded-md border border-destructive/40 p-3 text-sm">
               <p>General Chat sign-out could not be confirmed. Existing sessions may still be active.</p>
               <Button type="button" variant="outline" className="mt-3" onClick={() => void retrySignOut()} disabled={isLoading}>

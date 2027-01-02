@@ -729,6 +729,19 @@ class TestAuthRoutes(unittest.TestCase):
         )
         self.assertEqual(registered.status_code, 200, registered.text)
         headers = {"Authorization": "Bearer " + registered.json()["access_token"]}
+        # One malformed older entry must neither confirm a sign-out nor
+        # prevent a later valid receipt from confirming this exact session.
+        db = self.test_pool.get_connection()
+        try:
+            db.execute(
+                "INSERT INTO security_audit_log "
+                "(event_type, actor_user_id, metadata_json, key_version, hmac_sha256) "
+                "VALUES ('auth.logout', ?, ?, 'fixture', 'fixture')",
+                (registered.json()["user"]["id"], '{"session_id":'),
+            )
+            db.commit()
+        finally:
+            self.test_pool.release_connection(db)
         self.assertTrue(self.client.post("/api/auth/refresh/logout", headers=headers).json()[
             "general_chat_revoked"
         ])
@@ -789,6 +802,32 @@ class TestAuthRoutes(unittest.TestCase):
             self.assertNotIn("set-cookie", result.headers)
             self.assertEqual(other.post("/api/auth/refresh").status_code, 200)
             self.assertEqual(self.client.post("/api/auth/refresh").status_code, 200)
+
+    def test_expired_access_without_a_session_id_cannot_choose_a_refresh_session(self):
+        import jwt
+
+        from app.services.auth_service import decode_access_token
+
+        account = {"username": "expiredlegacy", "password": "Password123"}
+        registered = self.client.post("/api/auth/register", json=account)
+        self.assertEqual(registered.status_code, 200, registered.text)
+        claims = decode_access_token(registered.json()["access_token"])
+        claims.pop("sid")
+        claims["exp"] = 1
+        legacy = jwt.encode(claims, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+        with closing(TestClient(self.app)) as sibling:
+            login = sibling.post("/api/auth/login", json=account)
+            self.assertEqual(login.status_code, 200, login.text)
+            for browser in (self.client, sibling):
+                cookie = browser.cookies.get("refresh_token")
+                result = browser.post("/api/auth/refresh/logout", headers={
+                    "Authorization": "Bearer " + legacy, "X-Logout-Owner": str(claims["sub"]),
+                })
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertFalse(result.json()["general_chat_revoked"])
+                self.assertNotIn("set-cookie", result.headers)
+                self.assertEqual(browser.cookies.get("refresh_token"), cookie)
+                self.assertEqual(browser.post("/api/auth/refresh").status_code, 200)
 
     def test_prefixed_scoped_logout_without_cookie_ends_signed_session(self):
         from unittest.mock import patch
@@ -1085,6 +1124,7 @@ class TestAuthRoutes(unittest.TestCase):
         import jwt
 
         from app.general_access import generation, issue, resolve_grant, revoke
+        from app.services.auth_service import decode_access_token
 
         self.addCleanup(revoke)
         with closing(TestClient(self.app)) as browser:
@@ -1093,10 +1133,9 @@ class TestAuthRoutes(unittest.TestCase):
             )
             self.assertEqual(first.status_code, 200, first.text)
             first_id = first.json()["user"]["id"]
-            expired = jwt.encode(
-                {"sub": str(first_id), "jti": "expired", "type": "access", "exp": 1},
-                settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
-            )
+            claims = decode_access_token(first.json()["access_token"])
+            claims["exp"] = 1
+            expired = jwt.encode(claims, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
             if case != "same":
                 second = browser.post(
                     "/api/auth/register", json={"username": f"hintsecond{case}", "password": "Password123"}
@@ -1372,6 +1411,7 @@ class TestAuthRoutes(unittest.TestCase):
 
         from app.general_access import generation, issue, resolve_grant, revoke
         from app.security import CSRF_COOKIE_NAME, csrf_protect
+        from app.services.auth_service import decode_access_token
 
         credentials = {"username": "browserlogout", "password": "Password123"}
         response = self.client.post("/api/auth/register", json=credentials)
@@ -1384,10 +1424,9 @@ class TestAuthRoutes(unittest.TestCase):
         # Let the cookie jar apply the refresh cookie's actual path.
         import jwt
 
-        expired = jwt.encode(
-            {"sub": "1", "jti": "expired", "type": "access", "exp": 1},
-            settings.jwt_secret_key, algorithm=settings.jwt_algorithm,
-        )
+        claims = decode_access_token(response.json()["access_token"])
+        claims["exp"] = 1
+        expired = jwt.encode(claims, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
         override = self.app.dependency_overrides.pop(csrf_protect)
         try:
             response = self.client.post(

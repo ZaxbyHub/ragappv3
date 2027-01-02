@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { captureAuthOwner, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
-import { bindGeneralChatSession, rememberGeneralChatSignOut, subscribeGeneralChatSignOut } from "@/lib/general-chat-signout";
+import { bindGeneralChatSession, getIncompleteGeneralChatSignOut, rememberGeneralChatSignOut, subscribeGeneralChatSignOut, type GeneralChatSignOutEvent } from "@/lib/general-chat-signout";
 import { useAuthStore } from "@/stores/useAuthStore";
 
 /** Keep peer sign-out feedback visible across routes, scoped to this account. */
@@ -23,7 +23,7 @@ export function GeneralChatSignOutFeedback() {
     const notice = { id: toastId, position: "top-center" } as const;
     let timer: number | undefined;
 
-    const unsubscribe = subscribeGeneralChatSignOut((event) => {
+    const showEvent = (event: GeneralChatSignOutEvent, restored = false) => {
       if (event.userId !== userId || useAuthStore.getState().user?.id !== userId) return;
       window.clearTimeout(timer);
       const owner = captureAuthOwner();
@@ -54,8 +54,13 @@ export function GeneralChatSignOutFeedback() {
 
       if (event.phase === "pending") {
         // The initiating tab can close before it reports the server outcome.
-        toast.loading("Signing out General Chat…", { ...notice, duration: 15_000 });
-        timer = window.setTimeout(unconfirmed, 15_000);
+        const remaining = event.startedAt === undefined ? (restored ? 0 : 15_000) : Math.max(0, event.startedAt + 15_000 - Date.now());
+        if (remaining === 0) {
+          unconfirmed();
+        } else {
+          toast.loading("Signing out General Chat…", { ...notice, duration: remaining });
+          timer = window.setTimeout(unconfirmed, remaining);
+        }
       } else if (event.generalChatRevoked) {
         toast.success("General Chat was signed out. Sign in again to reopen it.", {
           ...notice,
@@ -65,7 +70,14 @@ export function GeneralChatSignOutFeedback() {
       } else {
         unconfirmed();
       }
-    }, undefined, undefined, "peers");
+    };
+    const unsubscribe = subscribeGeneralChatSignOut((event) => showEvent(event), undefined, undefined, "peers");
+    const persisted = getIncompleteGeneralChatSignOut(userId);
+    if (persisted) {
+      showEvent(persisted.status === "pending"
+        ? { ...persisted, type: "account-signout", phase: "pending" }
+        : { ...persisted, type: "account-signout", phase: "final", generalChatRevoked: false }, true);
+    }
     return () => {
       unsubscribe();
       window.clearTimeout(timer);

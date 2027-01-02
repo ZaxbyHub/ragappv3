@@ -1,26 +1,26 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Globe } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { apiClient } from "@/lib/api/core";
-import { captureAuthOwner, isCurrentAuthOwner, type AuthOwner } from "@/lib/api/auth-lifecycle";
+import { captureAuthOwner, isCurrentAuthOwner, onAuthOwnerReplacement } from "@/lib/api/auth-lifecycle";
 import { isGeneralChatSignedOut, subscribeGeneralChatSignOut } from "@/lib/general-chat-signout";
 import { useAuthStore } from "@/stores/useAuthStore";
 
 export function GeneralChatLaunch() {
-  const userId = useAuthStore((state) => state.user?.id);
+  const userId = useAuthStore((state) => state.isLoading ? undefined : state.user?.id);
+  const owner = useSyncExternalStore(onAuthOwnerReplacement, captureAuthOwner, captureAuthOwner);
   const [enabled, setEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [blocked, setBlocked] = useState(false);
-  const ownerRef = useRef<AuthOwner | null>(null);
   const requestRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const owner = captureAuthOwner();
-    ownerRef.current = owner;
     const controller = new AbortController();
+    setFailed(false);
+    setBusy(false);
+    setEnabled(false);
     if (userId === undefined || isGeneralChatSignedOut(owner, userId)) {
-      setEnabled(false);
       setBlocked(true);
       return () => controller.abort();
     }
@@ -55,12 +55,11 @@ export function GeneralChatLaunch() {
       controller.abort();
       if (requestRef.current) requestRef.current.abort();
     };
-  }, [userId]);
+  }, [owner, userId]);
 
   async function openChat() {
-    const owner = ownerRef.current;
     const currentUserId = useAuthStore.getState().user?.id;
-    if (!owner || currentUserId === undefined || !isCurrentAuthOwner(owner) || isGeneralChatSignedOut(owner, currentUserId)) return;
+    if (currentUserId === undefined || currentUserId !== userId || !isCurrentAuthOwner(owner) || isGeneralChatSignedOut(owner, currentUserId)) return;
 
     const controller = new AbortController();
     requestRef.current?.abort();

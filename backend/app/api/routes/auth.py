@@ -957,8 +957,10 @@ async def logout(
                              AND NOT EXISTS (SELECT 1 FROM user_sessions WHERE id = ? AND user_id = u.id)
                              AND EXISTS (SELECT 1 FROM security_audit_log a
                                  WHERE a.event_type = 'auth.logout' AND a.actor_user_id = u.id
-                                   AND json_extract(a.metadata_json, '$.session_id') = ?
-                                   AND json_extract(a.metadata_json, '$.general_chat_revoked') = 1)""",
+                                   AND CASE WHEN json_valid(a.metadata_json)
+                                       THEN json_extract(a.metadata_json, '$.session_id') END = ?
+                                   AND CASE WHEN json_valid(a.metadata_json)
+                                       THEN json_extract(a.metadata_json, '$.general_chat_revoked') END = 1)""",
                         (int(subject), candidate_sid, candidate_sid),
                     ).fetchone())
                     if ended:

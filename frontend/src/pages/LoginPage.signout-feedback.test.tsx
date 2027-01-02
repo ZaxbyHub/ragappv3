@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { captureAuthOwner } from "@/lib/api/auth-lifecycle";
@@ -6,6 +6,7 @@ import {
   activateGeneralChatSession,
   beginGeneralChatSignOut,
   finishGeneralChatSignOut,
+  generalChatSignOutChannel,
   getIncompleteGeneralChatSignOut,
 } from "@/lib/general-chat-signout";
 import LoginPage from "./LoginPage";
@@ -33,10 +34,63 @@ vi.mock("@/stores/useAuthStore", () => {
 afterEach(() => {
   activateGeneralChatSession(captureAuthOwner(), 71);
   localStorage.clear();
+  vi.useRealTimers();
   vi.clearAllMocks();
 });
 
 describe("LoginPage incomplete sign-out feedback", () => {
+  it("updates an open page and waits for a pending attempt to become retryable", () => {
+    vi.useFakeTimers();
+    const owner = captureAuthOwner();
+    activateGeneralChatSession(owner, 71);
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    act(() => { beginGeneralChatSignOut(owner, 71); });
+    expect(screen.queryByRole("button", { name: "Retry sign-out" })).toBeNull();
+    act(() => { vi.advanceTimersByTime(15_000); });
+    expect(screen.getByRole("button", { name: "Retry sign-out" })).toBeTruthy();
+  });
+
+  it("does not offer an earlier account's recovery after a new account signs in", () => {
+    const owner = captureAuthOwner();
+    activateGeneralChatSession(owner, 71);
+    const ticket = beginGeneralChatSignOut(owner, 71)!;
+    finishGeneralChatSignOut(owner, ticket, false);
+    activateGeneralChatSession(owner, 72);
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    expect(screen.queryByRole("button", { name: "Retry sign-out" })).toBeNull();
+  });
+
+  it("shows a failure delivered while the login page is open", () => {
+    const owner = captureAuthOwner();
+    activateGeneralChatSession(owner, 71);
+    const initial = beginGeneralChatSignOut(owner, 71)!;
+    finishGeneralChatSignOut(owner, initial, true);
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", {
+        key: `${generalChatSignOutChannel()}:event:later-attempt`,
+        newValue: JSON.stringify({ ...initial, eventId: "later-attempt", type: "account-signout", phase: "final", generalChatRevoked: false }),
+      }));
+    });
+    expect(getIncompleteGeneralChatSignOut(71)?.eventId).toBe("later-attempt");
+    expect(screen.getByRole("button", { name: "Retry sign-out" })).toBeTruthy();
+  });
+
+  it("shows an unscoped peer failure without offering recovery for an unknown account", () => {
+    const owner = captureAuthOwner();
+    const epoch = activateGeneralChatSession(owner, 71);
+    activateGeneralChatSession(owner, 72);
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", {
+        key: `${generalChatSignOutChannel()}:event:independent-peer`,
+        newValue: JSON.stringify({ type: "account-signout", phase: "final", userId: 71,
+          sessionEpoch: epoch, eventId: "independent-peer", generalChatRevoked: false }),
+      }));
+    });
+    expect(screen.getByRole("status").textContent).toContain("in another tab could not be confirmed");
+    expect(screen.queryByRole("button", { name: "Retry sign-out" })).toBeNull();
+  });
   it("keeps the incomplete outcome visible and offers recovery across login page remounts", async () => {
     const owner = captureAuthOwner();
     activateGeneralChatSession(owner, 71);

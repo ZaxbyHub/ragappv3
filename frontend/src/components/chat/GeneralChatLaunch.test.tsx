@@ -5,6 +5,7 @@ import { apiClient } from "@/lib/api/core";
 
 const authMocks = vi.hoisted(() => ({
   owner: new AbortController(),
+  ownerListeners: new Set<() => void>(),
   userId: 7,
   signedOut: false,
   signOutListener: null as ((event: { userId: number; phase: string }) => void) | null,
@@ -15,7 +16,11 @@ vi.mock("@/lib/api/core", () => ({
 }));
 vi.mock("@/lib/api/auth-lifecycle", () => ({
   captureAuthOwner: () => authMocks.owner,
-  isCurrentAuthOwner: () => !authMocks.owner.signal.aborted,
+  isCurrentAuthOwner: (owner: unknown) => owner === authMocks.owner && !authMocks.owner.signal.aborted,
+  onAuthOwnerReplacement: (listener: () => void) => {
+    authMocks.ownerListeners.add(listener);
+    return () => authMocks.ownerListeners.delete(listener);
+  },
 }));
 vi.mock("@/lib/general-chat-signout", () => ({
   isGeneralChatSignedOut: () => authMocks.signedOut,
@@ -37,6 +42,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
   authMocks.owner = new AbortController();
+  authMocks.ownerListeners.clear();
   authMocks.userId = 7;
   authMocks.signedOut = false;
   authMocks.signOutListener = null;
@@ -59,6 +65,31 @@ describe("General Chat handoff", () => {
       href: "https://chat.example.org/#token=opaque",
       referrerPolicy: "no-referrer",
     });
+  });
+
+  it("refreshes discovery when a new session replaces the owner for the same account", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({ data: { enabled: true } });
+    let finish!: (value: { data: { origin: string; token: string } }) => void;
+    vi.mocked(apiClient.post).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const view = render(<GeneralChatLaunch />);
+    fireEvent.click(await screen.findByRole("button", { name: "General Chat" }));
+    const oldOwner = authMocks.owner;
+    act(() => {
+      authMocks.owner = new AbortController();
+      oldOwner.abort();
+      for (const listener of [...authMocks.ownerListeners]) listener();
+    });
+    await waitFor(() => expect(apiClient.get).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("button", { name: "General Chat" })).toBeEnabled();
+    await act(async () => finish({ data: { origin: "https://chat.example.org", token: "obsolete" } }));
+    expect(click).not.toHaveBeenCalled();
+    vi.mocked(apiClient.post).mockResolvedValueOnce({ data: { origin: "https://chat.example.org", token: "fresh" } });
+    fireEvent.click(screen.getByRole("button", { name: "General Chat" }));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    expect(click.mock.contexts[0]).toMatchObject({ href: "https://chat.example.org/#token=fresh" });
+    view.unmount();
+    expect(authMocks.ownerListeners.size).toBe(0);
   });
 
   it("refuses to pass a grant over insecure transport", async () => {
