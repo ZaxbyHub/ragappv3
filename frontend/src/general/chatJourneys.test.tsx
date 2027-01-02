@@ -131,7 +131,9 @@ describe('Conversation workspace', () => {
   it('branches an edited first question without mutating or resending the original', async () => {
     const { client, workspace } = fixture()
     render(<GeneralChat api={client} embedded />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit in a new chat' }))
+    const editButton = await screen.findByRole('button', { name: 'Edit in a new chat' })
+    await waitFor(() => expect(editButton).toBeEnabled())
+    fireEvent.click(editButton)
     await waitFor(() => expect(screen.getByLabelText('Message General Chat')).toHaveValue('A private first draft'))
     expect(workspace.request).toHaveBeenCalledWith('/threads/original/branch', expect.objectContaining({
       method: 'POST', body: expect.stringContaining('"through_message_id":0'),
@@ -195,13 +197,19 @@ describe('Conversation workspace', () => {
     fireEvent.change(composer, { target: { value: request } })
     fireEvent.submit(composer.closest('form')!)
     expect(await screen.findByText('Retry this turn.')).toBeVisible()
-    if (failure === 'stream error') expect(screen.getByText('Incomplete response.')).toBeVisible()
+    if (failure === 'stream error') expect(screen.queryByText('Incomplete response.')).not.toBeInTheDocument()
     await waitFor(() => expect(composer).toHaveValue(request))
     expect(received).toEqual([request])
 
     fireEvent.submit(composer.closest('form')!)
     expect(await screen.findByText('Retry complete.')).toBeVisible()
     expect(received).toEqual([request, request])
+    const attempts = vi.mocked(client.turn).mock.calls
+    expect(attempts[0][1].request_key).toBeTruthy()
+    expect(attempts[1][1]).toEqual(attempts[0][1])
+    expect(screen.getByRole('region', { name: 'Conversation' })).not.toHaveTextContent('Incomplete response.')
+    const current = within(screen.getByRole('region', { name: 'Conversation' }))
+    expect(current.getAllByText(request, { normalizer: text => text })).toHaveLength(1)
     expect(composer).toHaveValue('')
     view.unmount()
     vi.mocked(client.getThread).mockClear()

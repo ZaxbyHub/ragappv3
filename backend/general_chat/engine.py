@@ -22,6 +22,7 @@ from .config import settings
 from .conversation import TurnIntent, relevant_history, request_prose, turn_intent
 from .grounding import GroundingFilter
 from .inference_client import (
+    InferenceLength,
     InferenceUnauthorized,
     PlanLimitReached,
     embedded_plan,
@@ -48,6 +49,8 @@ logger = logging.getLogger(__name__)
 _MAX_PLAN_TOKENS = 2_048
 _MAX_CHECK_TOKENS = 600
 _MAX_ANSWER_TOKENS = 2_048
+_MAX_ASSEMBLED_CHARS = 100_000
+_ANSWER_BUDGET_SECONDS = 300
 _MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 _MAX_HISTORY_MESSAGES = 16
 _MAX_HISTORY_CHARS = 24_000
@@ -552,7 +555,7 @@ async def _read_limited(response: httpx.Response, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _model_choice(data: object, *, streaming: bool = False) -> dict | None:
+def _model_choice(data: object, *, streaming: bool = False, allow_length: bool = False) -> dict | None:
     """Only normal stops and a gateway's explicit end marker complete an answer."""
     if not isinstance(data, dict) or data.get("error") is not None:
         raise ValueError("local model reported an error")
@@ -562,7 +565,7 @@ def _model_choice(data: object, *, streaming: bool = False) -> dict | None:
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ValueError("local model returned no completion")
     choice = choices[0]
-    if choice.get("finish_reason") not in (None, "stop"):
+    if choice.get("finish_reason") not in ((None, "stop", "length") if allow_length else (None, "stop")):
         raise ValueError("local model stopped before completion")
     return choice
 
@@ -675,12 +678,16 @@ async def _completion_deltas(
                     data = json.loads(body)
                 except json.JSONDecodeError as exc:
                     raise ValueError("local model returned invalid JSON") from exc
-                choice = _model_choice(data)
+                choice = _model_choice(data, allow_length=True)
                 message_data = choice.get("message") if choice else None
                 if isinstance(message_data, dict):
+                    if message_data.get("tool_calls") or message_data.get("function_call"):
+                        raise ValueError("local model requested a tool")
                     content = _content_text(message_data.get("content"))
                     if content:
                         yield content
+                if choice and choice.get("finish_reason") == "length":
+                    raise InferenceLength
                 return
 
             buffer = bytearray()
@@ -705,22 +712,138 @@ async def _completion_deltas(
                         data = json.loads(raw_data)
                     except json.JSONDecodeError as exc:
                         raise ValueError("local model returned invalid stream data") from exc
-                    choice = _model_choice(data, streaming=True)
+                    choice = _model_choice(data, streaming=True, allow_length=True)
                     if choice is None:
                         continue
                     delta = choice.get("delta")
                     if isinstance(delta, dict):
+                        if delta.get("tool_calls") or delta.get("function_call"):
+                            raise ValueError("local model requested a tool")
                         # Reasoning fields are intentionally ignored. Only public
                         # answer content reaches the caller.
                         content = _content_text(delta.get("content"))
                         if content:
                             yield content
+                    if choice.get("finish_reason") == "length":
+                        raise InferenceLength
                     if choice.get("finish_reason") == "stop":
                         done = True
                 if done:
                     break
             if not done:
                 raise ValueError("local model stream ended before completion")
+
+
+class _AnswerIncomplete(ValueError):
+    """The bounded continuation budget was exhausted."""
+
+
+class _AnswerBudgetExpired(TimeoutError):
+    """Only the turn's own generation deadline can end a usable prefix."""
+
+
+async def _answer_deadline(stream: AsyncIterator[str], deadline: float) -> AsyncIterator[str]:
+    """Apply one deadline to provider reads, including time spent paused."""
+    loop = asyncio.get_running_loop()
+    async with aclosing(stream):
+        while True:
+            if loop.time() >= deadline:
+                raise _AnswerBudgetExpired
+            budget = asyncio.timeout_at(deadline)
+            try:
+                async with budget:
+                    item = await anext(stream, None)
+            except TimeoutError as exc:
+                if budget.expired():
+                    raise _AnswerBudgetExpired from exc
+                # A provider timeout is a failed turn, even after visible text.
+                raise
+            if budget.expired() or loop.time() >= deadline:
+                raise _AnswerBudgetExpired
+            if item is None:
+                return
+            yield item
+
+
+async def _continued_answer(**kwargs: Any) -> AsyncIterator[str]:
+    """Continue only explicit length stops, retaining the original evidence."""
+    messages = kwargs.pop("messages")
+    prior_answer = kwargs.pop("prior_answer", "")
+    assembled = ""
+    deadline = asyncio.get_running_loop().time() + _ANSWER_BUDGET_SECONDS
+    for segment_number in range(4):
+        truncated = False
+        previous = prior_answer + assembled
+        pending = ""
+        deduplicating = bool(previous)
+        segment_progress = False
+        segment_messages = messages
+        if assembled:
+            segment_messages = [
+                *messages,
+                {"role": "assistant", "content": assembled},
+                {"role": "user", "content": (
+                    "Continue exactly where the answer stopped. Do not repeat any earlier text. "
+                    "Use only the original evidence and instructions."
+                )},
+            ]
+        try:
+            async with aclosing(_answer_deadline(
+                _completion_deltas(messages=segment_messages, **kwargs), deadline,
+            )) as stream:
+                async for delta in stream:
+                    if len(assembled) + len(pending) + len(delta) > _MAX_ASSEMBLED_CHARS:
+                        # The provider has not finished this segment, so its
+                        # eventual terminal reason is unknown. Discard the turn.
+                        raise ValueError("answer exceeds continuation limit")
+                    if deduplicating:
+                        pending += delta
+                        if len(pending) >= 4096 and previous.startswith(pending):
+                            raise ValueError("answer continuation repeated its prefix")
+                        if len(pending) < 4096 and (
+                            previous.startswith(pending) or pending in previous[-4096:]
+                        ):
+                            continue
+                        delta = _without_replay(previous, pending)
+                        pending = ""
+                        deduplicating = False
+                    if delta:
+                        assembled += delta
+                        segment_progress = segment_progress or bool(delta.strip())
+                        yield delta
+        except InferenceLength:
+            truncated = True
+        if pending:
+            delta = _without_replay(previous, pending)
+            if delta:
+                assembled += delta
+                segment_progress = segment_progress or bool(delta.strip())
+                yield delta
+        if not segment_progress:
+            raise ValueError("answer continuation made no progress")
+        if not truncated:
+            return
+        # Retention is safe only after a confirmed length terminal. A deadline
+        # or size limit reached while reading a segment is instead a failure.
+        if (
+            segment_number == 3
+            or len(assembled) >= _MAX_ASSEMBLED_CHARS
+            or asyncio.get_running_loop().time() >= deadline
+        ):
+            raise _AnswerIncomplete
+
+
+def _without_replay(previous: str, text: str) -> str:
+    if text.startswith(previous):
+        return text[len(previous):]
+    if len(text) >= 16 and previous.startswith(text):
+        return ""
+    overlap = min(len(previous), len(text), 4096)
+    while overlap >= 16:
+        if previous.endswith(text[:overlap]):
+            return text[overlap:]
+        overlap -= 1
+    return text
 
 
 class _ThinkFilter:
@@ -1234,6 +1357,32 @@ def _research_status(code: str, clock: TurnClock) -> dict[str, Any]:
     return event
 
 
+def _saved_evidence(history: list[dict[str, Any]]) -> list[tuple[int, FetchedPage]]:
+    """Recheck a manual continuation against only the previous saved passages."""
+    if not history or history[-1].get("role") != "assistant" or not history[-1].get("incomplete"):
+        raise ValueError("No interrupted answer is available")
+    raw = history[-1].get("sources", [])
+    if not isinstance(raw, list) or len(raw) > 64:
+        raise ValueError("Invalid saved evidence")
+    pages: list[tuple[int, FetchedPage]] = []
+    ids: set[int] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid saved source")
+        source_id = item.get("id")
+        text = item.get("excerpt") or item.get("passage")
+        if (type(source_id) is not int or not 1 <= source_id <= 64 or source_id in ids
+                or not isinstance(text, str) or not text.strip()):
+            raise ValueError("The previous source passage is unavailable")
+        ids.add(source_id)
+        fields = {key: str(item.get(key) or "") for key in (
+            "title", "url", "publisher", "location", "published_at", "updated_at", "event_date",
+            "retrieved_at", "content_digest", "source_group",
+        )}
+        pages.append((source_id, FetchedPage(text=text[:4000], **fields)))
+    return pages
+
+
 async def run_turn(
     *,
     message: str,
@@ -1248,10 +1397,13 @@ async def run_turn(
     project_name: str = "",
     timezone: str | None = None,
     as_of: str | None = None,
+    continuing: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one turn, yielding progress, public evidence, then local answer deltas."""
 
     normalized_mode = (mode or "auto").lower()
+    if continuing and (normalized_mode != "off" or plan):
+        raise ValueError("Continuation cannot launch a new public search")
     policy = settings.auto_policy
     clock = _research_clock(message, history, timezone, as_of)
     freshness_required = bool(
@@ -1277,6 +1429,17 @@ async def run_turn(
         yield {"type": "delta", "text": notice}
         return
     sources: list[tuple[int, FetchedPage]] = []
+    if continuing:
+        sources = _saved_evidence(history)
+        for source_id, page in sources:
+            yield {
+                "type": "source", "id": source_id, "title": privacy.redact(page.title),
+                "url": privacy.redact(page.url), "passage": privacy.redact(page.text),
+                "published_at": privacy.redact(page.published_at), "updated_at": privacy.redact(page.updated_at),
+                "event_date": privacy.redact(page.event_date), "retrieved_at": privacy.redact(page.retrieved_at),
+                "publisher": privacy.redact(page.publisher), "location": privacy.redact(page.location),
+                "content_digest": page.content_digest, "source_group": page.source_group,
+            }
     research_failed = False
     should_research = False
     safe_queries: list[str] = []
@@ -1482,6 +1645,21 @@ async def run_turn(
             "No current public facts were verified. Do not infer changing facts, news or public events "
             "from training data. If the task depends on them, explain what you could not verify."
         )
+    if continuing:
+        messages[0]["content"] += (
+            "\nResume immediately after the previous answer. Keep the user's original format, "
+            "including open code blocks. Do not repeat the answer or invent new research. "
+            "Only cite the previously saved passages provided in this request."
+        )
+        # History selection can omit a large prior code block altogether.
+        # Give the model the actual ending, explicitly labeled as a suffix.
+        previous_answer = _content_text(history[-1].get("content"))
+        if not previous_answer.strip():
+            raise ValueError("No interrupted answer is available")
+        messages[-1]["content"] += (
+            "\n\nEnding of the interrupted assistant answer (a suffix, not the entire answer):\n"
+            + previous_answer[-4000:]
+        )
     for item in messages[1:]:
         item["content"] = privacy.redact(item["content"])
     local_evidence = [
@@ -1565,24 +1743,29 @@ async def run_turn(
         pre_grounding = privacy.stream() if grounding else None
         received_content = False
         show_review_status = intent.code_review
+        incomplete = False
 
         def visible(text: str, *, final: bool = False) -> str:
             nonlocal received_content, show_review_status
-            text = think_filter.feed(text, final=final)
+            # At a length stop, buffered syntax can still become a reasoning
+            # tag, citation, or incomplete claim when generation resumes.
+            complete = final and not incomplete
+            text = think_filter.feed(text, final=complete)
             received_content = received_content or bool(text.strip())
             if final and claims is not None and not received_content:
                 raise ValueError("local model returned an empty completion")
             if claims is not None:
-                text = claims.feed(text, final=final)
+                text = claims.feed(text, final=complete)
             if pre_grounding:
-                text = pre_grounding.feed(text, final=final)
-            text = citation_filter.feed(text, final=final)
+                text = pre_grounding.feed(text, final=final and not incomplete)
+            text = citation_filter.feed(text, final=complete)
             if show_review_status and not text.strip() and not final:
                 return ""
-            if show_review_status and (text.strip() or (final and received_content)):
+            if show_review_status and (text.strip() or (complete and received_content)):
                 text = "**Static review only.** No code was run.\n\n" + text
                 show_review_status = False
-            return output.feed(text, final=final)
+            # Keep possible private-value prefixes withheld at a length cut.
+            return output.feed(text, final=final and not incomplete)
 
         if evidence_only:
             prefix = visible(
@@ -1598,26 +1781,32 @@ async def run_turn(
         hold = bool(sources)
         draft: list[str] = []
         draft_size = 0
-        stream = _completion_deltas(
+        verified_visible = False
+        stream = _continued_answer(
             model=model,
             model_url=model_url,
             messages=messages,
             grant_digest=grant_digest,
             structured=claims is not None,
             allow_local=allow_local,
+            prior_answer=privacy.redact(previous_answer) if continuing else "",
         )
-        async with aclosing(stream):
-            async for delta in stream:
-                safe_delta = visible(delta)
-                if not safe_delta:
-                    continue
-                if hold:
-                    draft_size += len(safe_delta)
-                    if draft_size > MAX_REVIEW_CHARS:
-                        raise ValueError("answer exceeds the review limit")
-                    draft.append(safe_delta)
-                else:
-                    yield {"type": "delta", "text": safe_delta}
+        try:
+            async with aclosing(stream):
+                async for delta in stream:
+                    safe_delta = visible(delta)
+                    if not safe_delta:
+                        continue
+                    if hold:
+                        draft_size += len(safe_delta)
+                        if draft_size > MAX_REVIEW_CHARS:
+                            raise ValueError("answer exceeds the review limit")
+                        draft.append(safe_delta)
+                    else:
+                        verified_visible = verified_visible or bool(safe_delta.strip())
+                        yield {"type": "delta", "text": safe_delta}
+        except _AnswerIncomplete:
+            incomplete = True
         tail = visible("", final=True)
         if hold:
             draft.append(tail)
@@ -1643,15 +1832,19 @@ async def run_turn(
             result = await check_public_support(
                 "".join(draft), sources, complete=check,
                 cutoff=clock.evidence_until.isoformat(), freshness_required=freshness_required,
+                require_supported_prose=incomplete,
             )
             # Omitting a sentence can join two formerly separated private
             # fragments. Enforce the same boundary on the final composition.
             checked = privacy.redact(result.text)
+            if incomplete and not checked.strip():
+                raise ValueError("length-limited research answer has no supported claim")
             if checked.strip() and result.uncited_prose:
                 yield {"type": "warning", "text": (
                     "Only cited passages were checked against public sources. Uncited text was not verified."
                 )}
             if checked:
+                verified_visible = bool(checked.strip())
                 for paragraph in checked.splitlines(keepends=True):
                     yield {"type": "delta", "text": paragraph}
             if not checked.strip():
@@ -1666,9 +1859,17 @@ async def run_turn(
                     if result.unavailable else "I left out details the cited passages did not establish."
                 )}
         elif tail:
+            verified_visible = verified_visible or bool(tail.strip())
             yield {"type": "delta", "text": tail}
+        if incomplete:
+            if not verified_visible:
+                raise ValueError("length-limited answer has no verified text")
+            # The UI labels the terminal state separately. Keep explanatory
+            # text out of the user's answer, especially an open code block.
+            yield {"type": "incomplete", "reason": "length"}
+            return
         yield {"type": "progress", "text": "Answer complete."}
     except InferenceUnauthorized:
         raise
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, TimeoutError) as exc:
         raise ValueError("local model could not complete this answer") from exc

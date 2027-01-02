@@ -138,6 +138,12 @@ async def relay(path: str, request: Request):
     headers = {"authorization": auth, "accept-encoding": "identity"}
     if request.headers.get("x-general-temporary") == "1":
         headers["x-general-temporary"] = "1"
+    if request.method == "GET" and re.fullmatch(r"threads/[0-9a-f]{32}", path):
+        key = request.headers.get("x-general-reconcile")
+        if key is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", key):
+                raise HTTPException(400, "Invalid retry identifier")
+            headers["x-general-reconcile"] = key
     body = bytearray()
     if request.method == "POST":
         upload = multipart(path)

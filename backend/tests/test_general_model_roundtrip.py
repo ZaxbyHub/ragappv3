@@ -42,6 +42,16 @@ def provider(monkeypatch):
     def respond(request):
         body = json.loads(request.content)
         calls.append((request.url.host, request.headers.get("authorization"), body))
+        if body["stream"] and any("long-segment fixture" in m["content"] for m in body["messages"]):
+            continued = body["messages"][-1]["content"].startswith("Continue exactly")
+            choice = {
+                "delta": {"content": "and the conclusion." if continued else "An introductory sentence "},
+                "finish_reason": "stop" if continued else "length",
+            }
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"},
+                text="data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n",
+            )
         if any("When did Webb launch?" in item["content"] for item in body["messages"]):
             if not body["stream"]:
                 starved = body["max_tokens"] < 1024
@@ -76,6 +86,40 @@ def provider(monkeypatch):
     monkeypatch.setattr(ssrf_transport, "SSRFSafeTransport",
                         lambda **kwargs: httpx.MockTransport(respond))
     return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(asyncio, "start_unix_server"), reason="Linux container sockets")
+async def test_length_continuation_through_real_inference_contract(tmp_path, monkeypatch, provider):
+    from app.config import settings
+    from app.services import admission
+    from general_chat import engine
+    from general_chat.config import settings as chat_settings
+
+    monkeypatch.setenv("GENERAL_CHAT_EMBEDDED", "1")
+    monkeypatch.setenv("GENERAL_CHAT_GRANTS", str(tmp_path))
+    monkeypatch.setattr(chat_settings, "grant_dir", tmp_path)
+    monkeypatch.setattr(admission, "_controller", None)
+    monkeypatch.setattr(settings, "general_chat_enabled", True)
+    monkeypatch.setattr(settings, "users_enabled", True)
+    monkeypatch.setattr(llm_client.settings, "thinking_max_tokens", 100)
+    monkeypatch.setattr(general_access, "_grants", {})
+    monkeypatch.setattr(general_access, "_user_generations", {})
+    monkeypatch.setattr(general_access, "_generation", 0)
+    monkeypatch.setattr(general_access, "_last_global_revoke", 0)
+    async with general_access.serve_grants():
+        token = general_access.issue(77, "", general_access.generation())
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        events = [event async for event in engine.run_turn(
+            message="long-segment fixture", history=[], files=[], mode="off",
+            model="Thinking", model_url="", donsetch_url="", grant_digest=digest,
+        )]
+    text = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert text == "An introductory sentence and the conclusion."
+    assert len(provider) == 2
+    assert all(body["max_tokens"] == 100 for _, _, body in provider)
+    assert provider[1][2]["messages"][-2]["content"] == "An introductory sentence "
+    assert not any(event["type"] == "incomplete" for event in events)
 
 
 @pytest.mark.asyncio

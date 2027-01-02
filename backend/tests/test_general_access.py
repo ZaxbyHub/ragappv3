@@ -220,6 +220,38 @@ def test_isolated_grant_scope_and_revocation(deployment):
     assert expired.value.status_code == 401
 
 
+@pytest.mark.skipif(not hasattr(asyncio, "start_unix_server"), reason="Linux grant socket")
+def test_config_reports_remaining_time_across_reload_without_extending_grant(deployment, monkeypatch):
+    from app import general_access
+    from general_chat import main
+
+    instant = 10_000.0
+    monkeypatch.setattr(general_access, "time", SimpleNamespace(monotonic=lambda: instant))
+    monkeypatch.setattr(main, "embedded", lambda: False)
+    monkeypatch.setattr(main, "_store", lambda: None)
+    monkeypatch.setattr(main, "web_preference", lambda *args: False)
+    token = general_access.issue(42, "", generation())
+    assert token
+    for elapsed in (0, 1499, 1500, 1799):
+        instant = 10_000.0 + elapsed
+        request = bearer(token)
+        owner = current_user(request)
+        result = asyncio.run(main.get_config(request, owner))
+        assert result["grant_expires_in_seconds"] == 1800 - elapsed
+        assert token not in json.dumps(result)
+    instant = 11_800.0
+    with pytest.raises(HTTPException) as expired:
+        current_user(bearer(token))
+    assert expired.value.status_code == 401
+
+
+def test_legacy_grant_has_no_invented_expiry(deployment, monkeypatch):
+    monkeypatch.setattr(auth, "read_grant", lambda digest: ["42", ENDPOINT])
+    request = bearer("a" * 43)
+    assert current_user(request) == "42"
+    assert not hasattr(request.state, "grant_remaining")
+
+
 def test_denies_unapproved_or_expired_grants(deployment, monkeypatch):
     request = bearer(launch(Response(), generation(), {"id": 2}, "csrf")["token"])
     monkeypatch.setattr(isolated, "endpoints", ())

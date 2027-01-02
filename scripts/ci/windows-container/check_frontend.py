@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,437 reviewed Vitest identities in 667 files for research and sign-out.
-# Retain both HTTP 502 scenarios in the multiset.
-MEMBERSHIP = "36d5f9234f16e8cbe66d626432006e6975f5f746473e8b17480586057935c180"
+# 4,462 reviewed Vitest identities in 668 files after retry, expiry and continuation.
+# Preserve repeated parameterized titles in the multiset.
+MEMBERSHIP = "221295ec56fc6d85bd7eee35cc79aa04a6564398e012ee559942908e8f6cc9b9"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

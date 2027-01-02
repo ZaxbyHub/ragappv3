@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -57,7 +57,12 @@ def _research_feedback(status: object, warnings: object) -> dict[str, Any]:
     return result
 
 
-def _restore_feedback(raw: object) -> dict[str, Any]:
+# Older clients read saved warnings but do not know the incomplete flag.
+# Keep this notice separate from answer bytes, including unfinished code.
+_INCOMPLETE_NOTICE = "This answer is incomplete because it reached a response limit."
+
+
+def _restore_feedback(raw: object, *, incomplete: bool = False) -> dict[str, Any]:
     if not isinstance(raw, str) or len(raw) > 110_000:
         return {}
     try:
@@ -66,7 +71,12 @@ def _restore_feedback(raw: object) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         return {}
-    return _research_feedback(data.get("research_status"), data.get("warnings"))
+    warnings = data.get("warnings")
+    if incomplete and isinstance(warnings, list) and warnings[:1] == [_INCOMPLETE_NOTICE]:
+        # New readers render the flag directly. Remove only the compatibility
+        # notice before applying the limit so no original warning is lost.
+        warnings = warnings[1:]
+    return _research_feedback(data.get("research_status"), warnings)
 
 
 class GeneralStore:
@@ -156,7 +166,8 @@ class GeneralStore:
                 sources_json TEXT NOT NULL DEFAULT '[]',
                 queries_json TEXT NOT NULL DEFAULT '[]',
                 segments_json TEXT,
-                research_feedback_json TEXT
+                research_feedback_json TEXT,
+                incomplete INTEGER NOT NULL DEFAULT 0 CHECK (incomplete IN (0, 1))
             );
             CREATE INDEX IF NOT EXISTS ix_general_messages_thread_id
                 ON messages(thread_id, id);
@@ -192,6 +203,13 @@ class GeneralStore:
             conn.execute("ALTER TABLE messages ADD COLUMN segments_json TEXT")
         if "research_feedback_json" not in message_columns:
             conn.execute("ALTER TABLE messages ADD COLUMN research_feedback_json TEXT")
+        if "incomplete" not in message_columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0 CHECK (incomplete IN (0, 1))")
+        # Upgrade the turn ledger under the same writer lock as messages.
+        # Concurrent first requests must not race an ALTER during replay.
+        from .turns import _ensure_schema
+
+        _ensure_schema(conn)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
         for name, declaration in (("original", "BLOB"), ("media_type", "TEXT"), ("deletion_key", "TEXT")):
             if name not in columns:
@@ -349,7 +367,10 @@ class GeneralStore:
                 (mode, owner, thread_id),
             ).rowcount == 1
 
-    def get_thread(self, owner: str, thread_id: str, *, include_ids: bool = False) -> dict[str, Any] | None:
+    def get_thread(
+        self, owner: str, thread_id: str, *, include_ids: bool = False,
+        reconcile_key: str | None = None,
+    ) -> dict[str, Any] | None:
         now = int(time.time())
         with self._connection() as conn:
             self._expire_threads(conn, now)
@@ -362,17 +383,34 @@ class GeneralStore:
                 result = None
             else:
                 messages = conn.execute(
-                    "SELECT id, role, content, sources_json, queries_json, segments_json, research_feedback_json "
+                    "SELECT id, role, content, sources_json, queries_json, segments_json, research_feedback_json, incomplete "
                     "FROM messages "
                     "WHERE thread_id = ? ORDER BY id",
                     (thread_id,),
                 ).fetchall()
+                latest_message_id = messages[-1]["id"] if messages else None
+                has_turn_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gc_turns'"
+                ).fetchone() is not None
+                if has_turn_table:
+                    from .turns import _ensure_schema
+
+                    _ensure_schema(conn)
                 files = conn.execute(
                     "SELECT id, name, extracted_text FROM files "
                     "WHERE owner = ? AND thread_id = ? ORDER BY id",
                     (owner, thread_id),
                 ).fetchall()
                 result = self._thread_dict(thread)
+                # Reconcile a lost acknowledgement against this owner's thread.
+                # Never expose the key or guess from identical message text.
+                if include_ids and has_turn_table and reconcile_key and len(reconcile_key) <= 100:
+                    match = conn.execute(
+                        "SELECT prompt, answer FROM gc_turns WHERE thread_id = ? AND request_key = ?",
+                        (thread_id, reconcile_key),
+                    ).fetchone()
+                    if match is not None:
+                        result["reconciled_turn"] = {"prompt": match["prompt"], "answer": match["answer"]}
                 result["messages"] = []
                 for row in messages:
                     message_sources = json.loads(row["sources_json"])
@@ -384,7 +422,29 @@ class GeneralStore:
                         "queries": json.loads(row["queries_json"]),
                     }
                     if row["role"] == "assistant":
-                        message.update(_restore_feedback(row["research_feedback_json"]))
+                        message.update(_restore_feedback(
+                            row["research_feedback_json"], incomplete=bool(row["incomplete"]),
+                        ))
+                    if row["incomplete"]:
+                        message["incomplete"] = True
+                        message["continue_available"] = False
+                        if has_turn_table and row["id"] == latest_message_id:
+                            turn = conn.execute(
+                                "SELECT status, scope_json, continued_by FROM gc_turns "
+                                "WHERE thread_id = ? AND answer = ?",
+                                (thread_id, row["id"]),
+                            ).fetchone()
+                            if turn is not None and turn["status"] == "incomplete" and turn["continued_by"] is None:
+                                try:
+                                    scope = json.loads(turn["scope_json"])
+                                except (TypeError, json.JSONDecodeError):
+                                    scope = None
+                                if isinstance(scope, dict) and isinstance(scope.get("has_selection"), bool):
+                                    message["continue_available"] = all(
+                                        scope.get(field) is not None for field in ("model", "mode", "evidence", "policy")
+                                    )
+                                    if message["continue_available"] and scope["has_selection"]:
+                                        message["continue_requires_selection"] = True
                     segments = decode_segment_index(row["segments_json"], row["content"], message_sources)
                     if segments is not None:
                         message["segments"] = segments
@@ -431,14 +491,24 @@ class GeneralStore:
         turn_trace: list[dict[str, Any]] | None = None,
         research_status: dict[str, Any] | None = None,
         warnings: list[str] | None = None,
+        incomplete: bool = False,
+        turn_scope: dict[str, Any] | None = None,
+        continuation_from: int | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> bool:
         if role not in {"user", "assistant"}:
             raise ValueError("invalid message role")
+        if incomplete and role != "assistant":
+            raise ValueError("only assistant messages can be incomplete")
+        if continuation_from is not None and role != "user":
+            raise ValueError("only a user turn can continue an answer")
         message_sources = list(sources or [])
         segment_json: str | None = None
         feedback_json: str | None = None
         if role == "assistant":
             feedback = _research_feedback(research_status, warnings)
+            if incomplete:
+                feedback["warnings"] = [_INCOMPLETE_NOTICE, *feedback.get("warnings", [])]
             if feedback:
                 feedback_json = json.dumps(feedback, ensure_ascii=False, separators=(",", ":"))
             message_sources = prepare_sources(message_sources)
@@ -459,6 +529,11 @@ class GeneralStore:
             if thread is None:
                 created = False
             else:
+                if continuation_from is not None:
+                    from .turns import validate_continuation
+
+                    if not validate_continuation(conn, owner, thread_id, continuation_from):
+                        raise ChatLimitError("The interrupted answer is no longer available to continue.")
                 # Reserve room for the reply before accepting a new question.
                 count = conn.execute(
                     "SELECT count(*) FROM messages WHERE thread_id = ?", (thread_id,)
@@ -467,7 +542,7 @@ class GeneralStore:
                     raise ChatLimitError("Message limit reached. Start a new chat to continue.")
                 conn.execute(
                     "INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json, "
-                    "research_feedback_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "research_feedback_json, incomplete) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         thread_id,
                         role,
@@ -476,12 +551,18 @@ class GeneralStore:
                         json.dumps(queries or [], ensure_ascii=False),
                         segment_json,
                         feedback_json,
+                        int(incomplete),
                     ),
                 )
                 if turn_key:
                     from .turns import record_turn_message
 
-                    record_turn_message(conn, thread_id, role, turn_key, fingerprint, turn_trace)
+                    record_turn_message(
+                        conn, thread_id, role, turn_key, fingerprint, turn_trace,
+                        scope=turn_scope, incomplete=incomplete, continuation_from=continuation_from,
+                    )
+                elif continuation_from is not None:
+                    raise ValueError("a continuation requires a request key")
                 title = thread["title"]
                 if role == "user" and title == "New chat":
                     title = content.strip().splitlines()[0][:80] or "New chat"
@@ -497,6 +578,8 @@ class GeneralStore:
                         (title, mode, now, owner, thread_id),
                     )
                 created = True
+                if before_commit is not None:
+                    before_commit()
         return created
 
     def add_file(
@@ -777,8 +860,8 @@ class GeneralStore:
                          (new_id, owner, row["title"], row["mode"], now, now, project_id))
             conn.execute(
                 "INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json, "
-                "research_feedback_json) SELECT ?, role, content, sources_json, queries_json, segments_json, "
-                "research_feedback_json FROM messages WHERE thread_id = ? AND (? IS NULL OR id <= ?) ORDER BY id",
+                "research_feedback_json, incomplete) SELECT ?, role, content, sources_json, queries_json, segments_json, "
+                "research_feedback_json, incomplete FROM messages WHERE thread_id = ? AND (? IS NULL OR id <= ?) ORDER BY id",
                 (new_id, thread_id, through_message_id, through_message_id),
             )
             conn.execute("INSERT INTO files(thread_id, owner, name, extracted_text, original, media_type, deletion_key) SELECT ?, owner, name, extracted_text, original, media_type, lower(hex(randomblob(16))) FROM files WHERE owner = ? AND thread_id = ?", (new_id, owner, thread_id))

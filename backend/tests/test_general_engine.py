@@ -901,7 +901,7 @@ async def test_completion_deltas_accepts_finish_reason_without_done(monkeypatch)
             "ended before completion",
         ),
         (b"data: {invalid json}\n\n", "invalid stream data"),
-        (b'data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', "stopped before"),
+        (b'data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n', ""),
         (b'data: {"choices":[{"finish_reason":"content_filter"}]}\n\n', "stopped before"),
         (b'data: {"choices":[{"finish_reason":"tool_calls"}]}\n\n', "stopped before"),
         (b'data: {"error":{"message":"lost"}}\n\ndata: [DONE]\n\n', "reported an error"),
@@ -945,7 +945,7 @@ async def test_json_truncation_is_rejected_for_plans_and_answers(monkeypatch):
     args = {"model": "local", "model_url": "http://model.example/v1", "messages": []}
     with pytest.raises(ValueError, match="stopped before"):
         await engine._complete_once(**args, max_tokens=5)
-    with pytest.raises(ValueError, match="stopped before"):
+    with pytest.raises(engine.InferenceLength):
         [text async for text in engine._completion_deltas(**args)]
 
 
@@ -970,3 +970,440 @@ async def test_answer_stream_failure_propagates_for_terminal_sse_error(monkeypat
     visible = "".join(event["text"] for event in observed if event["type"] == "delta")
     assert visible.startswith("This partial completion contains enough ordinary words")
     assert all(event["type"] != "warning" for event in observed)
+
+
+@pytest.mark.asyncio
+async def test_manual_continue_verifies_saved_public_passages_without_fresh_egress(monkeypatch):
+    calls = []
+
+    async def forbidden(**kwargs):
+        pytest.fail("Continue must never start a search")
+        yield
+
+    async def writer(**kwargs):
+        assert "The library added export in May." in str(kwargs["messages"])
+        yield "The library added export in June [3]."
+
+    async def verify(**kwargs):
+        assert kwargs["verify"] is True
+        calls.append(json.loads(kwargs["messages"][-1]["content"]))
+        return '["no"]'
+
+    monkeypatch.setattr(engine, "run_public_research", forbidden)
+    monkeypatch.setattr(engine, "_completion_deltas", writer)
+    monkeypatch.setattr(engine, "_complete_once", verify)
+    events = await _collect_events(
+        mode="off", continuing=True, message="Continue the interrupted answer.",
+        history=[
+            {"role": "user", "content": "Describe the library release."},
+            {"role": "assistant", "content": "The release included new features [3].",
+             "incomplete": True, "sources": [
+                 {"id": 3, "url": "https://example.org/releases", "title": "Release",
+                  "passage": "The library added export in May."},
+             ]},
+        ],
+    )
+    assert [e["id"] for e in events if e["type"] == "source"] == [3]
+    assert not any(e["type"] == "query" for e in events)
+    assert calls and calls[0]["sources"][0]["passage"] == "The library added export in May."
+    assert "June" not in "".join(e["text"] for e in events if e["type"] == "delta")
+
+
+@pytest.mark.asyncio
+async def test_manual_continue_includes_end_of_oversized_code_answer(monkeypatch):
+    previous = "```python\n" + "x = 1\n" * 5000 + "last_line = 42\n"
+    requests = []
+
+    async def writer(**kwargs):
+        requests.append(kwargs["messages"])
+        yield "print(last_line)\n"
+
+    monkeypatch.setattr(engine, "_completion_deltas", writer)
+    await _collect_events(
+        mode="off", continuing=True, message="Continue the interrupted answer.",
+        history=[{"role": "user", "content": "Write Python code."},
+                 {"role": "assistant", "content": previous, "incomplete": True, "sources": []}],
+    )
+    assert "a suffix, not the entire answer" in requests[0][-1]["content"]
+    assert "last_line = 42" in requests[0][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_manual_continue_removes_replayed_saved_answer(monkeypatch):
+    previous = "The original answer starts here. "
+
+    async def segment(**_kwargs):
+        yield previous[:12]
+        yield previous[12:] + "It ends here."
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    output = [part async for part in engine._continued_answer(
+        messages=[], model="test", prior_answer=previous,
+    )]
+    assert "".join(output) == "It ends here."
+
+
+@pytest.mark.parametrize("previous", [
+    {},
+    {"role": "assistant", "incomplete": False, "sources": []},
+    {"role": "assistant", "incomplete": True, "sources": [{"id": 1}]},
+])
+def test_manual_continue_rejects_missing_or_stale_evidence(previous):
+    with pytest.raises(ValueError):
+        engine._saved_evidence([previous])
+
+
+@pytest.mark.asyncio
+async def test_length_limited_answer_is_kept_with_notice(monkeypatch):
+    calls = []
+
+    async def segment(**kwargs):
+        calls.append(kwargs["messages"])
+        yield f"Part {len(calls)}. "
+        raise engine.InferenceLength
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    events = [event async for event in engine.run_turn(**_turn_kwargs(mode="off"))]
+    text = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert "Part 1." in text and "Part 4." in text
+    assert text.rstrip() == "Part 1. Part 2. Part 3. Part 4."
+    assert events[-1] == {"type": "incomplete", "reason": "length"}
+    assert len(calls) == 4
+    assert calls[1][-2]["content"] == "Part 1. "
+    assert all(event.get("text") != "Answer complete." for event in events)
+
+
+@pytest.mark.asyncio
+async def test_generation_budget_expiry_during_segment_fails_and_closes_provider(monkeypatch):
+    import asyncio
+
+    closed = asyncio.Event()
+
+    async def stalled(**_kwargs):
+        try:
+            yield "Keep this complete sentence. "
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(engine, "_ANSWER_BUDGET_SECONDS", 0.5)
+    monkeypatch.setattr(engine, "_completion_deltas", stalled)
+    events = []
+    with pytest.raises(ValueError, match="could not complete"):
+        async with asyncio.timeout(5):
+            async for event in engine.run_turn(**_turn_kwargs(mode="off")):
+                events.append(event)
+    assert closed.is_set()
+    assert all(e["type"] != "incomplete" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_expired_generation_budget_without_text_is_a_failure(monkeypatch):
+    async def unused(**_kwargs):
+        pytest.fail("The provider must not start with an exhausted budget")
+        yield ""
+
+    monkeypatch.setattr(engine, "_ANSWER_BUDGET_SECONDS", 0)
+    monkeypatch.setattr(engine, "_completion_deltas", unused)
+    with pytest.raises(ValueError, match="could not complete"):
+        await _collect_events(mode="off")
+
+
+@pytest.mark.asyncio
+async def test_provider_timeout_after_text_does_not_become_an_incomplete_answer(monkeypatch):
+    async def failed(**_kwargs):
+        yield "Some text. "
+        raise TimeoutError("upstream read failed")
+
+    monkeypatch.setattr(engine, "_completion_deltas", failed)
+    events = []
+    with pytest.raises(ValueError, match="could not complete"):
+        async for event in engine.run_turn(**_turn_kwargs(mode="off")):
+            events.append(event)
+    assert any(e["type"] == "delta" for e in events)
+    assert all(e["type"] != "incomplete" for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [TimeoutError, ValueError])
+async def test_provider_failure_after_deadline_is_not_a_length_stop(monkeypatch, failure):
+    import asyncio
+
+    async def failed(**_kwargs):
+        yield "Some text. "
+        await asyncio.sleep(0.02)
+        raise failure("provider failed")
+
+    async def unchecked_deadline(stream, _deadline):
+        async for item in stream:
+            yield item
+
+    monkeypatch.setattr(engine, "_ANSWER_BUDGET_SECONDS", 0.01)
+    monkeypatch.setattr(engine, "_completion_deltas", failed)
+    monkeypatch.setattr(engine, "_answer_deadline", unchecked_deadline)
+    events = []
+    with pytest.raises(ValueError, match="could not complete"):
+        async for event in engine.run_turn(**_turn_kwargs(mode="off")):
+            events.append(event)
+    assert all(e["type"] != "incomplete" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_character_backstop_during_segment_fails_and_closes_provider(monkeypatch):
+    closed = []
+
+    async def segment(**_kwargs):
+        try:
+            yield "Keep this complete sentence. "
+            yield "Overflowing content that must not be saved."
+            pytest.fail("The exhausted stream must be closed")
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(engine, "_MAX_ASSEMBLED_CHARS", 32)
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    events = []
+    with pytest.raises(ValueError, match="could not complete"):
+        async for event in engine.run_turn(**_turn_kwargs(mode="off")):
+            events.append(event)
+    assert all(e["type"] != "incomplete" for e in events)
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_character_budget_at_confirmed_length_keeps_prefix(monkeypatch):
+    async def segment(**_kwargs):
+        yield "Verified prefix."
+        raise engine.InferenceLength
+
+    monkeypatch.setattr(engine, "_MAX_ASSEMBLED_CHARS", len("Verified prefix."))
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    events = await _collect_events(mode="off")
+    assert events[-1] == {"type": "incomplete", "reason": "length"}
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "Verified prefix."
+
+
+@pytest.mark.asyncio
+async def test_expired_budget_at_confirmed_length_keeps_prefix(monkeypatch):
+    import asyncio
+
+    async def segment(**_kwargs):
+        yield "Verified prefix."
+        await asyncio.sleep(0.02)
+        raise engine.InferenceLength
+
+    async def unchecked_deadline(stream, _deadline):
+        async for item in stream:
+            yield item
+
+    monkeypatch.setattr(engine, "_ANSWER_BUDGET_SECONDS", 0.01)
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    monkeypatch.setattr(engine, "_answer_deadline", unchecked_deadline)
+    events = await _collect_events(mode="off")
+    assert events[-1] == {"type": "incomplete", "reason": "length"}
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "Verified prefix."
+
+
+@pytest.mark.asyncio
+async def test_incomplete_answer_withholds_partial_reasoning_marker(monkeypatch):
+    calls = 0
+
+    async def segment(**_kwargs):
+        nonlocal calls
+        calls += 1
+        yield f"Part {calls}. " + ("<thi" if calls == 4 else "")
+        raise engine.InferenceLength
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    events = await _collect_events(mode="off")
+    text = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert text == "Part 1. Part 2. Part 3. Part 4. "
+    assert events[-1] == {"type": "incomplete", "reason": "length"}
+
+
+@pytest.mark.asyncio
+async def test_reasoning_marker_split_across_segments_is_filtered(monkeypatch):
+    calls = 0
+
+    async def segment(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield "Visible <thi"
+            raise engine.InferenceLength
+        yield "nk>secret reasoning</think> answer."
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    events = await _collect_events(mode="off")
+    assert "".join(e["text"] for e in events if e["type"] == "delta") == "Visible  answer."
+
+
+@pytest.mark.asyncio
+async def test_failure_after_confirmed_length_does_not_retain_prefix(monkeypatch):
+    calls = 0
+
+    async def segment(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield "First segment. "
+            raise engine.InferenceLength
+        yield "Later text. "
+        raise ValueError("content_filter")
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    events = []
+    with pytest.raises(ValueError, match="could not complete"):
+        async for event in engine.run_turn(**_turn_kwargs(mode="off")):
+            events.append(event)
+    assert any(e["type"] == "delta" for e in events)
+    assert all(e["type"] != "incomplete" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_first_chunk_over_budget_does_not_create_a_saved_partial(monkeypatch):
+    async def segment(**_kwargs):
+        yield "This is too long."
+
+    monkeypatch.setattr(engine, "_MAX_ASSEMBLED_CHARS", 5)
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    with pytest.raises(ValueError, match="could not complete"):
+        [event async for event in engine.run_turn(**_turn_kwargs(mode="off"))]
+
+
+def test_similar_code_prefix_is_preserved_on_continuation():
+    previous = "function renderComponentFirst() {}\n"
+    following = "function renderComponentSecond() {}\n"
+    assert engine._without_replay(previous, following) == following
+    assert engine._without_replay(previous, previous + following) == following
+
+
+@pytest.mark.asyncio
+async def test_continuation_removes_replayed_prefix_and_stops(monkeypatch):
+    calls = []
+
+    async def segment(**kwargs):
+        calls.append(kwargs["messages"])
+        if len(calls) == 1:
+            yield "The original answer starts here. "
+            raise engine.InferenceLength
+        yield "The original answer starts here. It ends here."
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    result = "".join([part async for part in engine._continued_answer(messages=[], model="test")])
+    assert result == "The original answer starts here. It ends here."
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_empty_or_repeated_length_segment_fails(monkeypatch):
+    async def segment(**kwargs):
+        yield "A repeated answer with sufficient length."
+        raise engine.InferenceLength
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    with pytest.raises(ValueError, match="no progress"):
+        [part async for part in engine._continued_answer(messages=[], model="test")]
+
+
+@pytest.mark.asyncio
+async def test_first_answer_delta_arrives_before_model_finishes(monkeypatch):
+    import asyncio
+
+    release = asyncio.Event()
+
+    async def segment(**_kwargs):
+        yield "A visible first sentence. "
+        await release.wait()
+        yield "The ending."
+
+    monkeypatch.setattr(engine, "_completion_deltas", segment)
+    stream = engine.run_turn(**_turn_kwargs(mode="off"))
+    try:
+        while True:
+            event = await asyncio.wait_for(anext(stream), timeout=1)
+            if event["type"] == "delta":
+                break
+        assert "A visible first sentence" in event["text"]
+        assert not release.is_set()
+        release.set()
+        remaining = [event async for event in stream]
+        assert any(event.get("text") == "Answer complete." for event in remaining)
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_standalone_length_continues_through_sse_transport(monkeypatch):
+    requests = []
+    original_client = httpx.AsyncClient
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        choice = {
+            "delta": {"content": "Second segment." if len(requests) == 2 else "First segment. "},
+            "finish_reason": "stop" if len(requests) == 2 else "length",
+        }
+        return httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"},
+            text="data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n",
+        )
+
+    def client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "embedded", lambda: False)
+    monkeypatch.setattr(engine.httpx, "AsyncClient", client_factory)
+    events = [event async for event in engine.run_turn(**_turn_kwargs(mode="off"))]
+    text = "".join(event["text"] for event in events if event["type"] == "delta")
+    assert text == "First segment. Second segment."
+    assert len(requests) == 2
+    assert requests[1]["messages"][-2]["content"] == "First segment. "
+    assert not any(event["type"] == "incomplete" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_answer_deadline_survives_task_changes_and_closes_provider():
+    import asyncio
+
+    closed = False
+
+    async def provider():
+        nonlocal closed
+        try:
+            yield "first"
+            yield "second"
+            yield "late"
+        finally:
+            closed = True
+
+    deadline = asyncio.get_running_loop().time() + 0.05
+    stream = engine._answer_deadline(provider(), deadline)
+    assert await asyncio.create_task(anext(stream)) == "first"
+    assert await asyncio.create_task(anext(stream)) == "second"
+    await asyncio.sleep(0.1)
+    with pytest.raises(TimeoutError):
+        await asyncio.create_task(anext(stream))
+    assert closed
+
+
+@pytest.mark.asyncio
+async def test_answer_deadline_closes_provider_on_consumer_exit():
+    import asyncio
+
+    closed = False
+
+    async def provider():
+        nonlocal closed
+        try:
+            yield "first"
+            await asyncio.Event().wait()
+        finally:
+            closed = True
+
+    stream = engine._answer_deadline(provider(), asyncio.get_running_loop().time() + 10)
+    assert await asyncio.create_task(anext(stream)) == "first"
+    await stream.aclose()
+    assert closed

@@ -238,6 +238,25 @@ def test_scoped_transport_ownership_mode_and_revocation(embedded, monkeypatch):
     assert client.get(url, headers=bob).status_code == 404
 
 
+def test_relay_forwards_only_valid_reconciliation_keys_on_thread_reads(embedded, monkeypatch):
+    seen = []
+
+    def upstream(request):
+        seen.append(request.headers.get("x-general-reconcile"))
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(bridge, "_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(upstream), base_url="http://chat",
+    ))
+    path = "/api/general/threads/" + "b" * 32
+    key = "retry-identifier-1234"
+    headers = {**_headers(1), "X-General-Reconcile": key}
+    assert embedded.get(path, headers=headers).status_code == 200
+    assert embedded.get(path + "/export", headers=headers).status_code == 200
+    assert embedded.get(path, headers={**headers, "X-General-Reconcile": "bad"}).status_code == 400
+    assert seen == [key, None]
+
+
 def test_bridge_strips_parent_session_and_upstream_headers(embedded, monkeypatch):
     seen = []
 

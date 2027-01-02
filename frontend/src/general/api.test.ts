@@ -57,6 +57,73 @@ describe('General Chat API transport', () => {
       headers: expect.objectContaining({ Authorization: 'Bearer scoped-grant' }),
     }))
   })
+  it('reconciles the previous request only on the selected thread read', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ messages: [] }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const client = createGeneralChatClient('scoped-grant', '/meridian/api/general/')
+    await client.getThread('first', undefined, 'request-identifier-001')
+    await client.getThread('second')
+    expect(fetchMock.mock.calls[0][0]).toBe('/meridian/api/general/threads/first')
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get('x-general-reconcile')).toBe('request-identifier-001')
+    expect(new Headers(fetchMock.mock.calls[1][1].headers).has('x-general-reconcile')).toBe(false)
+    expect(fetchMock.mock.calls[0][1].credentials).toBe('omit')
+  })
+
+  it('uses only the original answer reference for Continue and consumes the length terminal event', async () => {
+    const received: GeneralTurnEvent[] = []
+    const terminal = { type: 'incomplete', reason: 'length' }
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(terminal) + '\n'))
+    vi.stubGlobal('fetch', fetchMock)
+    await new GeneralChatApi('launch-token').turn('thread', {
+      message: 'Continue the interrupted answer.', mode: 'off', model: 'now-selected',
+      project_revision: 'local-edit', request_key: 'request-identifier-001', continue_from: 42,
+    }, new AbortController().signal, event => received.push(event))
+    expect(received).toEqual([terminal])
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      message: 'Continue the interrupted answer.', request_key: 'request-identifier-001', continue_from: 42,
+    })
+  })
+
+  it('recognizes an active turn and preserves the minimal selection payload across exact retries', async () => {
+    const terminal = { type: 'incomplete', reason: 'length' }
+    const selection = { path: 'notes.txt', startLine: 4, endLine: 5, text: 'exact selected text' }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: { code: 'turn_active', message: 'private server text' } }), {
+        status: 409, headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(terminal) + '\n'))
+    vi.stubGlobal('fetch', fetchMock)
+    const input = {
+      message: 'Continue the interrupted answer.', mode: 'off', model: 'now-selected',
+      project_revision: 'newer-revision', selected_paths: ['other.txt'], timezone: 'UTC', as_of: '2026-12-31',
+      request_key: 'request-identifier-002', continue_from: 42, after_event: 7, selection,
+    }
+    const client = new GeneralChatApi('launch-token')
+    await expect(client.turn('thread', input, new AbortController().signal, () => undefined)).rejects.toMatchObject({
+      status: 409, code: 'turn_active', message: 'General Chat request failed (409).',
+    })
+    await client.turn('thread', input, new AbortController().signal, () => undefined)
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      message: 'Continue the interrupted answer.', request_key: 'request-identifier-002',
+      continue_from: 42, after_event: 7, selection,
+    })
+    expect(fetchMock.mock.calls[1][1].body).toBe(fetchMock.mock.calls[0][1].body)
+  })
+
+  it.each([
+    ['thread already has an active turn', 'turn_active'],
+    ['The selection or project changed. Select the original draft text to continue.', undefined],
+  ])('recognizes only the legacy busy conflict (%s)', async (detail, code) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail }), {
+      status: 409, headers: { 'Content-Type': 'application/json' },
+    })))
+    const client = new GeneralChatApi('launch-token')
+    await expect(client.turn('thread', {
+      message: 'Continue the interrupted answer.', request_key: 'request-identifier-003', continue_from: 42,
+      model: 'local', mode: 'off',
+    }, new AbortController().signal, () => undefined)).rejects.toMatchObject({ status: 409, code })
+  })
+
   it('uses the bearer token without sending cookies', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

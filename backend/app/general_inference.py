@@ -162,7 +162,7 @@ def _planner_options(client):
 def _report_completion(op, limit, metrics, visible):
     # A provider can put arbitrary text in any field. Never forward raw values.
     reason = metrics.get("finish_reason")
-    if not isinstance(reason, str) or reason not in (*TRUNCATION_FINISH_REASONS, "stop", "content_filter"):
+    if not isinstance(reason, str) or reason not in (*TRUNCATION_FINISH_REASONS, "stop", "content_filter", "tool_calls"):
         reason = "unknown"
     log = logger.warning if not visible or reason in TRUNCATION_FINISH_REASONS else logger.info
     status = metrics.get("status")
@@ -234,7 +234,14 @@ async def _generate(request, writer, digest):
                             await _text(writer, chunk, digest)
             finally:
                 reason = _report_completion(op, limit, getattr(client, "last_metrics", None) or {}, visible)
-            if reason in TRUNCATION_FINISH_REASONS:
+            if reason == "length":
+                if not visible:
+                    raise ValueError(f"empty truncated {op}")
+                if resolve_grant(digest) is None:
+                    raise PermissionError
+                await _send(writer, {"finish_reason": "length"})
+                return
+            if reason in TRUNCATION_FINISH_REASONS or reason in ("content_filter", "tool_calls"):
                 raise ValueError(f"truncated {op}")
         if resolve_grant(digest) is None:
             raise PermissionError

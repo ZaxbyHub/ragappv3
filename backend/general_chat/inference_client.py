@@ -37,6 +37,10 @@ class InferenceUnauthorized(ValueError):
     """The private inference service rejected the grant digest."""
 
 
+class InferenceLength(ValueError):
+    """An answer segment reached its output limit."""
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     value: dict[str, Any] = {}
     for key, item in pairs:
@@ -197,9 +201,13 @@ async def _text_frames(
                 and frame["done"] is True
             ):
                 return
+            if frame == {"finish_reason": "length"} and payload["op"] in {
+                "answer", "claims", "public_claims"
+            }:
+                raise InferenceLength
             raise InferenceUnavailable
     except (OSError, TimeoutError, ValueError, TypeError, UnicodeError) as exc:
-        if isinstance(exc, (InferenceUnavailable, InferenceUnauthorized)):
+        if isinstance(exc, (InferenceUnavailable, InferenceUnauthorized, InferenceLength)):
             raise
         raise InferenceUnavailable from exc
     finally:

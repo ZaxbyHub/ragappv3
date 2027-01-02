@@ -34,6 +34,7 @@ import type {
   GeneralSource,
   GeneralThread,
   GeneralThreadDetails,
+  ChatTurn,
   GeneralTurnEvent,
 } from './types'
 import { GeneralChatApiError } from './api'
@@ -55,6 +56,20 @@ interface ChatMessage extends GeneralMessage {
   researchStatus?: GeneralResearchStatus
   recoveryText?: string
   recoveryUsed?: boolean
+  retry?: { threadId: string; input: ChatTurn; userKey: string }
+}
+
+interface PendingRetry {
+  threadId: string
+  input: ChatTurn
+  promptId?: number
+}
+
+interface RunTurnOptions {
+  input?: ChatTurn
+  existingUser?: ChatMessage
+  existingAnswer?: ChatMessage
+  preserveDraft?: boolean
 }
 
 interface PendingPlan {
@@ -110,6 +125,13 @@ function normalizeMode(value: string): GeneralMode {
   return value === 'off' || value === 'deep' ? value : 'auto'
 }
 
+function observedGrantDeadline(config: GeneralConfig, requestStartedAt: number, receivedAt = Date.now()): number | null {
+  const remainingSeconds = config.grant_expires_in_seconds
+  if (typeof remainingSeconds !== 'number' || !Number.isFinite(remainingSeconds) || remainingSeconds < 0) return null
+  const networkElapsed = Math.max(0, receivedAt - requestStartedAt)
+  return receivedAt + Math.max(0, remainingSeconds * 1000 - networkElapsed)
+}
+
 function prefersLocal(config: GeneralConfig | null): boolean {
   if (!config?.web_available || config.web_off) return true
   if (!config.preference_key) return false
@@ -156,6 +178,11 @@ function isAuthorizationFailure(error: unknown): error is GeneralChatApiError {
 
 function sourceTitle(source: GeneralSource): string {
   return source.title.trim() || 'Source'
+}
+
+function sameSelection(left: SelectionContext, right: SelectionContext): boolean {
+  return left.path === right.path && left.startLine === right.startLine &&
+    left.endLine === right.endLine && left.text === right.text
 }
 
 function MessageSources({ sources }: { sources: GeneralSource[] }) {
@@ -225,8 +252,18 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   const [failedUploads, setFailedUploads] = useState<File[]>([])
   const [uploadStatus, setUploadStatus] = useState('')
   const [branching, setBranching] = useState(false)
+  const continueSelection = useRef<{ threadId: string; answerId: number; selection: SelectionContext } | null>(null)
+  const selectionOwnerApi = useRef(api)
   const workspace = useRef<WorkspaceHandle>(null)
   const planController = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    if (selectionOwnerApi.current !== api) {
+      selectionOwnerApi.current = api
+      continueSelection.current = null
+      setSelection(null)
+    }
+  }, [api])
   const [config, setConfig] = useState<GeneralChatConfigView | null>(null)
   const [threads, setThreads] = useState<GeneralThread[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -254,6 +291,9 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   const [desktopCollapsed, setDesktopCollapsed] = useState(false)
   const [mobileViewport, setMobileViewport] = useState(false)
   const [sessionExpired, setSessionExpired] = useState(false)
+  const [grantDeadline, setGrantDeadline] = useState<number | null>(null)
+  const [sessionNow, setSessionNow] = useState(() => Date.now())
+  const [pendingRetries, setPendingRetries] = useState<PendingRetry[]>([])
   const [reconnecting, setReconnecting] = useState(false)
   const sessionExpiredRef = useRef(false)
   const streamController = useRef<AbortController | null>(null)
@@ -270,6 +310,7 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   const menuButton = useRef<HTMLButtonElement | null>(null)
   const desktopSearch = useRef<HTMLInputElement | null>(null)
   const restoreNavigationFocus = useRef(false)
+  const nextRowFocus = useRef<string | null>(null)
   const newChatButton = useRef<HTMLButtonElement | null>(null)
   const composer = useRef<HTMLTextAreaElement | null>(null)
   const stopButton = useRef<HTMLButtonElement | null>(null)
@@ -316,12 +357,21 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     restoreNavigationFocus.current = false
     if (mobileViewport || desktopCollapsed) menuButton.current?.focus()
     else desktopSearch.current?.focus()
-  }, [mobileViewport, desktopCollapsed])
+  }, [mobileViewport, desktopCollapsed, sidebarOpen])
+
+  useLayoutEffect(() => {
+    const targetId = nextRowFocus.current
+    if (targetId === null || loadingThread) return
+    nextRowFocus.current = null
+    if (sessionExpired || sidebarInert) return
+    const target = threadButtons.current.get(targetId) ?? newChatButton.current
+    target?.focus()
+  }, [loadingThread, sessionExpired, sidebarInert, threads])
 
   const closeSidebar = useCallback(() => {
     if (mobileViewport) {
+      restoreNavigationFocus.current = true
       setSidebarOpen(false)
-      requestAnimationFrame(() => menuButton.current?.focus())
     } else {
       restoreNavigationFocus.current = true
       setDesktopCollapsed(true)
@@ -380,11 +430,14 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     setProjectId(null)
     setSnapshot(null)
     setSelection(null)
+    continueSelection.current = null
     setInspecting(null)
     setFailedUploads([])
     setUploadStatus('')
     setCapabilities(null)
     setSessionExpired(true)
+    setGrantDeadline(null)
+    setPendingRetries([])
     setReconnecting(false)
     setConfig(null)
     setThreads([])
@@ -452,10 +505,15 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   useEffect(() => {
     const controller = new AbortController()
     const requestId = ++threadLoadSequence.current
+    const configRequestStartedAt = Date.now()
     setLoading(true)
     Promise.all([api.getConfig(controller.signal), api.listThreads(controller.signal)])
       .then(async ([loadedConfig, loadedThreads]) => {
         if (controller.signal.aborted || sessionExpiredRef.current || threadLoadSequence.current !== requestId) return
+        const observedDeadline = observedGrantDeadline(loadedConfig, configRequestStartedAt)
+        if (observedDeadline !== null) {
+          setGrantDeadline((current) => current === null ? observedDeadline : Math.min(current, observedDeadline))
+        }
         const sorted = [...loadedThreads].sort(byRecency)
         setConfig(toGeneralChatConfigView(loadedConfig))
         const preferOff = prefersLocal(loadedConfig)
@@ -494,8 +552,13 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
       if (!active || checking || sessionExpiredRef.current) return
       checking = true
       const publicTurnAtRequest = publicTurn.current
+      const requestStartedAt = Date.now()
       void api.getConfig().then((next) => {
         if (!active || publicTurn.current !== publicTurnAtRequest) return
+        const observedDeadline = observedGrantDeadline(next, requestStartedAt)
+        if (observedDeadline !== null) {
+          setGrantDeadline((current) => current === null ? observedDeadline : Math.min(current, observedDeadline))
+        }
         setReconnecting(false)
         setConfig(toGeneralChatConfigView(next))
         if (next.web_off) {
@@ -526,6 +589,24 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     }
   }, [api, expireSession, sessionExpired, setMode])
 
+  useEffect(() => {
+    if (grantDeadline === null || sessionExpired) return
+    const checkDeadline = () => {
+      const now = Date.now()
+      setSessionNow(now)
+      if (now >= grantDeadline) expireSession()
+    }
+    checkDeadline()
+    const timer = window.setInterval(checkDeadline, 1000)
+    window.addEventListener('focus', checkDeadline)
+    document.addEventListener('visibilitychange', checkDeadline)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', checkDeadline)
+      document.removeEventListener('visibilitychange', checkDeadline)
+    }
+  }, [expireSession, grantDeadline, sessionExpired])
+
   const lastContent = detail?.messages[detail.messages.length - 1]?.content
   const following = !selectedId || readingEarlier !== selectedId
   const followResizes = following && !!detail?.messages.length
@@ -551,6 +632,14 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
 
   const filteredThreads = threads.filter((thread) => thread.title.toLowerCase().includes(search.trim().toLowerCase()))
   const messages = (detail?.id === selectedId ? detail.messages : []) as ChatMessage[]
+  const pendingRetry = pendingRetries.find((retry) => retry.threadId === selectedId)
+  const cachedContinueSelection = continueSelection.current
+  const latestMessage = messages[messages.length - 1]
+  const latestIncompleteAnswerId = latestMessage?.role === 'assistant' && latestMessage.incomplete
+    ? latestMessage.id : undefined
+  const cachedSelectionForLatestIncomplete = cachedContinueSelection && selectedId &&
+    cachedContinueSelection.threadId === selectedId && cachedContinueSelection.answerId === latestIncompleteAnswerId
+    ? cachedContinueSelection : null
   const currentThread = detail?.id === selectedId && detail.temporary ? detail : threads.find((thread) => thread.id === selectedId)
   const linked = detail?.project_id ?? null
   const project = snapshot?.project_id === projectId ? snapshot : null
@@ -568,6 +657,8 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     if (!window.confirm('End this temporary chat and delete its messages and attachments?')) return false
     try {
       await api.deleteThread(detail.id)
+      if (continueSelection.current?.threadId === detail.id) continueSelection.current = null
+      setPendingRetries((current) => current.filter((retry) => retry.threadId !== detail.id))
       clearThreadTools()
       setSelectedId(null)
       setDetail(null)
@@ -588,21 +679,34 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   async function selectThread(thread: GeneralThread, initialDraft = '') {
     if (sending || planning || uploading) return
     if (detail?.temporary && !await endTemporary()) return
+    if (selectedId !== thread.id) continueSelection.current = null
     const requestId = ++threadLoadSequence.current
     clearThreadTools()
+    const pending = pendingRetries.find(item => item.threadId === thread.id)
     setProjectId(thread.project_id ?? null)
     setSidebarOpen(false)
     setReadingEarlier(null)
     setSelectedId(thread.id)
     setMode(prefersLocal(config) ? 'off' : normalizeMode(thread.mode))
     setPendingPlan(null)
-    setDraft(initialDraft)
+    setDraft(initialDraft || pending?.input.message || '')
     setDetail(null)
     setError('')
     setLoadingThread(true)
     try {
-      const loaded = await api.getThread(thread.id)
+      const key = pending?.input.request_key
+      const loaded = key ? await api.getThread(thread.id, undefined, key) : await api.getThread(thread.id)
       if (threadLoadSequence.current === requestId && !sessionExpiredRef.current) {
+        const match = loaded.reconciled_turn
+        if (pending && key && loaded.id === thread.id && match && match.answer !== null
+          && loaded.messages.some(item => item.id === match.prompt && item.role === 'user')
+          && loaded.messages.some(item => item.id === match.answer && item.role === 'assistant')) {
+          // The stream was lost after commit. The saved answer is authoritative.
+          setPendingRetries(previous => previous.filter(item => item !== pending))
+          setDraft(current => !initialDraft && current === pending.input.message ? '' : current)
+        } else if (pending && key && loaded.id === thread.id && match && match.answer === null) {
+          setPendingRetries(previous => previous.map(item => item === pending ? { ...item, promptId: match.prompt } : item))
+        }
         setDetail({ ...loaded, messages: toChatMessages(loaded.messages) })
         setProjectId(loaded.project_id ?? null)
       }
@@ -702,12 +806,17 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     try {
       await api.deleteThread(thread.id)
       if (sessionExpiredRef.current) return
+      if (continueSelection.current?.threadId === thread.id) continueSelection.current = null
+      setPendingRetries((current) => current.filter((retry) => retry.threadId !== thread.id))
       const deletedIndex = threads.findIndex((item) => item.id === thread.id)
       const next = threads.filter((item) => item.id !== thread.id)
       const nextByRecent = [...next].sort(byRecency)
       const nextFocusThread = selectedId === thread.id
         ? nextByRecent[0]
         : next[Math.min(deletedIndex, next.length - 1)] ?? next[deletedIndex - 1]
+      // Focus after React commits the replacement rows. A frame callback
+      // can be suspended in a background tab and later steal focus.
+      nextRowFocus.current = nextFocusThread?.id ?? ''
       setThreads(next)
       if (selectedId === thread.id) {
         const nextThread = nextByRecent[0]
@@ -718,11 +827,6 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
         setDetail(null)
         if (nextThread) await selectThread(nextThread)
       }
-      requestAnimationFrame(() => {
-        if (sessionExpiredRef.current) return
-        const target = (nextFocusThread && threadButtons.current.get(nextFocusThread.id)) || newChatButton.current
-        target?.focus()
-      })
     } catch (deleteError: unknown) {
       reportApiError(deleteError, 'The conversation could not be deleted.')
     }
@@ -743,7 +847,7 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   }
 
   async function addFiles(files: FileList | File[] | null) {
-    if (!files?.length || busy || !config) return
+    if (!files?.length || busy || pendingRetry || !config) return
     const queue = Array.from(files)
     setUploading(true)
     setError('')
@@ -772,7 +876,7 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
   }
 
   async function removeFile(file: GeneralFile) {
-    if (!selectedId) return
+    if (!selectedId || pendingRetry) return
     try {
       await api.deleteFile(selectedId, file.id)
       if (sessionExpiredRef.current) return
@@ -887,6 +991,26 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
         setError('Web research was turned off. Send again to continue without search.')
         return
       }
+      // Pressing Send on exactly the restored draft has the same meaning as
+      // Retry. Never allocate a second request key when delivery was uncertain.
+      const latest = messages[messages.length - 1]
+      const retry = pendingRetry ?? (latest?.status === 'error' || latest?.status === 'stopped' ? latest.retry : undefined)
+      if (retry && retry.threadId === selectedId && retry.input.request_key &&
+          !pendingPlan && requestedMode !== 'deep' && retry.input.mode === requestedMode &&
+          !retry.input.continue_from && retry.input.message === message && retry.input.model === model) {
+        const context = chatContext()
+        const unchanged = Object.entries(context).every(([key, value]) =>
+          JSON.stringify(retry.input[key as keyof ChatContext]) === JSON.stringify(value))
+        if (unchanged && !retry.input.selection && !retry.input.project_revision) {
+          if (pendingRetry) await retryUncertainTurn()
+          else if (latest) await retryAnswer(latest)
+          return
+        }
+      }
+      if (pendingRetry) {
+        setError('Retry the earlier request before sending another message.')
+        return
+      }
       if (pendingPlan) return
       if (requestedMode === 'deep') {
         await createPlan(message)
@@ -954,8 +1078,8 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     }
   }
 
-  async function runTurn(id: string, message: string, turnMode: GeneralMode, plan?: string) {
-    if (sessionExpiredRef.current || sending || planning || savingMode) return
+  async function runTurn(id: string, message: string, turnMode: GeneralMode, plan?: string, options: RunTurnOptions = {}) {
+    if (sessionExpiredRef.current || streamController.current || sending || planning || savingMode) return
     if (turnMode === 'deep' && !plan?.trim()) {
       setError('Add a research plan before starting research. Edit the plan or try planning again; nothing was sent.')
       return
@@ -965,12 +1089,23 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
       return
     }
     if (turnMode !== 'off' && prefersLocal(config)) {
+      if (options.input) {
+        setError('This turn cannot be retried while web research is turned off.')
+        return
+      }
       setMode('off')
       setPendingPlan(null)
       return
     }
     setPendingPlan(null)
-    setDraft('')
+    if (!options.preserveDraft) setDraft('')
+    setPendingRetries((current) => current.filter((retry) => retry.threadId !== id))
+    const turnInput = options.input ?? {
+      message, model: pendingPlan?.model ?? model, mode: turnMode, ...(plan ? { plan } : {}),
+      ...(transport ? { ...(pendingPlan?.context ?? chatContext()), request_key: crypto.randomUUID() } : {}),
+    }
+    const preserveSelectionDraft = options.input?.continue_from !== undefined && selection !== null &&
+      (turnInput.selection === undefined || !sameSelection(selection, turnInput.selection))
     const controller = new AbortController()
     streamController.current = controller
     publicTurn.current = turnMode === 'off' ? null : controller
@@ -981,7 +1116,10 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
     setProgress(turnMode === 'off' ? 'Thinking through your message…' : 'Getting things ready…')
     let receivedTurnEvent = false
     let streamReportedError = false
-    const userMessage: ChatMessage = {
+    let receivedIncomplete = false
+    let incompleteAnswerId: number | undefined
+    let turnCompleted = false
+    const userMessage: ChatMessage = options.existingUser ?? {
       key: `user-${Date.now()}`,
       role: 'user',
       content: message,
@@ -989,7 +1127,19 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
       queries: [],
       status: 'complete',
     }
-    const answer: ChatMessage = {
+    const answer: ChatMessage = options.existingAnswer ? {
+      ...options.existingAnswer,
+      content: '',
+      sources: [],
+      queries: [],
+      warnings: [],
+      status: 'streaming',
+      failureMessage: undefined,
+      incomplete: undefined,
+      researchStatus: undefined,
+      recoveryText: undefined,
+      recoveryUsed: undefined,
+    } : {
       key: `assistant-${Date.now()}`,
       role: 'assistant',
       content: '',
@@ -997,17 +1147,22 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
       queries: [],
       warnings: [],
       status: 'streaming',
+      retry: { threadId: id, input: turnInput, userKey: userMessage.key },
     }
     setDetail((previous) => previous?.id === id
-      ? { ...previous, messages: [...(previous.messages as ChatMessage[]), userMessage, answer] }
+      ? options.existingAnswer
+        ? updateAnswer(previous, options.existingAnswer.key, () => answer)
+        : { ...previous, messages: [...previous.messages, ...(options.existingUser ? [] : [userMessage]), answer] }
       : { ...(threads.find((thread) => thread.id === id) ?? { id, title: 'New conversation', mode: turnMode, updated_at: Date.now() / 1000 }), messages: [userMessage, answer], files: [] })
     try {
-      await api.turn(id, {
-        message, model: pendingPlan?.model ?? model, mode: turnMode, ...(plan ? { plan } : {}),
-        ...(transport ? { ...(pendingPlan?.context ?? chatContext()), request_key: crypto.randomUUID() } : {}),
-      }, controller.signal, (event) => {
+      await api.turn(id, turnInput, controller.signal, (event) => {
         if (sessionExpiredRef.current || controller.signal.aborted) return
         receivedTurnEvent = true
+        if (event.type === 'incomplete') {
+          receivedIncomplete = true
+          incompleteAnswerId = event.message_id ?? answer.id ?? incompleteAnswerId
+        }
+        if (event.type === 'incomplete' || event.type === 'done') turnCompleted = true
         if (event.type === 'error') {
           if (event.code === 'access_revoked' || event.code === 'authorization_unavailable') {
             expireSession()
@@ -1022,12 +1177,32 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
         ? updateAnswer(previous, answer.key, (current) => current.status === 'streaming' ? { ...current, status: 'complete' } : current)
         : previous)
       if (streamReportedError) {
-        setDraft(draft || message)
+        if (!options.preserveDraft) setDraft((current) => current || message)
         setPendingPlan(pendingPlan)
         return
       }
-      setResponseComplete(true)
-      setSelection(null)
+      setResponseComplete(turnCompleted && !receivedIncomplete)
+      if (!preserveSelectionDraft) setSelection(null)
+      continueSelection.current = receivedIncomplete && turnInput.selection && incompleteAnswerId !== undefined
+        ? { threadId: id, answerId: incompleteAnswerId, selection: turnInput.selection }
+        : null
+      if (receivedIncomplete) {
+        try {
+          const savedDetail = await api.getThread(id)
+          if (!sessionExpiredRef.current) {
+            const latestIncomplete = [...savedDetail.messages].reverse().find((item) => item.role === 'assistant' && item.incomplete)
+            continueSelection.current = turnInput.selection && latestIncomplete?.continue_requires_selection === true &&
+              latestIncomplete.id !== undefined
+              ? { threadId: id, answerId: latestIncomplete.id, selection: turnInput.selection }
+              : null
+            setDetail({ ...savedDetail, messages: toChatMessages(savedDetail.messages) })
+          }
+        } catch (refreshError: unknown) {
+          if (isAuthorizationFailure(refreshError)) expireSession()
+          // The streamed incomplete answer remains visible even if its saved ID
+          // cannot be refreshed yet.
+        }
+      }
       if (detail?.temporary) return
       try {
         const updatedThreads = await api.listThreads()
@@ -1043,6 +1218,24 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
         expireSession()
         return
       }
+      const activeTurn = turnError instanceof GeneralChatApiError && turnError.status === 409 && turnError.code === 'turn_active'
+      const retryBusy = pendingRetry?.input === turnInput &&
+        turnError instanceof GeneralChatApiError && turnError.status === 409
+      // Continuation conflicts include permanent evidence changes. Only a
+      // recognized busy response can safely keep retrying a continuation.
+      const legacyBusyRetry = retryBusy && turnInput.continue_from === undefined &&
+        turnError instanceof GeneralChatApiError && turnError.code === undefined
+      const rejectedSelectionContinue = options.input?.continue_from !== undefined && turnInput.selection !== undefined &&
+        turnError instanceof GeneralChatApiError && turnError.status >= 400 && turnError.status < 500 &&
+        !activeTurn && !legacyBusyRetry
+      if (rejectedSelectionContinue && turnInput.selection !== undefined) {
+        const submittedSelection = turnInput.selection
+        setSelection((current) => current && sameSelection(current, submittedSelection) ? null : current)
+        const cached = continueSelection.current
+        if (cached && cached.threadId === id && cached.answerId === turnInput.continue_from &&
+          sameSelection(cached.selection, submittedSelection)) continueSelection.current = null
+      }
+      if (!stopped && turnCompleted && !streamReportedError) return
       // A monitor or relay can close an active stream before its terminal
       // event arrives. Check now instead of waiting for the visibility poll.
       if (!stopped && !controller.signal.aborted && (receivedTurnEvent ||
@@ -1051,23 +1244,48 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
           if (!sessionExpiredRef.current && isAuthorizationFailure(error)) expireSession()
         })
       }
-      const failureMessage = errorMessage(turnError, 'The response could not be completed.')
+      const failureMessage = activeTurn
+        ? 'A response is already running in this conversation. Retry in a moment.'
+        : errorMessage(turnError, 'The response could not be completed.')
       if (!stopped && !receivedTurnEvent) {
         // A rejected request never started streaming. Roll back only this pair.
         setDetail((previous) => previous?.id === id
-          ? { ...previous, messages: previous.messages.filter((item) => item !== userMessage && item !== answer) }
+          ? { ...previous, messages: previous.messages.filter((item) =>
+            (options.existingUser !== undefined || item !== userMessage) && item !== answer) }
           : previous)
-        setDraft(draft || message)
+        if (!options.preserveDraft) setDraft((current) => current || message)
         setPendingPlan(pendingPlan)
+        // A 409 while replaying an uncertain request can mean the original
+        // generation is still in progress. Keep its identity for the next retry.
+        const retryAllowed = activeTurn || legacyBusyRetry ||
+          !(turnError instanceof GeneralChatApiError && turnError.status >= 400 && turnError.status < 500)
+        if (retryAllowed) {
+          setPendingRetries((current) => [
+            ...current.filter((retry) => retry.threadId !== id),
+            { threadId: id, input: turnInput, promptId: options.existingUser?.id },
+          ])
+        }
         setError(failureMessage)
         return
       }
-      if (!stopped) {
-        setDraft(draft || message)
+      if (!options.preserveDraft) {
+        setDraft((current) => current || message)
         setPendingPlan(pendingPlan)
       }
       setDetail((previous) => previous?.id === id
-        ? updateAnswer(previous, answer.key, (current) => ({ ...current, status: stopped ? 'stopped' : 'error', ...(!stopped ? { failureMessage } : {}) }))
+        ? updateAnswer(previous, answer.key, (current) => ({
+          ...current,
+          ...(current.incomplete ? {} : {
+            content: '',
+            sources: [],
+            queries: [],
+            segments: undefined,
+            incomplete: undefined,
+            continue_available: undefined,
+          }),
+          status: stopped ? 'stopped' : 'error',
+          ...(stopped ? { failureMessage: undefined } : { failureMessage }),
+        }))
         : previous)
       if (!stopped) setError(failureMessage)
     } finally {
@@ -1076,6 +1294,57 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
       setSending(false)
       setProgress('')
     }
+  }
+
+  async function retryAnswer(answer: ChatMessage) {
+    const retry = answer.retry
+    if (sessionExpiredRef.current || !retry || busy || selectedId !== retry.threadId) return
+    const userMessage = messages.find((message) => message.key === retry.userKey)
+    if (!userMessage) {
+      setError('Reopen this conversation before retrying the answer.')
+      return
+    }
+    await runTurn(retry.threadId, retry.input.message, retry.input.mode, retry.input.plan, {
+      input: retry.input,
+      existingUser: userMessage,
+      existingAnswer: answer,
+      preserveDraft: draft !== retry.input.message,
+    })
+  }
+
+  async function retryUncertainTurn() {
+    const retry = pendingRetry
+    if (sessionExpiredRef.current || !retry || busy || selectedId !== retry.threadId) return
+    const promptId = retry.promptId
+    const existingUser = promptId === undefined ? undefined
+      : messages.find(item => item.id === promptId && item.role === 'user' && item.content === retry.input.message)
+    await runTurn(retry.threadId, retry.input.message, retry.input.mode, retry.input.plan, {
+      input: retry.input,
+      existingUser,
+      preserveDraft: draft !== retry.input.message,
+    })
+  }
+
+  async function continueAnswer(answer: ChatMessage) {
+    if (!selectedId || answer.id === undefined || answer.id !== latestIncompleteAnswerId || busy || pendingRetry) return
+    const savedSelection = continueSelection.current?.threadId === selectedId &&
+      continueSelection.current.answerId === answer.id ? continueSelection.current.selection : undefined
+    const continuationSelection = answer.continue_requires_selection === true
+      ? savedSelection ?? selection ?? undefined
+      : undefined
+    if (answer.continue_requires_selection === true && !continuationSelection) {
+      setError('Open the linked project editor, select the exact original range, and choose “Use selection in chat” before continuing.')
+      return
+    }
+    const input: ChatTurn = {
+      message: 'Continue the interrupted answer.',
+      model,
+      mode: 'off',
+      request_key: crypto.randomUUID(),
+      continue_from: answer.id,
+      ...(continuationSelection ? { selection: continuationSelection } : {}),
+    }
+    await runTurn(selectedId, input.message, 'off', undefined, { input, preserveDraft: true })
   }
 
   function handleTurnEvent(id: string, key: string, event: GeneralTurnEvent, originalMessage?: string) {
@@ -1100,7 +1369,25 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
           ? { recoveryText: current.recoveryText ?? originalMessage }
           : {}),
       }
-      if (event.type === 'error') return { ...current, status: 'error', failureMessage: event.text || 'The response could not be completed.' }
+      if (event.type === 'error') return {
+        ...current,
+        ...(current.incomplete ? {} : {
+          content: '',
+          sources: [],
+          queries: [],
+          segments: undefined,
+          incomplete: undefined,
+          continue_available: undefined,
+        }),
+        status: 'error',
+        failureMessage: event.text || 'The response could not be completed.',
+      }
+      if (event.type === 'incomplete') return {
+        ...current,
+        ...(event.message_id !== undefined ? { id: event.message_id } : {}),
+        status: 'complete',
+        incomplete: true,
+      }
       if (event.type === 'done') return {
         ...current,
         ...(event.segments ? { segments: event.segments } : {}),
@@ -1311,8 +1598,16 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
         </header>
 
         <div className="gc-content-shell">
+          {grantDeadline !== null && sessionNow < grantDeadline && grantDeadline - sessionNow <= 5 * 60_000 && (
+            <div className="gc-context-line" role="status" aria-live="polite">
+              Your session ends soon. A running answer will stop when it ends. Copy any unsent text before then.
+            </div>
+          )}
           {reconnecting && <div className="gc-reconnect-status" role="status" aria-live="polite">Connection interrupted. Reconnecting…</div>}
-          {error && <div className="gc-error-banner" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></button></div>}
+          {error && <div className="gc-error-banner" role="alert"><span>{error}</span>
+            {pendingRetry?.threadId === selectedId && <button type="button" className="gc-inline-button" disabled={busy} onClick={() => void retryUncertainTurn()}>Retry</button>}
+            {!pendingRetry && <button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></button>}
+          </div>}
           <section className={`gc-transcript${messages.length === 0 ? ' is-empty' : ''}`} ref={transcript} onScroll={trackTranscriptScroll} aria-label="Conversation" tabIndex={-1}>
             {loadingThread ? (
               <div className="gc-loading-state"><span className="gc-loader" /> Opening conversation…</div>
@@ -1359,6 +1654,28 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
                       {message.status === 'streaming' && progress && <div className="gc-progress-line" role="status" aria-live="polite"><span className="gc-progress-pulse" />{progress}</div>}
                       {message.status === 'stopped' && <div className="gc-stopped-note" role="status" aria-live="polite">Response stopped.</div>}
                       {message.status === 'error' && <div className="gc-stopped-note" role="status" aria-live="polite">{message.failureMessage || 'The response ended early. You can try again.'}</div>}
+                      {message.incomplete && <div className="gc-warning-note" role="status">This answer is incomplete because it reached a response limit.</div>}
+                      {(message.status === 'error' || message.status === 'stopped') && message.retry && message.retry.threadId === selectedId && (
+                        <button className="gc-inline-button" type="button" disabled={busy || !!pendingRetry} onClick={() => void retryAnswer(message)}>Retry</button>
+                      )}
+                      {message.incomplete && message.continue_available === true && message.id !== undefined && message.id === latestIncompleteAnswerId && selectedId && (
+                        <button className="gc-inline-button" type="button" disabled={busy || !!pendingRetry} onClick={() => void continueAnswer(message)}>Continue</button>
+                      )}
+                      {message.incomplete && message.continue_available === true && message.continue_requires_selection === true &&
+                        message.id !== undefined && message.id === latestIncompleteAnswerId && selectedId &&
+                        !cachedSelectionForLatestIncomplete && (
+                          <div className="gc-warning-note" role="status">
+                            Select the exact original range in the linked project, then choose “Use selection in chat” before continuing.
+                            {transport && projectId && <button className="gc-inline-button" type="button" onClick={() => setCanvasOpen(true)}>Open linked project editor</button>}
+                          </div>
+                        )}
+                      {message.incomplete && message.continue_available === true && message.continue_requires_selection === true &&
+                        message.id !== undefined && message.id === latestIncompleteAnswerId && selection &&
+                        cachedSelectionForLatestIncomplete && !sameSelection(cachedSelectionForLatestIncomplete.selection, selection) && (
+                          <div className="gc-warning-note" role="status">
+                            Continue uses the original range. Your current selection remains available for your next message.
+                          </div>
+                        )}
                        {visibleWarnings(message).map((warning, index) => <div className="gc-warning-note" role="status" aria-live="polite" aria-atomic="true" key={`${warning}-${index}`}>{warning}</div>)}
                       {message.researchStatus && <div className="gc-research-status" role="status" aria-live="polite">
                         <p>{message.researchStatus.text || 'No web lookup was performed.'}</p>
@@ -1408,6 +1725,10 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
 
           <div className="gc-visually-hidden" role="status" aria-live="polite">{responseComplete ? 'Response complete.' : ''}</div>
           <div className="gc-composer-zone">
+            {pendingRetry && !error && <div className="gc-context-line" role="status">
+              This turn may have reached the server. Retry it to safely continue.
+              <button type="button" disabled={busy} onClick={() => void retryUncertainTurn()}>Retry</button>
+            </div>}
             {config?.chatQuotas && messages.length >= config.chatQuotas.messages - 10 && (
               <div className="gc-context-line" role="status">
                 {Math.max(0, Math.floor((config.chatQuotas.messages - messages.length) / 2))} replies left in this chat.
@@ -1465,7 +1786,7 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
               {files.map((file) => <div className="gc-file-chip" key={file.id}><FileText size={14} />
                 {transport ? <button className="gc-inspect-file" type="button" title={file.name} onClick={() => setInspecting(file)}>{file.name}</button>
                   : <span title={file.name}>{file.name}</span>}
-                <button type="button" aria-label={`Remove ${file.name}`} onClick={() => void removeFile(file)} disabled={busy}><X size={13} /></button></div>)}
+                <button type="button" aria-label={`Remove ${file.name}`} onClick={() => void removeFile(file)} disabled={busy || !!pendingRetry}><X size={13} /></button></div>)}
             </div>}
 
             <form className={`gc-composer${sending ? ' is-sending' : ''}`} onSubmit={(event) => void submitMessage(event)}>
@@ -1497,10 +1818,10 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
               <div className="gc-composer-toolbar">
                 <div className="gc-composer-tools">
                   <input ref={fileInput} className="gc-visually-hidden" type="file" multiple aria-label="Choose files to attach" onChange={(event) => void addFiles(event.target.files)} />
-                  <button className="gc-tool-button" type="button" onClick={() => fileInput.current?.click()} disabled={uploading || sending || planning || !config} aria-label="Attach files">
+                <button className="gc-tool-button" type="button" onClick={() => fileInput.current?.click()} disabled={uploading || sending || planning || !!pendingRetry || !config} aria-label="Attach files">
                     {uploading ? <span className="gc-mini-loader" /> : <Paperclip size={16} />}<span>{uploading ? 'Adding…' : 'Attach files'}</span>
                   </button>
-                  {transport && <MediaComposer transport={transport} capabilities={capabilities} disabled={!config || busy}
+                  {transport && <MediaComposer transport={transport} capabilities={capabilities} disabled={!config || busy || !!pendingRetry}
                     threadId={selectedId} ensureThread={ensureThread} onDraft={addToDraft}
                     onFile={addAttachment} onError={handleToolError} />}
                   <span className="gc-tool-divider" />
@@ -1538,6 +1859,7 @@ function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatPr
         }}
         onProjectDeleted={(deletedId) => {
           if (sessionExpiredRef.current) return
+          continueSelection.current = null
           setThreads((items) => items.map((item) => item.project_id === deletedId
             ? { ...item, project_id: null } : item))
           setDetail((current) => current?.project_id === deletedId

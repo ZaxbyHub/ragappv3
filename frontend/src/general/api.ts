@@ -93,6 +93,14 @@ export class GeneralChatApi implements GeneralChatClient {
         if (typeof payload.detail === 'string') message = payload.detail
         else if (typeof payload.message === 'string') message = payload.message
         if (typeof payload.code === 'string') code = payload.code
+        // Compatibility with the older turn route's one explicit busy response.
+        if (response.status === 409 && payload.detail === 'thread already has an active turn') {
+          code = 'turn_active'
+        }
+        if (typeof payload.detail === 'object' && payload.detail !== null && !Array.isArray(payload.detail)) {
+          const detail = payload.detail as { code?: unknown }
+          if (detail.code === 'turn_active') code = 'turn_active'
+        }
       } catch {
         // Keep a bounded, useful message when the server returns malformed JSON.
       }
@@ -120,8 +128,10 @@ export class GeneralChatApi implements GeneralChatClient {
     return result
   }
 
-  getThread(id: string, signal?: AbortSignal): Promise<GeneralThreadDetails> {
-    return this.request(`/threads/${encodeURIComponent(id)}`, { signal })
+  getThread(id: string, signal?: AbortSignal, reconcileKey?: string): Promise<GeneralThreadDetails> {
+    return this.request(`/threads/${encodeURIComponent(id)}`, {
+      signal, ...(reconcileKey && { headers: { 'X-General-Reconcile': reconcileKey } }),
+    })
   }
 
   async deleteThread(id: string, signal?: AbortSignal): Promise<void> {
@@ -172,7 +182,7 @@ export class GeneralChatApi implements GeneralChatClient {
         if (event.seq !== last + 1) throw new GeneralChatApiError('A response event is missing.', 502)
         last = event.seq
       }
-      terminal = event.type === 'done' || event.type === 'error'
+      terminal = event.type === 'done' || event.type === 'error' || event.type === 'incomplete'
       onEvent(event)
     }
     try {
@@ -193,10 +203,17 @@ export class GeneralChatApi implements GeneralChatClient {
     onEvent: (event: GeneralTurnEvent) => void,
   ): Promise<void> {
     const path = `/threads/${encodeURIComponent(id)}/turn`
+    // Continue is bound to the saved answer's original model, project and
+    // evidence. Only its exact selection may be added to the saved answer reference.
+    const payload = input.continue_from === undefined ? input : {
+      message: input.message, continue_from: input.continue_from, request_key: input.request_key,
+      after_event: input.after_event,
+      ...(input.selection === undefined ? {} : { selection: input.selection }),
+    }
     const response = await this.fetchScoped(path, {
       method: 'POST',
       headers: { Accept: 'application/x-ndjson' },
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
       signal,
     })
     if (!response.body) throw new GeneralChatApiError('The response stream is unavailable.', response.status)
@@ -218,7 +235,7 @@ export class GeneralChatApi implements GeneralChatClient {
         throw new GeneralChatApiError('The response stream contained an unknown event.', response.status)
       }
       onEvent(event)
-      if (event.type === 'done' || event.type === 'error') complete = true
+      if (event.type === 'done' || event.type === 'error' || event.type === 'incomplete') complete = true
     }
 
     try {
