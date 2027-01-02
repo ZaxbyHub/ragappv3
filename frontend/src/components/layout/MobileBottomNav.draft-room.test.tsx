@@ -29,7 +29,7 @@ function openMoreSheet() {
 
 describe("MobileBottomNav Draft Room gating", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
     mockUseDraftRoomVisible.mockReset();
     vi.mocked(useAuthStore).mockImplementation(

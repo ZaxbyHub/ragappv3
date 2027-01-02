@@ -664,7 +664,8 @@ curl -H "X-API-Key: ${HEALTH_CHECK_API_KEY:?set HEALTH_CHECK_API_KEY}" \
 | GET | `/api/auth/setup-status` | Check if initial admin setup is needed |
 | POST | `/api/auth/register` | Register new user, returns JWT for auto-login |
 | POST | `/api/auth/login` | Login with username/password (returns JWT); transparently upgrades legacy bcrypt hashes to Argon2id |
-| POST | `/api/auth/logout` | Logout (clears httpOnly refresh cookie, denylists access token) |
+| POST | `/api/auth/refresh/logout` | Browser sign-out with the scoped refresh cookie. Check `general_chat_revoked` for confirmation. See [sign-out and recovery](docs/general-chat.md). |
+| POST | `/api/auth/logout` | Legacy sign-out. A scoped refresh cookie may be unavailable on this path. |
 | POST | `/api/auth/refresh` | Refresh access token using httpOnly cookie |
 | GET | `/api/auth/me` | Get current authenticated user profile |
 | PATCH | `/api/auth/me` | Update current user profile (full_name only; use POST /change-password for password) |

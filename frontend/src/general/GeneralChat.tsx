@@ -321,9 +321,16 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     if (sessionExpired) sessionExpiredHeading.current?.focus()
   }, [sessionExpired])
 
+  // Invalidate whichever request is current at teardown, including requests
+  // started after this view mounted.
+  const invalidateThreadLoads = useCallback(() => {
+    threadLoadSequence.current += 1
+  }, [])
+
   const expireSession = useCallback(() => {
     sessionExpiredRef.current = true
-    threadLoadSequence.current++
+    invalidateThreadLoads()
+    api.setViewActive?.(false)
     if (!embedded) clearGeneralChatToken()
     streamController.current?.abort()
     streamController.current = null
@@ -352,7 +359,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     setSending(false)
     setPlanning(false)
     setUploading(false)
-  }, [embedded])
+  }, [api, embedded, invalidateThreadLoads])
 
   const reportApiError = useCallback((apiError: unknown, fallback: string) => {
     if (isAuthorizationFailure(apiError)) {
@@ -375,14 +382,17 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     return () => controller.abort()
   }, [handleToolError, sessionExpired, transport])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     sessionExpiredRef.current = false
+    api.setViewActive?.(true)
     return () => {
       sessionExpiredRef.current = true
+      invalidateThreadLoads()
+      api.setViewActive?.(false)
       streamController.current?.abort()
       planController.current?.abort()
     }
-  }, [])
+  }, [api, invalidateThreadLoads])
 
   useEffect(() => {
     const key = config?.preference_key ? `gc-web-off:${config.preference_key}` : null
@@ -675,6 +685,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
           addAttachment(id, uploaded)
           setFailedUploads((current) => current.filter((item) => item !== file))
         } catch (uploadError: unknown) {
+          if (sessionExpiredRef.current) return
           reportApiError(uploadError, 'The file could not be attached.')
           if (isAuthorizationFailure(uploadError) || sessionExpiredRef.current) return
           setFailedUploads((current) => current.includes(file) ? current : [...current, file].slice(-8))

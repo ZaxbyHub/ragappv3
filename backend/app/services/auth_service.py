@@ -227,6 +227,38 @@ def decode_access_token(token: str) -> dict:
         raise TokenInvalidError("Invalid token")
 
 
+def expired_access_matches_session(
+    token: str, session_user_id: int, session_id: int | None = None,
+) -> bool:
+    """Match both the subject and session of an expired access token.
+
+    This returns no identity or claims. Only a current refresh session may
+    authorize logout here. Never use an expired token as a credential.
+    """
+    try:
+        decode_access_token(token)
+    except TokenExpiredError:
+        pass
+    except TokenInvalidError:
+        return False
+    else:
+        # A current token rejected by the normal account checks is ineligible.
+        return False
+    try:
+        secret, algorithm = get_jwt_config()
+        claims = jwt.decode(
+            token, secret, algorithms=[algorithm],
+            options={"verify_exp": False, "require": ["sub", "exp", "type"]},
+        )
+    except (jwt.InvalidTokenError, TypeError, ValueError):
+        return False
+    sid = claims.get("sid")
+    return (
+        claims["type"] == "access" and claims["sub"] == str(session_user_id)
+        and type(sid) is int and type(session_id) is int and sid == session_id
+    )
+
+
 def create_refresh_token() -> Tuple[str, str]:
     """
     Create a refresh token.
@@ -238,7 +270,7 @@ def create_refresh_token() -> Tuple[str, str]:
     return raw_token, sha256_hash
 
 
-def deny_access_token(db, jti: str, user_id: int, expires_at: str) -> None:
+def deny_access_token(db, jti: str, user_id: int, expires_at: str, *, commit: bool = True) -> None:
     """Add an access token's jti to the denylist so it cannot be used again.
 
     Uses INSERT OR REPLACE so re-denial is idempotent.
@@ -249,7 +281,8 @@ def deny_access_token(db, jti: str, user_id: int, expires_at: str) -> None:
         "INSERT OR REPLACE INTO access_token_denylist (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?)",
         (jti, user_id, expires_at, datetime.now(timezone.utc).isoformat()),
     )
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def is_access_token_denied(db, jti: str) -> bool:

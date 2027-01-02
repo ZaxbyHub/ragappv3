@@ -73,7 +73,7 @@ function toggleButton(): HTMLButtonElement {
 
 describe("NavigationRail a11y toggle name (#1159 AC2)", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
   });
 
