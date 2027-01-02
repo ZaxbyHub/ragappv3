@@ -13,12 +13,10 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,148 worker identities for the merged #1447 + #1546 tree (PR #1553). The
-# #1447 session-revocation branch adds its test files on top of master's #1546
-# base; recomputed from the merged head's CI Linux pair log (run 52967737805,
-# artifact ragapp-backend-linux-pair-1 id 18331902244), the authoritative worker
-# record for this head. No skip approval.
-MEMBERSHIP = "8c89c3ccf1cfce3e16969662c7df9e3dcda51b2580a419d315a80a82d643daea"
+# 16,183 backend identities for PR #1559.
+# Preserve all 16,148 master cases and add 34 logout tests and one General
+# Chat grant test. The cleanup-on-failure case now requires a retry.
+MEMBERSHIP = "4da5a543f2a682bb0775efe90fe22603db4bb90f61733eb464d905e2d1ae6290"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",

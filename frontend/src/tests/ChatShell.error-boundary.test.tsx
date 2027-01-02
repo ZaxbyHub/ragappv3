@@ -138,6 +138,12 @@ vi.mock("@/fixtures/TestModeContext", () => ({
   useTestMode: vi.fn(() => false),
 }));
 
+// The optional General Chat launcher now observes the signed-in owner.
+// This boundary test has no session and never opens a network transport.
+vi.mock("@/stores/useAuthStore", () => ({
+  useAuthStore: (selector: (state: { user: null }) => unknown) => selector({ user: null }),
+}));
+
 vi.mock("@/lib/api", () => ({
   getChatSession: vi.fn(() => Promise.resolve({ messages: [] })),
   chatStream: vi.fn(),

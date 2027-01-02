@@ -33,7 +33,13 @@ import { useDraftRoomUiStore } from "@/stores/useDraftRoomUiStore";
 import { resetCitationReport } from "@/lib/api/onboarding";
 import { AuthTransportTimeoutError, type AuthOwner, captureAuthOwner, captureAuthPrincipalGeneration, enqueueAuthTransport, isCurrentAuthOwner, publishAuthPrincipal, reserveReplacementAuthOwner, StaleAuthOwnerError, subscribeAuthPrincipal } from "@/lib/api/auth-lifecycle";
 import { onJwtAccessTokenPublished } from "@/lib/api/core";
-import { publishGeneralChatSignOut } from "@/lib/general-chat-signout";
+import {
+  activateGeneralChatSession,
+  beginGeneralChatSignOut,
+  finishGeneralChatSignOut,
+  getIncompleteGeneralChatSignOut,
+  hasIncompleteGeneralChatSignOut,
+} from "@/lib/general-chat-signout";
 
 interface User {
   id: number;
@@ -179,6 +185,25 @@ let initPromise: Promise<void> | null = null;
 let vaultsInitializedScope: InitScope | null = null;
 let latestMeRead = 0;
 let latestProfileMutation = 0;
+
+type LogoutFlight = { owner: AuthOwner; promise: Promise<LogoutResult> };
+let activeLogout: LogoutFlight | null = null;
+
+/** Reserve the promise before synchronous flush handlers can request logout again. */
+function singleLogout(start: (flight: LogoutFlight) => Promise<LogoutResult>): Promise<LogoutResult> {
+  if (activeLogout && isCurrentAuthOwner(activeLogout.owner)) return activeLogout.promise;
+  let launch!: (flight: LogoutFlight) => void;
+  const promise = new Promise<LogoutResult>((resolve, reject) => {
+    launch = flight => { void start(flight).then(resolve, reject); };
+  });
+  const flight = { owner: captureAuthOwner(), promise };
+  activeLogout = flight;
+  void promise.finally(() => {
+    if (activeLogout === flight) activeLogout = null;
+  }).catch(() => undefined);
+  launch(flight);
+  return promise;
+}
 
 function sameInitScope(left: InitScope | null, right: InitScope): boolean {
   return left?.owner === right.owner && left.principalGeneration === right.principalGeneration;
@@ -358,13 +383,22 @@ export const useAuthStore = create<AuthState>()(
         const attempt = new Promise<void>((resolve, reject) => {
           run = () => {
             void (async () => {
-              const loadMeForScope = async (): Promise<boolean> => {
+              const loadMeForScope = async (): Promise<boolean | "signed-out"> => {
                 const token = get().accessToken || getJwtAccessToken();
                 if (!token) throw new Error("No access token available");
                 const response = await authClient.get<User>("/auth/me", {
                   headers: { Authorization: `Bearer ${token}` },
                 });
                 if (!isCurrentInitScope(scope)) return false;
+                if (hasIncompleteGeneralChatSignOut(response.data.id)) {
+                  setJwtAccessToken(null);
+                  if (!isCurrentInitScope(scope)) return false;
+                  if (get().user !== null) scope.principalGeneration += 1;
+                  set({ user: null, accessToken: null, isAuthenticated: false });
+                  // The login page still needs the setup result to render its
+                  // recovery action. Do not initialize a signed-out user's vaults.
+                  return isCurrentInitScope(scope) && get().user === null ? "signed-out" : false;
+                }
                 const previousGeneration = scope.principalGeneration;
                 const currentUser = get().user;
                 const willPublishPrincipal = currentUser?.id !== response.data.id || currentUser?.role !== response.data.role;
@@ -419,16 +453,12 @@ export const useAuthStore = create<AuthState>()(
               if (!isCurrentInitScope(scope)) return;
               const state = get();
               try {
-                if (state.accessToken) {
-                  if (!(await loadMeForScope())) return;
-                  set({ authMode: "jwt", isAuthenticated: true, isLoading: true, isInitialized: false, initializationFailed: false });
-                  if (!isCurrentInitScope(scope)) return;
-                  await initializeVaultsForScope(scope);
-                } else {
-                  const newToken = await refreshForScope();
-                  if (newToken === false || !isCurrentInitScope(scope)) return;
-                  if (newToken) {
-                    if (!(await loadMeForScope())) return;
+                const token = state.accessToken || await refreshForScope();
+                if (token === false || !isCurrentInitScope(scope)) return;
+                if (token) {
+                  const loaded = await loadMeForScope();
+                  if (!loaded) return;
+                  if (loaded === true) {
                     set({ authMode: "jwt", isAuthenticated: true, isLoading: true, isInitialized: false, initializationFailed: false });
                     if (!isCurrentInitScope(scope)) return;
                     await initializeVaultsForScope(scope);
@@ -556,6 +586,9 @@ export const useAuthStore = create<AuthState>()(
           };
           if (isCurrentInitScope(vaultScope)) await initializeVaultsForScope(vaultScope);
           if (!isCurrentAuthOwner(owner) || captureAuthPrincipalGeneration() !== loginPrincipalGeneration) return;
+          const loggedInUserId = get().user?.id;
+          if (loggedInUserId !== undefined) activateGeneralChatSession(owner, loggedInUserId);
+          if (!isCurrentAuthOwner(owner)) return;
           set({ isInitialized: true, initializationFailed: false });
         } catch (error) {
           // Existing login callers treat a superseded attempt as a no-op.
@@ -669,7 +702,7 @@ export const useAuthStore = create<AuthState>()(
         }
       },
 
-      logout: (): Promise<LogoutResult> => {
+      logout: () => singleLogout(async (flight) => {
         // Before-logout flush (review round 1 PRR-007): give mounted pages
         // holding confirmed destructive intent (e.g. DocumentsPage's pending
         // deletes) one synchronous dispatch while the bearer and CSRF
@@ -677,53 +710,60 @@ export const useAuthStore = create<AuthState>()(
         // clears the token, and resets CSRF, after which any flushed delete
         // would 401 and the intent would be lost with a spurious toast on
         // the login screen.
-        const logoutUserId = get().user?.id;
+        const logoutUserId = get().user?.id ?? getIncompleteGeneralChatSignOut()?.userId;
+        const sessionOwner = flight.owner;
         window.dispatchEvent(new Event("ragapp:before-logout"));
-        if (logoutUserId !== undefined) publishGeneralChatSignOut(logoutUserId);
+        if (!isCurrentAuthOwner(sessionOwner)) throw new StaleAuthOwnerError();
+        const signOutTicket = logoutUserId !== undefined
+          ? beginGeneralChatSignOut(sessionOwner, logoutUserId)
+          : null;
+        if (!isCurrentAuthOwner(sessionOwner)) throw new StaleAuthOwnerError();
         const logoutAccessToken = get().accessToken;
         const owner = reserveReplacementAuthOwner();
-        if (isCurrentAuthOwner(owner)) set({ isLoading: true });
-        const operation = (async () => {
-          let generalChatRevoked = false;
-          let timeoutFailure: AuthTransportTimeoutError | null = null;
-          try {
-            const response = await enqueueAuthTransport(owner, (context) =>
-              authClient.post("/auth/refresh/logout", {}, {
-                withCredentials: true,
-                signal: context.signal,
-                headers: {
-                  ...(logoutAccessToken ? { Authorization: `Bearer ${logoutAccessToken}` } : {}),
-                  ...(logoutUserId !== undefined ? { "X-Logout-Owner": String(logoutUserId) } : {}),
-                },
-              }),
-            );
-            generalChatRevoked = response?.data?.general_chat_revoked === true;
-          } catch (error) {
-            // A stale/deadline logout must remain observable to its caller.
-            if (error instanceof AuthTransportTimeoutError) {
-              timeoutFailure = error;
-            }
-            if (error instanceof StaleAuthOwnerError) throw error;
-            console.error("Logout request failed:", error);
+        flight.owner = owner;
+        if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
+        set({ isLoading: true });
+        let generalChatRevoked = false;
+        let timeoutFailure: AuthTransportTimeoutError | null = null;
+        try {
+          const response = await enqueueAuthTransport(owner, (context) =>
+            authClient.post("/auth/refresh/logout", {}, {
+              withCredentials: true,
+              signal: context.signal,
+              headers: {
+                ...(logoutAccessToken ? { Authorization: `Bearer ${logoutAccessToken}` } : {}),
+                ...(logoutUserId !== undefined ? { "X-Logout-Owner": String(logoutUserId) } : {}),
+              },
+            }),
+          );
+          generalChatRevoked = response?.data?.general_chat_revoked === true;
+        } catch (error) {
+          // A stale/deadline logout must remain observable to its caller.
+          if (error instanceof AuthTransportTimeoutError) {
+            timeoutFailure = error;
           }
-          if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
-          setJwtAccessToken(null);
-          if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
-          set({ user: null, accessToken: null, isAuthenticated: false, isLoading: false });
-          if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
-          resetCsrfToken();
-          resetSubpathRefreshDiagnostic();
-          resetCitationReport();
-          resetInitState();
-          // Issue #823: this tab's chat surface belongs to the identity that
-          // just ended — clear it before any other user can log in here.
-          resetChatStateForIdentitySwitch();
-          if (timeoutFailure) throw timeoutFailure;
-          return { generalChatRevoked };
-        })();
-        void operation.catch(() => undefined);
-        return operation;
-      },
+          if (error instanceof StaleAuthOwnerError) throw error;
+          console.error("Logout request failed");
+        }
+        if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
+        if (signOutTicket && !finishGeneralChatSignOut(owner, signOutTicket, generalChatRevoked)) {
+          generalChatRevoked = false;
+        }
+        if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
+        setJwtAccessToken(null);
+        if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
+        set({ user: null, accessToken: null, isAuthenticated: false, isLoading: false });
+        if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
+        resetCsrfToken();
+        resetSubpathRefreshDiagnostic();
+        resetCitationReport();
+        resetInitState();
+        // Issue #823: this tab's chat surface belongs to the identity that
+        // just ended — clear it before any other user can log in here.
+        resetChatStateForIdentitySwitch();
+        if (timeoutFailure) throw timeoutFailure;
+        return { generalChatRevoked };
+      }),
 
       refreshToken: async (): Promise<string | null> => {
         const owner = captureAuthOwner();

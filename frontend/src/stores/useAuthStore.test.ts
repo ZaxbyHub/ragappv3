@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // Use vi.hoisted to make mock functions available at mock time
-const { mockPostFn, mockGetFn, mockPatchFn, mockResetCsrfToken, mockEnsureCsrfToken, mockResetSubpathRefreshDiagnostic, mockResetCitationReport, mockPublishGeneralChatSignOut } = vi.hoisted(() => ({
+const { mockPostFn, mockGetFn, mockPatchFn, mockResetCsrfToken, mockEnsureCsrfToken, mockResetSubpathRefreshDiagnostic, mockResetCitationReport, mockBeginGeneralChatSignOut, mockFinishGeneralChatSignOut, mockActivateGeneralChatSession, mockGetIncompleteGeneralChatSignOut, mockHasIncompleteGeneralChatSignOut } = vi.hoisted(() => ({
   mockPostFn: vi.fn(),
   mockGetFn: vi.fn(),
   mockPatchFn: vi.fn(),
@@ -9,7 +9,11 @@ const { mockPostFn, mockGetFn, mockPatchFn, mockResetCsrfToken, mockEnsureCsrfTo
   mockEnsureCsrfToken: vi.fn().mockResolvedValue("mock-csrf-token"),
   mockResetSubpathRefreshDiagnostic: vi.fn(),
   mockResetCitationReport: vi.fn(),
-  mockPublishGeneralChatSignOut: vi.fn(),
+  mockBeginGeneralChatSignOut: vi.fn(),
+  mockFinishGeneralChatSignOut: vi.fn(),
+  mockActivateGeneralChatSession: vi.fn(),
+  mockGetIncompleteGeneralChatSignOut: vi.fn(),
+  mockHasIncompleteGeneralChatSignOut: vi.fn(),
 }));
 
 const { mockJwtTokenHolder } = vi.hoisted(() => ({
@@ -41,7 +45,11 @@ vi.mock("@/lib/api/core", () => ({
 }));
 
 vi.mock("@/lib/general-chat-signout", () => ({
-  publishGeneralChatSignOut: mockPublishGeneralChatSignOut,
+  beginGeneralChatSignOut: mockBeginGeneralChatSignOut,
+  finishGeneralChatSignOut: mockFinishGeneralChatSignOut,
+  activateGeneralChatSession: mockActivateGeneralChatSession,
+  getIncompleteGeneralChatSignOut: mockGetIncompleteGeneralChatSignOut,
+  hasIncompleteGeneralChatSignOut: mockHasIncompleteGeneralChatSignOut,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -112,7 +120,19 @@ describe("useAuthStore", () => {
     mockGet.mockReset();
     mockPatch.mockReset();
     mockResetCsrfToken.mockReset();
-    mockPublishGeneralChatSignOut.mockReset();
+    mockBeginGeneralChatSignOut.mockReset();
+    mockBeginGeneralChatSignOut.mockImplementation((_owner: unknown, userId: number) => ({
+      eventId: "test-signout-event",
+      userId,
+      sessionEpoch: "test-session-epoch",
+    }));
+    mockFinishGeneralChatSignOut.mockReset();
+    mockFinishGeneralChatSignOut.mockReturnValue(true);
+    mockActivateGeneralChatSession.mockReset();
+    mockGetIncompleteGeneralChatSignOut.mockReset();
+    mockGetIncompleteGeneralChatSignOut.mockReturnValue(null);
+    mockHasIncompleteGeneralChatSignOut.mockReset();
+    mockHasIncompleteGeneralChatSignOut.mockReturnValue(false);
     mockEnsureCsrfToken.mockReset();
     mockEnsureCsrfToken.mockResolvedValue("mock-csrf-token");
     mockFetchVaults.mockReset();
@@ -182,6 +202,7 @@ describe("useAuthStore", () => {
       expect(state.isAuthenticated).toBe(true);
       expect(state.authMode).toBe("jwt");
       expect(setJwtAccessToken).toHaveBeenCalledWith("jwt123");
+      expect(mockActivateGeneralChatSession).toHaveBeenCalledWith(expect.anything(), mockUser.id);
       // Vault state is initialized to validate cached activeVaultId
       expect(mockFetchVaults).toHaveBeenCalledTimes(1);
     });
@@ -225,6 +246,7 @@ describe("useAuthStore", () => {
       expect(state.user).toBeNull();
       expect(state.accessToken).toBeNull();
       expect(state.isAuthenticated).toBe(false);
+      expect(mockActivateGeneralChatSession).not.toHaveBeenCalled();
     });
 
     // Task 2.2: Verify fetchVaults is called on each login when guard is reset between calls
@@ -376,7 +398,7 @@ describe("useAuthStore", () => {
       });
       let publishedBeforeRequest = false;
       mockPost.mockImplementationOnce(async () => {
-        publishedBeforeRequest = mockPublishGeneralChatSignOut.mock.calls.some(([userId]) => userId === mockUser.id);
+        publishedBeforeRequest = mockBeginGeneralChatSignOut.mock.calls.some(([, userId]) => userId === mockUser.id);
         return { data: { general_chat_revoked: true } };
       });
 
@@ -386,9 +408,69 @@ describe("useAuthStore", () => {
       expect(mockPost).toHaveBeenCalledWith("/auth/refresh/logout", {}, expect.objectContaining({
         headers: { Authorization: "Bearer jwt123", "X-Logout-Owner": String(mockUser.id) },
       }));
-      expect(mockPublishGeneralChatSignOut).toHaveBeenCalledWith(mockUser.id);
+      expect(mockBeginGeneralChatSignOut).toHaveBeenCalledWith(expect.anything(), mockUser.id);
+      expect(mockFinishGeneralChatSignOut).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ userId: mockUser.id }), true);
       expect(result).toEqual({ generalChatRevoked: true });
       expect(useAuthStore.getState().user).toBeNull();
+    });
+
+    it("coalesces rapid same-owner logout calls and permits a later retry after an incomplete result", async () => {
+      useAuthStore.setState({
+        user: mockUser,
+        accessToken: "jwt123",
+        isAuthenticated: true,
+        authMode: "jwt",
+      });
+      let resolveFirstLogout!: (response: { data: unknown }) => void;
+      mockPost.mockImplementationOnce(() => new Promise<{ data: unknown }>((resolve) => {
+        resolveFirstLogout = resolve;
+      }));
+
+      let nested: ReturnType<typeof useAuthStore.getState>["logout"] | undefined;
+      let reentrant: Promise<unknown> | undefined;
+      const beforeLogout = vi.fn(() => {
+        // A listener can synchronously request logout again before the
+        // store reserves the transport's new owner.
+        const again = nested;
+        nested = undefined;
+        if (again) reentrant = again();
+      });
+      nested = useAuthStore.getState().logout;
+      window.addEventListener("ragapp:before-logout", beforeLogout);
+      try {
+        const first = useAuthStore.getState().logout();
+        expect(beforeLogout).toHaveBeenCalledTimes(1);
+        const second = useAuthStore.getState().logout();
+
+        expect(second).toBe(first);
+        expect(reentrant).toBe(first);
+        expect(beforeLogout).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(mockPost).toHaveBeenCalledTimes(1));
+
+        resolveFirstLogout({ data: { general_chat_revoked: false } });
+        await expect(Promise.all([first, second])).resolves.toEqual([
+          { generalChatRevoked: false },
+          { generalChatRevoked: false },
+        ]);
+        expect(mockBeginGeneralChatSignOut).toHaveBeenCalledTimes(1);
+
+        mockGetIncompleteGeneralChatSignOut.mockReturnValue({
+          eventId: "incomplete-sign-out",
+          userId: mockUser.id,
+          sessionEpoch: "test-session-epoch",
+          status: "incomplete",
+        });
+        mockPost.mockResolvedValueOnce({ data: { general_chat_revoked: true } });
+        const retry = useAuthStore.getState().logout();
+
+        expect(retry).not.toBe(first);
+        expect(beforeLogout).toHaveBeenCalledTimes(2);
+        await expect(retry).resolves.toEqual({ generalChatRevoked: true });
+        expect(mockPost).toHaveBeenCalledTimes(2);
+        expect(mockBeginGeneralChatSignOut).toHaveBeenCalledTimes(2);
+      } finally {
+        window.removeEventListener("ragapp:before-logout", beforeLogout);
+      }
     });
 
     it.each([
@@ -447,10 +529,14 @@ describe("useAuthStore", () => {
       });
 
       const { logout } = useAuthStore.getState();
-      
+
       mockPost?.mockRejectedValueOnce(new Error("Network error"));
 
+      const notices = vi.spyOn(console, "error").mockImplementation(() => undefined);
       const result = await logout();
+      const observed = notices.mock.calls.map(args => args.slice());
+      notices.mockRestore();
+      expect(observed).toEqual([["Logout request failed"]]);
 
       const state = useAuthStore.getState();
       expect(state.user).toBeNull();

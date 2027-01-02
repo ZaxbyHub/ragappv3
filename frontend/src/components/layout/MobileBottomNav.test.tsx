@@ -20,7 +20,7 @@ vi.mock("@/hooks/useDraftRoomCapabilities", () => ({
 
 describe("MobileBottomNav", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
   });
 

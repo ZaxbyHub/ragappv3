@@ -1,15 +1,45 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GeneralChatLaunch } from "./GeneralChatLaunch";
 import { apiClient } from "@/lib/api/core";
 
+const authMocks = vi.hoisted(() => ({
+  owner: new AbortController(),
+  userId: 7,
+  signedOut: false,
+  signOutListener: null as ((event: { userId: number; phase: string }) => void) | null,
+}));
+
 vi.mock("@/lib/api/core", () => ({
   apiClient: { get: vi.fn(), post: vi.fn() },
+}));
+vi.mock("@/lib/api/auth-lifecycle", () => ({
+  captureAuthOwner: () => authMocks.owner,
+  isCurrentAuthOwner: () => !authMocks.owner.signal.aborted,
+}));
+vi.mock("@/lib/general-chat-signout", () => ({
+  isGeneralChatSignedOut: () => authMocks.signedOut,
+  subscribeGeneralChatSignOut: (listener: (event: { userId: number; phase: string }) => void) => {
+    authMocks.signOutListener = listener;
+    return () => {
+      if (authMocks.signOutListener === listener) authMocks.signOutListener = null;
+    };
+  },
+}));
+vi.mock("@/stores/useAuthStore", () => ({
+  useAuthStore: Object.assign(
+    (selector: (state: { user: { id: number } }) => unknown) => selector({ user: { id: authMocks.userId } }),
+    { getState: () => ({ user: { id: authMocks.userId } }) },
+  ),
 }));
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
+  authMocks.owner = new AbortController();
+  authMocks.userId = 7;
+  authMocks.signedOut = false;
+  authMocks.signOutListener = null;
 });
 
 describe("General Chat handoff", () => {
@@ -22,7 +52,9 @@ describe("General Chat handoff", () => {
     render(<GeneralChatLaunch />);
     fireEvent.click(await screen.findByRole("button", { name: "General Chat" }));
     await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
-    expect(apiClient.post).toHaveBeenCalledWith("/general-chat/launch");
+    expect(apiClient.post).toHaveBeenCalledWith("/general-chat/launch", undefined, {
+      signal: expect.any(AbortSignal),
+    });
     expect(click.mock.contexts[0]).toMatchObject({
       href: "https://chat.example.org/#token=opaque",
       referrerPolicy: "no-referrer",
@@ -39,5 +71,28 @@ describe("General Chat handoff", () => {
     fireEvent.click(await screen.findByRole("button", { name: "General Chat" }));
     expect(await screen.findByRole("button", { name: "Retry General Chat" })).toBeTruthy();
     expect(click).not.toHaveBeenCalled();
+  });
+
+  it("aborts a split-origin grant request when peer sign-out starts", async () => {
+    let resolveLaunch!: (value: { data: { origin: string; token: string } }) => void;
+    vi.mocked(apiClient.get).mockResolvedValue({ data: { enabled: true } });
+    vi.mocked(apiClient.post).mockReturnValue(new Promise((resolve) => { resolveLaunch = resolve; }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    render(<GeneralChatLaunch />);
+    fireEvent.click(await screen.findByRole("button", { name: "General Chat" }));
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalledTimes(1));
+
+    const requestConfig = vi.mocked(apiClient.post).mock.calls[0]?.[2] as { signal?: AbortSignal } | undefined;
+    expect(requestConfig?.signal?.aborted).toBe(false);
+    act(() => {
+      authMocks.signedOut = true;
+      authMocks.signOutListener?.({ userId: 7, phase: "pending" });
+    });
+    expect(requestConfig?.signal?.aborted).toBe(true);
+    act(() => resolveLaunch({ data: { origin: "https://chat.example.org", token: "late-grant" } }));
+    await Promise.resolve();
+
+    expect(click).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "General Chat" })).toBeNull();
   });
 });

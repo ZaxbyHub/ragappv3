@@ -27,8 +27,7 @@ import { MeridianLogo } from "../icons/MeridianLogo";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
 import { useGeneralChatVisible } from "@/hooks/useGeneralChatVisible";
 import { DRAFT_ROOM_NAV_LABEL } from "@/components/draft-room/labels";
-import { captureAuthOwner, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
-import { toast } from "sonner";
+import { reportLogout } from "./logoutFeedback";
 
 // Re-export types for backward compatibility
 export type { NavItemId, NavigationProps };
@@ -176,25 +175,7 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
   const draftRoomVisible = useDraftRoomVisible();
   const generalChatVisible = useGeneralChatVisible();
 
-  const handleLogout = () => {
-    const operation = logout();
-    const logoutOwner = captureAuthOwner();
-    void operation.then(
-      (result) => {
-        if (!isCurrentAuthOwner(logoutOwner)) return;
-        if (result?.generalChatRevoked === true) {
-          toast.success("Signed out. Existing General Chat sessions were revoked.");
-        } else {
-          toast.error("This tab was cleared. Sign-out is incomplete. Check your other tabs and sign out again.");
-        }
-      },
-      () => {
-        if (isCurrentAuthOwner(logoutOwner)) {
-          toast.error("This tab was cleared. Sign-out is incomplete. Check your other tabs and sign out again.");
-        }
-      },
-    );
-  };
+  const handleLogout = () => reportLogout(logout());
 
   // Global search state (issue #515 / PRODUCT-ENH-11) — submitting routes to
   // the /search results page, which owns the unified API call.

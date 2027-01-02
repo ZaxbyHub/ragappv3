@@ -1,5 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { generalChatSignOutChannel, publishGeneralChatSignOut, subscribeGeneralChatSignOut } from "./general-chat-signout";
+import type { AuthOwner } from "./api/auth-lifecycle";
+import {
+  activateGeneralChatSession,
+  beginGeneralChatSignOut,
+  bindGeneralChatSession,
+  finishGeneralChatSignOut,
+  generalChatSignOutChannel,
+  getIncompleteGeneralChatSignOut,
+  isGeneralChatSignedOut,
+  rememberGeneralChatSignOut,
+  subscribeGeneralChatSignOut,
+  type GeneralChatSignOutEvent,
+} from "./general-chat-signout";
 
 class FakeBroadcastChannel {
   static instances: FakeBroadcastChannel[] = [];
@@ -32,44 +44,398 @@ class FakeBroadcastChannel {
   }
 }
 
-describe("General Chat cross-tab sign-out messages", () => {
+let nextUserId = 200;
+let nextOwnerId = 1;
+
+function createOwner(): AuthOwner {
+  return { id: nextOwnerId++, signal: new AbortController().signal };
+}
+
+function dispatchStorageEvent(event: GeneralChatSignOutEvent): void {
+  window.dispatchEvent(new StorageEvent("storage", {
+    key: `${generalChatSignOutChannel()}:event:${event.eventId}`,
+    newValue: JSON.stringify(event),
+  }));
+}
+
+function installPersistentStorage(): Storage {
+  // The shared localStorage stub discards writes. Use a real, test-owned
+  // Storage instance that survives a fresh module import.
+  const storage = window.sessionStorage;
+  storage.clear();
+  vi.stubGlobal("localStorage", storage);
+  expect(window.localStorage).toBe(storage);
+  return storage;
+}
+
+describe("General Chat cross-tab sign-out feedback", () => {
   beforeEach(() => {
     FakeBroadcastChannel.instances = [];
+    localStorage.clear();
     vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
   });
 
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("broadcasts only the account id needed to clear matching tabs", () => {
-    publishGeneralChatSignOut(7);
-
-    const channel = FakeBroadcastChannel.instances[0]!;
-    expect(channel.name).toBe(generalChatSignOutChannel());
-    expect(channel.posted).toEqual([{ type: "account-signout", userId: 7 }]);
-    expect(channel.closed).toBe(true);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.clear();
+    vi.unstubAllGlobals();
   });
 
-  it("separates deployments even when two accounts have the same id", () => {
+  it("publishes correlated pending and final outcomes without credentials", () => {
+    const userId = nextUserId++;
+    const sessionOwner = createOwner();
+    activateGeneralChatSession(sessionOwner, userId);
+    FakeBroadcastChannel.instances = [];
+
+    const ticket = beginGeneralChatSignOut(sessionOwner, userId)!;
+    const pendingChannel = FakeBroadcastChannel.instances.at(-1)!;
+    const pending = pendingChannel.posted[0] as GeneralChatSignOutEvent;
+    expect(pending).toMatchObject({ type: "account-signout", phase: "pending", userId, ...ticket });
+    expect(JSON.stringify(pending)).not.toMatch(/token|credential|csrf|grant/i);
+    expect(pendingChannel.closed).toBe(true);
+
+    const operationOwner = createOwner();
+    expect(finishGeneralChatSignOut(operationOwner, ticket, false)).toBe(true);
+    const finalChannel = FakeBroadcastChannel.instances.at(-1)!;
+    expect(finalChannel.posted[0]).toEqual({
+      type: "account-signout",
+      phase: "final",
+      ...ticket,
+      generalChatRevoked: false,
+    });
+    expect(getIncompleteGeneralChatSignOut(userId)).toMatchObject({ status: "incomplete", ...ticket });
+  });
+
+  it("delivers pending and final peer feedback through storage events when BroadcastChannel is unavailable", () => {
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const userId = nextUserId++;
+    const owner = createOwner();
+    const sessionEpoch = activateGeneralChatSession(owner, userId);
+    const listener = vi.fn<(event: GeneralChatSignOutEvent) => void>();
+    const unsubscribe = subscribeGeneralChatSignOut(listener, owner, userId);
+
+    const pending: GeneralChatSignOutEvent = {
+      type: "account-signout",
+      phase: "pending",
+      userId,
+      sessionEpoch,
+      eventId: "pending-storage-event",
+    };
+    dispatchStorageEvent(pending);
+    const final: GeneralChatSignOutEvent = {
+      type: "account-signout",
+      phase: "final",
+      userId,
+      sessionEpoch,
+      eventId: pending.eventId,
+      generalChatRevoked: false,
+    };
+    dispatchStorageEvent(final);
+    dispatchStorageEvent(final);
+    dispatchStorageEvent(pending);
+
+    expect(listener.mock.calls.map(([event]) => event.phase)).toEqual(["pending", "final"]);
+    expect(isGeneralChatSignedOut(owner, userId)).toBe(true);
+    expect(getIncompleteGeneralChatSignOut(userId)).toMatchObject({ status: "incomplete", eventId: final.eventId });
+    unsubscribe();
+  });
+
+  it("keeps live same-account peers in the current epoch and rejects delayed older-session events", () => {
+    const userId = nextUserId++;
+    const tabA1Owner = createOwner();
+    const tabA2Owner = createOwner();
+    const epochA1 = activateGeneralChatSession(tabA1Owner, userId);
+    const oldTicket = beginGeneralChatSignOut(tabA1Owner, userId)!;
+    const earlierLiveTab = createOwner();
+    const blockedPeer = createOwner();
+    bindGeneralChatSession(earlierLiveTab, userId);
+    bindGeneralChatSession(blockedPeer, userId);
+    rememberGeneralChatSignOut(blockedPeer, userId, epochA1);
+    const peerEvents = vi.fn<(event: GeneralChatSignOutEvent) => void>();
+    const unsubscribePeer = subscribeGeneralChatSignOut(peerEvents, earlierLiveTab, userId);
+
+    const epochA2 = activateGeneralChatSession(tabA2Owner, userId);
+    expect(epochA2).not.toBe(epochA1);
+    expect(bindGeneralChatSession(earlierLiveTab, userId)).toBe(epochA2);
+    expect(peerEvents).toHaveBeenCalledWith(expect.objectContaining({ phase: "session-started", sessionEpoch: epochA2 }));
+    expect(isGeneralChatSignedOut(blockedPeer, userId)).toBe(true);
+    expect(isGeneralChatSignedOut(tabA2Owner, userId)).toBe(false);
+
+    const listener = vi.fn<(event: GeneralChatSignOutEvent) => void>();
+    const unsubscribe = subscribeGeneralChatSignOut(listener, tabA2Owner, userId);
+    dispatchStorageEvent({
+      type: "account-signout",
+      phase: "pending",
+      userId,
+      sessionEpoch: epochA1,
+      eventId: "old-session-event",
+    });
+    expect(listener).not.toHaveBeenCalled();
+    expect(finishGeneralChatSignOut(tabA2Owner, oldTicket, false)).toBe(false);
+    expect(isGeneralChatSignedOut(tabA2Owner, userId)).toBe(false);
+    expect(getIncompleteGeneralChatSignOut(userId)).toBeNull();
+
+    const ticketA2 = beginGeneralChatSignOut(tabA2Owner, userId)!;
+    expect(isGeneralChatSignedOut(earlierLiveTab, userId)).toBe(true);
+    expect(ticketA2.sessionEpoch).toBe(epochA2);
+    unsubscribe();
+    unsubscribePeer();
+  });
+
+  it("does not coalesce separate owners and leaves an incomplete marker through failed re-authentication", () => {
+    const userId = nextUserId++;
+    const originalOwner = createOwner();
+    activateGeneralChatSession(originalOwner, userId);
+    const first = beginGeneralChatSignOut(originalOwner, userId)!;
+    const secondOwner = createOwner();
+    const second = beginGeneralChatSignOut(secondOwner, userId)!;
+    expect(first.eventId).not.toBe(second.eventId);
+
+    const operationOwner = createOwner();
+    expect(finishGeneralChatSignOut(operationOwner, second, false)).toBe(true);
+    const failedLoginOwner = createOwner();
+    expect(bindGeneralChatSession(failedLoginOwner, userId)).toBe(second.sessionEpoch);
+    expect(isGeneralChatSignedOut(failedLoginOwner, userId)).toBe(true);
+    expect(getIncompleteGeneralChatSignOut(userId)).toMatchObject({ status: "incomplete", eventId: second.eventId });
+  });
+
+  it("never confirms an older ticket over another tab's pending or failed attempt", () => {
+    for (const failed of [false, true]) {
+      const userId = nextUserId++;
+      const firstOwner = createOwner();
+      activateGeneralChatSession(firstOwner, userId);
+      const events: GeneralChatSignOutEvent[] = [];
+      const unsubscribe = subscribeGeneralChatSignOut(event => events.push(event), createOwner(), userId);
+      try {
+        const first = beginGeneralChatSignOut(firstOwner, userId)!;
+        const second = beginGeneralChatSignOut(createOwner(), userId)!;
+        if (failed) finishGeneralChatSignOut(createOwner(), second, false);
+        finishGeneralChatSignOut(createOwner(), first, true);
+        // Reversing channel delivery must not mask the second operation.
+        dispatchStorageEvent({ type: "account-signout", phase: "final", ...first, generalChatRevoked: true });
+        expect(getIncompleteGeneralChatSignOut(userId)).toMatchObject({
+          eventId: second.eventId, status: failed ? "incomplete" : "pending",
+        });
+        expect(events.some(event => event.phase === "final" && event.generalChatRevoked)).toBe(false);
+        if (!failed) finishGeneralChatSignOut(createOwner(), second, false);
+        const retry = beginGeneralChatSignOut(createOwner(), userId)!;
+        expect(finishGeneralChatSignOut(createOwner(), retry, true)).toBe(true);
+        expect(getIncompleteGeneralChatSignOut(userId)).toBeNull();
+        expect(events.at(-1)).toMatchObject({ phase: "final", generalChatRevoked: true, eventId: retry.eventId });
+      } finally {
+        unsubscribe();
+      }
+    }
+  });
+
+  it("recovers an unconfirmed sign-out after reload even past 2,000 unrelated storage keys", async () => {
+    const storage = installPersistentStorage();
+    const userId = nextUserId++;
+    const owner = createOwner();
+    activateGeneralChatSession(owner, userId);
+    for (let i = 0; i < 2_001; i += 1) storage.setItem(`unrelated-${i}`, "x");
+    expect(storage.length).toBeGreaterThan(2_000);
+    const ticket = beginGeneralChatSignOut(owner, userId)!;
+    expect(finishGeneralChatSignOut(createOwner(), ticket, false)).toBe(true);
+
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    expect(fresh.isGeneralChatSignedOut(createOwner(), userId)).toBe(true);
+    expect(fresh.getIncompleteGeneralChatSignOut()).toMatchObject({
+      userId, eventId: ticket.eventId, status: "incomplete",
+    });
+    expect(fresh.isGeneralChatSignedOut(createOwner(), nextUserId++)).toBe(false);
+    const retry = fresh.beginGeneralChatSignOut(createOwner(), userId)!;
+    expect(retry.retryOf).toBe(ticket.eventId);
+    expect(fresh.finishGeneralChatSignOut(createOwner(), retry, true)).toBe(true);
+    expect(fresh.getIncompleteGeneralChatSignOut(userId)).toBeNull();
+  });
+
+  it("ignores the old result when a retry wins before a delayed sign-out failure", async () => {
+    installPersistentStorage();
+    const userId = nextUserId++;
+    const owner = createOwner();
+    activateGeneralChatSession(owner, userId);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const first = beginGeneralChatSignOut(owner, userId)!;
+    clock.mockReturnValue(1_015_001);
+    const retry = beginGeneralChatSignOut(createOwner(), userId)!;
+    expect(retry.retryOf).toBe(first.eventId);
+    expect(finishGeneralChatSignOut(createOwner(), retry, true)).toBe(true);
+    clock.mockRestore();
+
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    const seen = vi.fn();
+    const stop = fresh.subscribeGeneralChatSignOut(seen, createOwner(), userId);
+    try {
+      dispatchStorageEvent({ ...first, type: "account-signout", phase: "final", generalChatRevoked: false });
+      FakeBroadcastChannel.instances.at(-1)!.emit({ ...first, type: "account-signout", phase: "pending" });
+      expect(seen).not.toHaveBeenCalled();
+      expect(finishGeneralChatSignOut(createOwner(), first, false)).toBe(false);
+      expect(fresh.getIncompleteGeneralChatSignOut(userId)).toBeNull();
+
+      const independent = fresh.beginGeneralChatSignOut(createOwner(), userId)!;
+      expect(fresh.finishGeneralChatSignOut(createOwner(), independent, false)).toBe(true);
+      dispatchStorageEvent({ ...first, type: "account-signout", phase: "final", generalChatRevoked: true });
+      expect(fresh.getIncompleteGeneralChatSignOut(userId)).toMatchObject({
+        status: "incomplete", eventId: independent.eventId,
+      });
+    } finally {
+      stop();
+    }
+  });
+
+  it("does not re-open a settled ticket on a newly mounted route", () => {
+    const userId = nextUserId++;
+    const owner = createOwner();
+    activateGeneralChatSession(owner, userId);
+    const original = subscribeGeneralChatSignOut(vi.fn(), owner, userId);
+    const ticket = beginGeneralChatSignOut(owner, userId)!;
+    try {
+      expect(finishGeneralChatSignOut(createOwner(), ticket, true)).toBe(true);
+    } finally {
+      original();
+    }
+    const onRemount = vi.fn();
+    const stop = subscribeGeneralChatSignOut(onRemount, createOwner(), userId);
+    try {
+      dispatchStorageEvent({ ...ticket, type: "account-signout", phase: "pending" });
+      dispatchStorageEvent({ ...ticket, type: "account-signout", phase: "final", generalChatRevoked: true });
+      expect(getIncompleteGeneralChatSignOut(userId)).toBeNull();
+      expect(onRemount).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("keeps a new login current when the previous epoch is readable but writes are denied", () => {
+    const userId = nextUserId++;
+    const earlier = createOwner();
+    activateGeneralChatSession(earlier, userId);
+    const delayed = beginGeneralChatSignOut(earlier, userId)!;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("write denied", "QuotaExceededError");
+    });
+    const next = createOwner();
+    const epoch = activateGeneralChatSession(next, userId);
+    expect(epoch).not.toBe(delayed.sessionEpoch);
+    expect(bindGeneralChatSession(next, userId)).toBe(epoch);
+    expect(finishGeneralChatSignOut(createOwner(), delayed, false)).toBe(false);
+    expect(isGeneralChatSignedOut(next, userId)).toBe(false);
+    expect(getIncompleteGeneralChatSignOut(userId)).toBeNull();
+  });
+
+  it("delivers between separate tabs through BroadcastChannel when storage is denied", async () => {
+    const denied = () => { throw new DOMException("Storage blocked", "SecurityError"); };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied);
+    const userId = nextUserId++;
+    const owner = createOwner();
+    const firstEpoch = bindGeneralChatSession(owner, userId);
+    const received: GeneralChatSignOutEvent[] = [];
+    const stop = subscribeGeneralChatSignOut(event => received.push(event), owner, userId);
+    const listener = FakeBroadcastChannel.instances.at(-1)!;
+    try {
+      // Use a second module instance to model a second tab's independent memory.
+      vi.resetModules();
+      const remote = await import("./general-chat-signout");
+      const peer = createOwner();
+      expect(remote.bindGeneralChatSession(peer, userId)).not.toBe(firstEpoch);
+      const ticket = remote.beginGeneralChatSignOut(peer, userId)!;
+      const pending = FakeBroadcastChannel.instances.at(-1)!.posted[0];
+      listener.emit(pending);
+      expect(isGeneralChatSignedOut(owner, userId)).toBe(true);
+      remote.finishGeneralChatSignOut(createOwner(), ticket, false);
+      const final = FakeBroadcastChannel.instances.at(-1)!.posted[0];
+      listener.emit(final);
+      listener.emit(pending);
+      expect(received.map(event => event.phase)).toEqual(["pending", "final"]);
+      expect(getIncompleteGeneralChatSignOut(userId)).toMatchObject({ eventId: ticket.eventId, status: "incomplete" });
+
+      const replacement = createOwner();
+      activateGeneralChatSession(replacement, userId);
+      const fresh = subscribeGeneralChatSignOut(vi.fn(), replacement, userId);
+      try {
+        const newChannel = FakeBroadcastChannel.instances.at(-1)!;
+        newChannel.emit(pending);
+        newChannel.emit(final);
+        expect(isGeneralChatSignedOut(replacement, userId)).toBe(false);
+      } finally {
+        fresh();
+      }
+    } finally {
+      stop();
+    }
+  });
+
+  it("does not deliver a late final outcome after the logout owner is replaced", () => {
+    const userId = nextUserId++;
+    const sessionOwner = createOwner();
+    activateGeneralChatSession(sessionOwner, userId);
+    const ticket = beginGeneralChatSignOut(sessionOwner, userId)!;
+    const operationController = new AbortController();
+    const operationOwner: AuthOwner = { id: nextOwnerId++, signal: operationController.signal };
+    const received: GeneralChatSignOutEvent[] = [];
+    const unsubscribe = subscribeGeneralChatSignOut((event) => received.push(event));
+
+    operationController.abort();
+    const newOwner = createOwner();
+    activateGeneralChatSession(newOwner, userId);
+    expect(finishGeneralChatSignOut(operationOwner, ticket, false)).toBe(false);
+    expect(received.filter((event) => event.phase === "final")).toHaveLength(0);
+    expect(isGeneralChatSignedOut(newOwner, userId)).toBe(false);
+    expect(getIncompleteGeneralChatSignOut(userId)).toBeNull();
+    unsubscribe();
+  });
+
+  it("keeps both phases when reads are blocked and the same ticket arrives twice", () => {
+    const userId = nextUserId++;
+    const owner = createOwner();
+    const denied = () => { throw new DOMException("blocked", "SecurityError"); };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied);
+    vi.spyOn(Storage.prototype, "length", "get").mockImplementation(denied);
+    const epoch = activateGeneralChatSession(owner, userId);
+    const listener = vi.fn<(event: GeneralChatSignOutEvent) => void>();
+    const unsubscribe = subscribeGeneralChatSignOut(listener, owner, userId);
+    try {
+      const ticket = beginGeneralChatSignOut(owner, userId)!;
+      expect(ticket.sessionEpoch).toBe(epoch);
+      expect(getIncompleteGeneralChatSignOut(userId)?.status).toBe("pending");
+      expect(finishGeneralChatSignOut(createOwner(), ticket, true)).toBe(true);
+      dispatchStorageEvent({ ...ticket, type: "account-signout", phase: "pending" });
+      expect(listener.mock.calls.map(([event]) => event.phase)).toEqual(["pending", "final"]);
+      expect(isGeneralChatSignedOut(owner, userId)).toBe(true);
+      expect(getIncompleteGeneralChatSignOut(userId)).toBeNull();
+      expect(() => getIncompleteGeneralChatSignOut()).not.toThrow();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("keeps peer notices separate from the sender even if the browser echoes both phases", () => {
+    const userId = nextUserId++;
+    const owner = createOwner();
+    const sessionEpoch = activateGeneralChatSession(owner, userId);
+    const notices = vi.fn();
+    const unsubscribe = subscribeGeneralChatSignOut(notices, undefined, undefined, "peers");
+    try {
+      const ticket = beginGeneralChatSignOut(owner, userId)!;
+      finishGeneralChatSignOut(createOwner(), ticket, true);
+      dispatchStorageEvent({ ...ticket, type: "account-signout", phase: "pending" });
+      dispatchStorageEvent({ ...ticket, type: "account-signout", phase: "final", generalChatRevoked: true });
+      expect(notices).not.toHaveBeenCalled();
+      dispatchStorageEvent({ type: "account-signout", userId, sessionEpoch, eventId: "other-tab", phase: "pending" });
+      expect(notices).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("normalizes deployment paths used in channel names", () => {
     expect(generalChatSignOutChannel("/meridian/")).toBe(generalChatSignOutChannel("/meridian"));
     expect(generalChatSignOutChannel("/meridian")).not.toBe(generalChatSignOutChannel("/other"));
     expect(generalChatSignOutChannel("/meridian")).not.toBe(generalChatSignOutChannel("/"));
-  });
-
-  it("accepts only valid account sign-out messages and closes on unsubscribe", () => {
-    const listener = vi.fn();
-    const unsubscribe = subscribeGeneralChatSignOut(listener);
-    const channel = FakeBroadcastChannel.instances[0]!;
-
-    channel.emit({ type: "account-signout", userId: 7 });
-    channel.emit({ type: "account-signout", userId: "7" });
-    channel.emit({ type: "other", userId: 8 });
-    expect(listener).toHaveBeenCalledTimes(1);
-    expect(listener).toHaveBeenCalledWith(7);
-
-    unsubscribe();
-    expect(channel.closed).toBe(true);
-    channel.emit({ type: "account-signout", userId: 8 });
-    expect(listener).toHaveBeenCalledTimes(1);
-    expect(listener).toHaveBeenCalledWith(7);
   });
 });

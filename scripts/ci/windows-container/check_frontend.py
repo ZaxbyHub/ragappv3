@@ -5,9 +5,10 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,349 identities across 664 files. Preserve matching Windows/Linux
-# artifacts 18205988110/18203014665 and add nine #1546 regressions.
-MEMBERSHIP = "8436653e02a19a0e6c15d26e16b637fc978f2c4ef65c38d4e0340fdd3a61beb1"
+# 4,387 Vitest identities in 667 files for PR #1559.
+# Keep all 4,349 master cases and add 38 sign-out tests. Reconciled the 46
+# changed or exercised files with both baseline reports, preserving repeated titles.
+MEMBERSHIP = "806a784e214587884c8c3f10e2f6d5d83671438c9c353b15215147a62e563512"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

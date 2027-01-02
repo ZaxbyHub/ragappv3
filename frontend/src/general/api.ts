@@ -25,6 +25,14 @@ export class GeneralChatApiError extends Error {
 
 export class GeneralChatApi implements GeneralChatClient {
   private readonly temporary = new Set<string>()
+  private view = new AbortController()
+
+  setViewActive(active: boolean): void {
+    if (!active) this.view.abort()
+    // React may mount the same client again after a development cleanup.
+    else if (this.view.signal.aborted) this.view = new AbortController()
+  }
+
   get workspace() { return this }
 
   constructor(private readonly token: string, private readonly baseUrl = '/api/general') {}
@@ -34,6 +42,11 @@ export class GeneralChatApi implements GeneralChatClient {
       throw new GeneralChatApiError('Invalid chat operation.', 400)
     }
     const id = /^\/threads\/([^/]+)/.exec(path)?.[1]
+    // Multipart uploads and workspace calls end with their owning view.
+    // A per-request signal still lets Stop cancel just one operation.
+    const owner = this.view.signal
+    const signal = init.signal ? AbortSignal.any([owner, init.signal]) : owner
+    signal.throwIfAborted()
     const headers = new Headers(init.headers)
     headers.delete('Authorization')
     const accept = headers.get('Accept')
@@ -42,12 +55,14 @@ export class GeneralChatApi implements GeneralChatClient {
     if (id && this.temporary.has(id)) headers.set('X-General-Temporary', '1')
     const response = await fetch(`${this.baseUrl}${path}`, {
       ...init,
+      signal,
       cache: 'no-store',
       credentials: 'omit',
       redirect: 'error',
       referrerPolicy: 'no-referrer',
       headers: { ...Object.fromEntries(headers.entries()), Authorization: `Bearer ${this.token}`, ...(accept ? { Accept: accept } : {}) },
     })
+    signal.throwIfAborted()
     if (!response.ok) throw await this.toApiError(response, path)
     return response
   }
@@ -143,9 +158,11 @@ export class GeneralChatApi implements GeneralChatClient {
     signal: AbortSignal,
     onEvent: (event: GeneralTurnEvent) => void,
   ): Promise<void> {
+    const owner = this.view.signal
     let last = input.after_event ?? 0
     let terminal = false
     const accept = (event: GeneralTurnEvent) => {
+      owner.throwIfAborted()
       if (event.seq !== undefined) {
         if (!Number.isSafeInteger(event.seq) || event.seq < 1 || event.turn_id !== input.request_key) {
           throw new GeneralChatApiError('Unexpected conversation event.', 502)
@@ -162,7 +179,7 @@ export class GeneralChatApi implements GeneralChatClient {
     } catch (error) {
       // Only a committed reply can be replayed. Never submit a new turn on
       // network failure, cancellation, rejected auth or an unsequenced stream.
-      if (!input.request_key || !last || terminal || signal.aborted ||
+      if (!input.request_key || !last || terminal || signal.aborted || owner.aborted ||
         (error instanceof GeneralChatApiError && error.status !== 200)) throw error
       await this.readTurn(id, { ...input, after_event: last }, signal, accept)
     }

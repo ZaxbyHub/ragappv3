@@ -69,7 +69,7 @@ const mockHealthStatus = {
 
 describe("NavigationRail L05 (issue #776)", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
     scrollAreaCalls.length = 0;
   });

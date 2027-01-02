@@ -6,8 +6,7 @@ import { PageShell } from "@/components/layout/PageShell";
 import { useHealthCheck } from "@/hooks/useHealthCheck";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, lazy, Suspense, type ReactNode } from "react";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { captureAuthOwner } from "@/lib/api/auth-lifecycle";
-import { rememberGeneralChatSignOut, subscribeGeneralChatSignOut } from "@/lib/general-chat-signout";
+import { GeneralChatSignOutFeedback } from "@/components/chat/GeneralChatSignOutFeedback";
 import { useNavigationGuardStore } from "@/stores/useNavigationGuardStore";
 import type { NavItemId } from "@/components/layout/navigationTypes";
 import { Loader2 } from "lucide-react";
@@ -319,13 +318,6 @@ function TestModeSessionBootstrap({ children }: { children: ReactNode }) {
 function App() {
   const initAuth = useAuthStore((state) => state.init);
 
-  // Keep sign-outs effective when this tab is on a different page.
-  useEffect(() => subscribeGeneralChatSignOut((userId) => {
-    if (useAuthStore.getState().user?.id === userId) {
-      rememberGeneralChatSignOut(captureAuthOwner(), userId);
-    }
-  }), []);
-
   const health = useHealthCheck({ pollInterval: 30000 });
 
   useEffect(() => {
@@ -340,6 +332,7 @@ function App() {
       <BrowserRouter
         basename={APP_BASENAME || undefined}
       >
+        <GeneralChatSignOutFeedback />
         <TestModeSessionBootstrap>
           <Suspense fallback={<PageLoader />}>
             <Routes>

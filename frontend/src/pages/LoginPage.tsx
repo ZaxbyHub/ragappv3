@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate, Navigate, Link, useLocation } from "react-router-dom";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { hasIncompleteGeneralChatSignOut } from "@/lib/general-chat-signout";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -36,6 +37,7 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
 
   const { login, needsSetup, isLoading, authMode, initializationFailed } = useAuthStore();
+  const hasIncompleteSignOut = hasIncompleteGeneralChatSignOut();
   const init = useAuthStore((state) => state.init);
   const mountedRef = useRef(true);
   const activeLoginInvocationRef = useRef(0);
@@ -195,6 +197,14 @@ export default function LoginPage() {
     setCredentials((prev) => ({ ...prev, [field]: e.target.value }));
   };
 
+  const retrySignOut = async () => {
+    try {
+      await useAuthStore.getState().logout();
+    } catch {
+      // The sign-out marker remains visible until a later successful re-authentication.
+    }
+  };
+
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
       <Card className="w-full max-w-md">
@@ -213,6 +223,14 @@ export default function LoginPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {hasIncompleteSignOut && (
+            <div role="alert" className="mb-4 rounded-md border border-destructive/40 p-3 text-sm">
+              <p>General Chat sign-out could not be confirmed. Existing sessions may still be active.</p>
+              <Button type="button" variant="outline" className="mt-3" onClick={() => void retrySignOut()} disabled={isLoading}>
+                Retry sign-out
+              </Button>
+            </div>
+          )}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="login-username">Username</Label>

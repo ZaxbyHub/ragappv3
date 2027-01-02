@@ -5,6 +5,49 @@ import type { GeneralTurnEvent } from './types'
 afterEach(() => vi.unstubAllGlobals())
 
 describe('General Chat API transport', () => {
+  it('aborts uploads, mutations and workspace reads only for the closed view', async () => {
+    const signals: AbortSignal[] = []
+    const fetcher = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      const signal = init.signal!
+      signals.push(signal)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    const owner = new GeneralChatApi('owner')
+    const peer = new GeneralChatApi('peer')
+    const read = new AbortController()
+    const own = [
+      owner.uploadFile('thread', new File(['data'], 'draft.txt')),
+      owner.setMode('thread', 'off'),
+      owner.createThread(),
+      owner.deleteThread('thread'),
+      owner.deleteFile('thread', 1),
+      owner.workspace.request('/projects', { signal: read.signal }),
+      owner.download('/threads/thread/attachments/1/download'),
+    ]
+    const settled = Promise.allSettled(own)
+    const other = peer.getConfig()
+    const closedPeer = expect(other).rejects.toMatchObject({ name: 'AbortError' })
+    expect(signals).toHaveLength(own.length + 1)
+    owner.setViewActive(false)
+    expect(signals.slice(0, -1).every((signal) => signal.aborted)).toBe(true)
+    expect(signals[own.length].aborted).toBe(false)
+    expect(read.signal.aborted).toBe(false)
+    for (const outcome of await settled) expect(outcome).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+    await expect(owner.listThreads()).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetcher).toHaveBeenCalledTimes(own.length + 1)
+    peer.setViewActive(false)
+    await closedPeer
+
+    owner.setViewActive(true)
+    const next = new AbortController()
+    const pending = owner.getThread('next', next.signal)
+    next.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(signals[own.length + 1].aborted).toBe(true)
+    expect(signals[0].aborted).toBe(true)
+  })
+
   it('uses the embedded prefix and persists the selected mode without cookies', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ mode: 'off' }) })
     vi.stubGlobal('fetch', fetchMock)

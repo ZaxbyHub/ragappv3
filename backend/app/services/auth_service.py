@@ -227,7 +227,9 @@ def decode_access_token(token: str) -> dict:
         raise TokenInvalidError("Invalid token")
 
 
-def expired_access_matches_session(token: str, session_user_id: int) -> bool:
+def expired_access_matches_session(
+    token: str, session_user_id: int, session_id: int | None = None,
+) -> bool:
     """Compare a signed, expired subject to an independently verified session.
 
     This returns no identity or claims. Only a current refresh session may
@@ -250,7 +252,11 @@ def expired_access_matches_session(token: str, session_user_id: int) -> bool:
         )
     except (jwt.InvalidTokenError, TypeError, ValueError):
         return False
-    return claims["type"] == "access" and claims["sub"] == str(session_user_id)
+    sid = claims.get("sid")
+    return (
+        claims["type"] == "access" and claims["sub"] == str(session_user_id)
+        and (sid is None or (type(sid) is int and sid == session_id))
+    )
 
 
 def create_refresh_token() -> Tuple[str, str]:
@@ -264,7 +270,7 @@ def create_refresh_token() -> Tuple[str, str]:
     return raw_token, sha256_hash
 
 
-def deny_access_token(db, jti: str, user_id: int, expires_at: str) -> None:
+def deny_access_token(db, jti: str, user_id: int, expires_at: str, *, commit: bool = True) -> None:
     """Add an access token's jti to the denylist so it cannot be used again.
 
     Uses INSERT OR REPLACE so re-denial is idempotent.
@@ -275,7 +281,8 @@ def deny_access_token(db, jti: str, user_id: int, expires_at: str) -> None:
         "INSERT OR REPLACE INTO access_token_denylist (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?)",
         (jti, user_id, expires_at, datetime.now(timezone.utc).isoformat()),
     )
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def is_access_token_denied(db, jti: str) -> bool:

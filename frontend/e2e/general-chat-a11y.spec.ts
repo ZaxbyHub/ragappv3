@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
 import { assertAxeVersion } from "./axe-version-gate.mjs";
+import { signOutChannelName } from "../src/lib/general-chat-signout-channel";
 
 const AXE_PATH = path.resolve(__dirname, "../node_modules/axe-core/axe.min.js");
 if (!fs.existsSync(AXE_PATH)) {
@@ -144,66 +145,78 @@ test.describe("embedded General Chat shell", () => {
     });
   }
 
-  test("a sign-out received on a different route prevents a new grant on navigation", async ({ page }) => {
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await stubEmbeddedChat(page);
-    let launches = 0;
-    page.on("request", (request) => {
-      if (new URL(request.url()).pathname.endsWith("/api/general-chat/launch")) launches += 1;
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    test(`a sign-out received on a different route prevents a new grant at ${viewport.width}px`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await stubEmbeddedChat(page);
+      let launches = 0;
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname.endsWith("/api/general-chat/launch")) launches += 1;
+      });
+      const login = page.waitForResponse((response) =>
+        response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/api/auth/login"),
+      );
+      await loginMeridian(page);
+      const { user } = await (await login).json();
+      expect(user.id).toBeGreaterThan(0);
+      const compact = viewport.width < 760;
+      await expect(page.getByRole(compact ? "button" : "link", { name: compact ? "More navigation options" : "General Chat", exact: true })).toBeVisible();
+      await expect(page).not.toHaveURL(/\/general-chat$/);
+      const sender = await page.context().newPage();
+      try {
+        await sender.setViewportSize(viewport);
+        await stubEmbeddedChat(sender);
+        // Keep the stub's global login switch unchanged for other tests.
+        await sender.route("**/api/auth/refresh/logout", (route) =>
+          route.fulfill({ json: { general_chat_revoked: true } }),
+        );
+        await sender.goto(page.url());
+        if (compact) await sender.getByRole("button", { name: "More navigation options" }).click();
+        const logout = sender.getByRole("button", { name: "Log out", exact: true });
+        await expect(logout).toBeVisible();
+        // Install a sentinel after the real off-route listener. Await delivery
+        // across the two tabs before navigating the recipient into General Chat.
+        const delivered = await page.evaluateHandle(({ name, userId }) => {
+          const receiver = new BroadcastChannel(name);
+          const result = new Promise<boolean>((resolve) => {
+            const deadline = window.setTimeout(() => {
+              receiver.close();
+              resolve(false);
+            }, 8000);
+            receiver.onmessage = ({ data }) => {
+              if (data?.type !== "account-signout" || data.phase !== "final" || data.userId !== userId) return;
+              window.clearTimeout(deadline);
+              receiver.close();
+              resolve(true);
+            };
+          });
+          return { result };
+        }, { name: signOutChannelName(site), userId: user.id });
+        const signedOut = sender.waitForResponse((response) =>
+          response.request().method() === "POST" && response.url().endsWith("/api/auth/refresh/logout"),
+        );
+        await logout.click();
+        expect((await signedOut).ok()).toBe(true);
+        await page.bringToFront();
+        expect(await delivered.evaluate((value) => value.result)).toBe(true);
+        await delivered.dispose();
+      } finally {
+        await sender.close();
+      }
+      // Open the menu with the peer notice still on screen. A toast at the
+      // bottom intercepted this click on phones even though More was visible.
+      await expect(page.getByRole("button", { name: "Sign in again", exact: true })).toBeVisible();
+      if (compact) await page.getByRole("button", { name: "More navigation options" }).click();
+      const link = page.getByRole(compact ? "button" : "link", { name: "General Chat", exact: true });
+      await link.focus();
+      await page.keyboard.press("Enter");
+      const notice = page.getByRole("alert").filter({ hasText: /sign in again/i });
+      await expect(notice).toBeVisible();
+      await notice.getByRole("button", { name: "Sign in again", exact: true }).click({ trial: true });
+      await expect(page.getByLabel("Message General Chat")).toHaveCount(0);
+      expect(launches).toBe(0);
     });
-    const login = page.waitForResponse((response) =>
-      response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/api/auth/login"),
-    );
-    await loginMeridian(page);
-    const { user } = await (await login).json();
-    expect(user.id).toBeGreaterThan(0);
-    const link = page.getByRole("link", { name: "General Chat", exact: true });
-    await expect(link).toBeVisible();
-    await expect(page).not.toHaveURL(/\/general-chat$/);
-    const sender = await page.context().newPage();
-    try {
-      await sender.setViewportSize({ width: 1280, height: 800 });
-      await stubEmbeddedChat(sender);
-      // Keep the stub's global login switch unchanged for other tests.
-      await sender.route("**/api/auth/refresh/logout", (route) =>
-        route.fulfill({ json: { general_chat_revoked: true } }),
-      );
-      await sender.goto(page.url());
-      const logout = sender.getByRole("button", { name: "Log out", exact: true });
-      await expect(logout).toBeVisible();
-      // Install a sentinel after the real off-route listener. Await delivery
-      // across the two tabs before navigating the recipient into General Chat.
-      const delivered = await page.evaluateHandle(({ name, userId }) => {
-        const receiver = new BroadcastChannel(name);
-        const result = new Promise<boolean>((resolve) => {
-          const deadline = window.setTimeout(() => {
-            receiver.close();
-            resolve(false);
-          }, 8000);
-          receiver.onmessage = ({ data }) => {
-            if (data?.type !== "account-signout" || data.userId !== userId) return;
-            window.clearTimeout(deadline);
-            receiver.close();
-            resolve(true);
-          };
-        });
-        return { result };
-      }, { name: "meridian-general-chat-signout:" + (site.replace(/\/+$/, "") || "/"), userId: user.id });
-      const signedOut = sender.waitForResponse((response) =>
-        response.request().method() === "POST" && response.url().endsWith("/api/auth/refresh/logout"),
-      );
-      await logout.click();
-      expect((await signedOut).ok()).toBe(true);
-      await page.bringToFront();
-      expect(await delivered.evaluate((value) => value.result)).toBe(true);
-      await delivered.dispose();
-    } finally {
-      await sender.close();
-    }
-    await link.click();
-    await expect(page.getByText("Sign in again to open General Chat.", { exact: true })).toBeVisible();
-    expect(launches).toBe(0);
-  });
+  }
 
   test("disabled capability reports unavailable on a direct visit", async ({ page }) => {
     await stubEmbeddedChat(page, { enabled: false });

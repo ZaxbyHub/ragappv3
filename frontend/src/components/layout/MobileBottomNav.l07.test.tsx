@@ -42,7 +42,7 @@ function renderNav(activeItem: string) {
 
 describe("MobileBottomNav active-state label cues (issue #778)", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
   });
 

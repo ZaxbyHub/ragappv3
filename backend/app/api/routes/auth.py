@@ -3,6 +3,7 @@
 import hashlib
 import logging
 import sqlite3
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -17,6 +18,7 @@ from app.api.deps import (
     invalidate_active_user_cache,
 )
 from app.config import settings
+from app.general_access import pause_owner as pause_general_grants
 from app.general_access import revoke as revoke_general_grants
 from app.limiter import limiter
 from app.models.db_lease import (
@@ -140,6 +142,19 @@ def _rotate_refresh_token_block(
             (session_id, token_hash),
         )
         if not cursor.fetchone():
+            # Logout may have removed this session after refresh initially read
+            # it. Only a still-existing row with a changed hash proves reuse.
+            still_exists = db.execute(
+                "SELECT 1 FROM user_sessions WHERE id = ? AND user_id = ?",
+                (session_id, user_id),
+            ).fetchone()
+            if not still_exists:
+                if exclusive_started and db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise HTTPException(
+                    status_code=401, detail="Refresh token already used",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
             # FR-003: refresh-token reuse detected — revoke entire family + emit audit event
             try:
                 db.execute("DELETE FROM user_sessions WHERE user_id = ?", (user_id,))
@@ -823,7 +838,7 @@ async def logout(
     # audit row is written, then re-raised. The try/except around _logout_db
     # stays verbatim INSIDE the unit, preserving logout's site-specific
     # commit-failure-still-audits behavior.
-    async def _unit() -> None:
+    async def _unit_body(pause_stack: ExitStack) -> None:
         nonlocal audit_user, general_chat_revoked, preserve_cookies
         bearer_user_id = None
         bearer_actor = None
@@ -844,13 +859,10 @@ async def logout(
                     else:
                         bearer_actor = {"id": bearer_user_id, "username": user["username"]}
                 except Exception as exc:
-                    # A password-change restriction is a permission decision
-                    # after identity validation. It cannot authorize sign-out
-                    # alone. Keep only the signed claims for session matching.
-                    if (
-                        isinstance(exc, HTTPException) and exc.status_code == 403
-                        and exc.detail == "must_change_password"
-                    ):
+                    # Retain signed claims only for a matching live refresh
+                    # session or for confirming a previously completed sign-out.
+                    # Failed account checks alone authorize no mutations.
+                    if isinstance(exc, HTTPException):
                         restricted_payload = token_payload
                     # Drop partially resolved identity if any account field was invalid.
                     bearer_user_id = None
@@ -858,6 +870,7 @@ async def logout(
                     token_payload = None
         token_hash = None
         refresh_user_id = None
+        refresh_owner_id = None
         refresh_session_id = None
         refresh_lookup_failed = False
         if refresh_token:
@@ -872,14 +885,18 @@ async def logout(
                     ).fetchone()
                 )
                 if row:
+                    refresh_owner_id = row[0]
                     refresh_session_id = row[3]
-                    audit_user = {"id": row[0], "username": row[1]}
-                    expiry = datetime.fromisoformat(row[2])
+                    try:
+                        expiry = datetime.fromisoformat(row[2])
+                    except (TypeError, ValueError):
+                        expiry = datetime.min.replace(tzinfo=timezone.utc)
                     # Legacy SQLite timestamps are UTC with no numeric offset.
                     if expiry.tzinfo is None:
                         expiry = expiry.replace(tzinfo=timezone.utc)
                     if expiry > datetime.now(timezone.utc):
                         refresh_user_id = row[0]
+                        audit_user = {"id": row[0], "username": row[1]}
             except Exception:
                 refresh_lookup_failed = True
                 logger.warning("Unable to verify refresh session during logout", exc_info=True)
@@ -888,10 +905,32 @@ async def logout(
         # an expired access token alongside a still-current refresh cookie.
         # Confirm these belong together before touching that session.
         owner_hint = request.headers.get("X-Logout-Owner")
+        restricted_sid = restricted_payload.get("sid") if restricted_payload is not None else None
+        sid_matches = restricted_sid is None or (
+            type(restricted_sid) is int and restricted_sid == refresh_session_id
+        )
+        if (not sid_matches and refresh_user_id is not None
+                and restricted_payload is not None and restricted_payload.get("type") == "access"
+                and restricted_payload.get("sub") == str(refresh_user_id)
+                and owner_hint in (None, str(refresh_user_id))
+                and type(restricted_sid) is int and restricted_sid > 0):
+            # A restricted bearer can describe a session which has already
+            # ended. Only the current cookie authorizes signing out. Do not
+            # use rejected credentials to terminate another live session.
+            try:
+                previous = await to_thread_on_connection(db, lambda: db.execute(
+                    "SELECT 1 FROM user_sessions WHERE id = ? AND user_id = ?",
+                    (restricted_sid, refresh_user_id),
+                ).fetchone())
+                sid_matches = previous is None
+            except Exception:
+                refresh_lookup_failed = True
+                logger.warning("Unable to verify the previous logout session", exc_info=True)
         if (
             restricted_payload is not None and refresh_user_id is not None
             and restricted_payload.get("type") == "access"
             and restricted_payload.get("sub") == str(refresh_user_id)
+            and sid_matches
             and owner_hint in (None, str(refresh_user_id))
         ):
             # The live refresh session is the authority. Deny its matching
@@ -900,47 +939,67 @@ async def logout(
             bearer_actor = audit_user
             token_payload = restricted_payload
         scoped_logout = request.url.path.rstrip("/").endswith("/refresh/logout")
+        already_ended = False
+        ended_sid = None
+        # A signed but rejected bearer cannot authorize mutations. It can only
+        # identify an earlier successful logout of the same now-absent session.
+        if scoped_logout and not token_hash and restricted_payload is not None:
+            subject = restricted_payload.get("sub")
+            candidate_sid = restricted_payload.get("sid")
+            if (restricted_payload.get("type") == "access" and isinstance(subject, str)
+                    and subject.isdecimal() and int(subject) > 0
+                    and type(candidate_sid) is int and candidate_sid > 0
+                    and owner_hint in (None, subject)):
+                try:
+                    ended = await to_thread_on_connection(db, lambda: db.execute(
+                        """SELECT u.id, u.username FROM users u
+                           WHERE u.id = ?
+                             AND NOT EXISTS (SELECT 1 FROM user_sessions WHERE id = ? AND user_id = u.id)
+                             AND EXISTS (SELECT 1 FROM security_audit_log a
+                                 WHERE a.event_type = 'auth.logout' AND a.actor_user_id = u.id
+                                   AND json_extract(a.metadata_json, '$.session_id') = ?
+                                   AND json_extract(a.metadata_json, '$.general_chat_revoked') = 1)""",
+                        (int(subject), candidate_sid, candidate_sid),
+                    ).fetchone())
+                    if ended:
+                        already_ended = True
+                        ended_sid = candidate_sid
+                        audit_user = {"id": ended[0], "username": ended[1]}
+                except Exception:
+                    logger.warning("Unable to verify previous logout", exc_info=True)
+        veto_bearer = (
+            owner_hint is not None and bearer_user_id is not None and owner_hint != str(bearer_user_id)
+        )
         different_owner = (
-            bearer_user_id is not None and refresh_user_id is not None
-            and bearer_user_id != refresh_user_id
+            not veto_bearer and bearer_user_id is not None and refresh_owner_id is not None
+            and bearer_user_id != refresh_owner_id
         )
         conflict = refresh_lookup_failed or different_owner or (
             owner_hint is not None and any(
                 str(user_id) != owner_hint
-                for user_id in (bearer_user_id, refresh_user_id) if user_id is not None
+                for user_id in (bearer_user_id, refresh_owner_id) if user_id is not None
             )
         ) or (
-            bool(authorization) and bearer_user_id is None and (
+            bool(access_token_str) and bearer_user_id is None and (
                 refresh_user_id is None or not access_token_str
-                or not expired_access_matches_session(access_token_str, refresh_user_id)
+                or not expired_access_matches_session(access_token_str, refresh_user_id, refresh_session_id)
             )
         )
-        # A verified bearer authenticates this tab independently. The cookie
-        # jar can belong to another account that signed in more recently.
-        # A mismatch vetoes acting on that session, never the verified bearer.
-        preserve_cookies = conflict
-        audit_user = bearer_actor or (None if conflict else audit_user)
-        owner_id = bearer_user_id or (None if conflict else refresh_user_id)
+        # A different owner's cookie is preserved; the verified bearer still
+        # authorizes ending its own session and revoking its own grants.
+        preserve_cookies = conflict and (bool(token_hash) or scoped_logout)
+        audit_user = bearer_actor or (None if different_owner else audit_user)
+        owner_id = None if veto_bearer else bearer_user_id or (None if conflict else refresh_user_id)
+        first_revoke_failed = False
         if owner_id is not None:
             try:
+                pause_stack.enter_context(pause_general_grants(owner_id))
                 revoke_general_grants(owner_id)
                 general_chat_revoked = bool(token_hash) or scoped_logout
             except Exception:
+                first_revoke_failed = True
+                preserve_cookies = True
                 logger.error("Failed to revoke General Chat grants during logout", exc_info=True)
-
-        if bearer_user_id is not None and token_payload is not None:
-            try:
-                jti = token_payload.get("jti")
-                exp = token_payload.get("exp")
-                if jti and exp:
-                    expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).strftime(
-                        "%Y-%m-%d %H:%M:%S"
-                    )
-                    deny_access_token(db, jti, bearer_user_id, expires_at)
-                    purge_expired_denied_tokens(db)
-            except Exception:
-                general_chat_revoked = False
-                logger.warning("Failed to deny access token during logout", exc_info=True)
 
         # Only a verified different owner proves that the preserved cookie
         # cannot renew this account. A failed lookup or a mismatched client
@@ -952,29 +1011,53 @@ async def logout(
         # leaves the bearer as the only available session identifier.
         sid = token_payload.get("sid") if bearer_user_id and token_payload else None
         signed_session = type(sid) is int and sid > 0
+        if (different_owner or not token_hash) and not signed_session:
+            general_chat_revoked = False
         by_sid = signed_session and (
             different_owner or (not token_hash and not conflict and scoped_logout)
         )
-        if by_sid or (token_hash and not conflict):
+        deletion_failed = False
+        denial_done = False
+        if not first_revoke_failed and (by_sid or (token_hash and not conflict)):
             try:
                 def _logout_db(db_ref, token):
                     try:
-                        confirmed = True
+                        confirmed = False
                         if not by_sid:
                             removed = db_ref.execute(
                                 "DELETE FROM user_sessions WHERE refresh_token_hash = ?", (token,))
                             confirmed = removed.rowcount == 1
+                            if (not confirmed and refresh_session_id is not None and signed_session
+                                    and bearer_user_id == refresh_owner_id):
+                                # A renewal can commit between the earlier lookup and
+                                # this transaction. The verified owner and stable row
+                                # identify the presented session after hash rotation.
+                                removed = db_ref.execute(
+                                    "DELETE FROM user_sessions WHERE id = ? AND user_id = ?",
+                                    (refresh_session_id, refresh_owner_id),
+                                )
+                                confirmed = removed.rowcount == 1
                         # A second sign-in to the same account can replace the
                         # browser cookie while the first tab still holds a
                         # different signed session. End both presented sessions
-                        # atomically, leaving other devices alone. A rotated
-                        # cookie which no longer matches cannot confirm logout.
-                        if confirmed and signed_session and (by_sid or sid != refresh_session_id):
+                        # atomically, leaving other devices alone. A verified
+                        # owner-bound sid also handles an already-rotated hash.
+                        if signed_session and (by_sid or sid != refresh_session_id):
                             removed = db_ref.execute(
                                 "DELETE FROM user_sessions WHERE id = ? AND user_id = ?",
                                 (sid, bearer_user_id),
                             )
-                            confirmed = removed.rowcount == 1
+                            confirmed = removed.rowcount == 1 or confirmed
+                        if bearer_user_id is not None and token_payload is not None:
+                            jti = token_payload.get("jti")
+                            exp = token_payload.get("exp")
+                            if jti and exp:
+                                expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).strftime(
+                                    "%Y-%m-%d %H:%M:%S"
+                                )
+                                deny_access_token(db_ref, jti, bearer_user_id, expires_at, commit=False)
+                        if owner_id is not None:
+                            revoke_general_grants(owner_id)
                         db_ref.commit()
                         return confirmed
                     except Exception:
@@ -985,6 +1068,7 @@ async def logout(
                         raise
 
                 removed = await to_thread_on_connection(db, _logout_db, db, token_hash)
+                denial_done = True
                 if owner_id is not None:
                     invalidate_active_user_cache(owner_id, revoke_grants=False)
                 if not by_sid and row and row[0] != owner_id:
@@ -994,26 +1078,60 @@ async def logout(
                     # flight. Confirming existing grants alone would overstate
                     # the result when we could not terminate that session.
                     general_chat_revoked = False
+                    preserve_cookies = True
             except Exception:
                 general_chat_revoked = False
+                preserve_cookies = True
+                deletion_failed = True
                 logger.error("Failed to delete session during logout", exc_info=True)
-        if owner_id is not None:
-            # A launch can sample the first revocation and still authenticate
-            # before the delete commits. Advance the generation again after
-            # cache invalidation, invalidating both issued and pending grants.
+        if (bearer_user_id is not None and token_payload is not None and not first_revoke_failed
+                and not deletion_failed and not denial_done
+                and (not conflict or different_owner)):
+            try:
+                jti = token_payload.get("jti")
+                exp = token_payload.get("exp")
+                if jti and exp:
+                    expires_at = datetime.fromtimestamp(exp, tz=timezone.utc).strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+
+                    def _deny():
+                        deny_access_token(db, jti, bearer_user_id, expires_at)
+                        purge_expired_denied_tokens(db)
+
+                    await to_thread_on_connection(db, _deny)
+            except Exception:
+                general_chat_revoked = False
+                preserve_cookies = True
+                logger.warning("Failed to deny access token during logout", exc_info=True)
+        if owner_id is not None and not first_revoke_failed and not denial_done and not deletion_failed:
             try:
                 revoke_general_grants(owner_id)
             except Exception:
                 general_chat_revoked = False
+                preserve_cookies = True
                 logger.error("Failed to finalize General Chat sign-out", exc_info=True)
+        if already_ended:
+            general_chat_revoked = True
+            preserve_cookies = False
+        if denial_done and bearer_user_id is not None:
+            try:
+                await to_thread_on_connection(db, purge_expired_denied_tokens, db)
+            except Exception:
+                logger.warning("Failed to purge expired denied tokens", exc_info=True)
         await drain_audit(safe_record_security_event(
             db,
             event_type="auth.logout",
+            metadata={"general_chat_revoked": general_chat_revoked, "session_id": sid or ended_sid},
             actor=audit_user,
             target_user_id=audit_user.get("id") if audit_user else None,
             target_username=audit_user.get("username") if audit_user else None,
             request=request,
         ))
+
+    async def _unit() -> None:
+        with ExitStack() as pause_stack:
+            await _unit_body(pause_stack)
 
     await drained_unit(_unit())
 
