@@ -31,6 +31,44 @@ class ChatLimitError(ValueError):
     """A user must delete a thread or start a new one to continue."""
 
 
+def _research_feedback(status: object, warnings: object) -> dict[str, Any]:
+    """Keep only the bounded user-facing fields, never raw provider events."""
+    result: dict[str, Any] = {}
+    if isinstance(status, dict) and status.get("type") == "research_status":
+        code, text = status.get("code"), status.get("text")
+        if isinstance(code, str) and code and isinstance(text, str) and text:
+            event: dict[str, Any] = {
+                "type": "research_status", "code": code[:40], "text": text[:500],
+                "retryable": status.get("retryable") is True,
+            }
+            for field in ("changed", "dropped"):
+                count = status.get(field)
+                if type(count) is int and 0 <= count <= 100_000:
+                    event[field] = count
+            for field in ("since", "until"):
+                date = status.get(field)
+                if isinstance(date, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
+                    event[field] = date
+            result["research_status"] = event
+    if isinstance(warnings, list):
+        notes = [item[:2_000] for item in warnings[:8] if isinstance(item, str) and item.strip()]
+        if notes:
+            result["warnings"] = list(dict.fromkeys(notes))
+    return result
+
+
+def _restore_feedback(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, str) or len(raw) > 110_000:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return _research_feedback(data.get("research_status"), data.get("warnings"))
+
+
 class GeneralStore:
     """Store thread state under a dedicated General Chat data directory."""
 
@@ -117,7 +155,8 @@ class GeneralStore:
                 content TEXT NOT NULL,
                 sources_json TEXT NOT NULL DEFAULT '[]',
                 queries_json TEXT NOT NULL DEFAULT '[]',
-                segments_json TEXT
+                segments_json TEXT,
+                research_feedback_json TEXT
             );
             CREATE INDEX IF NOT EXISTS ix_general_messages_thread_id
                 ON messages(thread_id, id);
@@ -151,6 +190,8 @@ class GeneralStore:
         message_columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
         if "segments_json" not in message_columns:
             conn.execute("ALTER TABLE messages ADD COLUMN segments_json TEXT")
+        if "research_feedback_json" not in message_columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN research_feedback_json TEXT")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(files)")}
         for name, declaration in (("original", "BLOB"), ("media_type", "TEXT"), ("deletion_key", "TEXT")):
             if name not in columns:
@@ -321,7 +362,8 @@ class GeneralStore:
                 result = None
             else:
                 messages = conn.execute(
-                    "SELECT id, role, content, sources_json, queries_json, segments_json FROM messages "
+                    "SELECT id, role, content, sources_json, queries_json, segments_json, research_feedback_json "
+                    "FROM messages "
                     "WHERE thread_id = ? ORDER BY id",
                     (thread_id,),
                 ).fetchall()
@@ -341,6 +383,8 @@ class GeneralStore:
                         "sources": message_sources,
                         "queries": json.loads(row["queries_json"]),
                     }
+                    if row["role"] == "assistant":
+                        message.update(_restore_feedback(row["research_feedback_json"]))
                     segments = decode_segment_index(row["segments_json"], row["content"], message_sources)
                     if segments is not None:
                         message["segments"] = segments
@@ -385,12 +429,18 @@ class GeneralStore:
         turn_key: str | None = None,
         fingerprint: str = "",
         turn_trace: list[dict[str, Any]] | None = None,
+        research_status: dict[str, Any] | None = None,
+        warnings: list[str] | None = None,
     ) -> bool:
         if role not in {"user", "assistant"}:
             raise ValueError("invalid message role")
         message_sources = list(sources or [])
         segment_json: str | None = None
+        feedback_json: str | None = None
         if role == "assistant":
+            feedback = _research_feedback(research_status, warnings)
+            if feedback:
+                feedback_json = json.dumps(feedback, ensure_ascii=False, separators=(",", ":"))
             message_sources = prepare_sources(message_sources)
             if not valid_segment_index(segments, content, message_sources):
                 message_sources, segments = build_message_segments(content, message_sources)
@@ -416,8 +466,8 @@ class GeneralStore:
                 if count + (2 if role == "user" else 1) > MAX_MESSAGES_PER_THREAD:
                     raise ChatLimitError("Message limit reached. Start a new chat to continue.")
                 conn.execute(
-                    "INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json, "
+                    "research_feedback_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         thread_id,
                         role,
@@ -425,6 +475,7 @@ class GeneralStore:
                         json.dumps(message_sources, ensure_ascii=False),
                         json.dumps(queries or [], ensure_ascii=False),
                         segment_json,
+                        feedback_json,
                     ),
                 )
                 if turn_key:
@@ -724,7 +775,12 @@ class GeneralStore:
                 project_id = None
             conn.execute("INSERT INTO threads(id, owner, title, mode, created_at, updated_at, saved, project_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
                          (new_id, owner, row["title"], row["mode"], now, now, project_id))
-            conn.execute("INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json) SELECT ?, role, content, sources_json, queries_json, segments_json FROM messages WHERE thread_id = ? AND (? IS NULL OR id <= ?) ORDER BY id", (new_id, thread_id, through_message_id, through_message_id))
+            conn.execute(
+                "INSERT INTO messages(thread_id, role, content, sources_json, queries_json, segments_json, "
+                "research_feedback_json) SELECT ?, role, content, sources_json, queries_json, segments_json, "
+                "research_feedback_json FROM messages WHERE thread_id = ? AND (? IS NULL OR id <= ?) ORDER BY id",
+                (new_id, thread_id, through_message_id, through_message_id),
+            )
             conn.execute("INSERT INTO files(thread_id, owner, name, extracted_text, original, media_type, deletion_key) SELECT ?, owner, name, extracted_text, original, media_type, lower(hex(randomblob(16))) FROM files WHERE owner = ? AND thread_id = ?", (new_id, owner, thread_id))
             if request_key is not None:
                 conn.execute("INSERT INTO gc_branch_requests VALUES (?, ?, ?, ?, ?)", (owner, thread_id, request_key, through_message_id, new_id))

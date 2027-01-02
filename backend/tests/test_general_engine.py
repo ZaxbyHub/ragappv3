@@ -426,8 +426,11 @@ async def test_planner_failure_never_falls_back_to_raw_message(monkeypatch):
     events = await _collect_events(message="Search for private account PII-87321")
 
     assert public_calls == []
-    assert not any(event["type"] == "query" for event in events)
-    assert any("without web research" in event.get("text", "") for event in events)
+    assert not any(event["type"] in {"query", "source"} for event in events)
+    statuses = [event for event in events if event["type"] == "research_status"]
+    assert [status["code"] for status in statuses] == ["planner_unavailable"]
+    assert statuses[0]["retryable"] is True
+    assert "No public sources were checked" in statuses[0]["text"]
 
 
 @pytest.mark.asyncio

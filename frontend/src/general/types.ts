@@ -97,6 +97,8 @@ export interface GeneralMessage {
   sources: GeneralSource[]
   queries: string[]
   segments?: GeneralSegmentIndex
+  research_status?: GeneralResearchStatus
+  warnings?: string[]
 }
 
 export interface GeneralFile {
@@ -109,21 +111,23 @@ export interface GeneralThreadDetails extends GeneralThread {
   files: GeneralFile[]
 }
 
+export interface GeneralResearchStatus {
+  type: 'research_status'
+  code: string
+  text: string
+  changed?: number
+  dropped?: number
+  since?: string
+  until?: string
+  retryable?: boolean
+}
+
 export type GeneralTurnEvent = ({ seq?: number; turn_id?: string } & (
   | { type: 'progress'; text: string }
   | { type: 'query'; text: string }
   | ({ type: 'source' } & GeneralSource)
   | { type: 'warning'; text: string }
-  | {
-      type: 'research_status'
-      code: string
-      text: string
-      changed?: number
-      dropped?: number
-      since?: string
-      until?: string
-      retryable?: boolean
-    }
+  | GeneralResearchStatus
   | { type: 'delta'; text: string }
   | { type: 'error'; text: string; code?: 'access_revoked' | 'authorization_unavailable' }
   | { type: 'done'; segments?: GeneralSegmentIndex }

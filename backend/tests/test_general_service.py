@@ -249,6 +249,60 @@ async def test_unread_response_releases_turn(monkeypatch):
     assert key not in main._active_turns
 
 
+def test_saved_research_feedback_survives_reopen_and_branch(service, monkeypatch):
+    client, user, main, _, _ = service
+    status = {
+        "type": "research_status", "code": "unavailable", "text": "No useful page was available.",
+        "since": "2026-01-01", "until": "2026-12-31", "changed": 1, "dropped": 2, "retryable": True,
+    }
+
+    async def answer(**kwargs):
+        yield {"type": "progress", "text": "transient detail"}
+        yield {"type": "warning", "text": "A public read failed."}
+        yield {"type": "warning", "text": "A public read failed."}
+        yield {**status, "debug": "private diagnostic"}
+        yield {"type": "delta", "text": "I can still help with the rewrite."}
+
+    monkeypatch.setattr(main, "run_turn", answer)
+    thread = client.post("/api/general/threads").json()["id"]
+    url = f"/api/general/threads/{thread}"
+    response = client.post(url + "/turn", json={
+        "message": "Check the latest wording and rewrite my text.", "model": "test-model", "mode": "auto",
+    })
+    assert json.loads(response.text.splitlines()[-1])["type"] == "done"
+    assert "private diagnostic" not in response.text
+    messages = client.get(url).json()["messages"]
+    assert len(messages) == 2
+    assert "research_status" not in messages[0] and "warnings" not in messages[0]
+    assert messages[1]["research_status"] == status
+    assert messages[1]["warnings"] == ["A public read failed."]
+    assert "transient detail" not in str(messages)
+    assert "private diagnostic" not in str(messages)
+    branch = main._store().branch_thread("alice", thread)
+    copy = client.get("/api/general/threads/" + branch["id"]).json()["messages"]
+    assert copy[1]["research_status"] == status
+    assert copy[1]["warnings"] == messages[1]["warnings"]
+    user["id"] = "bob"
+    assert client.get(url).status_code == 404
+    assert client.get("/api/general/threads/" + branch["id"]).status_code == 404
+
+
+def test_research_feedback_can_be_added_to_existing_history(service):
+    client, _, main, _, _ = service
+    thread = client.post("/api/general/threads").json()["id"]
+    db = main._store()
+    assert db.append_message("alice", thread, "user", "Explain orbits.")
+    assert db.append_message("alice", thread, "assistant", "An orbit is a path.")
+    with db._connection() as conn:
+        conn.execute("ALTER TABLE messages DROP COLUMN research_feedback_json")
+    old = db.get_thread("alice", thread)["messages"]
+    assert old[1]["content"] == "An orbit is a path."
+    assert "research_status" not in old[1] and "warnings" not in old[1]
+    with db._connection() as conn:
+        conn.execute("UPDATE messages SET research_feedback_json = ? WHERE role = 'assistant'", ("{bad",))
+    assert db.get_thread("alice", thread)["messages"] == old
+
+
 def test_interrupted_answer_is_not_saved_as_complete(service, monkeypatch):
     client, _, main, _, _ = service
 

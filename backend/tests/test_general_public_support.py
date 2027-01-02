@@ -18,6 +18,27 @@ SOURCES = [
 
 
 @pytest.mark.asyncio
+async def test_uncited_prose_is_distinguished_from_verified_text_and_code():
+    async def verify(messages):
+        payload = json.loads(messages[-1]["content"])
+        assert len(payload["claims"]) == 1
+        assert payload["claims"][0]["citations"] == [1]
+        assert "unverified" not in str(payload)
+        return '["yes"]'
+
+    checked = "The board proposed a change [1].\n"
+    code = "~~~text\nindex[1] = 2\n~~~\n"
+    for extra, expected in ((code, False), ("An unverified statement.\n" + code, True)):
+        draft = "## Overview\n" + checked + extra
+        result = await check_public_support(
+            draft, SOURCES, complete=verify, cutoff=CUTOFF, freshness_required=True,
+        )
+        assert result.text == draft
+        assert result.uncited_prose is expected
+        assert not result.omitted and not result.unavailable
+
+
+@pytest.mark.asyncio
 async def test_partial_support_uses_only_referenced_sources_and_rechecks_only_uncertain_claims():
     batches = []
 

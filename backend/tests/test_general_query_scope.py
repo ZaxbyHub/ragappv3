@@ -1,5 +1,6 @@
 """Public-query subject matching stays inside one referenced topic."""
 
+from general_chat import query_scope
 from general_chat.query_scope import (
     has_multiple_tasks,
     rank_auto_queries,
@@ -37,6 +38,16 @@ def test_separate_greeting_is_not_a_subject_or_permission_to_change_the_topic():
     assert subject_context("Hello Kitty and Pikachu", context) == []
     assert _rank(["Cassini mission"], "Hello Kitty and Pikachu", context) == []
     assert _rank(["Pikachu history"], "Hello! Verify the history of Hello Kitty.", context) == []
+
+
+def test_definite_followup_uses_the_nearest_subject_without_mixing_older_ones():
+    context = ["When did Cassini launch?", "When did Webb launch?"]
+    message = "Verify the first image release and a subject."
+    assert subject_context(message, context) == context[-1:]
+    assert _rank(
+        ["Cassini first image release NASA", "Webb first image release NASA"], message, context,
+    ) == ["Webb first image release NASA"]
+    assert subject_context("Verify the launch of Voyager.", context) == []
 
 
 def test_followup_matches_reordered_country_aliases_and_rejects_another_country():
@@ -225,6 +236,119 @@ def test_acronym_alias_matches_world_health_organization():
         ["WHO public health guidance"],
         "World Health Organization public health guidance",
     ) == ["WHO public health guidance"]
+
+
+def test_website_context_does_not_replace_the_requested_provider():
+    assert _rank(
+        ["Akamai web sockets support", "Cloudflare web sockets support"],
+        "Does Cloudflare support web sockets?",
+    ) == ["Cloudflare web sockets support"]
+    assert _rank(["shared hosting plan"], "How do I choose a web hosting plan?") == ["shared hosting plan"]
+
+
+def test_redacted_local_name_is_never_required_in_public_terms():
+    assert _rank(["GDPR duties"], "What GDPR duties apply to [REDACTED]?") == ["GDPR duties"]
+
+
+def test_local_history_cannot_be_added_as_an_accentless_unknown_qualifier():
+    ranked = rank_auto_queries(
+        ["solar flares Muller", "solar flares"], "Explain solar flares.", [],
+        local_texts=["Personal contact Müller"], file_reference=False, cutoff=None,
+    )
+    assert ranked == ["solar flares"]
+
+
+def test_temporal_corrections_keep_the_prior_subject_and_do_not_become_another_party():
+    topic = "Tell me about US relations with Cuba"
+    for text in ("what about the last 3 months", "Actually, as of March 1, 2026", "I meant through 2026-03-01"):
+        assert subject_context("Do a web search", [topic, text]) == [topic, text]
+        assert _rank(["US Cuba relations"], "Do a web search", [topic, text]) == ["US Cuba relations"]
+
+
+def test_dated_subject_supersedes_earlier_history_before_an_action_followup():
+    previous = "What is the status of Mars missions?"
+    for question in (
+        "As of today, what is the status of Venus missions?",
+        "In 2025, what was the status of Venus missions?",
+        "As of March 1, 2026, what is the status of Venus missions?",
+    ):
+        assert subject_context(question, [previous]) == []
+        history = [previous, question, "Actually, as of 1 March 2026."]
+        assert subject_context("Do a web search", history) == history[1:]
+        assert subject_context("Do a web search", [question]) == [question]
+        assert _rank(
+            ["Mars missions", "Venus missions"], "Do a web search", [previous, question],
+        ) == ["Venus missions"]
+    assert subject_context("As of today, how is copper trading?", [previous]) == []
+
+
+def test_apostrophized_name_cannot_be_replaced_by_a_partial_surname():
+    assert _rank(
+        ["Brien interview", "O'Brien interview"], "Find the interview with O’Brien.",
+    ) == ["O'Brien interview"]
+
+
+def test_file_prepositions_do_not_disclose_a_personal_name():
+    assert _rank(
+        ["Rimsky"], "Search the attached file", file_reference=True,
+        file_context=["Notes from Rimsky"],
+    ) == []
+
+
+def test_scope_patterns_receive_only_bounded_normalized_text(monkeypatch):
+    observed = []
+    canonical = query_scope._canonical
+
+    def record(text):
+        observed.append(text)
+        assert text == "The chess club meets weekly"
+        return canonical(text)
+
+    monkeypatch.setattr(query_scope, "_canonical", record)
+    prefix, suffix = "The chess club meets", "weekly"
+    message = prefix + " " * (50_000 - len(prefix) - len(suffix)) + suffix
+    assert len(message) == 50_000
+    for text in (message, message + " beyond the limit"):
+        assert {"chess", "weekly"} <= query_scope._terms(text)
+    assert len(observed) == 2
+
+
+def test_courtesy_is_not_a_second_search_task():
+    assert not has_multiple_tasks("When did Cassini launch? Thanks.")
+    assert has_multiple_tasks("When did Cassini launch? Also name a mission to Mars.")
+
+
+def test_selected_relationship_headings_do_not_disclose_personal_names():
+    for line, query in (
+        ("Relations between Alice and Bob", "Alice Bob relations"),
+        ("Relations between Georgia and Jordan", "Georgia Jordan relations"),
+        ("Jordan relations with Georgia", "Jordan Georgia relations"),
+        ("Georgia-Jordan relations", "Georgia Jordan relations"),
+        ("Alice relations with Bob", "Alice Bob relations"),
+        ("US relations with Rimsky", "US Rimsky relations"),
+        ("US relations with Cuba - Jones", "US Cuba Jones relations"),
+        ("Our case uses Mary-Anne.", "Mary-Anne"),
+        ("This account uses Alice.Jones", "Alice Jones"),
+    ):
+        assert not rank_auto_queries(
+            [query], "Search the attached file", [], local_texts=[line],
+            file_reference=True, file_context=[line], cutoff=None,
+        )
+    for line, query in (
+        ("Diplomatic relations between India and Canada", "India Canada relations"),
+        ("Canada-Japan trade relations", "Canada Japan trade relations"),
+        ("Canada trade relations with Japan", "Canada Japan trade relations"),
+        ("South Korea and Japan bilateral ties", "South Korea Japan bilateral ties"),
+        ("Diplomatic relations between Georgia and Jordan", "Georgia Jordan diplomatic relations"),
+    ):
+        assert rank_auto_queries(
+            [query], "Search the attached file", [], local_texts=[line],
+            file_reference=True, file_context=[line], cutoff=None,
+        ) == [query]
+    assert _rank(
+        ["Three.js migration guide"], "Find the migration guide for the library in the attached file.",
+        file_reference=True, file_context=["Project Bluebird uses Three.js."],
+    ) == ["Three.js migration guide"]
 
 
 def test_only_one_selected_file_concept_can_supply_inherited_terms():

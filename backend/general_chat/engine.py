@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
+import logging
 import re
 import unicodedata
 from collections.abc import AsyncIterator
@@ -31,6 +31,7 @@ from .local_model import LocalModelTransport
 from .planning import parse_proposal
 from .privacy import PrivacyFilter
 from .public_support import MAX_REVIEW_CHARS, check_public_support
+from .query_safety import contains_credential, strip_sensitive_terms
 from .query_scope import (
     has_multiple_tasks,
     rank_auto_queries,
@@ -40,7 +41,9 @@ from .query_scope import (
 from .readiness import embedded
 from .research import DonsetchError, FetchedPage, query_terms
 from .research_client import run_public_research
-from .temporal import TurnClock, research_clock
+from .temporal import TurnClock, mentions_time_window, research_clock
+
+logger = logging.getLogger(__name__)
 
 _MAX_PLAN_TOKENS = 2_048
 _MAX_CHECK_TOKENS = 600
@@ -53,72 +56,18 @@ _MAX_EVIDENCE_CONTEXT_CHARS = 40_000
 _MAX_QUERY_CHARS = 256
 _MAX_QUERY_INPUT_CHARS = 1_024
 
-_EMAIL_RE = re.compile(
-    r"\b[\w.+-]{1,1024}@"
-    r"(?:[\w](?:[\w-]{0,61}[\w])?\.)+"
-    r"[\w-]{2,63}\b"
-)
-_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
-_PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d .()/-]{6,}\d)(?!\w)")
-_LONG_NUMBER_RE = re.compile(r"(?<!\w)\d(?:[\d-]{5,}\d)(?!\w)")
-_PRIVATE_IP_RE = re.compile(
-    r"(?<![\w:.])(?P<ipv4>(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?![\w:.])"
-    r"|(?<![\w:])\[(?P<bracketed_ipv6>[0-9A-Fa-f:.]+)\](?::\d+)?(?![\w])"
-    r"|(?<![\w:])(?P<ipv6>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![\w:])"
-)
-_PRIVATE_HOST_RE = re.compile(
-    r"(?i)(?<![\w.-])(?:localhost(?:\.localdomain)?|"
-    r"(?:[a-z0-9-]+\.)+(?:localhost|local|internal|intranet|corp|lan|home|test))"
-    r"(?![\w.-])"
-)
-_PRIVATE_PATH_RE = re.compile(
-    r"(?i)(?:\\\\[^\s<>\"'`|]+(?:\\[^\s<>\"'`|]*)*|"
-    r"(?<![\w])[a-z]:[\\/][^\s<>\"'`|,;]+|"
-    r"(?<![\w])/[^\s<>\"'`|,;]+)"
-)
-_PRIVATE_PRICE_RE = re.compile(
-    r"(?i)(?:\b(?:price|cost|quote|bid|rate)\b(?!\s+(?:19|20)\d{2}\b(?![.,]\d))"
-    r"\s*(?:is|of|:|=)?\s*"
-    r"(?:US\$|[$€£])?\s*\d[\d,.]*(?:\s*(?:USD|EUR|GBP|dollars?|euros?|pounds?))?"
-    r"|(?:US\$|[$€£])\s*\d[\d,.]*)"
-)
-_PRIVATE_ID_RE = re.compile(
-    r"\b(?:account|acct|customer|client|quote|invoice|purchase\s+order|po|"
-    r"contract|ticket|case)\s*(?:id|number|no\.?|#)?\s*[:#-]?\s*"
-    r"(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}\b",
-    re.IGNORECASE,
-)
-_PRIVATE_POLICY_ID_RE = re.compile(
-    r"\bpolicy\s*(?:id|number|no\.?|#)\s*[:#-]?\s*"
-    r"(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}\b",
-    re.IGNORECASE,
-)
-_CREDENTIAL_RE = re.compile(
-    r"(?:\b(?:password\s+manager|secret\s+rotation)\s*[:=]\s*[A-Za-z0-9._~+/_-]+|"
-    r"\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|"
-    r"secret(?!\s+rotation\b)|password(?!\s+managers?\b)|authorization)"
-    r"\s*(?:is\s+|[:=]\s*)?(?:bearer\s+)?[A-Za-z0-9._~+/_-]{4,}|"
-    r"\bbearer\s+[A-Za-z0-9._~+/-]{16,}|"
-    r"\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{6,})",
-    re.IGNORECASE,
-)
-_PRIVATE_LABEL_RE = re.compile(
-    r"\b(?:customer|client|contact|account|supplier|company)\s*(?:name\s*)?"
-    r"(?:is\s+|[:=]\s*)[A-Z][\w&'.-]*(?:\s+[A-Z][\w&'.-]*){0,3}",
-    re.IGNORECASE,
-)
-_ADDRESS_RE = re.compile(
-    r"\b\d{1,5}\s+[\w.'-]+(?:\s+[\w.'-]+){0,3}\s+"
-    r"(?:street|st\.?|road|rd\.?|avenue|ave\.?|boulevard|blvd\.?|lane|ln\.?|"
-    r"drive|dr\.?|court|ct\.?|way)\b[^,;\n]*",
-    re.IGNORECASE,
-)
 _LOCAL_ONLY_RE = re.compile(
-    r"\b(?:web\s+off|(?:no|without)\s+(?:(?:the\s+)?(?:web|internet)|(?:online\s+)?research)|"
+    r"\b(?:web[\s-]+off|(?:no|without)[\s-]+(?:the\s+)?(?:web|internet)|without\s+(?:online\s+)?research|"
+    r"no\s+(?:online\s+)?research(?!\s+(?:supports?|shows?|suggests?|exists?|indicates?|has|was|is)\b)|"
+    r"(?:pas\s+de\s+recherche|sans\s+(?:internet|recherche)|"
+    r"ne\s+(?:cherche[rz]?|recherche[rz]?|naviguez|va)\s+pas|n['’]utilise[z]?\s+pas\s+internet)|"
+    r"(?:ohne\s+(?:internet|websuche|recherche)|kein[e]?\s+(?:websuche|internet|recherche)|"
+    r"(?:suche?|such[et]|recherchiere?)\s+(?:bitte\s+)?nicht|nicht\s+(?:im\s+)?(?:internet|web|suchen|recherchieren))|"
     r"(?:based?|rely)\s+only\s+on\s+(?:the\s+)?(?:attached|supplied|provided|uploaded|these)\b|"
     r"(?:no\s+(?:busques|busque|buscar)|sin\s+(?:internet|buscar))\b|"
-    r"keep\s+(?:this|it)\s+offline|(?:do\s+not|don['’]t)\s+look\s+online|"
-    r"(?:do\s+not|don['’]t)\s+(?:search|research|browse|use\s+(?:the\s+)?web)|"
+    r"keep\s+(?:this|it)\s+offline|(?:do\s+not|don['’]t|never)\s+"
+    r"(?:look\s+(?:(?:this|it|that|them)\s+)?(?:online|up)|(?:do|run|perform)\s+(?:a\s+)?(?:web\s+)?search|"
+    r"search|research|browse|use\s+(?:the\s+)?(?:web|internet|online\s+sources?))|"
     r"only\s+(?:use|from|answer\s+from|rely\s+on)\s+(?:the\s+)?"
     r"(?:attached|supplied|provided|uploaded|these)\s+(?:files?|material|sources?)|"
     r"(?:use|answer|respond|work|base)\s+only\s+(?:the\s+)?"
@@ -128,39 +77,50 @@ _LOCAL_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 _PUBLIC_LOOKUP_RE = re.compile(
-    r"(?:^\s*|\b(?:please|can you|could you|and|then)\s+)search\b|"
-    r"\b(?:research|search\s+(?:online|the\s+web|the\s+internet|public\s+sources?)|"
-    r"look\s+up(?:\s+(?:online|on\s+the\s+web|on\s+the\s+internet))?|"
-    r"on\s+the\s+web|on\s+the\s+internet|online\s+sources?|public\s+sources?|"
-    r"web\s+search|look\s+(?:it|that|this|them)\s+up|búscalo\s+en\s+la\s+web|"
-    r"cite|citations?|references?|"
+    r"(?:^\s*|\b(?:please|can you|could you|would you|and|then)\s+)(?:search|research|cite|look\s+up)\b|"
+    r"\b(?:(?:do|run|perform|use|try|make)\s+(?:a\s+)?web\s+search|"
+    r"(?:check|find|research|verify|look\s+up|compare)\b.{0,65}\b(?:public|online|official)\b|"
+    r"search\s+(?:online|the\s+web|the\s+internet|public\s+sources?)|"
+    r"look\s+up|on\s+the\s+web|on\s+the\s+internet|online\s+sources?|public\s+sources?|"
+    r"look\s+(?:it|that|this|them)\s+up|búscalo\s+en\s+la\s+web|"
+    r"(?:busca|busque|vérifie[z]?|cherche[z]?|recherchiere|suche?)\s+"
+    r"(?:en\s+(?:la\s+web|internet|línea|ligne)|sur\s+internet|im\s+(?:internet|web))|"
+    r"(?:provide|include|give|with|add|show)\s+(?:me\s+)?(?:the\s+)?(?:sources?|citations?|references?)|"
     r"verify\b.{0,80}\b(?:online|web|internet|sources?|citations?|date|name|identity|status|version))\b",
     re.IGNORECASE,
+)
+_PUBLIC_CHANNEL_RE = re.compile(
+    r"\b(?:internet|online|(?:the\s+)?web|public\s+(?:data|records?|sources?|information|guidance|documentation)|"
+    r"official\s+(?:sites?|sources?|guidance|documentation)|en\s+ligne|en\s+línea)\b", re.I,
 )
 
 
 def _explicit_public_lookup_requested(message: str, *, file_local: bool = False) -> bool:
     normalized = unicodedata.normalize("NFKC", message)
-    if file_local:
-        normalized = re.sub(
-            r"\b(?:cite|citations?|references?)\b",
-            "", normalized, flags=re.IGNORECASE,
-        )
-    return bool(_PUBLIC_LOOKUP_RE.search(normalized)) and not bool(_LOCAL_ONLY_RE.search(normalized))
+    if _LOCAL_ONLY_RE.search(normalized):
+        return False
+    # Looking something up in a local report is not a request for an
+    # external source. A mixed request can still name a public channel.
+    if file_local and not _PUBLIC_CHANNEL_RE.search(normalized):
+        return False
+    return bool(_PUBLIC_LOOKUP_RE.search(normalized))
 
 _GREETING = re.compile(
     r"(?:(?:hi|hey|hello|greetings|good (?:morning|afternoon|evening))(?: there)?|👋)[\s!.,?👋]*"
 )
 _FRESHNESS_REQUEST = re.compile(
     r"\b(?:latest|current(?:ly)?|recent(?:ly)?|up[- ]to[- ]date|today|yesterday|tomorrow|now|"
-    r"this (?:week|month|year)|last (?:week|month|year)|ongoing|still|as of)\b",
+    r"this (?:week|month|year)|last (?:week|month|year)|ongoing|still|as of|"
+    r"últim[oa]s?|actualmente|hoy|aujourd['’]hui|actuell?e?s?|récent(?:e?s?)?|aktuell(?:e[nrs]?)?|heute)\b",
     re.I,
 )
 # A time phrase or role can describe a personal matter. These cues can
 # only settle a declined implicit lookup. They never authorize one or
 # veto an explicit request or an accepted public proposal.
 _PERSONAL_ROLE = re.compile(
-    r"\b(?:relations?|ties|director|head|chair|leader)\s+(?:of|with|between)\s+(?:my|our|me)\b",
+    r"\b(?:(?:relations?|ties|director|head|chair(?:person)?|leader|president|prime\s+minister|"
+    r"chancellor|mayor|governor|ceo|chief\s+executive|minister|secretary)\s+(?:of|with|between)|"
+    r"who\s+(?:leads|heads|runs|governs|represents))\s+(?:my|our|me)\b",
     re.I,
 )
 _DYNAMIC_SUBJECT = re.compile(
@@ -337,43 +297,13 @@ def _user_only_planner_history(history: list[dict[str, Any]]) -> list[dict[str, 
     return selected
 
 
-def _is_public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if not address.is_global:
-        return False
-    if not isinstance(address, ipaddress.IPv6Address):
-        return True
-
-    embedded = address.ipv4_mapped or address.sixtofour
-    if embedded is None and address.teredo is not None:
-        embedded = address.teredo[1]
-    if embedded is None and address.packed[:12] == b"\0" * 12:
-        embedded_value = int(address) & 0xFFFF_FFFF
-        if embedded_value not in {0, 1}:
-            embedded = ipaddress.IPv4Address(embedded_value)
-    if embedded is None and address in ipaddress.ip_network("64:ff9b::/96"):
-        embedded = ipaddress.IPv4Address(int(address) & 0xFFFF_FFFF)
-    return embedded is None or embedded.is_global
-
-
-def _strip_private_ip(match: re.Match[str]) -> str:
-    value = match.group(0)
-    address_text = (
-        match.group("ipv4")
-        or match.group("bracketed_ipv6")
-        or match.group("ipv6")
-    )
-    try:
-        address = ipaddress.ip_address(address_text)
-    except ValueError:
-        return value
-    return " " if not _is_public_address(address) else value
-
-
 _FILE_REFERENCE = re.compile(
     r"\b(?:attachments?|attached|uploaded|selected (?:source|code|text|files?)|"
     r"(?:the|these|that|this|those|my|our|your|supplied|provided)\s+"
-    r"(?:(?:linked|selected|project|uploaded|attached)\s+)?(?:files?|notes?|documents?|pdfs?|project)|"
-    r"archivo(?:s)? adjunto(?:s)?|adjuntos?)\b",
+    r"(?:(?:linked|selected|project|uploaded|attached)\s+)?(?:files?|notes?|documents?|reports?|pdfs?|project)|"
+    r"archivo(?:s)? adjunto(?:s)?|adjuntos?|(?:le|les|ce|ces|du|mon|mes)\s+(?:documents?|fichiers?|rapports?)|"
+    r"(?:die|der|das|dem|den|meine[nr]?)\s+(?:datei(?:en)?|dokumente?|bericht)|"
+    r"(?:summari[sz]e|review|read|inspect|compare)\s+(?:all\s+)?(?:files?|reports?|documents?))\b",
     re.IGNORECASE,
 )
 
@@ -388,7 +318,17 @@ def _referenced_files(message: str, files: list[dict[str, Any]]) -> list[dict[st
         if (name := str(item.get("name") or "").strip().casefold())
         and len(name) >= 4 and name in request
     ]
-    return named or (files if _FILE_REFERENCE.search(request) else [])
+    if named:
+        return named
+    # Resolve explicit plurals even without "the". A singular reference
+    # cannot select every attachment. Never guess which two of three.
+    plural = re.search(
+        r"\b(all|both|these|those)\s+(?:the\s+)?(?:attached\s+)?(?:attachments|files|reports|documents|pdfs)\b",
+        request,
+    )
+    if plural:
+        return files if plural.group(1) != "both" or len(files) == 2 else []
+    return files if len(files) == 1 and _FILE_REFERENCE.search(request) else []
 
 
 def _topic_history(message: str, history: list[dict[str, Any]]) -> list[str]:
@@ -404,11 +344,12 @@ def _research_clock(message: str, history: list[dict[str, Any]], timezone: str |
     """Reuse a prior date refinement only when the public subject continues."""
     prose = request_prose(message)
     clock = research_clock(timezone, prose, as_of)
-    if clock.requested_since or clock.requested_until or _FRESHNESS_REQUEST.search(prose):
+    if (clock.requested_since or clock.requested_until or _FRESHNESS_REQUEST.search(prose)
+            or mentions_time_window(prose)):
         return clock
     for previous in reversed(_topic_history(prose, history)):
         earlier = research_clock(timezone, previous, observed=clock.observed_at)
-        if earlier.requested_since or earlier.requested_until:
+        if earlier.requested_since or earlier.requested_until or earlier.unapplied_window:
             return earlier
     return clock
 
@@ -462,6 +403,11 @@ def _messages_for_plan(
     if file_parts:
         current += "\n\nPrivate attachment excerpts for local planning only:\n" + "\n\n".join(
             file_parts
+        )
+    elif files and _FILE_REFERENCE.search(message):
+        current += (
+            "\nSeveral local attachments are available. No single attachment was identified. "
+            "Do not infer public search terms from them. The answer model can ask which one was intended."
         )
     messages.append({"role": "user", "content": current})
     return messages
@@ -835,20 +781,20 @@ def _parse_plan(value: str) -> tuple[bool, list[str]]:
 
 
 def _normal_words(value: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value).casefold()))
 
 
 def _contains_copied_excerpt(query: str, private_texts: list[str]) -> bool:
-    query_words = _normal_words(query).split()
-    if len(query_words) < 8:
+    """Reject long verbatim runs even outside space-delimited English."""
+    words = _normal_words(query).split()
+    phrases = {" ".join(words[i:i + 7]) for i in range(len(words) - 6)}
+    # A single uninterrupted phrase can represent a whole sentence.
+    phrases.update(run for run in words if len(run) >= 14 and not run.isascii())
+    if not phrases:
         return False
-    query_ngrams = {
-        " ".join(query_words[index : index + 8])
-        for index in range(len(query_words) - 7)
-    }
-    for private_text in private_texts:
-        source = _normal_words(private_text)
-        if any(phrase in source for phrase in query_ngrams):
+    for text in private_texts:
+        source = _normal_words(text)
+        if any(phrase in source for phrase in phrases):
             return True
     return False
 
@@ -864,23 +810,10 @@ def _safe_query(value: str, filenames: list[str], private_texts: list[str]) -> s
                 default=-1,
             )
             query = query[:boundary] if boundary >= 0 else ""
-    query = _CREDENTIAL_RE.sub(" ", query)
-    query = _URL_RE.sub(" ", query)
-    query = _EMAIL_RE.sub(" ", query)
-    query = _PRIVATE_IP_RE.sub(_strip_private_ip, query)
-    query = _PRIVATE_HOST_RE.sub(" ", query)
-    query = _PRIVATE_PATH_RE.sub(" ", query)
-    query = _PHONE_RE.sub(" ", query)
-    query = _LONG_NUMBER_RE.sub(" ", query)
-    query = _PRIVATE_PRICE_RE.sub(" ", query)
-    query = _PRIVATE_ID_RE.sub(" ", query)
-    query = _PRIVATE_POLICY_ID_RE.sub(" ", query)
-    query = _PRIVATE_LABEL_RE.sub(" ", query)
-    query = _ADDRESS_RE.sub(" ", query)
+    query = strip_sensitive_terms(query)
     for term in settings.private_terms:
         if term:
             query = re.sub(re.escape(term), " ", query, flags=re.IGNORECASE)
-    query = re.sub(r"[\"'`]{1,3}[^\"'`\n]{40,}[\"'`]{1,3}", " ", query)
     for name in filenames:
         if name and len(name.strip()) >= 4:
             query = re.sub(re.escape(name.strip()), " ", query, flags=re.IGNORECASE)
@@ -889,7 +822,7 @@ def _safe_query(value: str, filenames: list[str], private_texts: list[str]) -> s
     if len(words) > 18:
         query = " ".join(words[:18])
     query = query[:_MAX_QUERY_CHARS].strip(" ,;:-")
-    if _CREDENTIAL_RE.search(query) or _contains_copied_excerpt(query, private_texts):
+    if contains_credential(query) or _contains_copied_excerpt(query, private_texts):
         return ""
     return query
 
@@ -913,6 +846,7 @@ class QueryScreen:
         return cls(
             PrivacyFilter.from_context(
                 message, history, files, for_query=True, project_name=project_name,
+                private_terms=settings.private_terms,
             ),
             [str(item.get("name") or "") for item in files],
             [
@@ -926,7 +860,8 @@ class QueryScreen:
         """Count privacy filtering separately from ranking and ordinary deduplication."""
         queries: list[str] = []
         seen: set[str] = set()
-        changed = dropped = 0
+        changed = 0
+        dropped = max(0, len(raw_queries) - 16)
         for raw in raw_queries[:16]:
             normalized = " ".join(raw.split())
             if self.privacy.contains(raw) or "[redacted]" in raw.casefold():
@@ -936,6 +871,11 @@ class QueryScreen:
             if not query or self.privacy.contains(query):
                 dropped += 1
                 continue
+            # A previewed term must survive confirmation as a search term.
+            confirmed = parse_proposal(query, TurnIntent(), editable=True)
+            if not confirmed.positive or confirmed.queries != (query,):
+                dropped += 1
+                continue
             if query != normalized:
                 changed += 1
             if query.casefold() in seen:
@@ -943,6 +883,8 @@ class QueryScreen:
             seen.add(query.casefold())
             if len(queries) < limit:
                 queries.append(query)
+            else:
+                dropped += 1
         return Screened(queries, changed, dropped)
 
 
@@ -985,6 +927,7 @@ async def make_plan(
     grant_digest: str = "",
     deep: bool = False,
     retry_short: bool = False,
+    reassess: bool = False,
     project_name: str = "",
     timezone: str | None = None,
     as_of: str | None = None,
@@ -995,7 +938,10 @@ async def make_plan(
     if not model.strip():
         raise ValueError("a chat model name is required")
     clock = _research_clock(message, history, timezone, as_of)
-    privacy = PrivacyFilter.from_context(message, history, files, for_query=True, project_name=project_name)
+    privacy = PrivacyFilter.from_context(
+        message, history, files, for_query=True, project_name=project_name,
+        private_terms=settings.private_terms,
+    )
     messages = _messages_for_plan(message, history, files)
     auto_format = _CLASSIC_FORMAT if (auto_policy or settings.auto_policy) == "classic" else _AUTO_FORMAT
     messages[0]["content"] += (
@@ -1003,7 +949,15 @@ async def make_plan(
     )
     for item in messages[1:]:
         item["content"] = privacy.redact(item["content"])
-    if retry_short:
+    if reassess:
+        messages[0]["content"] += (
+            "\nIndependently assess the current request from the original context. "
+            "If a public fact may have changed, propose an up-to-date primary source lookup. "
+            "For a mixed request, isolate the public question from the user's materials. "
+            "Leave personal conversation, creative tasks and file-only questions local. "
+            "Do not invent a public topic to satisfy this check."
+        )
+    elif retry_short:
         messages[0]["content"] += (
             "\nThe previous plan did not produce a usable safe query. "
             "Keep the public subject in its original language and spelling. "
@@ -1038,8 +992,10 @@ async def make_plan(
                 "goal": proposal.intent.goal,
                 "context": "new" if proposal.intent.new_subject else "continue",
             })
-        if not _parse_plan(result)[0]:
+        if proposal.decision == "none":
             return "Research: no"
+        if proposal.decision == "invalid":
+            return ""
     return redacted
 
 
@@ -1120,19 +1076,28 @@ async def _lookup(
     changed = dropped = 0
     failure = ""
     valid_decline_recheck = False
-    # Semantic planning handles the general case. Reconsider a clearly
-    # changing subject even when a legacy planner gives only a boolean.
-    need_current = policy == "search-first" and not active_files and bool(_DYNAMIC_SUBJECT.search(current))
-    # Whether the user's own request requires a public check is independent
-    # of a failed planner's characterization. A fresh local decision can
-    # correct that characterization, but never override the user's request.
-    public_request = explicit or (need_current and not _PERSONAL_ROLE.search(current))
+    original_intent = intent
+    # These cues recover changing questions from a legacy negative. They do
+    # not restrict what a positive semantic plan may research.
+    local_subject = bool(_PERSONAL_ROLE.search(current)) or intent.goal == "talk"
+    timed = bool(_FRESHNESS_REQUEST.search(current) or mentions_time_window(current))
+    subject_is_local = local_subject or (intent.work_product and not timed)
+    file_request = bool(active_files or (files and _FILE_REFERENCE.search(current)))
+    need_current = (
+        policy == "search-first" and not subject_is_local
+        and (explicit or not file_request) and bool(_DYNAMIC_SUBJECT.search(current))
+    )
+    public_request = explicit or need_current
+    retry_temporal = timed and not file_request and not local_subject
+    # A time word alone can describe a personal experience or a transformation.
+    implicit_decline = False
     for attempt in range(2 if automatic else 1):
         try:
             value = plan if not automatic else await make_plan(
                 message=message, history=history, files=files, project_name=project_name,
                 model=model, model_url=model_url, grant_digest=grant_digest,
                 timezone=timezone, as_of=as_of, retry_short=bool(attempt), auto_policy=policy,
+                **({"reassess": True} if valid_decline_recheck else {}),
             )
         except InferenceUnauthorized:
             raise
@@ -1142,33 +1107,43 @@ async def _lookup(
         except (ValueError, httpx.HTTPError, TimeoutError, DonsetchError):
             failure = "planner_unavailable"
             break
-        proposed = parse_proposal(value, intent, editable=not automatic)
-        intent = proposed.intent
+        # A declined or malformed proposal has no authority over the next
+        # attempt's history selection or output format.
+        proposed = parse_proposal(value, original_intent, editable=not automatic)
+        intent = proposed.intent if proposed.positive else original_intent
         # Repairing malformed or unusable positive proposals is distinct
         # from reconsidering a valid refusal. Both share one attempt budget.
         if proposed.decision == "invalid":
             failure = "invalid"
             continue
         if proposed.decision == "none":
+            # Honor the final local response style without letting a refusal
+            # reset the subject or relax a later lookup.
+            local_answer = original_intent.refined({"goal": proposed.intent.goal})
             if not automatic:
-                return Lookup(intent, [])
-            if (
-                public_request and proposed.local_assessment and policy == "search-first" and not active_files
-            ):
+                return Lookup(intent, [], "plan_declined")
+            if (proposed.local_assessment and policy == "search-first"
+                    and (public_request or (retry_temporal and not intent.work_product))):
                 # The user did not select Web off or ask to keep this local.
                 # Reassess the public question once from its screened inputs,
                 # never from the declined text. A second no dispatches nothing.
+                if attempt and not public_request:
+                    # Two independent local assessments can settle a calendar
+                    # or personal question. The clock still forbids inventing news.
+                    return Lookup(original_intent, [], changed=changed, dropped=dropped)
                 failure = "declined"
                 if attempt:
                     break
+                implicit_decline = not public_request
                 valid_decline_recheck = True
                 continue
             if proposed.reason in {"local", "private"} and not explicit:
                 # A time phrase can describe personal experience or a local
                 # task. A final scope decision needs no public clarification.
-                return Lookup(intent, [], changed=changed, dropped=dropped)
-            if not explicit and proposed.reason in {"stable", "unspecified"} and (
-                (intent.goal == "talk" and not need_current) or _PERSONAL_ROLE.search(current)
+                return Lookup(local_answer, [], changed=changed, dropped=dropped)
+            if not explicit and proposed.reason in {"stable", "unspecified", "ambiguous"} and (
+                subject_is_local or (file_request and not need_current)
+                or (proposed.reason == "ambiguous" and not need_current and not retry_temporal)
             ):
                 return Lookup(intent, [], changed=changed, dropped=dropped)
             if proposed.reason in {"ambiguous", "private"}:
@@ -1177,18 +1152,19 @@ async def _lookup(
             if proposed.reason == "local":
                 failure = "declined"
                 break
-            if (
-                attempt and proposed.reason == "stable" and not public_request
-                and not _FRESHNESS_REQUEST.search(current) and clock.requested_since is None
+            if attempt and proposed.reason == "stable" and not explicit and not timed and (
+                not public_request or re.search(r"\brelation between\b", current, re.I)
             ):
-                # A stable reassessment supersedes a stale planner label.
+                # A second stable decision can correct a false topic match
+                # such as the relation between two physical quantities.
                 return Lookup(intent, [], changed=changed, dropped=dropped)
             recheck = (
                 policy == "search-first"
-                and not active_files
+                and not subject_is_local
+                and (not file_request or explicit or proposed.reason == "changing")
                 and (
                     need_current or proposed.reason == "changing"
-                    or _FRESHNESS_REQUEST.search(current) or clock.requested_since is not None
+                    or retry_temporal
                 )
             )
             # A date alone is a reason to ask the planner, not proof that
@@ -1196,12 +1172,13 @@ async def _lookup(
             # negative for an implicit task. Never relax a public requirement.
             need_current |= proposed.reason == "changing"
             if explicit or (recheck and (not attempt or need_current)):
+                implicit_decline = not public_request and not need_current
                 valid_decline_recheck = True
                 failure = "declined"
                 continue
             # A successful repair supersedes the first proposal. Its failure
             # must not suppress an ordinary local reply to a stable question.
-            return Lookup(intent, [], changed=changed, dropped=dropped)
+            return Lookup(local_answer, [], changed=changed, dropped=dropped)
         need_current |= proposed.reason == "changing"
         checked = screen.screen(proposed.queries, limit)
         changed += checked.changed
@@ -1224,6 +1201,8 @@ async def _lookup(
         if final.queries:
             return Lookup(intent, final.queries, changed=changed, dropped=dropped, current=need_current)
         failure = "ambiguous" if not selected else "private"
+    if implicit_decline and failure in {"invalid", "limit", "planner_unavailable"}:
+        return Lookup(original_intent, [], changed=changed, dropped=dropped)
     return Lookup(intent, [], failure, changed, dropped, need_current)
 
 
@@ -1233,7 +1212,8 @@ _RESEARCH_FAILURES = {
     "private": "I couldn't separate a public query from private details.",
     "invalid": "The local planner didn't return a readable search plan.",
     "limit": "The local planner reached its response limit.",
-    "planner_unavailable": "The local planner could not finish. I can still help without web research.",
+    "planner_unavailable": "The local planner could not finish. No public sources were checked.",
+    "plan_declined": "Your edited plan skips web research.",
     "unconfigured": "Web research isn't configured. Check the Donsetch connection in Settings.",
     "unavailable": "The research service stopped before I could read a useful source.",
     "empty": "The search returned no usable public pages.",
@@ -1242,12 +1222,14 @@ _RESEARCH_FAILURES = {
 
 def _research_status(code: str, clock: TurnClock) -> dict[str, Any]:
     event: dict[str, Any] = {
-        "type": "research_status", "code": code, "retryable": code != "window",
+        "type": "research_status", "code": code, "retryable": code not in {"window", "plan_declined"},
         "text": _RESEARCH_FAILURES.get(code, "Requested time range"),
     }
     if clock.requested_since or clock.requested_until:
-        if clock.requested_since:
+        if clock.requested_since and not clock.future_period:
             event["since"] = clock.requested_since.date().isoformat()
+        elif clock.future_period and code == "window":
+            event["text"] = "Checking announced plans using sources already available."
         event["until"] = clock.evidence_until.date().isoformat()
     return event
 
@@ -1273,7 +1255,8 @@ async def run_turn(
     policy = settings.auto_policy
     clock = _research_clock(message, history, timezone, as_of)
     freshness_required = bool(
-        clock.requested_since or clock.requested_until or _FRESHNESS_REQUEST.search(request_prose(message))
+        clock.requested_since or clock.requested_until or clock.unapplied_window
+        or _FRESHNESS_REQUEST.search(request_prose(message))
     )
     if normalized_mode not in {"auto", "deep", "off"}:
         yield {"type": "warning", "text": "Unknown research mode; using Web off for this turn."}
@@ -1303,9 +1286,23 @@ async def run_turn(
     intent = turn_intent(message, history)
     prose = request_prose(message)
     local_only = bool(_LOCAL_ONLY_RE.search(unicodedata.normalize("NFKC", prose)))
-    file_local = bool(_referenced_files(message, files))
+    referenced = _referenced_files(message, files)
+    file_local = bool(referenced or (files and _FILE_REFERENCE.search(prose)))
+    local_material = any(
+        isinstance(item.get("text"), str)
+        and privacy.redact(item["text"][:12_000]).replace("[REDACTED]", "").strip()
+        for item in referenced
+    )
+    # A valid as_of on this turn is an explicit public date constraint.
+    # A date inherited from an earlier question cannot force a new lookup.
     explicit = _explicit_public_lookup_requested(prose, file_local=file_local) or bool(
-        clock.requested_until and not file_local and not local_only
+        not file_local and not local_only and not intent.direct and intent.goal != "talk" and (
+            (clock.requested_until and mentions_time_window(prose))
+            or (clock.has_api_cutoff and not intent.work_product and not _PERSONAL_ROLE.search(prose))
+            or (policy == "classic" and re.search(
+                r"\b(?:latest|newest|current(?:ly)?|recent(?:ly)?|up[- ]to[- ]date)\b", prose, re.I,
+            ))
+        )
     )
     direct = normalized_mode == "auto" and not plan.strip() and intent.direct and not explicit
     verification_required = False
@@ -1332,6 +1329,8 @@ async def run_turn(
         intent = lookup.intent
         safe_queries = lookup.queries
         problem = lookup.failure
+        if problem in {"invalid", "limit", "planner_unavailable"}:
+            logger.info("General Chat automatic planning outcome=%s", problem)
         should_research = bool(safe_queries)
         freshness_required |= lookup.current
         # A planner outage prevents verification. It needn't prevent an
@@ -1339,14 +1338,20 @@ async def run_turn(
         local_fallback = (
             normalized_mode == "auto" and not plan.strip()
             and problem in {"invalid", "limit", "planner_unavailable"}
-            and not explicit and not freshness_required
+            and not explicit and (not freshness_required or intent.goal == "talk" or file_local)
         )
-        verification_required = should_research or (bool(problem) and not local_fallback)
-        research_failed = bool(problem)
+        skipped = problem == "plan_declined"
+        verification_required = should_research or (bool(problem) and not local_fallback and not skipped)
+        research_failed = bool(problem) and not skipped
         notices = []
+        if should_research and clock.unapplied_window:
+            notices.append(
+                "I couldn't apply the requested date range. Results may cover only part of it. "
+                "Give a start and end date to narrow the search."
+            )
         if (lookup.changed or lookup.dropped) and not problem:
             notices.append(f"Search screening · {lookup.changed} changed, {lookup.dropped} dropped.")
-        if problem:
+        if problem and not skipped:
             notices.append("I couldn't prepare a lookup, so no web request was sent.")
         if notices:
             yield {"type": "warning", "text": " ".join(notices)}
@@ -1362,7 +1367,9 @@ async def run_turn(
         if not donsetch_url.strip():
             research_failed = True
             problem = "unconfigured"
-            yield _research_status(problem, clock)
+            status = _research_status(problem, clock)
+            yield {"type": "warning", "text": status["text"]}
+            yield status
         else:
             yield {
                 "type": "progress",
@@ -1372,6 +1379,7 @@ async def run_turn(
                     else "Searching public sources."
                 ),
             }
+            reported_problem = False
             deadline = 300 if normalized_mode == "deep" else 75
             try:
                 async with asyncio.timeout(deadline):
@@ -1381,10 +1389,20 @@ async def run_turn(
                         deep=normalized_mode == "deep",
                         freshness_required=freshness_required,
                         as_of=clock.evidence_until.isoformat(),
-                        **({"since": clock.requested_since.isoformat()} if clock.requested_since else {}),
+                        # A future calendar request is a schedule, never a
+                        # publication window that starts after its own cutoff.
+                        **({"allow_scheduled": True} if (
+                            clock.future_period or (not as_of and not clock.requested_until)
+                        ) else {}),
+                        **({"since": clock.requested_since.isoformat()} if (
+                            clock.requested_since and not clock.future_period
+                        ) else {}),
                     ):
                         if event.get("type") == "warning":
                             research_failed = True
+                            reported_problem = True
+                            if event.get("code") == "unavailable":
+                                problem = "unavailable"
                         if event.get("type") == "source":
                             page = event.get("_page")
                             source_id = event.get("id")
@@ -1412,7 +1430,11 @@ async def run_turn(
             if not sources:
                 research_failed = True
                 problem = problem or "empty"
-                yield _research_status(problem, clock)
+                status = _research_status(problem, clock)
+                if not reported_problem:
+                    # Older bundles understand warning but not research_status.
+                    yield {"type": "warning", "text": status["text"]}
+                yield status
 
     yield {"type": "progress", "text": "Writing an answer."}
     if sources:
@@ -1448,6 +1470,12 @@ async def run_turn(
         freshness_required=freshness_required,
     )
     messages[0]["content"] += "\n" + clock.prompt_context()
+    if sources:
+        messages[0]["content"] += (
+            "\nA publication or revision date tells you when an article appeared or changed, "
+            "not when the event happened. Label older material as background. Describe future "
+            "events only as planned or forecast, never as completed outcomes."
+        )
     if freshness_required and not sources:
         messages[0]["content"] += (
             "\nUse the provided clock for calendar questions. Discuss personal experiences naturally. "
@@ -1462,12 +1490,19 @@ async def run_turn(
     ]
     has_local_evidence = any(text.replace("[REDACTED]", "").strip() for text in local_evidence)
     evidence_only = public_verification_unavailable and not intent.work_product
-    if evidence_only and (not has_local_evidence or problem in {
-        "private", "ambiguous", "declined", "invalid", "limit", "planner_unavailable",
-    } or (not files and _topic_history(prose, history))):
+    # A completed but fruitless search may still leave useful local material.
+    # Keep the answer under the local evidence filter. A declined or blocked
+    # lookup cannot turn unrelated chat history into an answer.
+    use_supplied_material = local_material or (has_local_evidence and (
+        (should_research and problem == "empty") or re.search(
+            r"\b(?:what (?:i|we) (?:said|shared|wrote)|my (?:earlier|previous) (?:message|answer)|"
+            r"(?:from|in) (?:our|this) (?:conversation|chat))\b", prose, re.I,
+        )
+    ))
+    if evidence_only and not use_supplied_material:
         if problem == "declined":
             notice = (
-                "I couldn't verify this because the search planner did not return a usable query. "
+                "The planner declined this lookup, so I couldn't verify the public details. "
                 "You can review and edit the search terms in a Deep Research plan."
             )
         elif problem in {"private", "ambiguous"}:
@@ -1516,7 +1551,7 @@ async def run_turn(
         think_filter = _ThinkFilter()
         grounding = (
             GroundingFilter(sources, local_evidence=local_evidence)
-            if sources or public_verification_unavailable
+            if sources or (public_verification_unavailable and not intent.work_product)
             else None
         )
         citation_filter = _CitationFilter(
@@ -1612,6 +1647,10 @@ async def run_turn(
             # Omitting a sentence can join two formerly separated private
             # fragments. Enforce the same boundary on the final composition.
             checked = privacy.redact(result.text)
+            if checked.strip() and result.uncited_prose:
+                yield {"type": "warning", "text": (
+                    "Only cited passages were checked against public sources. Uncited text was not verified."
+                )}
             if checked:
                 for paragraph in checked.splitlines(keepends=True):
                     yield {"type": "delta", "text": paragraph}

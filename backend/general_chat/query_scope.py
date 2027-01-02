@@ -6,9 +6,17 @@ import re
 import unicodedata
 from datetime import datetime
 
+from .public_regions import public_pair_heading
 from .research import query_terms
+from .temporal import without_leading_date
 
-_WORD = re.compile(r"[^\W_]+")
+_WORD = re.compile(r"[^\W_]+(?:['’](?![sS]\b)[^\W_]+)*")
+_REDACTED = re.compile(r"\[redacted\]", re.I)
+_DURATION_COUNT = re.compile(
+    r"\b(?:last|past|previous|últim[oa]s?)\s+\d{1,8}(?=\s+(?:days?|months?|weeks?|years?|mes(?:es)?|años?|días?)\b)",
+    re.I,
+)
+_COURTESY_ONLY = re.compile(r"(?:thanks|thank you|gracias|merci)(?:\s+in\s+advance)?[.! ]*", re.I)
 # Remove action and time modifiers, never substrings of topic words. In
 # particular, "web" in "web standards" names a subject.
 _SEARCH_ACTION = re.compile(
@@ -30,7 +38,8 @@ _MODIFIERS = frozenset("""
 _GENERIC = frozenset("relations relationship relationships ties topic issue question subject situation".split())
 _REFERS = re.compile(
     r"\b(it|its|that|this|they|their|those|them|these|previous|same|again|"
-    r"what about|tell me more|look it up|buscalo|latest|current|as of|last|past)\b", re.I,
+    r"what about|tell me more|look it up|buscalo|latest|current|as of|last|past|"
+    r"(?:verify|check|confirm|describe|identify|explain|locate|find|name)\s+the)\b", re.I,
 )
 # Canonical spellings supplement initials derived from the actual user turn.
 # They confer no permission to add a country or otherwise change the topic.
@@ -54,7 +63,7 @@ _TASK_BREAK = re.compile(r"\b(?:and|also|then|y|también)\b|[;?!\n]|\.(?=\s)", r
 
 
 def _fold(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", value)
+    normalized = unicodedata.normalize("NFKD", value.replace("’", "'"))
     return "".join(c for c in normalized if not unicodedata.combining(c)).casefold()
 
 
@@ -65,7 +74,10 @@ def _canonical(value: str) -> str:
 
 
 def _terms(text: str) -> set[str]:
-    canonical = _canonical(text)
+    # Bound repeated matching on large pasted text and collapse whitespace
+    # before applying suffix rules. An omission marker is never a subject.
+    canonical = _canonical(" ".join(_REDACTED.sub(" ", text[:50_000]).split()))
+    canonical = _DURATION_COUNT.sub(" ", canonical)
     # A closing courtesy is not an additional named party. Keep a title
     # containing the same word when it is actually part of the subject.
     canonical = re.sub(
@@ -85,8 +97,6 @@ def _terms(text: str) -> set[str]:
 
 def _anchors(text: str, terms: set[str], *, include_initial: bool = False) -> set[str]:
     """Names and parties are stronger evidence than common task words."""
-    if "web" in terms and len(terms) > 1:
-        return {"web"}
     if _RELATION.search(text):
         return terms - _GENERIC - {
             "state", "political", "diplomatic", "diplomacy", "foreign", "bilateral", "trade",
@@ -124,7 +134,9 @@ _DETAIL_INSTRUCTION = re.compile(
 
 
 def _is_output_request(part: str) -> bool:
-    return bool(_OUTPUT_INSTRUCTION.fullmatch(part) or _DETAIL_INSTRUCTION.fullmatch(part))
+    part = " ".join(part[:50_000].split())
+    return bool(_OUTPUT_INSTRUCTION.fullmatch(part) or _DETAIL_INSTRUCTION.fullmatch(part)
+                or _COURTESY_ONLY.fullmatch(part))
 
 
 def _only_output_terms(message: str) -> set[str]:
@@ -140,26 +152,31 @@ def _only_output_terms(message: str) -> set[str]:
     return outputs - subjects if subjects - _GENERIC else set()
 
 
-def _matches_subtask(message: str, anchors: set[str], terms: set[str]) -> bool:
-    """Recognize one subject of a compound request without splitting a relationship."""
+def _subtasks(message: str, anchors: set[str]) -> list[tuple[set[str], set[str]]]:
+    """Tokenize the requested parts once for all candidate queries."""
     if _RELATION.search(message):
-        return False
+        return []
     parts = [part for part in _TASK_BREAK.split(message) if part.strip()]
     if len(parts) < 2:
-        return False
+        return []
+    result = []
     for index, part in enumerate(parts):
         if _is_output_request(part):
             continue
         words = _terms(part)
-        # A clause naming just one party can also start a bare list of names.
         names = _anchors(part, words, include_initial=index > 0 or len(words) == 1) & anchors
-        if names and names <= terms:
-            return True
-        # A component may be identified by descriptive words even if
-        # the proposal names no product. Never accept part of a name.
-        if not terms & anchors and len((terms & words) - _GENERIC) >= 2:
-            return True
-    return False
+        result.append((names, words - _GENERIC))
+    return result
+
+
+def _matches_subtask(
+    parts: list[tuple[set[str], set[str]]], anchors: set[str], terms: set[str],
+) -> bool:
+    """A named part needs its whole name. A descriptive part needs two shared terms."""
+    return any(
+        (bool(names) and names <= terms) or (not terms & anchors and len(terms & words) >= 2)
+        for names, words in parts
+    )
 
 
 def separate_tasks(message: str, primary: str, candidate: str) -> bool:
@@ -214,10 +231,9 @@ def _aliases(source: str, proposals: list[str]) -> set[str]:
 
 
 def _refinement(text: str) -> bool:
-    words = _terms(text)
-    if not words - _GENERIC:
-        return True
-    return bool(re.match(r"^\s*(?:as of|through|no later than)\b", text, re.I))
+    # Only an entire date/action correction can skip a history entry.
+    # A leading date can also introduce a completely new subject.
+    return not (_terms(without_leading_date(text)) - _GENERIC)
 
 
 def subject_context(message: str, history: list[str]) -> list[str]:
@@ -225,8 +241,9 @@ def subject_context(message: str, history: list[str]) -> list[str]:
     message = _OPENING_COURTESY.sub("", message, count=1)
     if not history or _NEW_TOPIC.search(message):
         return []
+    subject = without_leading_date(message)
     if not _refinement(message) and (
-        _anchors(message, _terms(message)) or not _REFERS.search(_fold(message))
+        _anchors(subject, _terms(subject)) or not _REFERS.search(_fold(subject))
     ):
         return []
     for index in range(len(history) - 1, -1, -1):
@@ -243,17 +260,29 @@ def _clauses(source: str) -> list[str]:
     return [part for part in _SPLIT.split(source) if part.strip()]
 
 
-def _file_subjects(text: str) -> list[str]:
+def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
     """Expose a referenced dependency or concept, not an arbitrary file vocabulary."""
     subjects = []
     for line in text[:4_000].splitlines()[:80]:
-        if _RELATION.search(line):
-            subjects.append(line)
+        # Relationship language alone can describe private people. Only a
+        # complete public pair in a heading can supply a missing subject.
+        if len(line) <= 128 and _RELATION.search(line):
+            if public_pair_heading(_fold(_canonical(" ".join(line.split())))):
+                subjects.append(line)
+            continue
         for match in re.finditer(
-            r"\b(?:uses?|using|import|from|library|package|framework|dependency|requires?)"
+            r"\b(?:uses?|using|import|library|package|framework|dependency|requires?)"
             r"[\s:=]+[\"']?([\w@][\w@.+/-]{1,79})", line, re.I,
         ):
-            subjects.append(match[1].strip("."))
+            word = match[1].strip(".")
+            if re.match(r"uses?\b|using\b", match[0], re.I) and (
+                not dependency_lookup or not re.search(r"[.+/@-]", word)
+            ):
+                continue
+            subjects.append(word)
+        imported = re.match(r"^\s*from\s+([\w.]{1,80})\s+import\s+", line)
+        if imported:
+            subjects.append(imported[1])
     return subjects
 
 
@@ -261,6 +290,7 @@ def _source_match(
     subject: str, inherited: set[str], terms: set[str], query: str, *, whole: bool,
 ) -> bool:
     aliases = _aliases(subject, [query])
+    subject = without_leading_date(subject)
     required = _anchors(subject, _terms(subject) - _only_output_terms(subject))
     if whole and required and not required <= terms and (
         _RELATION.search(subject) or not aliases.intersection(terms)
@@ -286,7 +316,7 @@ def rank_auto_queries(
     """Accept reformulations of a supported subject without replaying private text."""
     if not safe:
         return []
-    message = _OPENING_COURTESY.sub("", message, count=1)
+    message = _OPENING_COURTESY.sub("", _REDACTED.sub(" ", message[:50_000]), count=1)
     dates = set()
     if cutoff:
         dates = query_terms(cutoff.strftime("%Y-%m-%d %B %b"))
@@ -295,35 +325,45 @@ def rank_auto_queries(
     current = _terms(message) - dates - output_only
     aliases = _aliases(message, safe) - output_only
     anchors = _anchors(message, current)
+    subtasks = _subtasks(message, anchors)
     topic = current | aliases
     # A correction can have no subject of its own. A referenced document
     # and user history are independent, never a single word pool.
     previous = subject_context(message, context)
-    if not previous and context and not anchors and not _NEW_TOPIC.search(message):
-        previous = subject_context("search the web", context)
     sources = previous[:1]
     if file_reference:
+        # "Uses" in ordinary prose does not identify a software dependency.
+        dependency_lookup = bool(re.search(
+            r"\b(?:librar(?:y|ies)|framework|package|dependenc(?:y|ies)|SDK|module|import)\b",
+            message, re.I,
+        ))
         for text in file_context or []:
-            sources.extend(_file_subjects(text))
-    proposed = set().union(*(_terms(query) for query in safe)) - topic - dates
+            sources.extend(_file_subjects(text, dependency_lookup=dependency_lookup))
+    query_words = [_terms(query) - dates for query in safe]
+    proposed = set().union(*query_words) - topic
     local: set[str] = set()
     for part in local_texts:
         if local == proposed:
             break
         local.update(
             word for match in _WORD.finditer(part)
-            if (word := match.group().casefold()) in proposed
+            if (word := _fold(match.group())) in proposed
         )
     ranked = []
     for index, query in enumerate(safe):
-        terms = _terms(query) - dates
+        terms = query_words[index]
         if not terms - _GENERIC:
             continue
         if terms & output_only:
             continue
+        # A named organization remains required when "web" also appears.
+        # Accept "shared hosting plan" for "web hosting plan" while keeping
+        # "web standards" distinct from "WebAssembly standards".
+        if "web" in current and "web" not in terms and len((current & terms) - _GENERIC) < 2:
+            continue
         if anchors and not anchors <= terms and (
             _RELATION.search(message) or not terms.intersection(aliases)
-        ) and not _matches_subtask(message, anchors, terms):
+        ) and not _matches_subtask(subtasks, anchors, terms):
             continue
         extra = terms - topic
         inherited = extra & local

@@ -92,6 +92,19 @@ def test_future_window_does_not_set_a_historical_cutoff(when):
     assert "forecast window" in clock.prompt_context().lower()
 
 
+def test_explicit_past_window_takes_priority_over_a_leading_preposition():
+    observed = datetime(2024, 8, 31, 15, tzinfo=ZoneInfo("UTC"))
+    for phrase, expected in (
+        ("in recent months", datetime(2024, 5, 31, tzinfo=ZoneInfo("UTC"))),
+        ("in the last two months", datetime(2024, 6, 30, tzinfo=ZoneInfo("UTC"))),
+        ("within the past three weeks", datetime(2024, 8, 10, tzinfo=ZoneInfo("UTC"))),
+    ):
+        clock = temporal.research_clock("UTC", f"Show events {phrase}", observed=observed)
+        assert clock.requested_since == expected, phrase
+        assert clock.requested_until is None
+        assert not clock.unapplied_window
+
+
 def test_research_clock_anchors_since_to_historical_until_and_keeps_server_ceiling():
     clock = temporal.research_clock(
         "America/Los_Angeles",
@@ -351,6 +364,106 @@ async def test_auto_research_keeps_six_search_and_twelve_fetch_limits(monkeypatc
         )
     ]
 
-    assert 1 <= len(_FakeDonsetch.searches) <= 6
-    assert 1 <= len(_FakeDonsetch.fetches) <= 12
-    assert 1 <= sum(event["type"] == "source" for event in events) <= 12
+    assert _FakeDonsetch.searches == [f"climate event report facet {index}" for index in range(6)]
+    assert len(set(_FakeDonsetch.fetches)) == len(_FakeDonsetch.fetches) == 12
+    assert sum(event["type"] == "source" for event in events) == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deep", [False, True])
+async def test_time_window_checks_both_subjects_and_researches_the_missing_one(monkeypatch, deep):
+    class TwoTopics(_FakeDonsetch):
+        searches = []
+        fetches = []
+
+        async def search(self, query):
+            self.searches.append(query)
+            subject = "solar" if "solar" in query else "lunar"
+            return [self.pages_by_url[f"https://example.org/{subject}"][0]]
+
+    TwoTopics.pages_by_url = {}
+    for subject, event_date in (("solar", "2024-08-20"), ("lunar", "2020-01-02")):
+        candidate = research.SearchCandidate(f"{subject} eclipse report", f"https://example.org/{subject}")
+        TwoTopics.pages_by_url[candidate.url] = (
+            candidate,
+            research.FetchedPage(
+                candidate.title, candidate.url, f"{subject} eclipse observations. " * 15,
+                event_date=event_date, published_at="2024-08-26",
+            ),
+        )
+    monkeypatch.setattr(research, "DonsetchMCPClient", TwoTopics)
+    events = [
+        event async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=["solar eclipse", "lunar eclipse"], deep=deep,
+            since="2024-08-01T00:00:00Z", as_of="2024-08-31T15:00:00Z",
+        )
+    ]
+    assert TwoTopics.searches[:2] == ["solar eclipse", "lunar eclipse"]
+    assert any("lunar eclipse" in q and "2024-08-01" in q for q in TwoTopics.searches[2:])
+    assert not any("solar eclipse" in q and "2024-08-01" in q for q in TwoTopics.searches[2:])
+    assert {e["url"] for e in events if e["type"] == "source"} == set(TwoTopics.pages_by_url)
+    assert any(e["type"] == "warning" and "some requested topics" in e["text"] for e in events)
+
+
+def test_publication_and_update_are_not_dates_of_reported_events():
+    source = research.SearchCandidate("Announcement", "https://example.org/announcement")
+    for fields in ({"updated_at": "2024-08-29"}, {"published_at": "2024-08-29"}):
+        page = research.FetchedPage(source.title, source.url, "A news report.", **fields)
+        assert research._has_recent_publication([(source, page)], "2024-08-31T00:00:00Z")
+        assert not research._has_window_evidence(
+            [(source, page)], "2024-08-01T00:00:00Z", "2024-08-31T00:00:00Z",
+        )
+
+
+@pytest.mark.parametrize("value", ["", "not a date", "2024-02-31"])
+def test_worker_rejects_invalid_observation_before_research(value):
+    with pytest.raises(ValueError, match="ISO date"):
+        Job(endpoint="https://donsetch.example/mcp", queries=["eclipse"], deep=False, as_of=value)
+
+
+def test_extreme_date_and_deeply_nested_metadata_are_treated_as_unavailable():
+    assert research._metadata_date({"date": "0001-01-01T00:00:00+12:00"}, "date") == ""
+    nested = "[meta] " + "[" * 3000 + "]" * 3000 + "\nBody."
+    assert research._split_meta(nested) == ({}, nested)
+
+
+@pytest.mark.asyncio
+async def test_worker_outage_does_not_report_an_empty_successful_search(monkeypatch):
+    class Unavailable(_FakeDonsetch):
+        async def search(self, query):
+            raise research.DonsetchError("internal failure")
+
+    monkeypatch.setattr(research, "DonsetchMCPClient", Unavailable)
+    events = [
+        event async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp", queries=["solar eclipse"], deep=False,
+        )
+    ]
+    [failure] = [e for e in events if e["type"] == "warning"]
+    assert failure["code"] == "unavailable" and "internal" not in failure["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheduled,published,expected", [
+    (True, "2024-08-15", True),
+    (True, "2024-09-01", False),
+    (False, "2024-08-15", False),
+])
+async def test_scheduled_events_can_be_discussed_without_misreporting_prior_outcomes(
+    monkeypatch, scheduled, published, expected,
+):
+    candidate = research.SearchCandidate("Rocket launch schedule", "https://news.example/launch")
+    page = research.FetchedPage(
+        candidate.title, candidate.url, "Launch planned for later this year. " * 10,
+        published_at=published, event_date="2024-12-14",
+    )
+    monkeypatch.setattr(_FakeDonsetch, "pages_by_url", {candidate.url: (candidate, page)})
+    monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
+    events = [
+        e async for e in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp", queries=["rocket launch schedule"],
+            deep=False, as_of="2024-08-31T15:00:00Z", allow_scheduled=scheduled,
+        )
+    ]
+    assert any(e["type"] == "source" for e in events) is expected

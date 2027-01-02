@@ -17,7 +17,8 @@ _PERSONAL = re.compile(
     r"\b(?:just (?:need|want) to (?:talk|vent|share)|(?:can|could) (?:i|we) (?:talk|vent)|"
     r"(?:had|having|been) (?:such |a |an |really ){0,3}(?:rough|bad|hard|long|stressful|great|good) day|"
     r"i(?:['’]m| am| feel| felt) (?:feeling |so |really )?(?:sad|lonely|overwhelmed|anxious|"
-    r"happy|frustrated|exhausted|stressed|upset|nervous|excited))\b"
+    r"happy|frustrated|exhausted|stressed|upset|nervous|excited|tired)|"
+    r"help me (?:get|make it) through (?:the day|today|tonight))\b"
 )
 _REQUEST = (
     r"(?:^|\b(?:and|then) |[.!?]\s+)"

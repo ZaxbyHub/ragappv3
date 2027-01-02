@@ -87,6 +87,39 @@ describe('General Chat API transport', () => {
     expect(json).not.toHaveBeenCalled()
   })
 
+  it('preserves persisted research feedback when a thread is reopened', async () => {
+    const researchStatus = {
+      type: 'research_status',
+      code: 'planner_unavailable',
+      text: 'The local planner could not finish.',
+      changed: 1,
+      dropped: 2,
+      retryable: true,
+    }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: 'thread-1',
+        title: 'A saved conversation',
+        mode: 'auto',
+        updated_at: 1_800_000_000,
+        files: [],
+        messages: [
+          { role: 'assistant', content: 'A local answer.', sources: [], queries: [], warnings: ['The answer may be incomplete.'], research_status: researchStatus },
+          { role: 'assistant', content: 'An older answer.', sources: [], queries: [] },
+        ],
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const thread = await new GeneralChatApi('thread-token').getThread('thread-1')
+
+    expect(thread.messages[0]).toMatchObject({ warnings: ['The answer may be incomplete.'], research_status: researchStatus })
+    expect(thread.messages[1]).not.toHaveProperty('research_status')
+    expect(thread.messages[1]).not.toHaveProperty('warnings')
+  })
+
   it('parses split NDJSON events and sends the selected turn mode', async () => {
     const payload = [
       JSON.stringify({ type: 'progress', text: 'Searching' }),

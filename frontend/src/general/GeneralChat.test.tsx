@@ -873,6 +873,7 @@ describe('General Chat isolated workspace', () => {
     const plan = vi.fn().mockResolvedValue({
       plan: 'Compare official reports and summarize the differences.',
       screening: { changed: 1, dropped: 2 },
+      rejected_private_segments: ['Rejected private segment: an account token from an attached file.'],
     })
     const turn = vi.fn().mockResolvedValue(undefined)
     const api = makeClient({ plan, turn })
@@ -888,7 +889,7 @@ describe('General Chat isolated workspace', () => {
     expect(screening).toHaveTextContent('1 changed')
     expect(screening).toHaveTextContent('2 removed')
     expect(screening).toHaveTextContent('Removed text is not shown.')
-    expect(screen.queryByText(/rejected private segment/i)).not.toBeInTheDocument()
+    expect(screen.queryByText('Rejected private segment: an account token from an attached file.')).not.toBeInTheDocument()
     expect(turn).not.toHaveBeenCalled()
     fireEvent.change(editor, { target: { value: 'Use primary sources and compare dates.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Start research' }))
@@ -930,8 +931,12 @@ describe('General Chat isolated workspace', () => {
     await waitFor(() => expect(turn).toHaveBeenCalledOnce())
   })
 
-  it.each([422, 502])('shows safe planning errors and preserves the question for HTTP %s', async (status) => {
-    const api = makeClient({ plan: vi.fn().mockRejectedValue(new GeneralChatApiError('The research plan could not be accepted.', status)) })
+  it.each([
+    [422, 'No search terms survived screening. Remove private details or rephrase the public question.', 'rephrase the public question', 'No search was started'],
+    [502, 'The research planner reached its response limit. Try a shorter request.', 'Try a shorter request', 'No search was started'],
+    [502, 'The planner did not return a usable research plan.', 'Your question is still here.', 'Try planning again later'],
+  ] as const)('distinguishes editable screening failures from planner failures for HTTP %s', async (status, detail, guidance, expectedAction) => {
+    const api = makeClient({ plan: vi.fn().mockRejectedValue(new GeneralChatApiError(detail, status)) })
     render(<GeneralChat api={api} />)
 
     const composer = await screen.findByLabelText('Message General Chat')
@@ -940,8 +945,10 @@ describe('General Chat isolated workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('The research plan could not be accepted.')
-    expect(alert).toHaveTextContent('no search was started')
+    expect(alert).toHaveTextContent(detail)
+    expect(alert).toHaveTextContent(guidance)
+    expect(alert).toHaveTextContent(expectedAction)
+    if (status === 502) expect(alert).not.toHaveTextContent('Rephrase the public question')
     expect(composer).toHaveValue('Keep this research question')
     expect(api.turn).not.toHaveBeenCalled()
   })
@@ -957,8 +964,8 @@ describe('General Chat isolated workspace', () => {
       onEvent({ type: 'warning', text: 'The answer may be incomplete.' })
       onEvent({
         type: 'research_status',
-        code: 'auto_no_lookup',
-        text: 'No web lookup was made for this turn.',
+        code: 'planner_unavailable',
+        text: 'The local planner could not finish.',
         changed: 1,
         dropped: 2,
         since: '2020-01-01',
@@ -974,8 +981,9 @@ describe('General Chat isolated workspace', () => {
     fireEvent.change(composer, { target: { value: 'Find current official guidance' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
-    expect(await screen.findByText('No web lookup was made for this turn.')).toBeVisible()
-    expect(screen.getByText('The answer may be incomplete.')).toBeVisible()
+    expect(await screen.findByText('The local planner could not finish.')).toBeVisible()
+    expect(screen.getByText('The answer may be incomplete.').closest('[role="status"]')).toBeVisible()
+    expect(screen.getByText(/Search screening/)).toHaveTextContent('1 changed')
     expect(screen.getByText('latest official guidance')).toBeInTheDocument()
     expect(screen.getByText(/Coverage window: 2020-01-01 – 2026-12-31/)).toBeVisible()
     await waitFor(() => expect(composer).toBeEnabled())
@@ -991,6 +999,220 @@ describe('General Chat isolated workspace', () => {
     expect(screen.queryByRole('button', { name: 'Edit original question' })).not.toBeInTheDocument()
     expect(turn).toHaveBeenCalledOnce()
     expect(api.plan).not.toHaveBeenCalled()
+  })
+
+  it('restores saved research status and warnings without repeating operational notices', async () => {
+    const thread = makeThread()
+    const researchStatus = {
+      type: 'research_status' as const,
+      code: 'planner_unavailable',
+      text: 'The local planner could not finish.',
+      changed: 1,
+      dropped: 2,
+      since: '2020-01-01',
+      until: '2026-12-31',
+      retryable: true,
+    }
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({
+        ...thread,
+        files: [],
+        messages: [
+          {
+            role: 'assistant',
+            content: 'A saved local answer.',
+            sources: [],
+            queries: [],
+            research_status: researchStatus,
+            warnings: [
+              'The local planner could not finish.',
+              "I couldn't prepare a lookup, so no web request was sent.",
+              'The answer may be incomplete.',
+              'The answer may be incomplete.',
+            ],
+          },
+          { role: 'assistant', content: 'An older answer without feedback fields.', sources: [], queries: [] },
+        ],
+      }),
+    })
+    render(<GeneralChat api={api} />)
+
+    expect(await screen.findByText('The local planner could not finish.')).toBeVisible()
+    expect(screen.getByText(/Search screening/)).toHaveTextContent('2 removed')
+    expect(screen.getByText('The answer may be incomplete.').closest('[role="status"]')).toBeVisible()
+    expect(screen.getAllByText('The answer may be incomplete.')).toHaveLength(1)
+    expect(screen.queryByText("I couldn't prepare a lookup, so no web request was sent.")).not.toBeInTheDocument()
+    expect(screen.getByText('An older answer without feedback fields.')).toBeVisible()
+  })
+
+  it('coalesces rapid sends while the first thread is being created', async () => {
+    let resolveCreate!: (thread: GeneralThread) => void
+    const createThread = vi.fn(() => new Promise<GeneralThread>((resolve) => { resolveCreate = resolve }))
+    const turn = vi.fn().mockResolvedValue(undefined)
+    const api = makeClient({ createThread, turn })
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Start this once' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(createThread).toHaveBeenCalledOnce())
+    resolveCreate(makeThread('created-thread'))
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce())
+    expect(turn).toHaveBeenCalledWith(
+      'created-thread',
+      expect.objectContaining({ message: 'Start this once', mode: 'auto' }),
+      expect.any(AbortSignal),
+      expect.any(Function),
+    )
+  })
+
+  it('keeps Web off when the preference changes during thread creation', async () => {
+    let resolveCreate!: (thread: GeneralThread) => void
+    const createThread = vi.fn(() => new Promise<GeneralThread>((resolve) => { resolveCreate = resolve }))
+    const turn = vi.fn().mockResolvedValue(undefined)
+    const api = makeClient({ createThread, turn })
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Answer locally if Web turns off' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(createThread).toHaveBeenCalledOnce())
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'off' } })
+    resolveCreate(makeThread('created-thread'))
+
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce())
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('off')
+    expect(turn).toHaveBeenCalledWith(
+      'created-thread',
+      expect.objectContaining({ message: 'Answer locally if Web turns off', mode: 'off' }),
+      expect.any(AbortSignal),
+      expect.any(Function),
+    )
+  })
+
+  it('ignores a stale Web-off session poll that resolves after a public turn starts', async () => {
+    let resolvePoll!: (config: GeneralConfig) => void
+    let finishTurn!: () => void
+    const pendingPoll = new Promise<GeneralConfig>((resolve) => { resolvePoll = resolve })
+    const pendingTurn = new Promise<void>((resolve) => { finishTurn = resolve })
+    const getConfig = vi.fn()
+      .mockResolvedValueOnce({ models: ['local-llama'], web_available: true })
+      .mockReturnValueOnce(pendingPoll)
+    const signals: AbortSignal[] = []
+    const api = makeClient({
+      getConfig,
+      turn: async (_id, _input, signal, onEvent) => {
+        signals.push(signal)
+        onEvent({ type: 'delta', text: 'The newer public turn is still running.' })
+        await pendingTurn
+        onEvent({ type: 'done' })
+      },
+    })
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2))
+    fireEvent.change(composer, { target: { value: 'Check a current public fact' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(signals).toHaveLength(1))
+
+    await act(async () => { resolvePoll({ models: ['local-llama'], web_available: true, web_off: true }) })
+    expect(signals[0]?.aborted).toBe(false)
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('auto')
+    await act(async () => { finishTurn() })
+    expect(await screen.findByText('The newer public turn is still running.')).toBeVisible()
+  })
+
+  it('aborts active public work when Web is turned off', async () => {
+    const signals: AbortSignal[] = []
+    const api = makeClient({
+      turn: async (_id, input, signal, onEvent) => {
+        expect(input.mode).toBe('auto')
+        signals.push(signal)
+        onEvent({ type: 'delta', text: 'Public work started.' })
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+        })
+      },
+    })
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Start public research' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(signals).toHaveLength(1))
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'off' } })
+    await waitFor(() => expect(signals[0]?.aborted).toBe(true))
+    expect(await screen.findByText('Response stopped.')).toBeVisible()
+  })
+
+  it('explains why Start research is disabled when public research is unavailable', async () => {
+    const available: GeneralConfig = { models: ['local-llama'], web_available: true }
+    const getConfig = vi.fn()
+      .mockResolvedValueOnce(available)
+      .mockResolvedValue({ ...available, web_available: false })
+    const api = makeClient({ getConfig })
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    fireEvent.change(composer, { target: { value: 'Research a public topic' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByLabelText('Edit research plan')
+    fireEvent(window, new Event('focus'))
+
+    const start = screen.getByRole('button', { name: 'Start research' })
+    await waitFor(() => expect(start).toBeDisabled())
+    expect(screen.getByText(/Web research is unavailable right now. Keep this plan/)).toBeVisible()
+    expect(start).toHaveAttribute('aria-describedby', 'gc-plan-start-reason')
+  })
+
+  it('explains why restoring an earlier question is disabled while a plan is pending', async () => {
+    const turn = vi.fn(async (
+      _id: string,
+      _input: { message: string; model: string; mode: 'auto' | 'off' | 'deep' },
+      _signal: AbortSignal,
+      onEvent: (event: GeneralTurnEvent) => void,
+    ) => {
+      onEvent({ type: 'research_status', code: 'planner_unavailable', text: 'The local planner could not finish.', retryable: true })
+      onEvent({ type: 'done' })
+    })
+    const api = makeClient({ turn })
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'First question for local answer' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByRole('button', { name: 'Edit original question' })
+
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    fireEvent.change(composer, { target: { value: 'Plan another research question' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByLabelText('Edit research plan')
+
+    const recover = screen.getByRole('button', { name: 'Edit original question' })
+    expect(recover).toBeDisabled()
+    const reasonId = recover.getAttribute('aria-describedby')
+    expect(reasonId).toBeTruthy()
+    expect(screen.getByText('Discard the pending research plan before editing the earlier question.')).toBeVisible()
+  })
+
+  it('returns focus to the composer after discarding a plan', async () => {
+    const api = makeClient()
+    render(<GeneralChat api={api} />)
+
+    const composer = await screen.findByLabelText('Message General Chat')
+    fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
+    fireEvent.change(composer, { target: { value: 'Research this topic' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByLabelText('Edit research plan')
+    fireEvent.click(screen.getByRole('button', { name: 'Discard plan' }))
+
+    await waitFor(() => expect(composer).toHaveFocus())
   })
 
   it('does not offer a declined Deep plan for dispatch', async () => {

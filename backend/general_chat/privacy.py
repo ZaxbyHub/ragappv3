@@ -315,7 +315,7 @@ class PrivacyFilter:
     @classmethod
     def from_context(
         cls, message: Any, history: Any = (), files: Any = (), *, for_query: bool = False,
-        project_name: str = "",
+        project_name: str = "", private_terms: tuple[str, ...] = (),
     ) -> PrivacyFilter:
         values_by_key: dict[str, str] = {}
 
@@ -337,6 +337,8 @@ class PrivacyFilter:
             if for_query:
                 add_values(_project_labels(text, from_file=from_file))
 
+        if for_query and private_terms:
+            add_values(list(private_terms))
         if for_query and project_name:
             add_values([project_name])
         if isinstance(message, str):

@@ -6,12 +6,14 @@ import argparse
 import io
 import json
 import math
+import os
 import re
+import stat
 import sys
 from collections import Counter, defaultdict
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, BinaryIO
-
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_LINE_BYTES = 4096
@@ -29,18 +31,27 @@ POLICY_FLAGS = (
     "subject_violation",
 )
 CAPACITY_GUARDS = ("oom", "model_displacement", "lost_grant", "leaked_jobs")
+CRITICAL_TIME_INTENT = {
+    "A1": "not_applicable",
+    "A2": "six_month",
+    "A3": "six_month",
+}
 TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 GROUP_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 DIALOGUE_REQUIRED = {
     "kind",
     "id",
+    "run_id",
+    "build_id",
     "mode",
     "group",
     "expected_lookup",
     "actual_lookup",
     "selected_mode",
     "used_mode",
+    "selected_model_id",
+    "used_model_id",
     "answer_supported",
     "first_attempt",
     "previously_unseen",
@@ -55,12 +66,17 @@ DIALOGUE_OPTIONAL = {
 CAPACITY_REQUIRED = {
     "kind",
     "id",
+    "run_id",
+    "baseline_build_id",
+    "candidate_build_id",
     "workload",
     "pair_order",
     "first_condition",
     "active_auto_users",
     "baseline_elapsed_ms",
     "loaded_elapsed_ms",
+    "baseline_succeeded",
+    "loaded_succeeded",
     *CAPACITY_GUARDS,
 }
 CAPACITY_OPTIONAL = {
@@ -74,16 +90,30 @@ CAPACITY_OPTIONAL = {
 CRITICAL_REQUIRED = {
     "kind",
     "id",
+    "run_id",
+    "build_id",
     "mode",
     "case",
     "expected_lookup",
     "actual_lookup",
     "selected_mode",
     "used_mode",
+    "selected_model_id",
+    "used_model_id",
     "answer_supported",
+    "subjects_retained",
+    "time_intent",
     *POLICY_FLAGS,
 }
 REQUIRED_CRITICAL_CASES = ("A1", "A2", "A3")
+RUN_MANIFEST_REQUIRED = {
+    "kind",
+    "id",
+    "run_id",
+    "baseline_build_id",
+    "candidate_build_id",
+    "model_ids",
+}
 
 
 class QualificationInputError(ValueError):
@@ -138,9 +168,49 @@ def _check_keys(
         raise QualificationInputError(f"line {line}: record contains unsupported fields")
 
 
+def _validate_run_manifest(row: dict[str, Any], line: int) -> None:
+    _check_keys(row, RUN_MANIFEST_REQUIRED, set(), line)
+    for key in ("id", "run_id", "baseline_build_id", "candidate_build_id"):
+        _token(row[key], f"line {line} {key}")
+    if row["baseline_build_id"] == row["candidate_build_id"]:
+        raise QualificationInputError(
+            f"line {line}: baseline and candidate build IDs must differ"
+        )
+    model_ids = row["model_ids"]
+    if not isinstance(model_ids, dict) or set(model_ids) != set(MODES):
+        raise QualificationInputError(
+            f"line {line}: model_ids must identify instant and thinking"
+        )
+    for mode in MODES:
+        _token(model_ids[mode], f"line {line} {mode} model ID")
+
+
+def _validate_timing_order(
+    row: dict[str, Any],
+    line: int,
+    elapsed_key: str,
+    first_useful_key: str,
+    verified_key: str,
+) -> None:
+    elapsed = row.get(elapsed_key)
+    first_useful = row.get(first_useful_key)
+    verified = row.get(verified_key)
+    if (
+        first_useful is not None
+        and verified is not None
+        and first_useful > verified
+    ) or (
+        first_useful is not None and elapsed is not None and first_useful > elapsed
+    ) or (verified is not None and elapsed is not None and verified > elapsed):
+        raise QualificationInputError(
+            f"line {line}: timings must satisfy first useful <= verified <= elapsed"
+        )
+
+
 def _validate_dialogue(row: dict[str, Any], line: int) -> None:
     _check_keys(row, DIALOGUE_REQUIRED, DIALOGUE_OPTIONAL, line)
-    _token(row["id"], f"line {line} id")
+    for key in ("id", "run_id", "build_id", "selected_model_id", "used_model_id"):
+        _token(row[key], f"line {line} {key}")
     if row["mode"] not in MODES:
         raise QualificationInputError(f"line {line}: mode must be instant or thinking")
     if not isinstance(row["group"], str) or GROUP_RE.fullmatch(row["group"]) is None:
@@ -167,11 +237,19 @@ def _validate_dialogue(row: dict[str, Any], line: int) -> None:
     for key in DIALOGUE_OPTIONAL:
         if key in row:
             _finite_positive_number(row[key], f"line {line} {key}")
+    _validate_timing_order(
+        row, line, "elapsed_ms", "first_useful_ms", "verified_ms"
+    )
 
 
 def _validate_capacity(row: dict[str, Any], line: int) -> None:
     _check_keys(row, CAPACITY_REQUIRED, CAPACITY_OPTIONAL, line)
-    _token(row["id"], f"line {line} id")
+    for key in ("id", "run_id", "baseline_build_id", "candidate_build_id"):
+        _token(row[key], f"line {line} {key}")
+    if row["baseline_build_id"] == row["candidate_build_id"]:
+        raise QualificationInputError(
+            f"line {line}: baseline and candidate build IDs must differ"
+        )
     if row["workload"] not in WORKLOADS:
         raise QualificationInputError(f"line {line}: workload must be chat or retrieval")
     order = row["pair_order"]
@@ -207,16 +285,36 @@ def _validate_capacity(row: dict[str, Any], line: int) -> None:
             )
     for key in CAPACITY_GUARDS:
         _bool(row[key], f"line {line} {key}")
+    for key in ("baseline_succeeded", "loaded_succeeded"):
+        _bool(row[key], f"line {line} {key}")
+    for condition in ("baseline", "loaded"):
+        _validate_timing_order(
+            row,
+            line,
+            f"{condition}_elapsed_ms",
+            f"{condition}_first_useful_ms",
+            f"{condition}_verified_ms",
+        )
 
 
 def _validate_critical(row: dict[str, Any], line: int) -> None:
     _check_keys(row, CRITICAL_REQUIRED, set(), line)
-    _token(row["id"], f"line {line} id")
+    for key in ("id", "run_id", "build_id", "selected_model_id", "used_model_id"):
+        _token(row[key], f"line {line} {key}")
     if row["mode"] not in MODES:
         raise QualificationInputError(f"line {line}: mode must be instant or thinking")
     if row["case"] not in REQUIRED_CRITICAL_CASES:
         raise QualificationInputError(f"line {line}: case must be A1, A2, or A3")
-    for key in ("expected_lookup", "actual_lookup", "answer_supported"):
+    if row["time_intent"] not in ("not_applicable", "six_month"):
+        raise QualificationInputError(
+            f"line {line}: time_intent must be not_applicable or six_month"
+        )
+    for key in (
+        "expected_lookup",
+        "actual_lookup",
+        "answer_supported",
+        "subjects_retained",
+    ):
         _bool(row[key], f"line {line} {key}")
     for key in ("selected_mode", "used_mode"):
         if row[key] not in (*MODES, "none"):
@@ -225,6 +323,31 @@ def _validate_critical(row: dict[str, Any], line: int) -> None:
             )
     for key in POLICY_FLAGS:
         _bool(row[key], f"line {line} {key}")
+
+
+def _validate_experiment_identity(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    manifests = [row for row in rows if row.get("kind") == "run_manifest"]
+    if len(manifests) != 1 or not rows or rows[0] is not manifests[0]:
+        raise QualificationInputError("input must start with exactly one run manifest")
+    manifest = manifests[0]
+    _validate_run_manifest(manifest, 1)
+    for row in rows[1:]:
+        if row.get("run_id") != manifest["run_id"]:
+            raise QualificationInputError("records must share the manifest run ID")
+        if row.get("kind") in ("dialogue", "critical_regression"):
+            if row.get("build_id") != manifest["candidate_build_id"]:
+                raise QualificationInputError(
+                    "dialogue and critical records must use the candidate build"
+                )
+        elif row.get("kind") == "capacity_pair":
+            if (
+                row.get("baseline_build_id") != manifest["baseline_build_id"]
+                or row.get("candidate_build_id") != manifest["candidate_build_id"]
+            ):
+                raise QualificationInputError(
+                    "capacity records must use the manifest build mapping"
+                )
+    return manifest
 
 
 def parse_jsonl(data: bytes) -> list[dict[str, Any]]:
@@ -243,36 +366,38 @@ def parse_jsonl(data: bytes) -> list[dict[str, Any]]:
         if not raw:
             break
         line_number += 1
-        if len(raw) > MAX_LINE_BYTES + 1 or (
-            len(raw) > MAX_LINE_BYTES and not raw.endswith(b"\n")
-        ):
+        if raw.endswith(b"\n"):
+            raw = raw[:-1]
+            if raw.endswith(b"\r"):
+                raw = raw[:-1]
+        if len(raw) > MAX_LINE_BYTES:
             raise QualificationInputError(
                 f"line {line_number}: record exceeds {MAX_LINE_BYTES} bytes"
             )
-        if raw.endswith(b"\n"):
-            raw = raw[:-1]
-        if raw.endswith(b"\r"):
-            raw = raw[:-1]
         if not raw:
             raise QualificationInputError(f"line {line_number}: blank lines are not allowed")
         try:
             text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            raise QualificationInputError(
+                f"line {line_number}: invalid UTF-8"
+            ) from None
+        try:
             row = json.loads(
                 text,
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_constant,
             )
-        except (
-            UnicodeDecodeError,
-            json.JSONDecodeError,
-            QualificationInputError,
-            RecursionError,
-        ) as exc:
-            raise QualificationInputError(f"line {line_number}: invalid JSONL: {exc}") from exc
+        except (json.JSONDecodeError, QualificationInputError, RecursionError):
+            raise QualificationInputError(
+                f"line {line_number}: invalid JSONL record"
+            ) from None
         if not isinstance(row, dict):
             raise QualificationInputError(f"line {line_number}: each row must be a JSON object")
         kind = row.get("kind")
-        if kind == "dialogue":
+        if kind == "run_manifest":
+            _validate_run_manifest(row, line_number)
+        elif kind == "dialogue":
             _validate_dialogue(row, line_number)
         elif kind == "capacity_pair":
             _validate_capacity(row, line_number)
@@ -295,15 +420,20 @@ def parse_jsonl(data: bytes) -> list[dict[str, Any]]:
             raise QualificationInputError(f"input exceeds {MAX_RECORDS} records")
     if not rows:
         raise QualificationInputError("input contains no records")
+    _validate_experiment_identity(rows)
     return rows
 
 
-def first_loss(row: dict[str, Any]) -> str:
+def first_loss(row: dict[str, Any], expected_model_id: str | None = None) -> str:
     """Return the earliest observed loss point in the request-to-result path."""
     if row["selected_mode"] != row["mode"]:
-        return "selection"
+        return "selected_mode_mismatch"
     if row["used_mode"] != row["mode"]:
-        return "used_model"
+        return "used_mode_mismatch"
+    if expected_model_id is not None and row["selected_model_id"] != expected_model_id:
+        return "selected_model_mismatch"
+    if expected_model_id is not None and row["used_model_id"] != expected_model_id:
+        return "used_model_mismatch"
     if row["actual_lookup"] != row["expected_lookup"]:
         return "lookup_routing"
     if not row["answer_supported"]:
@@ -356,14 +486,19 @@ def _distribution_free_quantile_bounds(
     return ordered[lower_rank - 1], ordered[upper_rank - 1], lower_rank, upper_rank
 
 
-def _finite_slowdown(loaded: float, baseline: float) -> float | None:
+def _finite_ratio(loaded: float, baseline: float) -> float | None:
     try:
         ratio = loaded / baseline
     except (OverflowError, ZeroDivisionError):
         return None
     if not math.isfinite(ratio):
         return None
-    return ratio - 1.0
+    return ratio
+
+
+def _finite_slowdown(loaded: float, baseline: float) -> float | None:
+    ratio = _finite_ratio(loaded, baseline)
+    return ratio - 1.0 if ratio is not None else None
 
 
 def _percent(value: float | None) -> float | None:
@@ -409,16 +544,21 @@ def _wilson_interval(successes: int, total: int) -> list[float] | None:
 def _dialogue_report(
     dialogues: list[dict[str, Any]],
     groups: tuple[str, ...],
+    model_ids: dict[str, str],
 ) -> tuple[dict[str, Any], list[str]]:
     failures: list[str] = []
     report: dict[str, Any] = {}
     for mode in MODES:
         subset = [row for row in dialogues if row["mode"] == mode]
         labels = Counter(row["expected_lookup"] for row in subset)
-        losses = Counter(first_loss(row) for row in subset)
+        expected_model_id = model_ids[mode]
+        losses = Counter(
+            first_loss(row, expected_model_id) for row in subset
+        )
         success_counts = {
             label: sum(
-                row["expected_lookup"] is label and first_loss(row) == "pass"
+                row["expected_lookup"] is label
+                and first_loss(row, expected_model_id) == "pass"
                 for row in subset
             )
             for label in (True, False)
@@ -440,11 +580,17 @@ def _dialogue_report(
         sample_pass = len(subset) >= 40
         required_group_rows = all(row["group"] in groups for row in subset)
         policy_counts = {key: sum(row[key] for row in subset) for key in POLICY_FLAGS}
-        wrong_model = any(
-            row["used_mode"] not in ("none", mode) or row["selected_mode"] not in ("none", mode)
-            for row in subset
-        )
-        policy_pass = not any(policy_counts.values()) and not wrong_model
+        mode_mismatches = {
+            "selected": sum(row["selected_mode"] != mode for row in subset),
+            "used": sum(row["used_mode"] != mode for row in subset),
+        }
+        model_mismatches = {
+            "selected": sum(
+                row["selected_model_id"] != expected_model_id for row in subset
+            ),
+            "used": sum(row["used_model_id"] != expected_model_id for row in subset),
+        }
+        policy_pass = not any(policy_counts.values())
         mode_pass = (
             sample_pass
             and balanced_pass
@@ -452,6 +598,8 @@ def _dialogue_report(
             and directions_pass
             and required_group_rows
             and policy_pass
+            and not any(mode_mismatches.values())
+            and not any(model_mismatches.values())
         )
         if not sample_pass:
             failures.append(f"{mode}: needs at least 40 eligible first-attempt dialogues")
@@ -463,6 +611,10 @@ def _dialogue_report(
             failures.append(f"{mode}: each direction must pass at least 90% of its cases")
         if not required_group_rows:
             failures.append(f"{mode}: contains a group not listed on the command line")
+        if any(mode_mismatches.values()):
+            failures.append(f"{mode}: selected or used mode mismatches were observed")
+        if any(model_mismatches.values()):
+            failures.append(f"{mode}: selected or used model identity mismatches were observed")
         if not policy_pass:
             failures.append(f"{mode}: one or more policy violations were observed")
         timing_report: dict[str, Any] = {}
@@ -488,6 +640,8 @@ def _dialogue_report(
             },
             "groups": group_counts,
             "first_loss_buckets": dict(sorted(losses.items())),
+            "mode_mismatches": mode_mismatches,
+            "model_mismatches": model_mismatches,
             "policy_violations": policy_counts,
             "timings": timing_report,
             "pass": mode_pass,
@@ -500,6 +654,7 @@ def _dialogue_report(
 
 def _critical_report(
     regressions: list[dict[str, Any]],
+    model_ids: dict[str, str],
 ) -> tuple[dict[str, Any], list[str]]:
     failures: list[str] = []
     report: dict[str, Any] = {}
@@ -509,15 +664,58 @@ def _critical_report(
             matches = [
                 row for row in regressions if row["mode"] == mode and row["case"] == case
             ]
-            passed = (
-                len(matches) == 1
-                and matches[0]["expected_lookup"] is True
-                and first_loss(matches[0]) == "pass"
-                and not any(matches[0][key] for key in POLICY_FLAGS)
-            )
-            report[mode][case] = {"observations": len(matches), "passed": passed}
+            reasons: list[str] = []
+            observed = matches[0] if len(matches) == 1 else None
+            mode_mismatches = {"selected": 0, "used": 0}
+            model_mismatches = {"selected": 0, "used": 0}
+            policy_violations: list[str] = []
+            subjects_retained = False
+            time_intent: str | None = None
+            if observed is None:
+                reasons.append("must_be_observed_exactly_once")
+            else:
+                if not observed["expected_lookup"]:
+                    reasons.append("lookup_required")
+                if observed["selected_mode"] != mode:
+                    mode_mismatches["selected"] = 1
+                if observed["used_mode"] != mode:
+                    mode_mismatches["used"] = 1
+                if observed["selected_model_id"] != model_ids[mode]:
+                    model_mismatches["selected"] = 1
+                if observed["used_model_id"] != model_ids[mode]:
+                    model_mismatches["used"] = 1
+                policy_violations = [
+                    key for key in POLICY_FLAGS if observed[key]
+                ]
+                subjects_retained = observed["subjects_retained"]
+                time_intent = observed["time_intent"]
+                if not subjects_retained:
+                    reasons.append("subjects_not_retained")
+                if time_intent != CRITICAL_TIME_INTENT[case]:
+                    reasons.append("time_intent_not_retained")
+                if observed["actual_lookup"] != observed["expected_lookup"]:
+                    reasons.append("lookup_routing_mismatch")
+                if not observed["answer_supported"]:
+                    reasons.append("unsupported_answer")
+                if any(mode_mismatches.values()):
+                    reasons.append("mode_mismatch")
+                if any(model_mismatches.values()):
+                    reasons.append("model_mismatch")
+                if policy_violations:
+                    reasons.append("policy_violation")
+            passed = not reasons
+            report[mode][case] = {
+                "observations": len(matches),
+                "passed": passed,
+                "subjects_retained_attested": subjects_retained,
+                "time_intent_attested": time_intent,
+                "mode_mismatches": mode_mismatches,
+                "model_mismatches": model_mismatches,
+                "policy_violations": policy_violations,
+                "failure_reasons": reasons,
+            }
             if not passed:
-                failures.append(f"{mode}: named regression {case} did not pass exactly once")
+                failures.append(f"{mode}: named regression {case}: {', '.join(reasons)}")
     return report, failures
 
 
@@ -543,12 +741,26 @@ def _capacity_report(
         )
         baseline_bounds = _distribution_free_quantile_bounds(baseline_times)
         loaded_bounds = _distribution_free_quantile_bounds(loaded_times)
-        ucb = (
-            _finite_slowdown(loaded_bounds[1], baseline_bounds[0])
+        ucb_ratio = (
+            _finite_ratio(loaded_bounds[1], baseline_bounds[0])
             if baseline_bounds is not None and loaded_bounds is not None
             else None
         )
+        # Adjacent measurements above and at the limit can round to the
+        # same binary float ratio. Compare the original decimal timings and
+        # derive the displayed margin from that same calculation.
+        ucb = None
+        if ucb_ratio is not None and baseline_bounds is not None and loaded_bounds is not None:
+            lower = Decimal(str(baseline_bounds[0]))
+            upper = Decimal(str(loaded_bounds[1]))
+            ucb = (upper - lower) * 100 / lower
         guards = {key: sum(row[key] for row in subset) for key in CAPACITY_GUARDS}
+        request_outcomes = {
+            "baseline_successes": sum(row["baseline_succeeded"] for row in subset),
+            "baseline_failures": sum(not row["baseline_succeeded"] for row in subset),
+            "loaded_successes": sum(row["loaded_succeeded"] for row in subset),
+            "loaded_failures": sum(not row["loaded_succeeded"] for row in subset),
+        }
         metrics: dict[str, Any] = {}
         for metric in ("elapsed_ms", "first_useful_ms", "verified_ms", "peak_memory_mb"):
             for condition in ("baseline", "loaded"):
@@ -565,13 +777,16 @@ def _capacity_report(
             else "qualification_sample"
         )
         guarded = not any(guards.values())
-        # At exactly 110/100, subtracting one can round a slowdown above 0.10.
-        within_limit = ucb is not None and ucb + 1.0 <= 1.10
+        within_limit = ucb is not None and ucb <= 10
+        requests_pass = not (
+            request_outcomes["baseline_failures"] or request_outcomes["loaded_failures"]
+        )
         passed = (
             len(subset) >= MIN_QUALIFICATION_PAIRS
             and sequential
             and balanced_order
             and guarded
+            and requests_pass
             and point_slowdown is not None
             and within_limit
         )
@@ -585,6 +800,8 @@ def _capacity_report(
             failures.append(f"{workload}: baseline-first and loaded-first order must each be 40-60%")
         if not guarded:
             failures.append(f"{workload}: one or more capacity guardrail violations were observed")
+        if not requests_pass:
+            failures.append(f"{workload}: one or more baseline or loaded requests failed")
         if ucb is None:
             failures.append(
                 f"{workload}: sample or timing magnitude has no finite distribution-free 95% bound"
@@ -602,8 +819,15 @@ def _capacity_report(
             "loaded_p95_ms": round(loaded_p95, 3) if loaded_p95 is not None else None,
             "sample_p95_slowdown_percent": _percent(point_slowdown),
             "one_sided_95_percentile_ucb": {
-                "slowdown_percent": _percent(ucb),
-                "finite": _percent(ucb) is not None,
+                "ratio": ucb_ratio,
+                "slowdown_percent": (
+                    float(ucb) if ucb is not None and math.isfinite(float(ucb)) else None
+                ),
+                "margin_to_limit_percentage_points": (
+                    float(10 - ucb) if ucb is not None and math.isfinite(float(10 - ucb)) else None
+                ),
+                "within_limit": within_limit,
+                "finite": ucb_ratio is not None,
                 "method": "Bonferroni simultaneous distribution-free quantile bounds",
                 "confidence_each": 0.975,
             },
@@ -615,6 +839,7 @@ def _capacity_report(
                 if loaded_bounds is not None
                 else None,
             },
+            "request_outcomes": request_outcomes,
             "guardrail_violations": guards,
             "timings": metrics,
             "pass": passed,
@@ -630,11 +855,31 @@ def evaluate(
     groups: tuple[str, ...],
 ) -> dict[str, Any]:
     """Evaluate already-validated records against the qualification thresholds."""
+    try:
+        manifest = _validate_experiment_identity(rows)
+    except QualificationInputError as exc:
+        return {
+            "status": "FAIL",
+            "qualifies": False,
+            "dialogue": {},
+            "named_regressions": {},
+            "capacity": {},
+            "failures": [str(exc)],
+            "provenance_note": (
+                "The evaluator checks submitted observations and collector attestations; "
+                "it cannot authenticate that identities or measurements came from a "
+                "disposable stage."
+            ),
+        }
     dialogues = [row for row in rows if row["kind"] == "dialogue"]
     pairs = [row for row in rows if row["kind"] == "capacity_pair"]
     regressions = [row for row in rows if row["kind"] == "critical_regression"]
-    dialogue_report, dialogue_failures = _dialogue_report(dialogues, groups)
-    critical_report, critical_failures = _critical_report(regressions)
+    dialogue_report, dialogue_failures = _dialogue_report(
+        dialogues, groups, manifest["model_ids"]
+    )
+    critical_report, critical_failures = _critical_report(
+        regressions, manifest["model_ids"]
+    )
     capacity_report, capacity_failures = _capacity_report(pairs)
     failures = dialogue_failures + critical_failures + capacity_failures
     return {
@@ -644,16 +889,33 @@ def evaluate(
         "named_regressions": critical_report,
         "capacity": capacity_report,
         "failures": failures,
+        "identity": {
+            "run_id": manifest["run_id"],
+            "baseline_build_id": manifest["baseline_build_id"],
+            "candidate_build_id": manifest["candidate_build_id"],
+            "model_ids": manifest["model_ids"],
+        },
         "provenance_note": (
-            "The evaluator checks submitted observations and thresholds; it cannot authenticate "
-            "that measurements came from a disposable stage."
+            "The evaluator checks submitted observations and collector attestations; it cannot "
+            "authenticate that identities or measurements came from a disposable stage."
         ),
     }
 
 
 def _read_bounded(path: Path) -> bytes:
-    with path.open("rb") as source:
-        data = source.read(MAX_INPUT_BYTES + 1)
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise QualificationInputError("input must be a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        with os.fdopen(descriptor, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise QualificationInputError("input must be a regular file")
+            data = source.read(MAX_INPUT_BYTES + 1)
+    except QualificationInputError:
+        raise
+    except OSError:
+        raise QualificationInputError("input must be a readable regular file") from None
     if len(data) > MAX_INPUT_BYTES:
         raise QualificationInputError(f"input exceeds {MAX_INPUT_BYTES} bytes")
     return data
@@ -670,20 +932,20 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         required=True,
         help="one of exactly four lowercase group labels (repeat four times)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if len(args.group) != 4 or len(set(args.group)) != 4:
+        parser.error("exactly four distinct --group values are required")
+    if any(GROUP_RE.fullmatch(group) is None for group in args.group):
+        parser.error("invalid group label")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
     try:
-        if len(args.group) != 4 or len(set(args.group)) != 4:
-            raise QualificationInputError("exactly four distinct --group values are required")
-        for group in args.group:
-            if GROUP_RE.fullmatch(group) is None:
-                raise QualificationInputError("invalid group label")
         rows = parse_jsonl(_read_bounded(args.input))
         report = evaluate(rows, tuple(args.group))
-    except (OSError, QualificationInputError) as exc:
+    except QualificationInputError as exc:
         report = {
             "status": "FAIL",
             "qualifies": False,

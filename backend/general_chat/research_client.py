@@ -17,6 +17,7 @@ async def run_public_research(
     freshness_required: bool = False,
     as_of: str | None = None,
     since: str | None = None,
+    allow_scheduled: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     socket = os.getenv("GENERAL_CHAT_RESEARCH_SOCKET", "/app/research/worker.sock")
     transport = httpx.AsyncHTTPTransport(uds=socket, trust_env=False)
@@ -29,6 +30,8 @@ async def run_public_research(
     }
     if since is not None:
         payload["since"] = since
+    if allow_scheduled:
+        payload["allow_scheduled"] = True
     try:
         async with httpx.AsyncClient(
             transport=transport, trust_env=False, timeout=310, follow_redirects=False

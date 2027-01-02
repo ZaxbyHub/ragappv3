@@ -226,6 +226,7 @@ async def test_auto_followup_with_history_file_and_reasoning_budget(tmp_path, mo
             "donsetch_url": revision,
             "as_of": cutoff,
             "freshness_required": False,
+            "allow_scheduled": True,
             "queries": [
                 "Webb first image release NASA",
                 "Webb first image release NASA official primary source",

@@ -478,7 +478,9 @@ async def plan_thread(
     except PlanLimitReached as exc:
         raise HTTPException(502, "The research planner reached its response limit. Try a shorter request.") from exc
     except NoPublicQuery as exc:
-        raise HTTPException(422, "Name a public topic to research without private details.") from exc
+        raise HTTPException(
+            422, "No search terms survived screening. Remove private details or rephrase the public question.",
+        ) from exc
     except InvalidPlan as exc:
         raise HTTPException(502, "The planner did not return a usable research plan.") from exc
     except (ValueError, httpx.HTTPError) as exc:
@@ -590,6 +592,8 @@ async def _turn_events(
     answer_parts: list[str] = []
     sources: list[dict[str, Any]] = []
     queries: list[str] = []
+    research_status: dict[str, Any] | None = None
+    warnings: list[str] = []
     trace = TurnTrace(turn_key)
 
     def emit(event: dict[str, Any]) -> bytes:
@@ -620,6 +624,8 @@ async def _turn_events(
                 yield emit({"type": "error", "text": "The response could not be completed."})
                 return
             if event_type in {"progress", "warning"}:
+                if event_type == "warning" and text and len(warnings) < 8 and text[:2_000] not in warnings:
+                    warnings.append(text[:2_000])
                 yield emit({"type": event_type, "text": text[:2_000]})
             elif event_type == "research_status":
                 status = {
@@ -633,6 +639,7 @@ async def _turn_events(
                 for field in ("since", "until"):
                     if isinstance(raw.get(field), str):
                         status[field] = raw[field][:10]
+                research_status = status
                 yield emit(status)
             elif event_type == "query":
                 if len(queries) >= 24:
@@ -701,6 +708,8 @@ async def _turn_events(
             turn_key=turn_key,
             fingerprint=fingerprint,
             turn_trace=trace.entries,
+            research_status=research_status,
+            warnings=warnings,
         )
         if not saved:
             yield emit({"type": "error", "text": "Thread is no longer available."})

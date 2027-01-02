@@ -62,15 +62,19 @@ def _structured(text: str, intent: TurnIntent, *, editable: bool) -> Proposal:
     decision = data.get("research")
     if editable and set(data) == {"queries"}:
         decision = True
-    reason = data.get("reason", "unspecified")
-    if not isinstance(reason, str) or reason not in _REASONS:
-        return Proposal(intent, "invalid")
     if isinstance(decision, str):
         decision = decision.strip().casefold()
+    declined = decision is False or decision in ("false", "no", "none")
+    reason = data.get("reason", "unspecified")
+    if isinstance(reason, str):
+        reason = reason.strip().casefold()
+    if not isinstance(reason, str) or reason not in _REASONS:
+        # Unrecognized metadata cannot turn an explicit refusal into a
+        # repairable positive proposal or a list of editable search terms.
+        return Proposal(intent, "none", reason="local") if declined else Proposal(intent, "invalid")
     # A positive decision with a local reason, residual terms, or redaction
     # is a final scope restriction. An ordinary, clean negative can be a
     # mistaken assessment of whether a public question needs current facts.
-    declined = decision is False or decision in ("false", "no", "none")
     if reason in {"private", "local", "ambiguous"} or declined:
         local_assessment = (
             reason == "local" and declined and data.get("queries", []) == []
@@ -96,7 +100,10 @@ def parse_proposal(value: str, intent: TurnIntent, *, editable: bool = False) ->
     if text.startswith("```"):
         if not text.endswith("```") or "\n" not in text:
             return Proposal(intent, "invalid")
-        text = text.partition("\n")[2][:-3].strip()
+        header, _, body = text.partition("\n")
+        if header[3:].strip().casefold() not in {"", "json", "text", "plaintext", "md", "markdown"}:
+            return Proposal(intent, "invalid")
+        text = body[:-3].strip()
     if not text or len(text) > 20_000:
         return Proposal(intent, "invalid")
     if _metadata_prefix(text):
@@ -109,6 +116,11 @@ def parse_proposal(value: str, intent: TurnIntent, *, editable: bool = False) ->
             continue
         query = _BULLET.sub("", line).strip()
         control = re.sub(r"[*_`]", "", query).lstrip("#> ").strip()
+        if re.fullmatch(r"no (?:web )?research (?:is )?(?:needed|required)[.!]?", control, re.I):
+            negative = True
+            continue
+        if positive and not queries and re.fullmatch(r"queries\s*:", control, re.I):
+            continue
         label = _LABEL.fullmatch(control)
         if label:
             if label[1].casefold() in {"no", "false"}:
@@ -116,7 +128,10 @@ def parse_proposal(value: str, intent: TurnIntent, *, editable: bool = False) ->
             else:
                 positive = True
             continue
-        if (_METADATA.match(control) or _metadata_prefix(query)
+        # Redaction can replace an entire bullet. Preserve that marker so
+        # QueryScreen can count and drop it without losing public siblings.
+        redacted = query.casefold() == "[redacted]"
+        if (_METADATA.match(control) or (not redacted and _metadata_prefix(query))
                 or (not editable and (not positive or not _BULLET.match(line)))):
             invalid = True
         if query not in {"", "-", "*", "•"}:
