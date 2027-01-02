@@ -41,7 +41,7 @@
     "axios": "^1.23.0",
     "class-variance-authority": "^0.7.0",
     "clsx": "^2.1.0",
-    "diff": "^9.0.0",
+    "diff": "^10.0.1",
     "framer-motion": "^15.0.3",
     "lucide-react": "^1.96.0",
     "mermaid": "^13.0.0",
