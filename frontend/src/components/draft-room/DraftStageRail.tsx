@@ -17,7 +17,22 @@ export interface DraftStageRailProps {
   jobStatus: DraftJobStatus | null;
   blockerCountsByStage?: Record<string, number>;
   warningCountsByStage?: Record<string, number>;
+  /** Non-stage steps inserted into the stepper after the named stage
+   *  (issue #1258: the Sources step after `intake`). Rendered in the same
+   *  roving-focus set with the plain label as accessible name. */
+  insertedSteps?: ReadonlyArray<{ id: string; label: string; after: string }>;
+  /** Accessible name of the `<nav>`; defaults to "Compile stages". */
+  navLabel?: string;
+  /** Step id that carries `aria-current="step"`; falls back to
+   *  `selectedStage` when not supplied. */
+  selectedStep?: string | null;
+  /** Called when an inserted step is selected. */
+  onSelectStep?: (stepId: string) => void;
 }
+
+type RailStep =
+  | { kind: "stage"; id: string }
+  | { kind: "inserted"; id: string; label: string };
 
 type StageRenderState = "pending" | "running" | "complete" | "warning" | "blocked" | "failed";
 
@@ -132,9 +147,29 @@ export function DraftStageRail({
   jobStatus,
   blockerCountsByStage,
   warningCountsByStage,
+  insertedSteps,
+  navLabel = "Compile stages",
+  selectedStep,
+  onSelectStep,
 }: DraftStageRailProps) {
+  const currentStep = selectedStep ?? selectedStage;
+  // One combined step list: stageOrder interleaved with inserted steps, so
+  // roving focus, tab stops and aria-current all index the same list.
+  const steps = useMemo<RailStep[]>(() => {
+    const list: RailStep[] = [];
+    for (const stage of stageOrder) {
+      list.push({ kind: "stage", id: stage });
+      for (const inserted of insertedSteps ?? []) {
+        if (inserted.after === stage) {
+          list.push({ kind: "inserted", id: inserted.id, label: inserted.label });
+        }
+      }
+    }
+    return list;
+  }, [stageOrder, insertedSteps]);
+
   const buttonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [focusedIndex, setFocusedIndex] = useState(() => Math.max(0, stageOrder.indexOf(selectedStage ?? "")));
+  const [focusedIndex, setFocusedIndex] = useState(() => Math.max(0, steps.findIndex((step) => step.id === currentStep)));
   const [announcement, setAnnouncement] = useState("");
   const lastSignatureRef = useRef("");
   const [now, setNow] = useState(() => Date.now());
@@ -162,10 +197,10 @@ export function DraftStageRail({
 
   // Keep the single tab stop aligned with the caller's current selection.
   useEffect(() => {
-    if (selectedStage == null) return;
-    const idx = stageOrder.indexOf(selectedStage);
+    if (currentStep == null) return;
+    const idx = steps.findIndex((step) => step.id === currentStep);
     if (idx >= 0) setFocusedIndex(idx);
-  }, [selectedStage, stageOrder]);
+  }, [currentStep, steps]);
 
   // Announce stage transitions only (never per-tick elapsed time) so the live region can't spam.
   useEffect(() => {
@@ -181,7 +216,7 @@ export function DraftStageRail({
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLButtonElement>) => {
-      const lastIndex = stageOrder.length - 1;
+      const lastIndex = steps.length - 1;
       if (lastIndex < 0) return;
       let nextIndex: number | null = null;
       if (event.key === "ArrowRight") nextIndex = Math.min(focusedIndex + 1, lastIndex);
@@ -191,41 +226,73 @@ export function DraftStageRail({
       if (nextIndex === null) return;
       event.preventDefault();
       setFocusedIndex(nextIndex);
-      buttonRefs.current[stageOrder[nextIndex]]?.focus();
+      buttonRefs.current[steps[nextIndex].id]?.focus();
     },
-    [focusedIndex, stageOrder],
+    [focusedIndex, steps],
   );
 
   return (
-    <nav aria-label="Compile stages" className="w-full">
+    <nav aria-label={navLabel} className="w-full">
       {/* Issue #778 (WCAG 1.4.10 reflow): the rail wraps instead of
           horizontally scrolling — at 320px a min-w-max rail put the stage
           buttons outside the viewport. Desktop is unchanged (the chips fit
           one row at every wider size). */}
       <div>
         <ul className="flex flex-wrap items-stretch gap-2 p-1">
-          {entries.map(({ stage, entry, blockerCount, warningCount, state }, index) => {
+          {steps.map((step, index) => {
+            if (step.kind === "inserted") {
+              return (
+                <li key={step.id} className="shrink-0">
+                  <button
+                    type="button"
+                    ref={(node) => {
+                      buttonRefs.current[step.id] = node;
+                    }}
+                    tabIndex={index === focusedIndex ? 0 : -1}
+                    aria-current={step.id === currentStep ? "step" : undefined}
+                    aria-label={step.label}
+                    onFocus={() => setFocusedIndex(index)}
+                    onKeyDown={handleKeyDown}
+                    onClick={() => onSelectStep?.(step.id)}
+                    className={cn(
+                      "flex flex-col items-center gap-1 rounded-sm border bg-background px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                      "text-muted-foreground border-border",
+                      step.id === currentStep && "bg-accent text-accent-foreground",
+                    )}
+                  >
+                    <span>{step.label}</span>
+                  </button>
+                </li>
+              );
+            }
+            const entry = entries.find((item) => item.stage === step.id);
+            const state = entry?.state ?? "pending";
             const Icon = STATE_ICONS[state];
-            const label = STAGE_LABELS[stage] ?? stage;
-            const stateText = describeState(state, blockerCount, warningCount, entry?.error_code);
-            const elapsed = state === "running" ? formatElapsed(entry?.started_at, now) : null;
+            const label = STAGE_LABELS[step.id] ?? step.id;
+            const stateText = describeState(
+              state,
+              entry?.blockerCount ?? 0,
+              entry?.warningCount ?? 0,
+              entry?.entry?.error_code,
+            );
+            const elapsed = state === "running" ? formatElapsed(entry?.entry?.started_at, now) : null;
             return (
-              <li key={stage} className="shrink-0">
+              <li key={step.id} className="shrink-0">
                 <button
                   type="button"
                   ref={(node) => {
-                    buttonRefs.current[stage] = node;
+                    buttonRefs.current[step.id] = node;
                   }}
                   tabIndex={index === focusedIndex ? 0 : -1}
-                  aria-current={stage === selectedStage ? "step" : undefined}
+                  aria-current={step.id === currentStep ? "step" : undefined}
                   aria-label={`${label}, ${stateText}`}
                   onFocus={() => setFocusedIndex(index)}
                   onKeyDown={handleKeyDown}
-                  onClick={() => onSelectStage(stage)}
+                  onClick={() => onSelectStage(step.id)}
                   className={cn(
                     "flex flex-col items-center gap-1 rounded-sm border bg-background px-3 py-2 text-xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
                     STATE_CLASSES[state],
-                    stage === selectedStage && "bg-accent",
+                    step.id === currentStep && "bg-accent text-accent-foreground",
                   )}
                 >
                   <Icon
@@ -240,15 +307,15 @@ export function DraftStageRail({
                   )}
                   {state === "warning" && (
                     <span className="text-2xs">
-                      {warningCount} {warningCount === 1 ? "warning" : "warnings"}
+                      {entry?.warningCount} {entry?.warningCount === 1 ? "warning" : "warnings"}
                     </span>
                   )}
                   {state === "blocked" && (
                     <span className="text-2xs">
-                      {blockerCount} {blockerCount === 1 ? "blocker" : "blockers"}
+                      {entry?.blockerCount} {entry?.blockerCount === 1 ? "blocker" : "blockers"}
                     </span>
                   )}
-                  {state === "failed" && entry?.error_code && <span className="text-2xs">{entry.error_code}</span>}
+                  {state === "failed" && entry?.entry?.error_code && <span className="text-2xs">{entry.entry.error_code}</span>}
                 </button>
               </li>
             );

@@ -165,27 +165,22 @@ export function draftMaxInputs(
     : DEFAULT_DRAFT_MAX_INPUTS;
 }
 
-const WORKSPACE_TAB_ITEMS: ReadonlyArray<{
-  value: WorkspaceTab;
-  label: string;
-}> = [
-  { value: "assignment", label: "Assignment" },
-  { value: "sources", label: "Sources" },
-  { value: "research", label: STAGE_LABELS.research },
-  { value: "outline", label: STAGE_LABELS.outline },
-  { value: "draft", label: STAGE_LABELS.draft },
-  { value: "copy", label: STAGE_LABELS.copy },
-  { value: "standards", label: STAGE_LABELS.standards },
-  { value: "fact", label: STAGE_LABELS.fact },
-];
-
 const STAGE_VIEW_TABS = new Set<WorkspaceTab>([
   "research",
   "outline",
+  "lint",
   "copy",
   "standards",
   "fact",
+  "assemble",
 ]);
+
+/** Main-pane region label for a workspace tab (issue #1258). */
+function workspaceTabLabel(tab: WorkspaceTab): string {
+  if (tab === "assignment") return "Assignment";
+  if (tab === "sources") return "Sources";
+  return STAGE_LABELS[tab] ?? tab;
+}
 
 function findLatestStage(
   stages: DraftStage[],
@@ -341,6 +336,8 @@ export const DraftWorkspace = forwardRef<
   const storedDraftText = useDraftRoomUiStore((s) => s.draftText[draftId]);
   const setDraftTextStore = useDraftRoomUiStore((s) => s.setDraftText);
   const clearDraftTextStore = useDraftRoomUiStore((s) => s.clearDraftText);
+  const inspectorWidth = useDraftRoomUiStore((s) => s.inspectorWidth);
+  const setInspectorWidth = useDraftRoomUiStore((s) => s.setInspectorWidth);
 
   const [evidenceSheetOpen, setEvidenceSheetOpen] = useState(false);
 
@@ -591,6 +588,66 @@ export const DraftWorkspace = forwardRef<
   function handleSelectStage(stageName: string) {
     setSelectedStage(stageName);
     setInspectorTab("artifact");
+  }
+
+  // One stepper drives both the main pane and the inspector's stage
+  // (issue #1258): `intake` shows the assignment form, the inserted
+  // `sources` step shows the sources panel, every other stage shows its
+  // artifact. Inspector behaviour for real stages is unchanged.
+  function handleSelectStep(stepId: string) {
+    if (stepId === "intake") {
+      setWorkspaceTab("assignment");
+      handleSelectStage("intake");
+    } else if (stepId === "sources") {
+      setWorkspaceTab("sources");
+    } else {
+      setWorkspaceTab(stepId as WorkspaceTab);
+      handleSelectStage(stepId);
+    }
+  }
+
+  // Stable identity: a fresh array every render would recompute the rail's
+  // combined step list and reset its roving tab stop on every parent render.
+  const insertedSteps = useMemo(
+    () => [
+      { id: "sources", label: `Sources (${detail.inputs.length})`, after: "intake" },
+    ],
+    [detail.inputs.length],
+  );
+
+  const selectedStep: string | null =
+    workspaceTab === "assignment"
+      ? "intake"
+      : workspaceTab === "sources"
+        ? "sources"
+        : workspaceTab;
+
+  // Inspector splitter (issue #1258): keyboard +/-32, Home/End to bounds,
+  // pointer drag from the separator's clientX delta.
+  const INSPECTOR_MIN = 320;
+  const INSPECTOR_MAX = 640;
+  const clampInspectorWidth = (width: number) =>
+    Math.min(INSPECTOR_MAX, Math.max(INSPECTOR_MIN, width));
+  const dragStartRef = useRef<{ x: number; width: number } | null>(null);
+  function handleInspectorSeparatorKeyDown(
+    event: React.KeyboardEvent<HTMLElement>,
+  ) {
+    // The separator sits on the inspector's left edge: ArrowLeft moves it
+    // left (inspector widens), ArrowRight moves it right (inspector
+    // narrows) — the same direction as the pointer drag. AC6.
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setInspectorWidth(clampInspectorWidth(inspectorWidth + 32));
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setInspectorWidth(clampInspectorWidth(inspectorWidth - 32));
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setInspectorWidth(INSPECTOR_MIN);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setInspectorWidth(INSPECTOR_MAX);
+    }
   }
   const selectedStageEntry = findLatestStage(stages, selectedStage);
   const inspectorJobId = relevantJobId;
@@ -1476,49 +1533,26 @@ export const DraftWorkspace = forwardRef<
         stages={stages}
         activeStage={relevantJobActiveStage}
         selectedStage={selectedStage}
-        onSelectStage={handleSelectStage}
+        onSelectStage={handleSelectStep}
         jobStatus={relevantJobStatus}
         blockerCountsByStage={blockerCountsByStage}
         warningCountsByStage={warningCountsByStage}
+        insertedSteps={insertedSteps}
+        navLabel="Draft stages"
+        selectedStep={selectedStep}
+        onSelectStep={handleSelectStep}
       />
 
       {runControls}
 
-      <div className="grid gap-4 lg:grid-cols-[1fr_360px]">
+      <div
+        className="grid gap-4 lg:[grid-template-columns:minmax(0,1fr)_auto_var(--inspector-width)]"
+        style={{ "--inspector-width": `${inspectorWidth}px` } as React.CSSProperties}
+      >
         <div className="min-w-0 space-y-4">
-          {/* A single tab bar at every breakpoint — duplicating it per breakpoint
-              (one hidden via CSS below `lg`, one above) would leave two live
-              tablists in the DOM at once, which is both wasted markup and a
-              trap for assistive tech that doesn't honour the same media query
-              context. Below lg the bar wraps (issue #778: a single-row
-              scroll put the right-most tabs past the 320px viewport); at lg+,
-              where the tabs fit, it keeps the original single-row scroll. */}
-          <nav aria-label="Draft sections">
-            <Tabs
-              value={workspaceTab}
-              onValueChange={(value) => setWorkspaceTab(value as WorkspaceTab)}
-            >
-              <TabsList className="h-auto w-full flex-wrap justify-start gap-1 lg:flex-nowrap lg:overflow-x-auto">
-                {WORKSPACE_TAB_ITEMS.map((item) => (
-                  <TabsTrigger
-                    key={item.value}
-                    value={item.value}
-                    className="shrink-0"
-                  >
-                    {item.label}
-                    {item.value === "sources" && detail.inputs.length > 0
-                      ? ` (${detail.inputs.length})`
-                      : ""}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-              {WORKSPACE_TAB_ITEMS.map((item) => (
-                <TabsContent key={item.value} value={item.value}>
-                  {renderWorkspaceTabContent(item.value)}
-                </TabsContent>
-              ))}
-            </Tabs>
-          </nav>
+          <section aria-label={`${workspaceTabLabel(workspaceTab)} step`}>
+            {renderWorkspaceTabContent(workspaceTab)}
+          </section>
 
           {/* Mobile full-screen quick actions for Sources and Evidence, so
               small screens don't have to scroll the tab bar and the inspector
@@ -1567,6 +1601,37 @@ export const DraftWorkspace = forwardRef<
             </SheetContent>
           </Sheet>
         </div>
+
+        {/* Inspector splitter (issue #1258): rendered unconditionally so it
+            is discoverable by assistive tech; CSS hides it below `lg`,
+            where the layout stays stacked. */}
+        {/* eslint-disable-next-line jsx-a11y-x/no-noninteractive-element-interactions -- role="separator" with resize handlers is the APG window-splitter pattern (keyboard + touch parity provided). */}
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-label="Resize inspector"
+          aria-orientation="vertical"
+          aria-valuemin={INSPECTOR_MIN}
+          aria-valuemax={INSPECTOR_MAX}
+          aria-valuenow={inspectorWidth}
+          onKeyDown={handleInspectorSeparatorKeyDown}
+          onPointerDown={(event) => {
+            dragStartRef.current = { x: event.clientX, width: inspectorWidth };
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            const start = dragStartRef.current;
+            if (!start) return;
+            setInspectorWidth(clampInspectorWidth(start.width + (start.x - event.clientX)));
+          }}
+          onPointerUp={() => {
+            dragStartRef.current = null;
+          }}
+          onPointerCancel={() => {
+            dragStartRef.current = null;
+          }}
+          className="hidden w-1.5 cursor-col-resize touch-none items-stretch self-stretch rounded-sm bg-border hover:bg-primary/40 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring lg:flex"
+        />
 
         <DraftInspector
           draftId={draftId}

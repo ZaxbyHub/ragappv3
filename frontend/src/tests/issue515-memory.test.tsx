@@ -17,7 +17,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import React from "react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, Routes, Route, useLocation } from "react-router-dom";
 import { toast } from "sonner";
 
 // ---------------------------------------------------------------------------
@@ -45,7 +45,13 @@ vi.mock("@/lib/api", () => ({
   promoteMemoryToWiki: vi.fn(),
   getMemoryWikiStatus: vi.fn(),
   batchMemoryWikiStatus: vi.fn().mockResolvedValue({}),
+  // AMEND (issue #1258): SearchPage (now rendered by the AC45 route below)
+  // needs the unified-search surface from this barrel.
+  unifiedSearch: vi.fn().mockResolvedValue({ results: [] }),
+  UNIFIED_SEARCH_TYPES: ["document", "wiki", "kms", "chat"],
 }));
+
+vi.mock("@/components/vault/VaultSelector", () => ({ VaultSelector: () => null }));
 
 vi.mock("@/hooks/useMemorySearch", () => ({
   useMemorySearch: vi.fn(() => ({
@@ -97,6 +103,7 @@ vi.mock("@/components/shared/UploadIndicator", () => ({
 }));
 
 import MemoryPage from "@/pages/MemoryPage";
+import SearchPage from "@/pages/SearchPage";
 import { addMemory } from "@/lib/api";
 import { PageShell } from "@/components/layout/PageShell";
 
@@ -198,19 +205,28 @@ describe("issue515 ac45", () => {
 
     render(
       <MemoryRouter initialEntries={["/wiki"]}>
-        <PageShell
-          activeItem="wiki"
-          onItemSelect={() => {}}
-          healthStatus={{
-            backend: true,
-            embeddings: true,
-            chat: true,
-            loading: false,
-            lastChecked: null,
-          }}
-        >
-          <LocationProbe />
-        </PageShell>
+        <LocationProbe />
+        <Routes>
+          <Route
+            path="/wiki"
+            element={
+              <PageShell
+                activeItem="wiki"
+                onItemSelect={() => {}}
+                healthStatus={{
+                  backend: true,
+                  embeddings: true,
+                  chat: true,
+                  loading: false,
+                  lastChecked: null,
+                }}
+              >
+                {/* probe lives outside Routes so it survives navigation */}
+              </PageShell>
+            }
+          />
+          <Route path="/search" element={<SearchPage />} />
+        </Routes>
       </MemoryRouter>
     );
 
@@ -232,12 +248,15 @@ describe("issue515 ac45", () => {
     });
     expect(screen.getByTestId("location-probe").textContent ?? "").toContain("q=visa");
 
-    // A result-type filter control is present (combobox or per-type
-    // checkboxes for document/wiki/kms/chat results).
-    const combo = screen.queryByRole("combobox", { name: /type|filter|scope/i });
-    const typeCheckboxes = screen
-      .queryAllByRole("checkbox")
-      .filter((el) => /document|wiki|kms|chat/i.test(el.getAttribute("aria-label") ?? ""));
-    expect(combo !== null || typeCheckboxes.length >= 3).toBe(true);
+    // AMEND (issue #1258): the type filter moved off the shell to /search,
+    // which now renders after navigation. The searchbox and navigation
+    // clauses above are untouched.
+    const typeCheckboxes = await screen.findAllByRole("checkbox", {
+      name: /Search (document|wiki|kms|chat) results/i,
+    });
+    expect(typeCheckboxes.length).toBeGreaterThanOrEqual(3);
+    for (const checkbox of typeCheckboxes) {
+      expect(checkbox).toBeChecked();
+    }
   });
 });
