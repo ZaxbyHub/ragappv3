@@ -20,8 +20,23 @@ _DURATION_COUNT = re.compile(
 _COURTESY_ONLY = re.compile(r"(?:thanks|thank you|gracias|merci)(?:\s+in\s+advance)?[.! ]*", re.I)
 _DEPENDENCY_FIELD = re.compile(
     r"^\s*(?:requires?|requirements?|dependenc(?:y|ies))\s*[:=]\s*"
-    r"(?:\[\s*)?[\"']?([\w@][\w@.+/-]{1,79})",
+    r"(?:\[\s*)?[\"']?([\w@][\w@.+/-]{1,79})"
+    r"(?=$|[\s\"',;\]}]|(?:==|!=|~=|[<>]=?)\s*\d)",
     re.I,
+)
+_SOURCE_IMPORT = re.compile(
+    r"^\s*(?:from\s+([\w.]{1,80})\s+import\b|"
+    r"import\s+[\"']?([\w@][\w@.+/-]{1,79})(?=[\s,;\"']|$))",
+    re.I,
+)
+# Match comments and quoted strings as units before considering a line
+# start. This keeps declaration-shaped text inside a block out of lookup.
+_SOURCE_TOKEN = re.compile(
+    r"//[^\n]*|#[^\n]*|/\*.*?(?:\*/|\Z)"
+    r"|(?P<prefixed>\b[A-Za-z_]\w*#*[\"'])"
+    r"|(?P<quote>\"{3}|'{3}|[\"'`])(?:\\.|(?!(?P=quote))[^\\])*(?:(?P=quote)|\\?\Z)"
+    r"|(?P<start>^[ \t]*(?=[A-Za-z]))",
+    re.MULTILINE | re.DOTALL,
 )
 _JSON_DEPENDENCY_FIELDS = frozenset({
     "dependencies",
@@ -287,15 +302,26 @@ def _clauses(source: str) -> list[str]:
     return [part for part in _SPLIT.split(source) if part.strip()]
 
 
-def _json_dependency_subjects(text: str) -> list[str]:
-    """Read bounded package names from explicit top-level JSON dependency maps."""
+def _is_dependency_name(name: str) -> bool:
+    return (
+        len(name) <= 80
+        and _DEPENDENCY_NAME.fullmatch(name) is not None
+        and any(character.isalpha() for character in name)
+        and not _SENSITIVE_DEPENDENCY_NAME.search(name)
+    )
+
+
+def _json_dependency_subjects(text: str) -> list[str] | None:
+    """Return approved manifest names, or None for non-JSON source text."""
     # Parse a complete manifest, never a truncated prefix or a description
     # that happens to resemble a dependency declaration.
     if len(text) > 64_000:
         return []
     try:
         manifest = json.loads(text)
-    except (ValueError, RecursionError):
+    except ValueError:
+        return None
+    except RecursionError:
         return []
     if not isinstance(manifest, dict):
         return []
@@ -307,13 +333,7 @@ def _json_dependency_subjects(text: str) -> list[str]:
         if not isinstance(dependencies, dict):
             continue
         for name, spec in dependencies.items():
-            if (
-                not isinstance(spec, str)
-                or len(name) > 80
-                or not _DEPENDENCY_NAME.fullmatch(name)
-                or not any(character.isalpha() for character in name)
-                or _SENSITIVE_DEPENDENCY_NAME.search(name)
-            ):
+            if not isinstance(spec, str) or not _is_dependency_name(name):
                 continue
             subjects.append(name)
             if len(subjects) == 80:
@@ -321,10 +341,40 @@ def _json_dependency_subjects(text: str) -> list[str]:
     return subjects
 
 
+def _source_block_dependencies(text: str) -> list[str]:
+    block = "\n".join(text.splitlines()[:80])
+    subjects = []
+    for token in _SOURCE_TOKEN.finditer(block):
+        # A prefixed literal may use a custom delimiter. Keep earlier
+        # declarations, but do not guess where that literal ends.
+        if token.lastgroup == "prefixed":
+            break
+        if token.lastgroup != "start":
+            continue
+        line = block[token.start():].partition("\n")[0]
+        declaration = _DEPENDENCY_FIELD.match(line) or _SOURCE_IMPORT.match(line)
+        if declaration and "://" not in line:
+            name = next(group for group in declaration.groups() if group)
+            if _is_dependency_name(name):
+                subjects.append(name)
+    return subjects
+
+
 def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
     """Expose a referenced dependency or concept, not an arbitrary file vocabulary."""
-    if text[:4_000].lstrip().startswith("{"):
-        return _json_dependency_subjects(text) if dependency_lookup else []
+    prefix = text[:4_000].lstrip()
+    if prefix.startswith("{"):
+        if not dependency_lookup:
+            return []
+        json_subjects = _json_dependency_subjects(text)
+        if json_subjects is not None:
+            return json_subjects
+        # A truncated object with a quoted key is still a manifest candidate.
+        # Never scan its description or version strings as ordinary prose.
+        text = prefix[1:]
+        if text.lstrip().startswith(('"', "'")):
+            return []
+        return _source_block_dependencies(text)
     subjects = []
     for line in text[:4_000].splitlines()[:80]:
         # Relationship language alone can describe private people. Only a

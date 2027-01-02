@@ -432,6 +432,79 @@ def test_json_dependency_manifest_exposes_only_bounded_dependency_names():
     ) == []
 
 
+def test_brace_leading_source_recovers_explicit_dependency_for_public_ranking():
+    source = "{\n    dependencies: [\"fastapi\"],\n}\n"
+    assert query_scope._file_subjects(source, dependency_lookup=True) == ["fastapi"]
+    assert query_scope._file_subjects(source, dependency_lookup=False) == []
+    for invalid in ("fastapi$internal", "a" * 81, "@other/" + "x" * 74):
+        assert query_scope._file_subjects(
+            "{\n dependencies: " + invalid + "\n}", dependency_lookup=True,
+        ) == []
+    assert _rank(
+        ["FastAPI release notes"],
+        "Find the package mentioned in the attached source file.",
+        file_reference=True,
+        file_context=[source],
+    ) == ["FastAPI release notes"]
+
+
+def test_brace_leading_source_recovers_import_for_public_ranking():
+    source = "{\n import fastapi\n}"
+    assert query_scope._file_subjects(source, dependency_lookup=True) == ["fastapi"]
+    assert query_scope._file_subjects(
+        "{ from fastapi import InternalName  # package PrivateName\n"
+        '  description: "library Alice",\n  import "react";\n}',
+        dependency_lookup=True,
+    ) == ["fastapi", "react"]
+    assert query_scope._file_subjects(
+        "{\n description: `private\n import Alice\n`,\n"
+        " /*\n import Example\n */\n"
+        ' note: """\n dependency: Internal\n """\n'
+        " import fastapi\n}",
+        dependency_lookup=True,
+    ) == ["fastapi"]
+    assert query_scope._file_subjects(
+        '{\n import fastapi\n auto description = R"tag(private "\n import Alice\n)tag";\n}',
+        dependency_lookup=True,
+    ) == ["fastapi"]
+    assert _rank(
+        ["FastAPI release notes"],
+        "Find the package mentioned in the attached source file.",
+        file_reference=True,
+        file_context=[source],
+    ) == ["FastAPI release notes"]
+
+
+def test_malformed_and_oversized_json_do_not_leak_file_vocabulary():
+    malformed = (
+        '{\n'
+        '  "description": "package Alice uses Cloudflare",\n'
+        '  "version": "9.8.7",\n'
+        '  "homepage": "https://example.test",\n'
+        '  "dependencies": {"fastapi": "^0.100"}\n'
+    )
+    assert query_scope._file_subjects(malformed, dependency_lookup=True) == []
+    assert _rank(
+        ["Alice package details", "Cloudflare package details", "FastAPI release notes"],
+        "Find the package mentioned in the attached manifest.",
+        file_reference=True,
+        file_context=[malformed],
+    ) == []
+
+    oversized = (
+        '{"description":"package Alice","dependencies":{"fastapi":"^1"}}'
+        + " " * 64_001
+    )
+    assert len(oversized) > 64_000
+    assert query_scope._file_subjects(oversized, dependency_lookup=True) == []
+    assert _rank(
+        ["FastAPI release notes"],
+        "Find the package mentioned in the attached manifest.",
+        file_reference=True,
+        file_context=[oversized],
+    ) == []
+
+
 def test_public_pair_heading_accepts_definite_articles():
     assert query_scope.public_pair_heading("relations between the us and cuba")
 
