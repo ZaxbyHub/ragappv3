@@ -26,7 +26,8 @@ _REQUEST = (
     r"i(?:'d|’d| would) like (?:you )?to|i want (?:you )?to|help me)[, ]+){0,4}"
 )
 _CREATE = re.compile(
-    _REQUEST + r"(?:write|build|implement|draft|compose|generate|design|create|make|develop|"
+    _REQUEST + r"(?:write|build|implement|draft|compose|generate|design|create|"
+    r"make(?! it through (?:the day|today|tonight)\b)|develop|"
     r"brainstorm|invent|sketch|put together|come up with)\b"
 )
 _CHANGE = re.compile(

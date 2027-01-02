@@ -96,7 +96,8 @@ remaining nonblank line is one dialogue, critical-regression, or capacity-pair
 record. A UTF-8 BOM, invalid UTF-8, blank line, repeated JSON key, unknown or
 missing field, invalid record, non-finite number, duplicate ID, inconsistent
 run/build mapping, out-of-order capacity pair, or over-limit input fails closed
-without echoing rejected field names, values, or bytes. The whole file is limited
+without echoing input values, unknown keys or raw bytes. Diagnostics may name
+the expected schema field that failed validation. The whole file is limited
 to 16 MiB, each record to 4,096 bytes excluding LF or CRLF, and the file to
 25,000 rows. IDs and labels must be short opaque tokens.
 

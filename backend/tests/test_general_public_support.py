@@ -28,7 +28,10 @@ async def test_uncited_prose_is_distinguished_from_verified_text_and_code():
 
     checked = "The board proposed a change [1].\n"
     code = "~~~text\nindex[1] = 2\n~~~\n"
-    for extra, expected in ((code, False), ("An unverified statement.\n" + code, True)):
+    for extra, expected in (
+        (code, False), ("An unverified statement.\n" + code, True),
+        ("`rows[1]`.\n", False), ("An unverified statement with `rows[1]`.\n", True),
+    ):
         draft = "## Overview\n" + checked + extra
         result = await check_public_support(
             draft, SOURCES, complete=verify, cutoff=CUTOFF, freshness_required=True,

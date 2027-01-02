@@ -19,7 +19,7 @@ _METADATA = re.compile(r"^(?:research|queries|context|reason|goal)\s*:", re.I)
 # A short subject label followed by prose is unambiguous. Everything
 # else starting like JSON must pass the structured parser, even edits.
 _SUBJECT_LABEL = re.compile(
-    r'^\[(?!(?:false|true|null)\])[^\W\d_][\w .+#/-]{0,63}\][ \t]+[^\s{}\[\]"]',
+    r'^\[(?!(?:false|true|null)\])[^\W_][\w .+#/-]{0,63}\][ \t]+[^\s{}\[\]"]',
     re.I,
 )
 

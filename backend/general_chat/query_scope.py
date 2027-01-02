@@ -17,6 +17,11 @@ _DURATION_COUNT = re.compile(
     re.I,
 )
 _COURTESY_ONLY = re.compile(r"(?:thanks|thank you|gracias|merci)(?:\s+in\s+advance)?[.! ]*", re.I)
+_DEPENDENCY_FIELD = re.compile(
+    r"^\s*(?:requires?|requirements?|dependenc(?:y|ies))\s*[:=]\s*"
+    r"(?:\[\s*)?[\"']?([\w@][\w@.+/-]{1,79})",
+    re.I,
+)
 # Remove action and time modifiers, never substrings of topic words. In
 # particular, "web" in "web standards" names a subject.
 _SEARCH_ACTION = re.compile(
@@ -270,8 +275,12 @@ def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
             if public_pair_heading(_fold(_canonical(" ".join(line.split())))):
                 subjects.append(line)
             continue
+        if dependency_lookup:
+            dependency = _DEPENDENCY_FIELD.match(line)
+            if dependency:
+                subjects.append(dependency[1].strip("."))
         for match in re.finditer(
-            r"\b(?:uses?|using|import|library|package|framework|dependency|requires?)"
+            r"\b(?:uses?|using|import|library|package|framework|dependency)"
             r"[\s:=]+[\"']?([\w@][\w@.+/-]{1,79})", line, re.I,
         ):
             word = match[1].strip(".")

@@ -1046,6 +1046,30 @@ describe('General Chat isolated workspace', () => {
     expect(screen.getByText('An older answer without feedback fields.')).toBeVisible()
   })
 
+  it('lists a late saved conversation without replacing a newer selection or draft', async () => {
+    let finish!: (thread: GeneralThread) => void
+    const first = { ...makeThread('one'), title: 'Existing thread' }
+    const createThread = vi.fn(() => new Promise<GeneralThread>((resolve) => { finish = resolve }))
+    const api = makeClient({
+      createThread,
+      listThreads: vi.fn().mockResolvedValue([first]),
+      getThread: vi.fn().mockResolvedValue({ ...first, messages: [], files: [] }),
+    })
+    render(<GeneralChat api={api} />)
+    await screen.findByRole('heading', { name: first.title })
+    fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+    await waitFor(() => expect(createThread).toHaveBeenCalledOnce())
+    const history = within(screen.getByRole('navigation', { name: 'Your conversations' }))
+    fireEvent.click(history.getByRole('button', { name: /^Existing thread/ }))
+    await screen.findByRole('heading', { name: first.title })
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'Still writing' } })
+    await act(async () => finish({ ...makeThread('two'), title: 'Finished in background', saved: true }))
+    expect(history.getByRole('button', { name: /^Finished in background/ })).toBeVisible()
+    expect(screen.getByRole('heading', { name: first.title })).toBeVisible()
+    expect(screen.getByLabelText('Message General Chat')).toHaveValue('Still writing')
+    expect(api.turn).not.toHaveBeenCalled()
+  })
+
   it('coalesces rapid sends while the first thread is being created', async () => {
     let resolveCreate!: (thread: GeneralThread) => void
     const createThread = vi.fn(() => new Promise<GeneralThread>((resolve) => { resolveCreate = resolve }))

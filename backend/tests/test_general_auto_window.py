@@ -331,7 +331,7 @@ async def test_recent_event_in_since_window_stops_stale_followup_searches(monkey
 
 
 @pytest.mark.asyncio
-async def test_auto_research_keeps_six_search_and_twelve_fetch_limits(monkeypatch):
+async def test_since_research_reserves_search_and_read_capacity_for_interval_followups(monkeypatch):
     candidates_and_pages = []
     for index in range(24):
         candidate = research.SearchCandidate(
@@ -342,7 +342,7 @@ async def test_auto_research_keeps_six_search_and_twelve_fetch_limits(monkeypatc
             candidate.url,
             f"Report number {index} about a climate event and its effects. " * 8,
             published_at="2024-03-01T10:00:00+00:00",
-            event_date="2024-08-20",
+            event_date="2024-10-20",
         )
         candidates_and_pages.append((candidate, page))
 
@@ -364,9 +364,14 @@ async def test_auto_research_keeps_six_search_and_twelve_fetch_limits(monkeypatc
         )
     ]
 
-    assert _FakeDonsetch.searches == [f"climate event report facet {index}" for index in range(6)]
+    planned = [f"climate event report facet {index}" for index in range(6)]
+    assert _FakeDonsetch.searches[:3] == planned[:3]
+    assert len(_FakeDonsetch.searches) == 6
+    assert _FakeDonsetch.searches[3:] == [
+        f"{term} events from 2024-02-29 through 2024-08-31" for term in planned[3:]
+    ]
     assert len(set(_FakeDonsetch.fetches)) == len(_FakeDonsetch.fetches) == 12
-    assert sum(event["type"] == "source" for event in events) == 12
+    assert sum(event["type"] == "source" for event in events) == 0
 
 
 @pytest.mark.asyncio
@@ -467,3 +472,128 @@ async def test_scheduled_events_can_be_discussed_without_misreporting_prior_outc
         )
     ]
     assert any(e["type"] == "source" for e in events) is expected
+
+
+@pytest.mark.asyncio
+async def test_deep_since_search_reserves_capacity_for_targeted_interval_queries(monkeypatch):
+    candidate = research.SearchCandidate("Climate event report", "https://news.example/future-event")
+    page = research.FetchedPage(
+        candidate.title,
+        candidate.url,
+        "A substantial report about a future climate event. " * 8,
+        published_at="2024-08-20T10:00:00+00:00",
+        event_date="2024-10-20",
+    )
+    _FakeDonsetch.searches = []
+    _FakeDonsetch.fetches = []
+    _FakeDonsetch.pages_by_url = {candidate.url: (candidate, page)}
+    monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
+    queries = [f"climate event report facet {index}" for index in range(6)]
+
+    events = [
+        event
+        async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=queries,
+            deep=True,
+            since="2024-02-29T00:00:00-08:00",
+            as_of="2024-08-31T15:00:00+00:00",
+        )
+    ]
+
+    assert _FakeDonsetch.searches[:6] == queries
+    assert _FakeDonsetch.searches[6:12] == [
+        f"{term} events from 2024-02-29 through 2024-08-31" for term in queries
+    ]
+    assert len(_FakeDonsetch.searches) <= 16
+    assert len(_FakeDonsetch.fetches) <= 32
+    assert not any(event["type"] == "source" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_future_events_respect_allow_scheduled_without_as_of(monkeypatch):
+    candidate = research.SearchCandidate("Rocket launch schedule", "https://news.example/launch")
+    page = research.FetchedPage(
+        candidate.title,
+        candidate.url,
+        "The launch is planned for a future date. " * 10,
+        published_at="2024-08-15",
+        event_date="9999-12-31",
+    )
+    _FakeDonsetch.searches = []
+    _FakeDonsetch.fetches = []
+    _FakeDonsetch.pages_by_url = {candidate.url: (candidate, page)}
+    monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
+
+    events = [
+        event
+        async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=["rocket launch schedule"],
+            deep=False,
+            allow_scheduled=False,
+        )
+    ]
+
+    assert not any(event["type"] == "source" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_since_auto_search_uses_unused_slots_for_remaining_planned_terms(monkeypatch):
+    queries = [f"climate event report facet {index}" for index in range(6)]
+    evidence_text = " ".join(queries[:3])
+    candidate = research.SearchCandidate(evidence_text, "https://news.example/recent-event")
+    page = research.FetchedPage(
+        candidate.title,
+        candidate.url,
+        (evidence_text + ". Substantial reporting. ") * 8,
+        published_at="2024-08-20T10:00:00+00:00",
+        event_date="2024-08-20",
+    )
+    _FakeDonsetch.searches = []
+    _FakeDonsetch.fetches = []
+    _FakeDonsetch.pages_by_url = {candidate.url: (candidate, page)}
+    monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
+
+    events = [
+        event
+        async for event in research.run_public_research(
+            donsetch_url="https://donsetch.example/mcp",
+            queries=queries,
+            deep=False,
+            since="2024-02-29T00:00:00-08:00",
+            as_of="2024-08-31T15:00:00+00:00",
+        )
+    ]
+
+    assert _FakeDonsetch.searches == queries
+    assert any(event["type"] == "source" for event in events)
+
+
+@pytest.mark.parametrize("message", ["through 2024-02-30", "as of someday"])
+def test_malformed_explicit_cutoffs_are_reported_as_unapplied(message):
+    observed = datetime(2024, 8, 31, 22, tzinfo=ZoneInfo("UTC"))
+
+    assert temporal.mentions_time_window(message)
+    clock = temporal.research_clock("America/Los_Angeles", message, observed=observed)
+
+    assert clock.unapplied_window
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "from 2024-08-29 through 2024-08-01",
+        "from 2024-02-30 through 2024-03-01",
+        "news from 01/01/2024 through 2025",
+        "from 2024 through 2024/05/06",
+    ],
+)
+def test_invalid_date_ranges_do_not_apply_the_through_endpoint(message):
+    observed = datetime(2024, 8, 31, 22, tzinfo=ZoneInfo("UTC"))
+
+    clock = temporal.research_clock("America/Los_Angeles", message, observed=observed)
+
+    assert clock.unapplied_window
+    assert clock.requested_since is None
+    assert clock.requested_until is None

@@ -6,6 +6,7 @@ import pytest
 from test_general_service import service as service
 
 from general_chat import engine
+from general_chat.query_safety import is_screened_query, strip_sensitive_terms
 
 
 @pytest.mark.parametrize("query", [
@@ -20,9 +21,32 @@ def test_public_examples_survive(query):
     "password: synthetic-secret", "secret=synthetic-secret",
     "api_key synthetic-secret", "password is synthetic-secret",
     "password manager=synthetic-secret", "password: manager",
+    "password: abc", "secret=x", "api_key is 7",
 ])
 def test_secret_values_are_still_removed(query):
     assert engine._safe_query(f"dictionaries {query}", [], []) == "dictionaries"
+    assert not is_screened_query(f"dictionaries {query}")
+
+
+def test_ipv4_embedded_in_ipv6_is_checked_as_one_address():
+    for address in ("::ffff:192.168.50.4", "::ffff:10.50.2.1"):
+        query = f"routes {address} docs"
+        assert strip_sensitive_terms(query).split() == ["routes", "docs"]
+        assert not is_screened_query(query)
+    public = "routes ::ffff:93.184.216.34 docs"
+    assert strip_sensitive_terms(public) == public
+    assert is_screened_query(public)
+
+
+def test_full_site_list_preserves_room_for_local_designations(monkeypatch):
+    terms = tuple(f"LocalTerm{i:02d}" for i in range(64))
+    monkeypatch.setattr(engine.settings, "private_terms", terms)
+    screen = engine.QueryScreen.for_turn("Private label: COBALT-ORCHID", [], [], "Other Project")
+    for private in (terms[0], terms[-1], "COBALT-ORCHID", "Other Project"):
+        assert screen.screen([f"{private} policy"], 6) == engine.Screened([], dropped=1)
+    assert screen.screen(["lunar missions"], 6).queries == ["lunar missions"]
+    with pytest.raises(ValueError, match="too many"):
+        engine.PrivacyFilter([f"Designated{i:02d}" for i in range(65)], configured=terms)
 
 
 @pytest.mark.parametrize("query", [

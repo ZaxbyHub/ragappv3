@@ -1551,7 +1551,7 @@ async def run_turn(
         think_filter = _ThinkFilter()
         grounding = (
             GroundingFilter(sources, local_evidence=local_evidence)
-            if sources or (public_verification_unavailable and not intent.work_product)
+            if sources or public_verification_unavailable
             else None
         )
         citation_filter = _CitationFilter(

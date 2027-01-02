@@ -296,7 +296,14 @@ class PrivacyFilter:
     scripts commonly written without spaces can contain embedded matches.
     """
 
-    def __init__(self, values: Any = ()) -> None:
+    def __init__(self, values: Any = (), *, configured: tuple[str, ...] = ()) -> None:
+        # Configuration and per-turn designations have independent budgets.
+        # Neither set can crowd out (or silently truncate) the other.
+        keys = self._checked_keys(values) | self._checked_keys(configured)
+        self._keys = tuple(sorted(keys, key=lambda item: (-len(item), item)))
+
+    @staticmethod
+    def _checked_keys(values: Any) -> set[str]:
         keys: set[str] = set()
         for value in values:
             if not isinstance(value, str):
@@ -310,7 +317,7 @@ class PrivacyFilter:
                 if key not in keys and len(keys) >= _MAX_PRIVATE_VALUES:
                     raise ValueError("private context contains too many or too long values")
                 keys.add(key)
-        self._keys = tuple(sorted(keys, key=lambda item: (-len(item), item)))
+        return keys
 
     @classmethod
     def from_context(
@@ -337,8 +344,6 @@ class PrivacyFilter:
             if for_query:
                 add_values(_project_labels(text, from_file=from_file))
 
-        if for_query and private_terms:
-            add_values(list(private_terms))
         if for_query and project_name:
             add_values([project_name])
         if isinstance(message, str):
@@ -359,7 +364,7 @@ class PrivacyFilter:
                     add_text(text, from_file=True)
                 if any(_is_private_flag(str(key), value) for key, value in entry.items()):
                     add_values(_field(entry, {"name"}))
-        return cls(values_by_key.values())
+        return cls(values_by_key.values(), configured=private_terms if for_query else ())
 
     def redact(self, text: str) -> str:
         if not isinstance(text, str):

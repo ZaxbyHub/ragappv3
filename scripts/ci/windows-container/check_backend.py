@@ -13,10 +13,10 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,560 backend identities for PR #1560.
-# Retain the master inventory except for the renamed truncated-plan assertion.
-# Include its replacement plus Auto windows, API cutoffs, evidence, qualification and plan screening.
-MEMBERSHIP = "c8aff1ed838b35eee348c023c3e70d51ccc54a4e77fb41854511804298d86a3a"
+# 16,583 backend identities for PR #1560, including the expanded date,
+# query screening and conversational support cases. Parameterized cases
+# replace their original single-name entries.
+MEMBERSHIP = "0b25ddecc7696781460643e6cb62da9a8fc3c401a5ccadd3ab630601e57dd3c1"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",

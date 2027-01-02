@@ -364,3 +364,33 @@ def test_only_one_selected_file_concept_can_supply_inherited_terms():
         file_reference=True,
         file_context=["US relations with Cuba"],
     ) == ["US Cuba relations"]
+
+
+def test_document_dependency_subject_requires_dependency_syntax():
+    assert query_scope._file_subjects(
+        "The review requires Alice", dependency_lookup=True,
+    ) == []
+    assert query_scope._file_subjects(
+        'dependencies = ["fastapi"]', dependency_lookup=True,
+    ) == ["fastapi"]
+    assert _rank(
+        ["FastAPI release notes"],
+        "Find the package mentioned in the attached file.",
+        file_reference=True,
+        file_context=['dependencies = ["fastapi"]'],
+    ) == ["FastAPI release notes"]
+
+
+def test_public_pair_heading_accepts_definite_articles():
+    assert query_scope.public_pair_heading("relations between the us and cuba")
+
+
+def test_public_pair_heading_keeps_hyphenated_region_whole():
+    assert query_scope.public_pair_heading("guinea-bissau and france bilateral relations")
+
+
+def test_public_pair_heading_preserves_abbreviation_period():
+    assert query_scope.public_pair_heading(
+        "diplomatic relations between france and central african rep.",
+    )
+    assert not query_scope.public_pair_heading("relations between france and central african rep.")

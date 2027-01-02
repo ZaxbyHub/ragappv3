@@ -176,18 +176,17 @@ _LEADING_DATE = re.compile(
     r"(?!\w)[\s,;:!?.-]*",
     re.IGNORECASE,
 )
+# Keep an unsupported numeric date whole. For example, the year alone is
+# not a valid interpretation of 2025/04/05, even at the end of a range.
+_EXPLICIT_DATE = rf"(?:\d{{1,4}}(?:[./-]\d{{1,4}}){{1,2}}|{_DATE_TOKEN})"
 _CUTOFF = re.compile(
     rf"\b(?:as\s+of|through|no\s+later\s+than|up\s+to(?:\s+and\s+including)?)\s+"
-    rf"(?P<value>today|yesterday|now|{_DATE_TOKEN})\b",
+    rf"(?P<value>today|yesterday|now|{_EXPLICIT_DATE})\b",
     re.IGNORECASE,
 )
 _RANGE = re.compile(
-    rf"\b(?:from|between)\s+(?P<start>{_DATE_TOKEN})\s+"
-    rf"(?:through|to|until|and)\s+(?P<end>{_DATE_TOKEN})\b",
-    re.IGNORECASE,
-)
-_RANGE_INTENT = re.compile(
-    rf"\b(?:from|between)\s+(?:{_DATE_TOKEN})\s+(?:through|to|until|and)\s+(?:{_DATE_TOKEN})\b",
+    rf"\b(?:from|between)\s+(?P<start>{_EXPLICIT_DATE})\s+"
+    rf"(?:through|to|until|and)\s+(?P<end>{_EXPLICIT_DATE})\b",
     re.IGNORECASE,
 )
 _WINDOW_UNIT = r"days?|weeks?|months?|years?|d[ií]as?|semanas?|mes(?:es)?|a[nñ]os?"
@@ -552,7 +551,7 @@ def mentions_time_window(message: str) -> bool:
     text = message[:20_000]
     if (
         _window_matches(text, include_future=True)
-        or _RANGE_INTENT.search(text)
+        or _RANGE.search(text)
         or _CALENDAR_MONTH_REFERENCE.search(text)
         or _calendar_month_of_year(text)
     ):
@@ -577,6 +576,7 @@ def research_clock(
     local = clock.local_time
     end: datetime | None = None
     since: datetime | None = None
+    invalid_cutoff = False
     if as_of:
         try:
             as_of_value = as_of.strip()[:80]
@@ -591,13 +591,15 @@ def research_clock(
                 )
             except (OverflowError, ValueError):
                 end = None
+                invalid_cutoff = True
         except (ValueError, OverflowError):
-            pass
+            invalid_cutoff = True
 
     publication_cutoff = end
     text = message[:20_000]
     range_match = _RANGE.search(text)
     valid_range = False
+    invalid_range = range_match is not None
     if range_match is not None:
         start_span = _parse_date_span(range_match["start"])
         end_span = _parse_date_span(range_match["end"])
@@ -605,10 +607,16 @@ def research_clock(
             since = _local_start(start_span[0], local.tzinfo)
             end = _local_end(end_span[1], local.tzinfo)
             valid_range = True
+            invalid_range = False
 
     # Later corrections replace earlier dates in this turn. Only an explicit
     # cutoff takes effect. A date in code or a cited historical event does not.
-    for match in _CUTOFF.finditer(text):
+    cutoff_matches = list(_CUTOFF.finditer(text))
+    for match in cutoff_matches:
+        # The range parser owns both endpoints. In particular, do not retain a
+        # valid-looking `through` endpoint when the other endpoint is invalid.
+        if range_match is not None and range_match.start() <= match.start() < range_match.end():
+            continue
         try:
             if _non_temporal_today_through(text, match):
                 continue
@@ -617,18 +625,34 @@ def research_clock(
             if relative in {"today", "yesterday", "now"}:
                 day = local.date() - timedelta(days=int(relative == "yesterday"))
                 end = _local_end(day, local.tzinfo)
+                invalid_cutoff = False
             else:
                 span = _parse_date_span(value)
                 if span is not None:
                     end = _local_end(span[1], local.tzinfo)
+                    invalid_cutoff = False
+                else:
+                    invalid_cutoff = True
         except (ValueError, OverflowError):
-            continue
+            invalid_cutoff = True
+
+    # `as of` is recognized as temporal intent even when its value is not a
+    # supported date token, so preserve that limitation for the caller.
+    as_of_intents = list(re.finditer(r"\bas\s+of\s+\S+", text, re.IGNORECASE))
+    for intent in as_of_intents:
+        if not any(match.start() <= intent.start() < match.end() for match in cutoff_matches):
+            if not cutoff_matches or intent.end() > cutoff_matches[-1].end():
+                invalid_cutoff = True
 
     windows = _window_matches(text)
     comparison = _comparison_bounds(text, local.date(), local.tzinfo)
     # A correction replaces an earlier duration. Comparisons need both sides.
     relevant = windows if _COMPARISON.search(text) else windows[-1:]
-    unapplied_window = any(_window_count(item) is None for item in relevant)
+    unapplied_window = (
+        invalid_range
+        or invalid_cutoff
+        or any(_window_count(item) is None for item in relevant)
+    )
     calendar_period = _calendar_month_of_year(text)
     if valid_range:
         pass

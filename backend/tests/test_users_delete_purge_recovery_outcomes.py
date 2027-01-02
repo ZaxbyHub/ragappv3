@@ -405,20 +405,14 @@ def test_cancel_at_await_worker_commits_keeps_tombstones(tmp_path: Path) -> None
             )
             while not env.conn.after_delete_ran.is_set():
                 await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
-            task.cancel()
+            # Queue the cancellation before unblocking the transaction. Two
+            # independent timers could otherwise let the worker commit first.
+            assert task.cancel()
+            asyncio.get_running_loop().call_soon(release.set)
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-        async def runner() -> None:
-            task = asyncio.create_task(drive())
-            while not env.conn.after_delete_ran.is_set():
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
-            release.set()  # worker completes: transaction_context commits
-            await task
-
-        asyncio.run(runner())
+        asyncio.run(drive())
         assert not env.rows_survive(), "the detached worker committed the delete"
         assert not env.input_live(), (
             "tombstones of deleted rows must stay discarded for the reconcile"

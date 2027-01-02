@@ -22,7 +22,9 @@ _LONG_NUMBER_RE = re.compile(r"(?<!\w)\d(?:[\d-]{5,}\d)(?!\w)")
 _PRIVATE_IP_RE = re.compile(
     r"(?<![\w:.])(?P<ipv4>(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?![\w:.])"
     r"|(?<![\w:])\[(?P<bracketed_ipv6>[0-9A-Fa-f:.]+)\](?::\d+)?(?![\w])"
-    r"|(?<![\w:])(?P<ipv6>[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![\w:])"
+    r"|(?<![\w:])(?P<ipv6>[0-9A-Fa-f]{0,4}"
+    r"(?:(?::[0-9A-Fa-f]{0,4}){1,6}:(?:\d{1,3}\.){3}\d{1,3}"
+    r"|(?::[0-9A-Fa-f]{0,4}){2,7}))(?![\w:]|\.\d)"
 )
 _PRIVATE_HOST_RE = re.compile(
     r"(?i)(?<![\w.-])(?:localhost(?:\.localdomain)?|"
@@ -78,7 +80,8 @@ _CREDENTIAL_RE = re.compile(
     r"(?:\b(?:password\s+managers?|secret\s+rotation)\s*[:=-]\s*[A-Za-z0-9._~+/_-]+|"
     r"\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|"
     r"secret(?!\s+rotation\b|\s+service\b)|password(?!\s+managers?\b)|authorization)"
-    r"\s*(?:is\s+|[:=]\s*)?(?:bearer\s+)?[A-Za-z0-9._~+/_-]{4,}|"
+    r"(?:\s*(?:is\s+|[:=]\s*)(?:bearer\s+)?\S+|"
+    r"\s+(?:bearer\s+)?[A-Za-z0-9._~+/_-]+|[A-Za-z0-9._~+/_-]{4,})|"
     r"\bbearer\s+[A-Za-z0-9._~+/-]{16,}|"
     r"\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{6,})",
     re.IGNORECASE,
@@ -132,6 +135,14 @@ def _strip_private_ip(match: re.Match[str]) -> str:
 def _remove_number(match: re.Match[str]) -> str:
     """Keep valid public ISO days. Labelled identifiers are still screened."""
     raw = match.group()
+    # A public IPv4 address, including the dotted tail of IPv6, can look
+    # like a phone number. Private addresses were screened as a unit above.
+    if raw.count(".") == 3:
+        try:
+            if _is_public_address(ipaddress.IPv4Address(raw)):
+                return raw
+        except ValueError:
+            return " "
     if re.fullmatch(r"(?:19|20)\d\d-\d\d-\d\d", raw):
         try:
             datetime.fromisoformat(raw)

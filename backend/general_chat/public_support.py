@@ -95,7 +95,7 @@ async def check_public_support(
             pieces[position] = ""
             omitted += 1
             continue
-        narrative = without_inline_code(piece)
+        narrative = without_inline_code(piece, placeholder=" ")
         ids = sorted({int(match[1]) for match in _CITE.finditer(narrative)})
         if not ids:
             # A mixed response can also contain original writing, local facts

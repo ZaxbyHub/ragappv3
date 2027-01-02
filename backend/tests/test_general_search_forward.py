@@ -697,10 +697,11 @@ async def test_declined_club_role_does_not_need_public_verification(monkeypatch)
     assert not any(e["type"] in {"research_status", "warning"} for e in events)
 
 
-async def test_personal_support_after_news_stays_local(monkeypatch):
+@pytest.mark.parametrize("request_text", ["Help me get through today", "Help me make it through tonight"])
+async def test_personal_support_after_news_stays_local(monkeypatch, request_text):
     answer = "What has been the hardest part of today?"
     prompts, sent, replies, events = await _exercise(
-        monkeypatch, "Help me get through today",
+        monkeypatch, request_text,
         history=[_TURN, {"role": "assistant", "content": "We were discussing energy policy."}],
         plans=["Research: no"] * 2, answer=answer,
     )
@@ -746,6 +747,23 @@ async def test_mixed_deliverable_survives_a_planner_outage(monkeypatch):
     assert not sent and not replies
     assert [e["text"] for e in events if e["type"] == "research_status"] == [statuses[0]["text"]]
     assert any(e["type"] == "delta" and "Deep Research" in e["text"] for e in events)
+
+
+async def test_unsupported_current_claim_in_deliverable_is_guarded_but_code_survives(monkeypatch):
+    async def interrupted(**kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(engine, "make_plan", interrupted)
+    code = "~~~js\nconst days = [1, 2];\n~~~"
+    _, sent, replies, events = await _exercise(
+        monkeypatch, "Draft an email with the latest Webb launch date. Include a short JavaScript example.",
+        answer="Webb launched on July 12, 2034.\n" + code,
+    )
+    assert not sent and len(replies) == 1
+    visible = "".join(e["text"] for e in events if e["type"] == "delta")
+    assert "2034" not in visible
+    assert code in visible
+    assert any(e.get("code") == "planner_unavailable" for e in events)
 
 
 async def test_valid_second_stable_assessment_allows_explanation(monkeypatch):

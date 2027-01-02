@@ -42,12 +42,20 @@ _REGIONS = frozenset((
     "virgin islands (uk)|virgin islands (us)|wallis & futuna|western sahara|yemen|zambia|zimbabwe"
 ).split("|"))
 _LABEL = r"(?:(?:bilateral|diplomatic|international|foreign|trade) )?(?:relations|ties)"
+_REGION_PATTERN = "(?:" + "|".join(
+    re.escape(region)
+    for region in sorted(_REGIONS, key=lambda item: (-len(item), item))
+) + ")"
 _PAIR = re.compile(
-    # Match the shortest place that leaves a complete label. Otherwise the
-    # optional modifier in "Japan trade relations" becomes part of the place.
-    rf"(?P<left>.{{2,56}}?) {_LABEL} with (?P<right>.{{2,56}})"
-    rf"|{_LABEL} between (?P<first>.{{2,56}}) and (?P<second>.{{2,56}})"
-    rf"|(?P<a>.{{2,56}}?)(?: and | ?[-–—] ?)(?P<b>.{{2,56}}?) {_LABEL}"
+    # Match known names whole so an internal hyphen cannot split a region.
+    rf"(?:"
+    rf"(?:the )?(?P<left>{_REGION_PATTERN}) {_LABEL} with "
+    rf"(?:the )?(?P<right>{_REGION_PATTERN})"
+    rf"|{_LABEL} between (?:the )?(?P<first>{_REGION_PATTERN}) and "
+    rf"(?:the )?(?P<second>{_REGION_PATTERN})"
+    rf"|(?:the )?(?P<a>{_REGION_PATTERN})(?: and | ?[-–—] ?)"
+    rf"(?:the )?(?P<b>{_REGION_PATTERN}) {_LABEL}"
+    rf")(?:[.!?])?"
 )
 
 
@@ -59,7 +67,7 @@ _INSTITUTIONS = frozenset({"us", "uk", "eu", "un"})
 
 def public_pair_heading(normalized: str) -> bool:
     """Recognize two complete public place names, without retaining file text."""
-    match = _PAIR.fullmatch(normalized.strip(" #."))
+    match = _PAIR.fullmatch(normalized.strip(" #"))
     if match is None:
         return False
     left, right = (value for value in match.groups() if value is not None)

@@ -1216,7 +1216,7 @@ async def run_public_research(
             if cutoff and any(_after_cutoff(value, cutoff) for value in (page.published_at, page.updated_at)):
                 excluded = True
                 continue
-            if _after_cutoff(page.event_date, cutoff) and (since or (as_of is not None and not allow_scheduled)):
+            if _after_cutoff(page.event_date, cutoff) and (since is not None or not allow_scheduled):
                 # A future event is not evidence of an outcome in an earlier window.
                 excluded = True
                 continue
@@ -1234,8 +1234,17 @@ async def run_public_research(
         async with DonsetchMCPClient(
             donsetch_url, api_key=api_key, config_guard=config_guard
         ) as client:
-            initial = planned[:8] if deep else (planned if since else planned[:1])
+            initial = planned[:8] if deep else planned[:1]
+            if since is not None and not deep:
+                # Leave half of the bounded search calls available for checking
+                # each selected topic against the requested date interval.
+                initial = planned[: max(1, search_budget // 2)]
+            targeted_reserve = (
+                min(len(initial), search_budget - len(initial)) if since is not None else 0
+            )
             initial_reads = 18 if deep else min(read_budget, max(5, 2 * len(initial)))
+            if since is not None:
+                initial_reads = min(initial_reads, read_budget - targeted_reserve)
             async for event in round_trip(client, initial, initial_reads):
                 yield event
             if since is not None:
@@ -1243,13 +1252,34 @@ async def run_public_research(
                     if term not in covered:
                         targeted = _window_query(term, since, evidence_until)
                         followup_topics.setdefault(targeted, term)
-            if deep:
-                # Always give owner-approved terms priority over automatic refinements.
-                followups = [*planned[8:], *followup_topics, *_deep_followup_queries(initial, pages)]
+            if since is not None:
+                if deep:
+                    # Preserve the approved Deep terms ahead of generated work.
+                    followups = [*planned[len(initial) :], *followup_topics]
+                    followups.extend(_deep_followup_queries(initial, pages))
+                else:
+                    # Search every distinct topic before repeating one. When
+                    # the broad pass came up short, target the date interval
+                    # directly on the outstanding topics, then retry missing
+                    # first-pass topics with any budget that remains.
+                    retries = list(followup_topics)
+                    followups = []
+                    for topic in planned[len(initial) :]:
+                        term = _window_query(topic, since, evidence_until) if retries else topic
+                        # A suffix must never displace a distinguishing part
+                        # of a topic that has not yet been searched.
+                        if (not term.startswith(topic) or term in followup_topics
+                                or term.casefold() in searched or term in planned):
+                            term = topic
+                        followup_topics[term] = topic
+                        followups.append(term)
+                    followups.extend(retries)
                 async for event in round_trip(client, followups, read_budget):
                     yield event
-            elif since is not None:
-                async for event in round_trip(client, list(followup_topics), read_budget):
+            elif deep:
+                # Always give owner-approved terms priority over automatic refinements.
+                followups = [*planned[8:], *_deep_followup_queries(initial, pages)]
+                async for event in round_trip(client, followups, read_budget):
                     yield event
             else:
                 # Choose all follow-up facets once. The first five reads can

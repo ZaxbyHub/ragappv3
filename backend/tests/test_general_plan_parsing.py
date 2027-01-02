@@ -62,7 +62,9 @@ def test_embedded_plan_limit_frame_stays_distinct_from_failure_and_revocation():
         assert type(caught.value) is expected
 
 
-@pytest.mark.parametrize("query", ["[RFC 9110] HTTP semantics", "[C++] templates"])
+@pytest.mark.parametrize("query", [
+    "[RFC 9110] HTTP semantics", "[C++] templates", "[2024] election results", "[3D] printing techniques",
+])
 def test_public_subject_labels_are_not_json(query):
     from general_chat.conversation import TurnIntent
     from general_chat.planning import parse_proposal
@@ -72,7 +74,7 @@ def test_public_subject_labels_are_not_json(query):
     assert engine._safe_query(query, [], []) == query
 
 
-@pytest.mark.parametrize("raw", ['["unfinished"', '[true] research', '[{"topic": "tests"}'])
+@pytest.mark.parametrize("raw", ['["unfinished"', '[true] research', '[{"topic": "tests"}', '[2024]'])
 def test_malformed_array_cannot_turn_into_edited_lines(raw):
     from general_chat.conversation import TurnIntent
     from general_chat.planning import parse_proposal

@@ -399,8 +399,10 @@ class GeneralChatQualificationTests(unittest.TestCase):
         for raw in invalid_inputs:
             with self.subTest(raw=raw), self.assertRaises(
                 qualification.QualificationInputError
-            ):
+            ) as rejected:
                 qualification.parse_jsonl(raw)
+            self.assertNotIn("private_secret_token", str(rejected.exception))
+            self.assertNotIn("sample-value", str(rejected.exception))
 
     def test_jsonl_rejects_oversized_input_and_pair_order(self) -> None:
         with self.assertRaises(qualification.QualificationInputError) as context:

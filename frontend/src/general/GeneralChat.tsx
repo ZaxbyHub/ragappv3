@@ -245,6 +245,8 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [sessionExpired, setSessionExpired] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
   const sessionExpiredRef = useRef(false)
+  const activeClient = useRef(api)
+  useLayoutEffect(() => { activeClient.current = api }, [api])
   const streamController = useRef<AbortController | null>(null)
   const publicTurn = useRef<AbortController | null>(null)
   const threadCreation = useRef<Promise<string | null> | null>(null)
@@ -612,7 +614,13 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       setLoadingThread(true)
       const thread = temporary ? await api.createThread(undefined, { temporary: true })
         : projectId ? await api.createThread(undefined, { project_id: projectId }) : await api.createThread()
-      if (sessionExpiredRef.current || threadLoadSequence.current !== requestId) return
+      if (sessionExpiredRef.current || activeClient.current !== api) return
+      if (threadLoadSequence.current !== requestId) {
+        // The server saved this conversation, but the user is now reading
+        // another one. Keep it in history without changing that selection.
+        updateThreadList(thread)
+        return
+      }
       const selectedMode = modeRef.current === requestedMode
         ? prefersLocal(config) ? 'off' : normalizeMode(thread.mode)
         : modeRef.current
@@ -642,7 +650,11 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const creation = (async () => {
       try {
         const thread = projectId ? await api.createThread(undefined, { project_id: projectId }) : await api.createThread()
-        if (threadLoadSequence.current !== requestId || sessionExpiredRef.current) return null
+        if (sessionExpiredRef.current || activeClient.current !== api) return null
+        if (threadLoadSequence.current !== requestId) {
+          updateThreadList(thread)
+          return null
+        }
         const created = { ...thread, mode: modeRef.current }
         updateThreadList(created)
         setSelectedId(thread.id)
