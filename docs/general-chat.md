@@ -24,6 +24,18 @@ To mark a particular label as private, put it on its own line, for example `Priv
 
 If web research is unavailable, local chat remains usable. If chat itself is unavailable, retry after the service is restored. Sign out to revoke access. After expiry or revocation, reopen the workspace from Meridian.
 
+### When an answer stops
+
+General Chat warns you five minutes before your access expires. If Meridian rejects a request before accepting the question, you can edit the restored draft. If an accepted request fails, **Retry** sends the same question, model choice and research plan. It reuses the saved question. If the evidence or settings have changed, review them and start a new turn.
+
+When the model reaches its output limit, General Chat automatically asks it to continue. One answer can span up to four model responses within five minutes and 100,000 characters. **Stop** remains available throughout.
+
+If the model confirms a length stop and General Chat cannot start another segment within those limits, it saves only the text that passed its output checks and marks it **Incomplete**. A sourced answer needs at least one supported claim. General Chat omits unsupported claims and keeps code blocks alongside supported claims. Choose **Continue** on the latest eligible answer to resume with the saved evidence. Continuing makes no new web requests.
+
+Choosing **Stop**, losing access, hitting a limit mid-stream or encountering a provider error discards unfinished output. Restarting the service never resubmits an interrupted question automatically. In a saved conversation, the original request can be retried if it is still the latest question.
+
+If an incomplete answer used a draft selection, **Continue** needs the same project revision, lines and text. General Chat can reuse your selection while you stay in the conversation. After a reload, select the original text again in the project editor. General Chat checks that it matches without saving a copy of your unsaved selection.
+
 ### Save work or use a temporary chat
 
 New conversations are saved by default. Rename or pin a thread, branch an earlier exchange or export it from conversation options. Editing an older question starts a separate branch. **Start temporary chat** keeps messages and attachments in a session-specific memory database. It skips durable history and project linkage. End the chat explicitly to clear it immediately. A grant expiry, sign-out or service restart also ends access.
@@ -37,6 +49,8 @@ In the embedded deployment, use the sidebar or mobile menu. General Chat is omit
 Both standalone and embedded clients respect explicit no-search decisions. A blank Deep Research plan yields a local answer and a warning. A failed upload, plan or temporary network interruption leaves the session open for retry. Sign-out, revocation and confirmed authorization outages clear the view. A grant lasts up to 30 minutes and can outlive passive expiry of a Meridian session. Sign out explicitly on shared devices.
 
 ## Deploy on the existing site
+
+Run a single General Chat service worker for each chat data directory. The worker holds a SQLite lock in `general-chat/service-owner.sqlite3` while it is active. A second worker stops before restart recovery can change live requests. Stop the first worker before a restart or upgrade. The operating system releases its lock on exit, including after a crash. Leave the lock file in place.
 
 Use one overlay at a time. Keep the existing host, TLS, public listener, reverse proxy and deployment prefix. The existing-site overlay needs no `GENERAL_CHAT_ORIGIN`. Set the frontend base to the existing Meridian prefix as usual. Run the app and isolated services as Linux containers, one worker per service. Use disposable data and a separate Compose project for staging.
 
@@ -53,7 +67,7 @@ Meridian resolves each mode against current settings and sends only the supplied
 
 Embedded Auto answers that use structured public claims require the selected endpoint to accept the OpenAI-compatible `response_format` with type `json_schema`. Configuration readiness does not test this capability. Run a cited Auto question in each configured mode before enabling General Chat for users. If the endpoint rejects structured output, the sourced turn reports an error and does not retry as a free-form answer.
 
-Embedded Auto gives the local planner up to 2,048 tokens per decision. It can ask for one more decision if a plan is unusable or a changing public question warrants a second look. The second attempt starts from the user's request and scoped context. It cannot send terms from a declined plan. Deep Research planning starts with 600 tokens. Only when the provider reports a length limit with no visible Deep plan does Meridian retry once with up to 2,048 tokens, on the same model and within the original deadline. A partial plan never authorizes a search. Answers allow up to 8,192 tokens including reasoning, within the parent's five-minute inference deadline. Smaller token limits in Settings → Models always apply.
+Embedded Auto gives the local planner up to 2,048 tokens per decision. It can ask for one more decision if a plan is unusable or a changing public question warrants a second look. The second attempt starts from the user's request and scoped context. It cannot send terms from a declined plan. Deep Research planning starts with 600 tokens. Only when the provider reports a length limit with no visible Deep plan does Meridian retry once with up to 2,048 tokens, on the same model and within the original deadline. A partial plan never authorizes a search. For each answer segment, the embedded service requests up to 8,192 tokens including reasoning. Smaller limits in Settings → Models still apply. The standalone service requests up to 2,048 tokens per segment. Automatic continuation shares the original five-minute answer budget across all segments.
 
 For troubleshooting, the parent logs the operation, effective token budget, normalized finish reason, whether the provider supplied visible text and a status category. Inspect these fields before attributing an incomplete answer to token exhaustion. For a reasoning model that exhausts the planning budget, verify the model's reasoning controls in Settings. If necessary set a supported planner-only override on the parent with `GENERAL_CHAT_PLANNER_ENABLE_THINKING=false` or `GENERAL_CHAT_PLANNER_REASONING_EFFORT=none`. Check for a visible Auto query. Answer streaming retains the selected mode's reasoning controls.
 

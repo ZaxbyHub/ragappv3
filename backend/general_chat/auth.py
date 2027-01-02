@@ -15,13 +15,29 @@ class AuthorizationUnavailable(HTTPException):
         super().__init__(503, "Sign-in unavailable")
 
 
+class _TimedGrant(list):
+    """Keep the legacy list contract for existing grant consumers."""
+
+    def __init__(self, row: list, remaining: int):
+        super().__init__(row)
+        self.remaining = remaining
+
+
 def read_grant(digest: bytes):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(2)
         client.connect(str(settings.grant_dir / "grants.sock"))
         client.sendall(digest)
         with client.makefile("rb") as reader:
-            return json.loads(reader.readline(1024))
+            row = json.loads(reader.readline(1024))
+            if not isinstance(row, list):
+                return row
+            lifetime = reader.readline(16)
+            if not lifetime:
+                return row  # A previous-version broker closes after the first line.
+            if not re.fullmatch(rb"[0-9]{1,4}\n", lifetime) or int(lifetime) > 1800:
+                raise ValueError("Invalid grant lifetime")
+            return _TimedGrant(row, int(lifetime))
 
 
 def current_user(request: Request) -> str:
@@ -58,4 +74,6 @@ def current_user(request: Request) -> str:
         raise HTTPException(503, "Research endpoint unavailable")
     request.state.donsetch_url = endpoint
     request.state.grant_digest = digest.hex()
+    if isinstance(row, _TimedGrant):
+        request.state.grant_remaining = row.remaining
     return subject

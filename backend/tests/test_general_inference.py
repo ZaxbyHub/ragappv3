@@ -150,6 +150,33 @@ def test_answer_filters_reasoning_and_clamps_budget(monkeypatch, configured, exp
     assert seen == {"max_tokens": expected, "temperature": 0.2, "closed": True}
 
 
+@pytest.mark.parametrize("reason,content,expected", [
+    ("length", "partial", [{"text": "partial"}, {"finish_reason": "length"}]),
+    ("length", "", [{"error": "unavailable"}]),
+    ("content_filter", "partial", [{"text": "partial"}, {"error": "unavailable"}]),
+    ("tool_calls", "partial", [{"text": "partial"}, {"error": "unavailable"}]),
+])
+def test_answer_terminal_frames(monkeypatch, reason, content, expected):
+    class Client:
+        last_metrics = {"finish_reason": reason}
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def chat_completion_stream(self, messages, **kwargs):
+            if content:
+                yield content
+
+    monkeypatch.setattr(inference, "_peer_allowed", lambda _: True)
+    monkeypatch.setattr(inference, "_models", lambda: ["Thinking"])
+    monkeypatch.setattr(inference, "resolve_grant", lambda _: ("1", "endpoint"))
+    monkeypatch.setattr(inference, "create_thinking_client", Client)
+    assert asyncio.run(invoke(request())) == expected
+
+
 @pytest.mark.parametrize("configured, expected", [(100, 100), (32768, 8192)])
 @pytest.mark.parametrize(
     "op, expected_format",

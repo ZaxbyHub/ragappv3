@@ -42,6 +42,88 @@ async def test_uncited_prose_is_distinguished_from_verified_text_and_code():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["yes", "no", "unclear"])
+async def test_researched_backstop_needs_checked_prose_and_preserves_literal_bytes(verdict):
+    claim = "The board proposed new rules [1].\n"
+    code = "~~~text\r\n  data[1] = 'example'  \r\n~~~\r\n"
+
+    async def check(messages):
+        payload = json.loads(messages[-1]["content"])
+        assert len(payload["claims"]) == 1
+        assert "data[1]" not in str(payload)
+        return json.dumps([verdict])
+
+    result = await check_public_support(
+        claim + "The draft is now law.\n" + code + "Another unfinished claim",
+        SOURCES, complete=check, cutoff=CUTOFF, freshness_required=True,
+        require_supported_prose=True,
+    )
+    assert result.omitted >= 2 and not result.uncited_prose
+    if verdict == "yes":
+        assert result.text.startswith(claim)
+        assert result.text.endswith(code)
+        assert "now law" not in result.text and "unfinished" not in result.text
+    else:
+        assert not result.text
+
+
+@pytest.mark.asyncio
+async def test_researched_backstop_accepts_an_exact_passage_but_not_a_header_alone():
+    async def forbidden(_messages):
+        raise AssertionError("no claim needs model review")
+
+    for cited in ("", "The board proposed a change to the rules [1]."):
+        result = await check_public_support(
+            "# The rules changed\n" + cited, SOURCES, complete=forbidden,
+            cutoff=CUTOFF, freshness_required=False, require_supported_prose=True,
+        )
+        assert result.text == cited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+async def test_researched_backstop_never_publishes_an_unverified_survivor(monkeypatch, supported):
+    events = []
+
+    async def research(**_kwargs):
+        i, page = SOURCES[0]
+        yield {"type": "source", "id": i, "url": page.url, "title": page.title, "_page": page}
+
+    async def interrupted(**_kwargs):
+        yield "The board proposed new rules [1].\n"
+        yield "The rules are now in force.\n"
+        yield "~~~example\nvalues[1] = 2\n~~~\n"
+        raise engine._AnswerIncomplete
+
+    async def verify(**kwargs):
+        assert kwargs["verify"]
+        return '["yes"]' if supported else '["no"]'
+
+    monkeypatch.setattr(engine, "embedded", lambda: True)
+    monkeypatch.setattr(engine, "_continued_answer", interrupted)
+    monkeypatch.setattr(engine, "_complete_once", verify)
+    monkeypatch.setattr(engine, "run_public_research", research)
+
+    async def consume():
+        async for event in engine.run_turn(
+            message="Write a program using the latest public rules.", mode="auto", model="Instant",
+            files=[], history=[], model_url="", grant_digest="a" * 64, donsetch_url="http://worker.invalid",
+            plan="Research: yes\n- official rules",
+        ):
+            events.append(event)
+
+    if supported:
+        await consume()
+        text = "".join(e["text"] for e in events if e["type"] == "delta")
+        assert "proposed new rules" in text and "now in force" not in text
+        assert events[-1] == {"type": "incomplete", "reason": "length"}
+    else:
+        with pytest.raises(ValueError, match="could not complete"):
+            await consume()
+        assert not any(e["type"] in {"delta", "incomplete"} for e in events)
+
+
+@pytest.mark.asyncio
 async def test_partial_support_uses_only_referenced_sources_and_rechecks_only_uncertain_claims():
     batches = []
 

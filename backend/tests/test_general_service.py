@@ -97,7 +97,45 @@ async def test_cancel_during_response_start_joins_producer_before_first_iteratio
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal", ["done", "error"])
+@pytest.mark.parametrize("terminal", ["done", "error", "incomplete"])
+async def test_accepted_terminal_frame_does_not_get_a_second_outcome(monkeypatch, terminal):
+    from threading import Event
+
+    from general_chat import auth, boundary
+
+    delivered = Event()
+    sent = []
+
+    def check(_request):
+        if delivered.is_set():
+            raise auth.AuthorizationUnavailable()
+        return "alice"
+
+    async def send(message):
+        if message.get("body"):
+            sent.append(json.loads(message["body"]))
+            delivered.set()
+
+    async def stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"application/x-ndjson")]})
+        record = (json.dumps({"type": terminal}) + "\n").encode()
+        await send({"type": "http.response.body", "body": record, "more_body": True})
+        # Exercise teardown after the transport has accepted the terminal record.
+        scope["state"]["donsetch_url"] = ""
+        await asyncio.sleep(0.04)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    monkeypatch.setattr(boundary, "current_user", check)
+    monkeypatch.setattr(boundary, "GRANT_AUTH_POLL_SECONDS", 0.001)
+    scope = {"type": "http", "method": "POST", "path": "/turn", "state": {},
+             "headers": [(b"content-length", b"1")]}
+    await asyncio.wait_for(boundary.ChatBoundary(stream)(scope, None, send), 5)
+    assert sent == [{"type": terminal}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["done", "error", "incomplete"])
 async def test_auth_outage_during_blocked_terminal_send(monkeypatch, terminal):
     from threading import Event
 
@@ -319,6 +357,266 @@ def test_interrupted_answer_is_not_saved_as_complete(service, monkeypatch):
     assert [json.loads(line)["type"] for line in response.text.splitlines()] == ["delta", "error"]
     assert "private provider" not in response.text
     assert [row["role"] for row in client.get(url).json()["messages"]] == ["user"]
+
+
+def test_retry_does_not_duplicate_the_question(service, monkeypatch):
+    client, user, main, _, _ = service
+    thread_id = client.post("/api/general/threads").json()["id"]
+    calls = 0
+
+    async def fail_then_recover(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {"type": "delta", "text": "partial"}
+            yield {"type": "error", "text": "private provider details"}
+            return
+        yield {"type": "delta", "text": "Recovered answer."}
+
+    monkeypatch.setattr(main, "run_turn", fail_then_recover)
+    body = {
+        "message": "Explain the result",
+        "model": "test-model",
+        "mode": "off",
+        "request_key": "retry-test-key-1234567890",
+    }
+    path = f"/api/general/threads/{thread_id}/turn"
+    failed = client.post(path, json=body)
+    assert [json.loads(line)["type"] for line in failed.text.splitlines()] == ["delta", "error"]
+    messages = client.get(f"/api/general/threads/{thread_id}").json()["messages"]
+    assert [message["role"] for message in messages] == ["user"]
+    detail_url = f"/api/general/threads/{thread_id}"
+    headers = {"X-General-Reconcile": body["request_key"]}
+    assert "reconciled_turn" not in client.get(detail_url).json()
+    assert "reconciled_turn" not in client.get(detail_url, headers={"X-General-Reconcile": "other"}).json()
+    pending = client.get(detail_url, headers=headers).json()
+    assert pending["reconciled_turn"] == {"prompt": messages[0]["id"], "answer": None}
+    assert body["request_key"] not in json.dumps(pending)
+    assert client.post(path, json={**body, "mode": "auto"}).status_code == 409
+    user["id"] = "bob"
+    assert client.get(detail_url, headers=headers).status_code == 404
+    assert client.post(path, json=body).status_code == 404
+    user["id"] = "alice"
+
+    retried = client.post(path, json=body)
+    assert [json.loads(line)["type"] for line in retried.text.splitlines()] == ["delta", "done"]
+    messages = client.get(f"/api/general/threads/{thread_id}").json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[0]["content"] == body["message"]
+    assert messages[1]["content"] == "Recovered answer."
+    assert client.get(detail_url, headers=headers).json()["reconciled_turn"] == {
+        "prompt": messages[0]["id"], "answer": messages[1]["id"],
+    }
+    assert calls == 2
+
+
+def test_length_limited_answer_is_persisted_as_incomplete(service, monkeypatch):
+    client, _, main, _, _ = service
+    thread_id = client.post("/api/general/threads").json()["id"]
+
+    async def length_limited(**kwargs):
+        yield {"type": "delta", "text": "Verified answer. You can continue it in a new turn."}
+        yield {"type": "incomplete", "reason": "length"}
+
+    monkeypatch.setattr(main, "run_turn", length_limited)
+    path = f"/api/general/threads/{thread_id}"
+    response = client.post(
+        path + "/turn",
+        json={"message": "Explain the result", "model": "test-model", "mode": "off",
+              "request_key": "incomplete-test-key-1234567890"},
+    )
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert [event["type"] for event in events] == ["delta", "incomplete"]
+    assert events[-1] == {"type": "incomplete", "reason": "length",
+                          "turn_id": "incomplete-test-key-1234567890", "seq": 2}
+    messages = client.get(path).json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[1]["incomplete"] is True
+    assert messages[1]["continue_available"] is True
+    assert messages[1]["content"] == "Verified answer. You can continue it in a new turn."
+    assert "warnings" not in messages[1]
+    # Before the incomplete column, saved history rendered only legacy
+    # feedback. The fallback must be visible without changing the answer.
+    with main._store()._connection() as conn:
+        row = conn.execute(
+            "SELECT research_feedback_json FROM messages WHERE thread_id=? AND role='assistant'",
+            (thread_id,),
+        ).fetchone()
+    assert json.loads(row[0])["warnings"] == [
+        "This answer is incomplete because it reached a response limit.",
+    ]
+
+
+def test_incomplete_auto_answer_keeps_its_research_feedback_on_replay_and_branch(service, monkeypatch):
+    client, _, main, _, _ = service
+    thread_id = client.post("/api/general/threads").json()["id"]
+    path = f"/api/general/threads/{thread_id}"
+    calls = 0
+    status = {
+        "type": "research_status", "code": "unavailable",
+        "text": "A public source was unavailable.", "retryable": True,
+    }
+
+    async def limited(**kwargs):
+        nonlocal calls
+        calls += 1
+        yield status
+        yield {"type": "warning", "text": "One source could not be read."}
+        yield {"type": "delta", "text": "Here is the verified first part."}
+        yield {"type": "incomplete", "reason": "length"}
+
+    monkeypatch.setattr(main, "run_turn", limited)
+    body = {
+        "message": "Check the latest documentation and explain the steps.",
+        "mode": "auto", "model": "test-model", "request_key": "resume-saved-auto-123456789",
+    }
+    first = client.post(path + "/turn", json=body)
+    events = [json.loads(line) for line in first.text.splitlines()]
+    assert [event["type"] for event in events] == ["research_status", "warning", "delta", "incomplete"]
+    replay = client.post(path + "/turn", json={**body, "after_event": 1})
+    assert [json.loads(line) for line in replay.text.splitlines()] == events[1:]
+    assert calls == 1
+    messages = client.get(path).json()["messages"]
+    assert len(messages) == 2
+    assert messages[1]["continue_available"] is True
+
+    branch = main._store().branch_thread("alice", thread_id)
+    copied = client.get("/api/general/threads/" + branch["id"]).json()["messages"]
+    for answer in (messages[1], copied[1]):
+        assert answer["incomplete"] is True
+        assert answer["research_status"] == status
+        assert answer["warnings"] == ["One source could not be read."]
+    # A copy has no authority to resume the original request.
+    assert copied[1]["continue_available"] is False
+
+    # A branch made by a previous reader can retain the warnings without
+    # knowing about the column. It must still identify the unfinished answer.
+    with main._store()._connection() as conn:
+        conn.execute("UPDATE messages SET incomplete=0 WHERE thread_id=?", (branch["id"],))
+    legacy = client.get("/api/general/threads/" + branch["id"]).json()["messages"][1]
+    assert legacy["warnings"] == [
+        "This answer is incomplete because it reached a response limit.",
+        "One source could not be read.",
+    ]
+    assert not legacy.get("continue_available")
+
+
+def test_continue_rechecks_an_unsaved_project_selection_without_storing_it(service, monkeypatch):
+    client, user, main, _, _ = service
+    project = client.post("/api/general/projects", json={"name": "Workshop"}).json()
+    thread = client.post("/api/general/threads", json={"project_id": project["id"]}).json()
+    path = f"/api/general/threads/{thread['id']}"
+    selection = {"path": "draft.rs", "startLine": 2, "endLine": 2, "text": "let draft_only_marker = 7;"}
+    seen = []
+
+    async def answer(**kwargs):
+        seen.append(kwargs)
+        yield {"type": "delta", "text": "Verified part."}
+        if len(seen) == 1:
+            yield {"type": "incomplete", "reason": "length"}
+
+    monkeypatch.setattr(main, "run_turn", answer)
+    first = client.post(path + "/turn", json={
+        "mode": "off", "model": "test-model", "message": "Review my selection.",
+        "project_revision": project["head"], "selection": selection, "request_key": "draft-initial-123456789",
+    })
+    assert [json.loads(line)["type"] for line in first.text.splitlines()] == ["delta", "incomplete"]
+    detail = client.get(path).json()
+    source = detail["messages"][-1]
+    assert source["continue_available"] and source["continue_requires_selection"]
+    assert "draft_only_marker" not in json.dumps(detail)
+    with main._store()._connection() as conn:
+        fields = conn.execute("SELECT scope_json FROM gc_turns WHERE thread_id = ?", (thread["id"],)).fetchone()
+    assert json.loads(fields[0])["has_selection"] is True
+    assert "draft_only_marker" not in fields[0] and "draft.rs" not in fields[0]
+
+    resume = {
+        "message": "Continue the interrupted answer.", "continue_from": source["id"],
+        "request_key": "draft-resume-123456789",
+    }
+    # A live turn can hold the original key after a transport interruption.
+    # This is the only conflict for which the client must preserve that retry.
+    key = ("alice", thread["id"])
+    with monkeypatch.context() as active:
+        active.setattr(main, "_active_turns", {key: main._TurnSession(public=False, project_id=project["id"])})
+        busy = client.post(path + "/turn", json={**resume, "selection": selection})
+        assert busy.status_code == 409
+        assert busy.json() == {"detail": {"code": "turn_active"}}
+        active.setattr(main, "_deleting", {key})
+        deleting = client.post(path + "/turn", json={**resume, "selection": selection})
+        assert deleting.status_code == 409
+        assert deleting.json() != busy.json()
+    stale = client.post(path + "/turn", json=resume)
+    assert stale.status_code == 409
+    assert stale.json() != busy.json()
+    for mismatch in ({"text": "other"}, {"path": "other.rs"}, {"startLine": 1}):
+        changed = {**resume, "selection": {**selection, **mismatch}}
+        assert client.post(path + "/turn", json=changed).status_code == 409
+    user["id"] = "bob"
+    assert client.post(path + "/turn", json={**resume, "selection": selection}).status_code == 404
+    user["id"] = "alice"
+    assert len(seen) == 1
+    assert client.get(path).json()["messages"] == detail["messages"]
+
+    continued = client.post(path + "/turn", json={**resume, "selection": selection})
+    assert [json.loads(line)["type"] for line in continued.text.splitlines()] == ["delta", "done"]
+    assert len(seen) == 2
+    assert seen[1]["files"] == seen[0]["files"]
+    assert seen[1]["files"][-1]["text"] == selection["text"]
+    assert seen[1]["continuing"] is True and seen[1]["mode"] == "off"
+    messages = client.get(path).json()["messages"]
+    assert len(messages) == 4 and not messages[1]["continue_available"]
+    assert "draft_only_marker" not in json.dumps(messages)
+
+
+def test_manual_continue_uses_saved_incomplete_answer_scope(service, monkeypatch):
+    client, _, main, _, _ = service
+    thread_id = client.post("/api/general/threads").json()["id"]
+    calls = 0
+
+    async def first_then_continue(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {"type": "delta", "text": "Verified first part. You can continue it in a new turn."}
+            yield {"type": "incomplete", "reason": "length"}
+            return
+        assert kwargs["mode"] == "off"
+        assert kwargs["continuing"] is True
+        assert kwargs["message"] == "Continue the interrupted answer."
+        assert kwargs["history"][-1]["incomplete"] is True
+        yield {"type": "delta", "text": "Verified continuation."}
+
+    monkeypatch.setattr(main, "run_turn", first_then_continue)
+    path = f"/api/general/threads/{thread_id}"
+    initial = client.post(
+        path + "/turn",
+        json={"message": "Explain the result", "model": "test-model", "mode": "off",
+              "request_key": "continue-source-key-123456"},
+    )
+    assert initial.status_code == 200
+    source = client.get(path).json()["messages"][1]
+    assert source["continue_available"] is True
+
+    injected = client.post(path + "/turn", json={
+        "message": "Continue the interrupted answer.", "continue_from": source["id"],
+        "request_key": "continue-injected-123456",
+        "selection": {"path": "draft.rs", "startLine": 1, "endLine": 1, "text": "unrelated"},
+    })
+    assert injected.status_code == 409
+    assert calls == 1
+    continued = client.post(
+        path + "/turn",
+        json={"message": "Continue the interrupted answer.", "mode": "off",
+              "continue_from": source["id"], "request_key": "continue-child-key-123456"},
+    )
+    assert continued.status_code == 200
+    assert [json.loads(line)["type"] for line in continued.text.splitlines()] == ["delta", "done"]
+    messages = client.get(path).json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant"]
+    assert messages[1]["continue_available"] is False
+    assert messages[-1]["content"] == "Verified continuation."
+    assert calls == 2
 
 
 @pytest.mark.parametrize("name,content,status", [

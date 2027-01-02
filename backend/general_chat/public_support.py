@@ -73,7 +73,7 @@ def _pieces(text: str):
 async def check_public_support(
     text: str, sources: list[tuple[int, FetchedPage]], *,
     complete: Callable[[list[dict[str, str]]], Awaitable[str]],
-    cutoff: str, freshness_required: bool,
+    cutoff: str, freshness_required: bool, require_supported_prose: bool = False,
 ) -> ReviewResult:
     """Review a bounded batch on the same local model after writer admission ends."""
     if len(text) > MAX_REVIEW_CHARS:
@@ -84,6 +84,7 @@ async def check_public_support(
     claim_chars = 0
     candidates: list[tuple[int, str, list[int]]] = []
     omitted = 0
+    supported = 0
     uncited_prose = False
     for piece, prose in _pieces(text):
         position = len(pieces)
@@ -98,6 +99,12 @@ async def check_public_support(
         narrative = without_inline_code(piece, placeholder=" ")
         ids = sorted({int(match[1]) for match in _CITE.finditer(narrative)})
         if not ids:
+            # At a length stop a sentence may have been cut before its
+            # citation. Never save an uncited assertion as a checked one.
+            if require_supported_prose and narrative.strip():
+                pieces[position] = "\n" if piece.endswith("\n") else ""
+                omitted += 1
+                continue
             # A mixed response can also contain original writing, local facts
             # or explanations. Preserve them without implying source review.
             visible = narrative.lstrip()
@@ -112,6 +119,7 @@ async def check_public_support(
         # Only an entire verbatim passage avoids another inference. A matching
         # substring could omit a negation, condition, or the subject of a verb.
         if not freshness_required and all(_literal(statement) == _literal(by_id[i].text) for i in ids):
+            supported += 1
             continue
         if len(candidates) >= _MAX_UNITS or claim_chars + len(statement) > _MAX_CLAIM_CHARS:
             pieces[position] = ""
@@ -152,13 +160,19 @@ async def check_public_support(
             results = ["unclear"] * len(pending)
         retry = []
         for item, verdict in zip(pending, results, strict=True):
-            if verdict == "unclear" and not attempt:
+            if verdict == "yes":
+                supported += 1
+            elif verdict == "unclear" and not attempt:
                 retry.append(item)
-            elif verdict != "yes":
+            else:
                 position = item[0]
                 pieces[position] = "\n" if pieces[position].endswith("\n") else ""
                 omitted += 1
         pending = retry
+    if require_supported_prose and not supported:
+        # Literal code is not evidence. It can accompany a checked partial
+        # answer but cannot turn an entirely rejected draft into one.
+        return ReviewResult("", omitted, unavailable)
     # Remove whitespace dangling from omitted claims only in prose. Fenced
     # and indented literals keep all bytes, including their line endings.
     if omitted:

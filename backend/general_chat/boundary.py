@@ -47,7 +47,9 @@ class ChatBoundary:
                 if access_error or (body and not await recheck_access()):
                     raise asyncio.CancelledError
                 # The turn producer sends one complete NDJSON record per body.
-                terminal = not message.get("more_body") or (body and json.loads(body)["type"] in ("done", "error"))
+                terminal = not message.get("more_body") or (
+                    body and json.loads(body)["type"] in ("done", "error", "incomplete")
+                )
             await send(message)
             # A blocked send can be interrupted by the grant watcher. Commit
             # the transition only after the transport accepts the frame.

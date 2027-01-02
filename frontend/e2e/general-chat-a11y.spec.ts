@@ -124,6 +124,118 @@ async function stubEmbeddedChat(
 }
 
 test.describe("embedded General Chat shell", () => {
+  test("mobile keyboard retry keeps the original turn and draft", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await stubEmbeddedChat(page);
+    const bodies: string[] = [];
+    await page.route("**/api/general/threads/sample/turn", async (route) => {
+      const body = route.request().postData() ?? "";
+      bodies.push(body);
+      if (bodies.length === 1) {
+        await route.abort("connectionreset");
+        return;
+      }
+      const { request_key: turn_id } = JSON.parse(body);
+      const events = [
+        { type: "delta", turn_id, seq: 1, text: "Recovered response" },
+        { type: "done", turn_id, seq: 2 },
+      ];
+      await route.fulfill({
+        contentType: "application/x-ndjson",
+        body: events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      });
+    });
+    await loginMeridian(page);
+    await page.goto(`${site}/general-chat`);
+    const composer = page.getByLabel("Message General Chat");
+    const draft = "Keep this request on retry";
+    await composer.fill(draft);
+    await composer.press("Enter");
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    await expect(retry).toBeEnabled();
+    await expect(composer).toHaveValue(draft);
+    expect(bodies).toHaveLength(1);
+    await retry.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Recovered response", { exact: true })).toBeVisible();
+    await expect(composer).toHaveValue("");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toBe(bodies[0]);
+    expect(JSON.parse(bodies[0])).toMatchObject({ request_key: expect.any(String), message: draft, mode: "off" });
+    expect(JSON.parse(bodies[0]).request_key).toBeTruthy();
+    await expect(page.getByText(draft, { exact: true })).toHaveCount(1);
+  });
+
+  test("Continue after reload binds only the saved answer and a fresh key", async ({ page }) => {
+    await stubEmbeddedChat(page, { webAvailable: true });
+    const turns: Record<string, unknown>[] = [];
+    let savedMessages: Record<string, unknown>[] = [];
+    const planRequests: string[] = [];
+    page.on("request", (request) => {
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.endsWith("/api/general/threads/sample/plan")) planRequests.push(pathname);
+    });
+    await page.route("**/api/general/threads/sample", (route) => route.fulfill({
+      json: {
+        id: "sample", title: "Synthetic conversation", mode: "auto", updated_at: 1700000000,
+        files: [], messages: savedMessages,
+      },
+    }));
+    const question = "Keep this answer going";
+    await page.route("**/api/general/threads/sample/turn", async (route) => {
+      const input = route.request().postDataJSON();
+      turns.push(input);
+      const turn_id = input.request_key;
+      const partial = turns.length === 1;
+      const events = partial
+        ? [
+            { type: "delta", turn_id, seq: 1, text: "Partial answer" },
+            { type: "incomplete", turn_id, seq: 2, reason: "length", message_id: 42 },
+          ]
+        : [
+            { type: "delta", turn_id, seq: 1, text: "Completed answer" },
+            { type: "done", turn_id, seq: 2 },
+          ];
+      if (partial) {
+        savedMessages = [
+          { id: 41, role: "user", content: question, sources: [], queries: [] },
+          {
+            id: 42, role: "assistant", content: "Partial answer", incomplete: true,
+            continue_available: true, continue_requires_selection: false, sources: [], queries: [],
+          },
+        ];
+      }
+      await route.fulfill({
+        contentType: "application/x-ndjson",
+        body: events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      });
+    });
+    await loginMeridian(page);
+    await page.goto(`${site}/general-chat`);
+    const composer = page.getByLabel("Message General Chat");
+    await composer.fill(question);
+    await composer.press("Enter");
+    const resume = page.getByRole("button", { name: "Continue", exact: true });
+    await expect(resume).toBeEnabled();
+    await page.reload();
+    await expect(page.getByText("Partial answer", { exact: true })).toBeVisible();
+    await expect(page.getByText(/incomplete because it reached a response limit/)).toBeVisible();
+    await expect(resume).toBeEnabled();
+    expect(turns).toHaveLength(1);
+    await composer.fill("An unrelated unsent draft");
+    await resume.click();
+    await expect(page.getByText("Completed answer", { exact: true })).toBeVisible();
+    await expect(composer).toHaveValue("An unrelated unsent draft");
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toMatchObject({ message: question, mode: "auto", request_key: expect.any(String) });
+    expect(turns[1]).toEqual({
+      continue_from: 42, message: "Continue the interrupted answer.", request_key: expect.any(String),
+    });
+    expect(turns[1].request_key).toBeTruthy();
+    expect(turns[1].request_key).not.toBe(turns[0].request_key);
+    expect(planRequests).toEqual([]);
+  });
+
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
     test(`sidebar navigation and history at ${viewport.width}px`, async ({ page }) => {
       await page.setViewportSize(viewport);

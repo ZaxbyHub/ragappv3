@@ -30,9 +30,13 @@ def request_store(request: Request) -> GeneralStore:
     return store
 
 
-async def reauthorize(request: Request, owner: str) -> None:
-    if await asyncio.to_thread(current_user, request) != owner:
+def reauthorize_sync(request: Request, owner: str) -> None:
+    if current_user(request) != owner:
         raise HTTPException(401, "Reopen General Chat from Meridian")
+
+
+async def reauthorize(request: Request, owner: str) -> None:
+    await asyncio.to_thread(reauthorize_sync, request, owner)
 
 
 def attach_project(

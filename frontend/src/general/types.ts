@@ -5,6 +5,7 @@ export type GeneralMode = 'auto' | 'off' | 'deep'
 export interface GeneralConfig {
   models: string[]
   web_available: boolean
+  grant_expires_in_seconds?: number
   preference_key?: string
   web_off?: boolean
   limits?: GeneralChatQuotas & WorkspaceQuotas
@@ -99,6 +100,9 @@ export interface GeneralMessage {
   segments?: GeneralSegmentIndex
   research_status?: GeneralResearchStatus
   warnings?: string[]
+  incomplete?: boolean
+  continue_available?: boolean
+  continue_requires_selection?: boolean
 }
 
 export interface GeneralFile {
@@ -107,6 +111,7 @@ export interface GeneralFile {
 }
 
 export interface GeneralThreadDetails extends GeneralThread {
+  reconciled_turn?: { prompt: number; answer: number | null }
   messages: GeneralMessage[]
   files: GeneralFile[]
 }
@@ -130,6 +135,7 @@ export type GeneralTurnEvent = ({ seq?: number; turn_id?: string } & (
   | GeneralResearchStatus
   | { type: 'delta'; text: string }
   | { type: 'error'; text: string; code?: 'access_revoked' | 'authorization_unavailable' }
+  | { type: 'incomplete'; reason: 'length'; message_id?: number }
   | { type: 'done'; segments?: GeneralSegmentIndex }
 ))
 
@@ -158,6 +164,7 @@ export interface ChatTurn extends ChatContext {
   mode: GeneralMode
   plan?: string
   request_key?: string
+  continue_from?: number
   after_event?: number
 }
 
@@ -168,7 +175,7 @@ export interface GeneralChatClient {
   getConfig(signal?: AbortSignal): Promise<GeneralConfig>
   listThreads(signal?: AbortSignal): Promise<GeneralThread[]>
   createThread(signal?: AbortSignal, options?: ThreadOptions): Promise<GeneralThread>
-  getThread(id: string, signal?: AbortSignal): Promise<GeneralThreadDetails>
+  getThread(id: string, signal?: AbortSignal, reconcileKey?: string): Promise<GeneralThreadDetails>
   deleteThread(id: string, signal?: AbortSignal): Promise<void>
   setMode?(id: string, mode: GeneralMode): Promise<{ mode: GeneralMode }>
   uploadFile(id: string, file: File): Promise<GeneralFile>

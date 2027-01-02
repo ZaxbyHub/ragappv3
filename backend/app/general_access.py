@@ -201,14 +201,23 @@ def revoke(user_id: int | None = None) -> None:
 
 
 def resolve_grant(digest: bytes) -> tuple[str, str] | tuple[str, str, str, int] | None:
+    return _grant_snapshot(digest)[0]
+
+
+def _grant_snapshot(
+    digest: bytes,
+) -> tuple[tuple[str, str] | tuple[str, str, str, int] | None, int]:
+    """Read identity and remaining lifetime together, without renewing the grant."""
     with _lock:
         grant = _grants.get(digest)
-        if grant and grant.user_id not in _paused_users and grant.expiry > time.monotonic():
+        now = time.monotonic()
+        if grant and grant.user_id not in _paused_users and grant.expiry > now:
             identity = grant.identity
+            remaining = int(grant.expiry - now)
             if identity.legacy_since is not None:
-                return identity.owner, grant.endpoint, str(grant.user_id), identity.legacy_since
-            return identity.owner, grant.endpoint
-        return None
+                return (identity.owner, grant.endpoint, str(grant.user_id), identity.legacy_since), remaining
+            return (identity.owner, grant.endpoint), remaining
+        return None, 0
 
 
 async def _lookup(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -216,7 +225,10 @@ async def _lookup(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     try:
         async with asyncio.timeout(2):
             digest = await reader.readexactly(32)
-            writer.write(json.dumps(resolve_grant(digest)).encode() + b"\n")
+            # Older clients read exactly one line. The optional second line is
+            # informational and cannot extend or authorize a session.
+            row, remaining = _grant_snapshot(digest)
+            writer.write(json.dumps(row).encode() + b"\n" + str(remaining).encode("ascii") + b"\n")
             await writer.drain()
     except (TimeoutError, asyncio.IncompleteReadError, ConnectionError):
         return

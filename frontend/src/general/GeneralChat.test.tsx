@@ -8,6 +8,27 @@ function makeThread(id = 'thread-1'): GeneralThread {
   return { id, title: 'New conversation', mode: 'auto', updated_at: 1_800_000_000 }
 }
 
+function makeWorkspace(withProject = false): NonNullable<GeneralChatClient['workspace']> {
+  const projectSnapshot = {
+    project_id: 'project', revision_id: 'revision', parent: null, head: 'revision', manifest_digest: 'digest',
+    instructions: '', selected_paths: [],
+    files: [{ path: 'notes.txt', media_type: 'text/plain', size: 14, sha256: 'content', content_base64: 'b3JpZ2luYWwgcmFuZ2U=' }],
+  }
+  const request = vi.fn().mockImplementation(async (path: string) => {
+    if (path === '/projects') return withProject ? [{ id: 'project', name: 'Linked project', head: 'revision' }] : []
+    if (path === '/projects/project') return projectSnapshot
+    if (path === '/projects/project/revisions') return []
+    if (path === '/projects/project/runs') return []
+    if (path === '/preferences') return {}
+    if (path === '/tools') return {
+      documents: [], vision: false, ocr: false, image: false, transcription: false, speech: false,
+      video: false, execution: [],
+    }
+    throw new Error(`Unexpected workspace request ${path}`)
+  })
+  return { request, download: vi.fn() }
+}
+
 function makeClient(overrides: Partial<GeneralChatClient> = {}): GeneralChatClient {
   return {
     getConfig: vi.fn().mockResolvedValue({ models: ['local-llama'], web_available: true }),
@@ -202,8 +223,12 @@ describe('General Chat isolated workspace', () => {
     const composer = screen.getByLabelText('Message General Chat')
     fireEvent.change(screen.getByLabelText('Web research mode'), { target: { value: 'deep' } })
     fireEvent.change(composer, { target: { value: 'Research this carefully' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    const send = screen.getByRole('button', { name: 'Send message' })
+    await waitFor(() => expect(send).toBeEnabled())
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('deep')
+    fireEvent.click(send)
     const planEditor = await screen.findByLabelText('Edit research plan')
+    expect(api.plan).toHaveBeenCalledOnce()
     fireEvent.change(planEditor, { target: { value: 'Keep this edited plan.' } })
 
     fireEvent.focus(window)
@@ -217,6 +242,45 @@ describe('General Chat isolated workspace', () => {
     expect(planEditor).toHaveValue('Keep this edited plan.')
     expect(screen.getByText('Saved conversation')).toBeVisible()
     expect(screen.getByText('Connection interrupted. Reconnecting…')).toHaveAttribute('role', 'status')
+  })
+
+  it('warns before the session ends', async () => {
+    const grantStartedAt = Date.parse('2026-12-31T12:00:00Z')
+    let now = grantStartedAt
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const api = makeClient({
+        getConfig: vi.fn().mockImplementation(async () => ({
+          models: ['local-llama'], web_available: true,
+          grant_expires_in_seconds: Math.max(0, 30 * 60 - (Date.now() - grantStartedAt) / 1000),
+        })),
+      })
+      const view = render(<GeneralChat api={api} embedded />)
+      await act(async () => {
+        for (let index = 0; index < 5; index += 1) await Promise.resolve()
+      })
+      expect(screen.getByRole('heading', { name: 'A space to think out loud' })).toBeVisible()
+
+      now += 25 * 60 * 1000
+      await act(async () => { window.dispatchEvent(new Event('focus')) })
+
+      expect(screen.getByText(/your session ends soon/i)).toHaveAttribute('role', 'status')
+      expect(screen.getByLabelText('Message General Chat')).toBeVisible()
+
+      view.unmount()
+      const reloaded = render(<GeneralChat api={api} embedded />)
+      await act(async () => {
+        for (let index = 0; index < 5; index += 1) await Promise.resolve()
+      })
+      expect(screen.getByText(/your session ends soon/i)).toHaveAttribute('role', 'status')
+      now += 5 * 60 * 1000
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+      expect(screen.getByRole('heading', { name: 'Your General Chat session ended' })).toBeVisible()
+      expect(screen.queryByLabelText('Message General Chat')).not.toBeInTheDocument()
+      reloaded.unmount()
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('expires when the config endpoint is missing', async () => {
@@ -305,7 +369,581 @@ describe('General Chat isolated workspace', () => {
     expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
   })
 
-  it.each([500, 502, 503])('restores the draft after turn status %s', async (status) => {
+  it('offers Retry after a failed turn with the original request and without duplicating the question', async () => {
+    const thread = makeThread()
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'query', text: 'Unverified search query' })
+      emit({ type: 'source', id: 7, title: 'Unverified source', url: 'https://example.test/source' })
+      emit({ type: 'delta', text: 'Partial answer' })
+      emit({ type: 'error', text: 'The answer ended early.' })
+    })
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Recovered answer' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      workspace: makeWorkspace(),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Keep this question' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.queryByText('Partial answer')).not.toBeInTheDocument()
+    expect(screen.queryByText('Unverified search query')).not.toBeInTheDocument()
+    expect(screen.queryByText('Unverified source')).not.toBeInTheDocument()
+    expect(composer).toHaveValue('Keep this question')
+    fireEvent.click(retry)
+
+    await screen.findByText('Recovered answer')
+    expect(turn).toHaveBeenCalledTimes(2)
+    expect(turn.mock.calls[1][0]).toBe(thread.id)
+    expect(turn.mock.calls[1][1]).toEqual(turn.mock.calls[0][1])
+    expect(turn.mock.calls[1][1].request_key).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: 'Conversation' })).getAllByRole('article')).toHaveLength(2)
+    expect(composer).toHaveValue('')
+  })
+
+  it('discards a partial answer after a thrown stream failure and retries the same request', async () => {
+    const thread = makeThread()
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Unverified answer before disconnect.' })
+      throw new Error('Transport disconnected')
+    })
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Recovered after disconnect.' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      workspace: makeWorkspace(),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'One question only' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.queryByText('Unverified answer before disconnect.')).not.toBeInTheDocument()
+    expect(composer).toHaveValue('One question only')
+    fireEvent.click(retry)
+
+    await screen.findByText('Recovered after disconnect.')
+    expect(turn).toHaveBeenCalledTimes(2)
+    expect(turn.mock.calls[1][1]).toEqual(turn.mock.calls[0][1])
+    expect(within(screen.getByRole('region', { name: 'Conversation' })).getAllByRole('article')).toHaveLength(2)
+  })
+
+  it('keeps a stopped deep turn retryable with its original plan and without duplicating the prompt', async () => {
+    const thread = makeThread()
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockImplementationOnce(async (_id, _input, signal, emit) => {
+      emit({ type: 'query', text: 'Unverified query before stop' })
+      emit({ type: 'source', id: 8, title: 'Unverified source before stop', url: 'https://example.test/stop' })
+      emit({ type: 'delta', text: 'Unverified answer before stop.' })
+      await new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      })
+    })
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Recovered stopped answer.' })
+      emit({ type: 'done' })
+    })
+    const plan = vi.fn().mockResolvedValue({ plan: 'Initial plan.' })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      workspace: makeWorkspace(),
+      plan,
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    const modeControl = screen.getByLabelText('Web research mode')
+    await waitFor(() => expect(modeControl).toBeEnabled())
+    fireEvent.change(modeControl, { target: { value: 'deep' } })
+    await waitFor(() => expect(modeControl).toHaveValue('deep'))
+    fireEvent.change(composer, { target: { value: 'Research this carefully' } })
+    const send = screen.getByRole('button', { name: 'Send message' })
+    await waitFor(() => expect(send).toBeEnabled())
+    expect(screen.getByLabelText('Web research mode')).toHaveValue('deep')
+    expect(api.workspace?.request).toHaveBeenCalledWith('/preferences', {
+      method: 'POST', body: JSON.stringify({ web_off: false }),
+    })
+    fireEvent.click(send)
+    const planEditor = await screen.findByLabelText('Edit research plan')
+    expect(plan).toHaveBeenCalledOnce()
+    fireEvent.change(planEditor, { target: { value: 'Use the reviewed plan.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start research' }))
+
+    const stop = await screen.findByRole('button', { name: 'Stop response' })
+    expect(screen.getByText('Unverified answer before stop.')).toBeInTheDocument()
+    fireEvent.click(stop)
+
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.queryByText('Unverified answer before stop.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Unverified query before stop')).not.toBeInTheDocument()
+    expect(screen.queryByText('Unverified source before stop')).not.toBeInTheDocument()
+    expect(composer).toHaveValue('Research this carefully')
+    fireEvent.click(retry)
+
+    await screen.findByText('Recovered stopped answer.')
+    expect(turn).toHaveBeenCalledTimes(2)
+    expect(turn.mock.calls[1][1]).toEqual(turn.mock.calls[0][1])
+    expect(turn.mock.calls[0][1]).toMatchObject({ mode: 'deep', plan: 'Use the reviewed plan.' })
+    expect(turn.mock.calls[0][1].request_key).toBeTruthy()
+    expect(plan).toHaveBeenCalledOnce()
+    expect(within(screen.getByRole('region', { name: 'Conversation' })).getAllByRole('article')).toHaveLength(2)
+  })
+
+  it('keeps a duplicate-safe Retry after an uncertain network failure', async () => {
+    const thread = makeThread()
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockRejectedValueOnce(new TypeError('offline'))
+    turn.mockRejectedValueOnce(new GeneralChatApiError('Still in progress', 409))
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Recovered after reconnect' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [] }),
+      workspace: makeWorkspace(),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'One question only' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('offline')
+    expect(composer).toHaveValue('One question only')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Still in progress')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('Recovered after reconnect')
+    expect(turn).toHaveBeenCalledTimes(3)
+    expect(turn.mock.calls[1][1]).toEqual(turn.mock.calls[0][1])
+    expect(turn.mock.calls[2][1]).toEqual(turn.mock.calls[0][1])
+    expect(within(screen.getByRole('region', { name: 'Conversation' })).getAllByRole('article')).toHaveLength(2)
+  })
+
+  it.each(['absent', 'saved question', 'saved answer'] as const)(
+    'reconciles a lost acknowledgment on return to the thread with %s', async (state) => {
+      const first = { ...makeThread('first'), title: 'First thread', updated_at: 2 }
+      const other = { ...makeThread('other'), title: 'Other thread', updated_at: 1 }
+      const turn = vi.fn<GeneralChatClient['turn']>()
+      turn.mockRejectedValueOnce(new TypeError('offline')).mockImplementationOnce(async (_id, _input, _signal, emit) => {
+        emit({ type: 'delta', text: 'Recovered from the same turn' })
+        emit({ type: 'done' })
+      })
+      const getThread = vi.fn<GeneralChatClient['getThread']>(async (id, _signal, key) => {
+        const thread = id === first.id ? first : other
+        if (!key || state === 'absent') return { ...thread, files: [], messages: [] }
+        const complete = state === 'saved answer'
+        return {
+          ...thread, files: [], reconciled_turn: { prompt: 21, answer: complete ? 22 : null },
+          messages: [
+            { id: 21, role: 'user', content: 'Submitted once', queries: [], sources: [] },
+            ...(complete ? [{ id: 22, role: 'assistant', content: 'Already answered', queries: [], sources: [] }] : []),
+          ],
+        }
+      })
+      const api = makeClient({
+        listThreads: vi.fn().mockResolvedValue([first, other]), getThread,
+        workspace: makeWorkspace(), turn,
+      })
+      render(<GeneralChat api={api} embedded />)
+      await screen.findByRole('heading', { name: first.title })
+      const input = screen.getByLabelText('Message General Chat')
+      fireEvent.change(input, { target: { value: 'Submitted once' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('offline')
+      const nav = within(screen.getByRole('navigation', { name: 'Your conversations' }))
+      fireEvent.click(nav.getByRole('button', { name: /^Other thread/ }))
+      await screen.findByRole('heading', { name: other.title })
+      expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+      expect(input).toHaveValue('')
+      fireEvent.click(nav.getByRole('button', { name: /^First thread/ }))
+      await waitFor(() => expect(getThread).toHaveBeenCalledWith(first.id, undefined, turn.mock.calls[0][1].request_key))
+      expect(turn.mock.calls[0][1].request_key).toBeTruthy()
+      if (state === 'saved answer') {
+        await screen.findByText('Already answered')
+        expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+        expect(input).toHaveValue('')
+        expect(turn).toHaveBeenCalledOnce()
+      } else {
+        const retry = await screen.findByRole('button', { name: 'Retry' })
+        await waitFor(() => expect(retry).toBeEnabled())
+        fireEvent.click(retry)
+        await screen.findByText('Recovered from the same turn')
+        expect(turn.mock.calls[1][1]).toEqual(turn.mock.calls[0][1])
+      }
+      expect(within(screen.getByRole('region', { name: 'Conversation' })).getAllByRole('article')).toHaveLength(2)
+    },
+  )
+
+  it.each([false, true])('shows Continue only while the interrupted answer is last, later request rejected=%s', async (rejected) => {
+    const thread = makeThread()
+    const turn = vi.fn<GeneralChatClient['turn']>().mockImplementation(async (_id, _input, _signal, emit) => {
+      if (rejected) throw new GeneralChatApiError('Rejected before acceptance', 400)
+      emit({ type: 'delta', text: 'Next response' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({ ...thread, files: [], messages: [
+        { id: 42, role: 'assistant', content: 'Short answer', sources: [], queries: [], incomplete: true, continue_available: true },
+      ] }),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+    await screen.findByRole('button', { name: 'Continue' })
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'New question' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    if (rejected) {
+      expect(await screen.findByRole('alert')).toHaveTextContent('Rejected before acceptance')
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled()
+    } else {
+      await screen.findByText('Next response')
+      expect(screen.queryByRole('button', { name: 'Continue' })).not.toBeInTheDocument()
+    }
+  })
+
+  it('offers Continue for a saved incomplete answer without a new research plan', async () => {
+    const thread = makeThread()
+    const turn = vi.fn().mockResolvedValue(undefined)
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({
+        ...thread,
+        files: [],
+        messages: [{
+          id: 42, role: 'assistant', content: 'The answer stopped here.',
+          sources: [], queries: [], incomplete: true, continue_available: true,
+          warnings: ['One public read failed.', 'One public read failed.'],
+          research_status: {
+            type: 'research_status', code: 'unavailable',
+            text: 'A public source was unavailable.', retryable: true,
+          },
+        }],
+      }),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByText('The answer stopped here.')
+    expect(screen.getByText('This answer is incomplete because it reached a response limit.')).toBeVisible()
+    expect(screen.getByText('A public source was unavailable.')).toBeVisible()
+    expect(screen.getAllByText('One public read failed.')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce())
+    expect(turn.mock.calls[0][0]).toBe(thread.id)
+    expect(turn.mock.calls[0][1]).toMatchObject({
+      message: 'Continue the interrupted answer.',
+      mode: 'off',
+      continue_from: 42,
+    })
+    expect(turn.mock.calls[0][1].request_key).toBeTruthy()
+    expect(api.plan).not.toHaveBeenCalled()
+  })
+
+  it('keeps the verified incomplete answer visible when its saved detail refresh initially fails', async () => {
+    const thread = makeThread()
+    const savedIncomplete = {
+      id: 42, role: 'assistant', content: 'Verified answer prefix.', sources: [], queries: [],
+      incomplete: true, continue_available: true,
+    }
+    const getThread = vi.fn()
+      .mockResolvedValueOnce({ ...thread, files: [], messages: [] })
+      .mockRejectedValueOnce(new GeneralChatApiError('Thread refresh unavailable', 503))
+      .mockResolvedValue({ ...thread, files: [], messages: [savedIncomplete] })
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Verified answer prefix.' })
+      emit({ type: 'incomplete', reason: 'length' })
+    })
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Continuation finished.' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread,
+      turn,
+    })
+    const firstView = render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Finish this answer' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    expect(await screen.findByText('Verified answer prefix.')).toBeVisible()
+    expect(screen.getByText('This answer is incomplete because it reached a response limit.')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Continue' })).not.toBeInTheDocument()
+
+    firstView.unmount()
+    render(<GeneralChat api={api} embedded />)
+    const continueButton = await screen.findByRole('button', { name: 'Continue' })
+    await waitFor(() => expect(continueButton).toBeEnabled())
+    fireEvent.click(continueButton)
+    await screen.findByText('Continuation finished.')
+    expect(turn.mock.calls[1][1]).toMatchObject({ continue_from: 42 })
+    expect(getThread).toHaveBeenCalledTimes(3)
+  })
+
+  it('reuses the original project selection for same-thread Continue and keeps a different draft selection', async () => {
+    const thread = { ...makeThread(), project_id: 'project' }
+    const originalSelection = { path: 'notes.txt', startLine: 1, endLine: 1, text: 'original' }
+    const laterSelection = { path: 'notes.txt', startLine: 1, endLine: 1, text: 'range' }
+    const incomplete = {
+      id: 42, role: 'assistant', content: 'The answer stopped here.', sources: [], queries: [],
+      incomplete: true, continue_available: true, continue_requires_selection: true,
+    }
+    let responseSaved = false
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      responseSaved = true
+      emit({ type: 'incomplete', reason: 'length' })
+    })
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Continuation finished.' })
+      emit({ type: 'done' })
+    })
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Follow-up finished.' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockImplementation(async () => ({
+        ...thread, files: [], messages: responseSaved ? [incomplete] : [],
+      })),
+      workspace: makeWorkspace(true),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'New conversation' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open project checks and preview' }))
+    const editor = await screen.findByLabelText('Edit notes.txt') as HTMLTextAreaElement
+    editor.setSelectionRange(0, 8)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    const composer = screen.getByLabelText('Message General Chat')
+    fireEvent.change(composer, { target: { value: 'Ask about this range' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await screen.findByRole('button', { name: 'Continue' })
+    expect(screen.getByText('This answer is incomplete because it reached a response limit.')).toHaveAttribute('role', 'status')
+    expect(screen.queryByText('Response complete.')).not.toBeInTheDocument()
+    expect(turn.mock.calls[0][1].selection).toEqual(originalSelection)
+    editor.setSelectionRange(9, 14)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    expect(screen.getByText(/Continue uses the original range/)).toBeVisible()
+    fireEvent.change(composer, { target: { value: 'Keep this separate draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await screen.findByText('Continuation finished.')
+    expect(await screen.findByText('Response complete.')).toHaveAttribute('role', 'status')
+    expect(turn.mock.calls[1][1].selection).toEqual(originalSelection)
+    expect(composer).toHaveValue('Keep this separate draft')
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByText('Follow-up finished.')
+    expect(turn.mock.calls[2][1].selection).toEqual(laterSelection)
+  })
+
+  it.each([false, true])('requires a new selection after a mismatch, including after a busy retry (%s)', async (busyFirst) => {
+    const thread = { ...makeThread(), project_id: 'project' }
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    if (busyFirst) turn.mockRejectedValueOnce(new GeneralChatApiError('Busy', 409, 'turn_active'))
+    turn.mockRejectedValue(new GeneralChatApiError('The selected range does not match the original selection.', 409))
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({
+        ...thread,
+        files: [],
+        messages: [{
+          id: 42, role: 'assistant', content: 'The answer stopped here.', sources: [], queries: [],
+          incomplete: true, continue_available: true, continue_requires_selection: true,
+        }],
+      }),
+      workspace: makeWorkspace(true),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('button', { name: 'Continue' })
+    expect(screen.getByText(/Select the exact original range/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Open linked project editor' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(turn).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open linked project editor' }))
+    const editor = await screen.findByLabelText('Edit notes.txt') as HTMLTextAreaElement
+    editor.setSelectionRange(9, 14)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    if (busyFirst) fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+
+    await screen.findByText(/does not match the original selection/)
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
+    expect(turn).toHaveBeenCalledTimes(busyFirst ? 2 : 1)
+    expect(turn.mock.calls[0][1].selection).toEqual({ path: 'notes.txt', startLine: 1, endLine: 1, text: 'range' })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(turn).toHaveBeenCalledTimes(busyFirst ? 2 : 1)
+  })
+
+  it('preserves a newer selection draft when the submitted continuation is rejected', async () => {
+    const thread = { ...makeThread(), project_id: 'project' }
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    let rejectFirst!: (reason: unknown) => void
+    turn.mockImplementationOnce(async () => await new Promise<void>((_resolve, reject) => { rejectFirst = reject }))
+    turn.mockRejectedValueOnce(new GeneralChatApiError('The selected range is stale.', 409, 'stale_selection'))
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({
+        ...thread,
+        files: [],
+        messages: [{
+          id: 42, role: 'assistant', content: 'The answer stopped here.', sources: [], queries: [],
+          incomplete: true, continue_available: true, continue_requires_selection: true,
+        }],
+      }),
+      workspace: makeWorkspace(true),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('button', { name: 'Continue' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open linked project editor' }))
+    const editor = await screen.findByLabelText('Edit notes.txt') as HTMLTextAreaElement
+    editor.setSelectionRange(0, 8)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(turn).toHaveBeenCalledOnce())
+
+    editor.setSelectionRange(9, 14)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    await act(async () => {
+      rejectFirst(new GeneralChatApiError('The selected range is stale.', 409, 'stale_selection'))
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent('The selected range is stale.')
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(turn).toHaveBeenCalledTimes(2))
+
+    expect(turn.mock.calls[0][1].selection).toEqual({ path: 'notes.txt', startLine: 1, endLine: 1, text: 'original' })
+    expect(turn.mock.calls[1][1].selection).toEqual({ path: 'notes.txt', startLine: 1, endLine: 1, text: 'range' })
+  })
+
+  it('keeps the exact request key and selection for active-turn retries', async () => {
+    const thread = { ...makeThread(), project_id: 'project' }
+    const turn = vi.fn<GeneralChatClient['turn']>()
+    turn.mockRejectedValueOnce(new GeneralChatApiError('General Chat request failed (409).', 409, 'turn_active'))
+    turn.mockRejectedValueOnce(new GeneralChatApiError('General Chat request failed (409).', 409, 'turn_active'))
+    turn.mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      emit({ type: 'delta', text: 'Recovered continuation.' })
+      emit({ type: 'done' })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      getThread: vi.fn().mockResolvedValue({
+        ...thread,
+        files: [],
+        messages: [{
+          id: 42, role: 'assistant', content: 'The answer stopped here.', sources: [], queries: [],
+          incomplete: true, continue_available: true, continue_requires_selection: true,
+        }],
+      }),
+      workspace: makeWorkspace(true),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('button', { name: 'Continue' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open linked project editor' }))
+    const editor = await screen.findByLabelText('Edit notes.txt') as HTMLTextAreaElement
+    editor.setSelectionRange(0, 8)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.getByRole('alert')).toHaveTextContent('A response is already running in this conversation.')
+    const originalInput = turn.mock.calls[0][1]
+    expect(originalInput.request_key).toBeTruthy()
+    expect(originalInput.selection).toEqual({ path: 'notes.txt', startLine: 1, endLine: 1, text: 'original' })
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(turn).toHaveBeenCalledTimes(2))
+    expect(turn.mock.calls[1][1]).toBe(originalInput)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    await screen.findByText('Recovered continuation.')
+    expect(turn).toHaveBeenCalledTimes(3)
+    expect(turn.mock.calls[2][1]).toBe(originalInput)
+  })
+
+  it('does not use a cached selection after switching to another thread', async () => {
+    const first = { ...makeThread('thread-1'), title: 'First conversation', project_id: 'project', updated_at: 1_800_000_002 }
+    const second = { ...makeThread('thread-2'), title: 'Second conversation', project_id: 'project', updated_at: 1_800_000_001 }
+    const secondIncomplete = {
+      id: 52, role: 'assistant', content: 'Second answer stopped here.', sources: [], queries: [],
+      incomplete: true, continue_available: true, continue_requires_selection: true,
+    }
+    let firstResponseSaved = false
+    const turn = vi.fn<GeneralChatClient['turn']>().mockImplementationOnce(async (_id, _input, _signal, emit) => {
+      firstResponseSaved = true
+      emit({ type: 'incomplete', reason: 'length', message_id: 42 })
+    })
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([first, second]),
+      getThread: vi.fn().mockImplementation(async (id: string) => id === second.id
+        ? { ...second, files: [], messages: [secondIncomplete] }
+        : { ...first, files: [], messages: firstResponseSaved ? [{
+          id: 42, role: 'assistant', content: 'First answer stopped here.', sources: [], queries: [],
+          incomplete: true, continue_available: true, continue_requires_selection: true,
+        }] : [] }),
+      workspace: makeWorkspace(true),
+      turn,
+    })
+    render(<GeneralChat api={api} embedded />)
+
+    await screen.findByRole('heading', { name: 'First conversation' })
+    fireEvent.click(screen.getByRole('button', { name: 'Open project checks and preview' }))
+    const editor = await screen.findByLabelText('Edit notes.txt') as HTMLTextAreaElement
+    editor.setSelectionRange(0, 8)
+    fireEvent.click(screen.getByRole('button', { name: 'Use selection in chat' }))
+    fireEvent.change(screen.getByLabelText('Message General Chat'), { target: { value: 'First question' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await screen.findByRole('button', { name: 'Continue' })
+    expect(turn).toHaveBeenCalledOnce()
+
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Your conversations' }))
+      .getByRole('button', { name: /^Second conversation/ }))
+    await screen.findByText('Second answer stopped here.')
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(turn).toHaveBeenCalledOnce()
+    expect(await screen.findByRole('alert')).toHaveTextContent('select the exact original range, and choose “Use selection in chat” before continuing.')
+  })
+
+  it.each([400, 500, 502, 503])('restores the draft after turn status %s', async (status) => {
     const thread = makeThread()
     const api = makeClient({
       listThreads: vi.fn().mockResolvedValue([thread]),
@@ -321,6 +959,7 @@ describe('General Chat isolated workspace', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Turn service unavailable')
     expect(composer).toHaveValue('Keep this question')
+    if (status < 500) expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
     expect(within(screen.getByRole('region', { name: 'Conversation' })).queryAllByRole('article')).toHaveLength(0)
     expect(screen.getByRole('heading', { name: 'New conversation' })).toBeVisible()
     expect(screen.queryByText('Your General Chat session ended')).not.toBeInTheDocument()
@@ -644,7 +1283,7 @@ describe('General Chat isolated workspace', () => {
     expect(within(screen.getByRole('region', { name: 'Conversation' })).queryAllByRole('article')).toHaveLength(0)
   })
 
-  it('shows an error event beside the partial answer that streamed before it', async () => {
+  it('discards partial text after an error event', async () => {
     const turn = vi.fn(async (
       _id: string,
       _input: { message: string; model: string; mode: 'auto' | 'off' | 'deep'; plan?: string },
@@ -660,8 +1299,8 @@ describe('General Chat isolated workspace', () => {
     fireEvent.change(composer, { target: { value: 'Ask a question' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
 
-    expect(await screen.findByText('Partial answer before failure.')).toBeInTheDocument()
     expect(await screen.findByText('The provider stopped before finishing this answer.')).toBeInTheDocument()
+    expect(screen.queryByText('Partial answer before failure.')).not.toBeInTheDocument()
   })
 
   it.each(['access_revoked', 'authorization_unavailable'] as const)(
@@ -722,7 +1361,7 @@ describe('General Chat isolated workspace', () => {
         expect(await screen.findByRole('heading', { name: 'Your General Chat session ended' })).toBeInTheDocument()
         expect(screen.queryByText('Partial answer before disconnect.')).not.toBeInTheDocument()
       } else {
-        expect(screen.getByText('Partial answer before disconnect.')).toBeInTheDocument()
+        expect(screen.queryByText('Partial answer before disconnect.')).not.toBeInTheDocument()
         expect(composer).toHaveValue('Keep this question')
         expect(screen.getByRole('alert')).toHaveTextContent('Transport disconnected')
       }

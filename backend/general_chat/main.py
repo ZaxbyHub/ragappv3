@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from .config import settings
 from .context import (
     attach_project,
     reauthorize,
+    reauthorize_sync,
     request_store,
     saved_store,
     web_preference,
@@ -55,13 +57,23 @@ from .run_router import (
     run_router,
 )
 from .segments import build_message_segments, stable_source_id
+from .service_owner import service_owner
 from .store import (
     MAX_MESSAGES_PER_THREAD,
     MAX_THREADS_PER_OWNER,
     ChatLimitError,
     GeneralStore,
 )
-from .turns import TurnTrace, prior_turn, turn_fingerprint
+from .turns import (
+    TurnTrace,
+    claim_failed_retry,
+    continuation_context,
+    failed_retry_scope,
+    mark_turn_failed,
+    prior_turn,
+    recover_interrupted_turns,
+    turn_fingerprint,
+)
 from .workspace_router import workspace_router
 
 logger = logging.getLogger(__name__)
@@ -80,6 +92,17 @@ class _TurnSession:
     cancelled: bool = False
     public: bool = False
     project_id: str | None = None
+    awaiting_start: bool = False
+
+    def cancel(self) -> None:
+        if self.cancelled:
+            return
+        self.cancelled = True
+        # Cancelling a task before its first instruction skips every finally
+        # block. Let that producer release the accepted prompt without running
+        # the model. A second stop must not cancel an in-progress rollback.
+        if self.task is not None and not self.awaiting_start and not self.task.done():
+            self.task.cancel()
 
 
 _active_turns: dict[tuple[str, str], _TurnSession] = {}
@@ -90,12 +113,24 @@ _deleting_projects: set[tuple[str, str]] = set()
 _blocking_web: set[str] = set()
 
 
-async def _append(store: GeneralStore, owner: str, thread_id: str, *args, **kwargs):
+async def _append(store: GeneralStore, owner: str, thread_id: str, *args,
+                  publication: bool = False, publication_request: Request | None = None, **kwargs):
     # A cancelled asyncio waiter does not stop SQLite in the executor. Keep the
     # write independently visible until the actual thread has returned.
     key = (owner, thread_id)
     if key in _deleting:
         return False
+    cancelled = threading.Event()
+    if publication:
+        def before_commit():
+            if publication_request is not None:
+                reauthorize_sync(publication_request, owner)
+            # This check is the publication decision. A cancellation observed
+            # before it rolls back the transaction; a later one cannot undo it.
+            if cancelled.is_set():
+                raise _PublicationCancelled()
+
+        kwargs["before_commit"] = before_commit
     writes = _pending_writes.setdefault(key, set())
     task = asyncio.create_task(
         asyncio.to_thread(store.append_message, owner, thread_id, *args, **kwargs)
@@ -107,15 +142,43 @@ async def _append(store: GeneralStore, owner: str, thread_id: str, *args, **kwar
         if not writes:
             _pending_writes.pop(key, None)
         if not done.cancelled() and done.exception() is not None and not isinstance(
-            done.exception(), ChatLimitError
+            done.exception(), (ChatLimitError, _PublicationCancelled, HTTPException, AuthorizationUnavailable)
         ):
             logger.error("General Chat message persistence failed")
 
     task.add_done_callback(finished)
     try:
         return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not publication:
+            # Other writes stay in the deletion drain after caller cancellation.
+            raise
+        cancelled.set()
+        # The writer owns the transaction even after its waiter is cancelled.
+        # Do not mark the turn failed until that transaction has rolled back.
+        await _drain_cancelled_write(task)
+        raise
     except ChatLimitError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+async def _drain_cancelled_write(task: asyncio.Task[Any]) -> None:
+    """Keep the thread reservation until the pending transaction settles."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not task.cancelled():
+        # The caller will propagate its original cancellation, including if
+        # the write raised before we reached the drain.
+        task.exception()
+
+
+class _PublicationCancelled(Exception):
+    pass
 
 
 @asynccontextmanager
@@ -210,10 +273,12 @@ class PreferenceRequest(BaseModel):
 
 
 class TurnRequest(ChatInput):
-    mode: Literal["auto", "off", "deep"]
+    model: str | None = Field(default=None, min_length=1, max_length=200)
+    mode: Literal["auto", "off", "deep"] | None = None
     plan: str = Field(default="", max_length=20_000)
     request_key: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{16,100}$")
     after_event: int = Field(default=0, ge=0, le=300_000)
+    continue_from: int | None = Field(default=None, ge=1, le=9_223_372_036_854_775_807, strict=True)
 
 
 def _store() -> GeneralStore:
@@ -266,6 +331,35 @@ def _nonblank_message(message: str) -> str:
     return message
 
 
+_CONTINUE_MESSAGE = "Continue the interrupted answer."
+
+
+def _evidence_fingerprint(project_name: str, files: list[dict[str, str]]) -> str:
+    digest = hashlib.sha256()
+    for item in (project_name, *files):
+        encoded = json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+def _turn_scope(
+    *, mode: str, model: str, project_revision: str | None,
+    selected_paths: list[str] | None, timezone: str | None, as_of: str | None,
+    has_selection: bool, project_name: str, files: list[dict[str, str]],
+) -> dict[str, Any]:
+    fields = {
+        "mode": mode, "model": model, "project_revision": project_revision,
+        "selected_paths": selected_paths, "timezone": timezone, "as_of": as_of,
+    }
+    return {
+        **fields,
+        "policy": turn_fingerprint(fields),
+        "evidence": _evidence_fingerprint(project_name, files),
+        "has_selection": has_selection,
+    }
+
+
 @router.get("/config")
 async def get_config(
     request: Request,
@@ -288,6 +382,9 @@ async def get_config(
             "project_bytes": MAX_BYTES, "revisions_per_project": MAX_REVISIONS,
         },
     }
+    remaining = getattr(request.state, "grant_remaining", None)
+    if remaining is not None:
+        result["grant_expires_in_seconds"] = remaining
     if await asyncio.to_thread(web_preference, _store(), _owner):
         result["web_off"] = True
     return result
@@ -353,7 +450,10 @@ async def get_thread(
     request: Request,
     owner: str = Depends(current_user),
 ) -> dict[str, Any]:
-    thread = await asyncio.to_thread(request_store(request).get_thread, owner, thread_id, include_ids=True)
+    thread = await asyncio.to_thread(
+        request_store(request).get_thread, owner, thread_id, include_ids=True,
+        reconcile_key=request.headers.get("x-general-reconcile"),
+    )
     if thread is None:
         raise HTTPException(status_code=404, detail="thread not found")
     thread.pop("_file_context", None)
@@ -506,12 +606,10 @@ async def _cancel_thread_turn(owner: str, thread_id: str) -> None:
         session = _active_turns.get(key)
         if session is None:
             return
-        session.cancelled = True
+        session.cancel()
         task = session.task
-        if task is not None and not task.done():
-            task.cancel()
     if task is not None:
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(asyncio.shield(task), return_exceptions=True)
 
 
 async def _produce_turn(
@@ -520,9 +618,20 @@ async def _produce_turn(
     queue: asyncio.Queue[bytes],
     kwargs: dict[str, Any],
 ) -> None:
+    terminal: bytes | None = None
+    session.awaiting_start = False
     try:
+        if session.cancelled:
+            if kwargs.get("turn_key"):
+                await asyncio.to_thread(
+                    mark_turn_failed, kwargs["store"], *key, kwargs["turn_key"], kwargs["fingerprint"],
+                )
+            return
         async with aclosing(_turn_events(**kwargs)) as events:
             async for event in events:
+                if json.loads(event).get("type") in {"done", "error", "incomplete"}:
+                    terminal = event
+                    continue
                 # A disconnected ASGI consumer might never start iterating.
                 # Don't leave the producer holding this thread indefinitely.
                 async with asyncio.timeout(STREAM_BACKPRESSURE_SECONDS):
@@ -531,14 +640,15 @@ async def _produce_turn(
         raise
     except Exception:
         logger.error("general chat turn stream failed")
-        with suppress(asyncio.QueueFull):
-            queue.put_nowait(
-                _event_line({"type": "error", "text": "The response could not be completed."})
-            )
+        terminal = _event_line({"type": "error", "text": "The response could not be completed."})
     finally:
         async with _active_turns_lock:
             if _active_turns.get(key) is session:
                 _active_turns.pop(key, None)
+    if terminal is not None and not session.cancelled:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(STREAM_BACKPRESSURE_SECONDS):
+                await queue.put(terminal)
 
 
 async def _queued_events(
@@ -588,6 +698,7 @@ async def _turn_events(
     fingerprint: str = "",
     timezone: str | None = None,
     as_of: str | None = None,
+    continuing: bool = False,
 ) -> AsyncIterator[bytes]:
     answer_parts: list[str] = []
     sources: list[dict[str, Any]] = []
@@ -595,6 +706,8 @@ async def _turn_events(
     research_status: dict[str, Any] | None = None
     warnings: list[str] = []
     trace = TurnTrace(turn_key)
+    completed = False
+    incomplete_reason: str | None = None
 
     def emit(event: dict[str, Any]) -> bytes:
         return _event_line(trace.add(event))
@@ -613,9 +726,13 @@ async def _turn_events(
         plan=plan,
         timezone=timezone,
         as_of=as_of,
+        **({"continuing": True} if continuing else {}),
     )
     try:
         async for raw in iterator:
+            if incomplete_reason is not None:
+                yield emit({"type": "error", "text": "The response could not be completed."})
+                return
             if not isinstance(raw, dict):
                 continue
             event_type = raw.get("type")
@@ -623,6 +740,12 @@ async def _turn_events(
             if event_type == "error":
                 yield emit({"type": "error", "text": "The response could not be completed."})
                 return
+            if event_type == "incomplete":
+                if raw.get("reason") != "length":
+                    yield emit({"type": "error", "text": "The response could not be completed."})
+                    return
+                incomplete_reason = "length"
+                continue
             if event_type in {"progress", "warning"}:
                 if event_type == "warning" and text and len(warnings) < 8 and text[:2_000] not in warnings:
                     warnings.append(text[:2_000])
@@ -696,6 +819,10 @@ async def _turn_events(
         if request is not None:
             await reauthorize(request, owner)
         saved_sources, segments = build_message_segments(answer, sources)
+        incomplete_event = (
+            emit({"type": "incomplete", "reason": "length"})
+            if incomplete_reason == "length" else None
+        )
         saved = await _append(
             store,
             owner,
@@ -710,9 +837,16 @@ async def _turn_events(
             turn_trace=trace.entries,
             research_status=research_status,
             warnings=warnings,
+            incomplete=incomplete_reason == "length",
+            publication=True,
+            publication_request=request,
         )
         if not saved:
             yield emit({"type": "error", "text": "Thread is no longer available."})
+            return
+        completed = True
+        if incomplete_event is not None:
+            yield incomplete_event
             return
         # Legacy clients without a replay key expect the bare terminal frame.
         done: dict[str, Any] = {"type": "done"}
@@ -732,6 +866,11 @@ async def _turn_events(
         logger.error("general chat turn failed")
         yield emit({"type": "error", "text": "The response could not be completed."})
     finally:
+        if not completed and turn_key:
+            try:
+                await asyncio.to_thread(mark_turn_failed, store, owner, thread_id, turn_key, fingerprint)
+            except Exception:
+                logger.error("General Chat failed-turn state could not be updated")
         close = getattr(iterator, "aclose", None)
         if close is not None:
             await close()
@@ -753,11 +892,11 @@ class _TurnResponse(StreamingResponse):
             async with aclosing(self.body_iterator):
                 await super().__call__(scope, receive, send)
         finally:
-            # A blocked response.start can be cancelled before the first
-            # iteration. Closing an unstarted generator runs no finally block.
+            # A blocked response.start may be cancelled even before the
+            # producer's first step. Wait for its ledger cleanup in either case.
             if not self._producer.done():
-                self._producer.cancel()
-            await asyncio.gather(self._producer, return_exceptions=True)
+                self._session.cancel()
+            await _drain_cancelled_write(self._producer)
             async with _active_turns_lock:
                 if _active_turns.get(self._key) is self._session:
                     _active_turns.pop(self._key, None)
@@ -773,19 +912,39 @@ async def turn_thread(
     message = _nonblank_message(body.message)
     if body.after_event and not body.request_key:
         raise HTTPException(422, "A response position requires a request key.")
+    continuing = body.continue_from is not None
+    if continuing:
+        if not body.request_key:
+            raise HTTPException(422, "A continuation requires a request key.")
+        if message != _CONTINUE_MESSAGE:
+            raise HTTPException(422, "Use the Continue control to resume an interrupted answer.")
+        if body.mode not in (None, "off") or body.model is not None or body.plan:
+            raise HTTPException(422, "Continue uses the saved answer scope.")
+        if any(value is not None for value in (
+            body.project_revision, body.selected_paths, body.timezone, body.as_of,
+        )):
+            raise HTTPException(422, "Continue uses the saved answer scope.")
+    elif body.model is None or body.mode is None:
+        raise HTTPException(422, "A model and mode are required.")
     store = request_store(request)
     thread = await asyncio.to_thread(store.get_thread, owner, thread_id)
     if thread is None:
         raise HTTPException(status_code=404, detail="thread not found")
     key = (owner, thread_id)
     project_id = thread.get("project_id")
-    session = _TurnSession(public=body.mode != "off", project_id=project_id)
+    session = _TurnSession(public=bool(body.mode != "off") and not continuing, project_id=project_id)
     async with _active_turns_lock:
-        if key in _active_turns or key in _deleting or (owner, project_id) in _deleting_projects:
-            raise HTTPException(status_code=409, detail="thread already has an active turn")
+        if key in _deleting or (owner, project_id) in _deleting_projects:
+            raise HTTPException(status_code=409, detail="Conversation unavailable during deletion.")
+        if key in _active_turns:
+            raise HTTPException(status_code=409, detail={"code": "turn_active"})
         _active_turns[key] = session
+    accepted = False
     try:
-        fingerprint = turn_fingerprint(body.model_dump(exclude={"after_event"}))
+        fingerprint_fields = body.model_dump(exclude={"after_event"})
+        if body.continue_from is None:
+            fingerprint_fields.pop("continue_from", None)
+        fingerprint = turn_fingerprint(fingerprint_fields)
         if body.request_key:
             previous = await asyncio.to_thread(
                 prior_turn, store, owner, thread_id, body.request_key, fingerprint, body.after_event,
@@ -803,25 +962,112 @@ async def turn_thread(
             owner in _blocking_web or await asyncio.to_thread(web_preference, _store(), owner)
         ):
             raise HTTPException(409, "Web is off. Enable it before starting public research.")
-        model = await _validated_request_model(body.model)
+        retry_scope = None
+        source_scope = None
+        if continuing:
+            retry_scope = await asyncio.to_thread(
+                failed_retry_scope, store, owner, thread_id, body.request_key, fingerprint,
+            )
+            if retry_scope is not None:
+                source_scope = retry_scope
+            else:
+                source = await asyncio.to_thread(
+                    continuation_context, store, owner, thread_id, body.continue_from,
+                )
+                if source["request_key"] == body.request_key:
+                    raise HTTPException(409, "Continue needs a new request key.")
+                source_scope = source["scope"]
+            if not isinstance(source_scope, dict) or any(
+                field not in source_scope
+                for field in ("mode", "model", "project_revision", "selected_paths", "timezone", "as_of", "policy", "evidence", "has_selection")
+            ):
+                raise HTTPException(409, "That interrupted answer has no saved continuation scope.")
+            if source_scope["has_selection"] is not (body.selection is not None):
+                if source_scope["has_selection"] is True:
+                    raise HTTPException(409, "Select the original draft text in the linked project to continue.")
+                raise HTTPException(409, "This answer did not use a draft selection.")
+            if source_scope["mode"] not in ("auto", "off", "deep") or not isinstance(source_scope["model"], str):
+                raise HTTPException(409, "That interrupted answer has invalid continuation settings.")
+            mode = source_scope["mode"]
+            requested_model = source_scope["model"]
+            project_revision = source_scope["project_revision"]
+            selected_paths = source_scope["selected_paths"]
+            timezone = source_scope["timezone"]
+            as_of = source_scope["as_of"]
+        else:
+            mode = body.mode
+            requested_model = body.model
+            project_revision = body.project_revision
+            selected_paths = body.selected_paths
+            timezone = body.timezone
+            as_of = body.as_of
+        model = await _validated_request_model(requested_model)
         context, project_name = await asyncio.to_thread(
-            attach_project, store, owner, thread, body.project_revision, body.selected_paths,
+            attach_project, store, owner, thread, project_revision, selected_paths,
         )
-        body.append_selection(context, project_id)
+        # The user can re-supply a private draft after reload. Never accept
+        # a project revision or file list from a continuation. Only the hash
+        # of the original evidence (including the exact selection) was saved.
+        scoped_input = body.model_copy(update={"project_revision": project_revision}) if continuing else body
+        scoped_input.append_selection(context, project_id)
+        files = [*thread.get("_file_context", []), *context]
+        computed_scope = _turn_scope(
+            mode=mode,
+            model=model,
+            project_revision=project_revision,
+            selected_paths=selected_paths,
+            timezone=timezone,
+            as_of=as_of,
+            has_selection=body.selection is not None,
+            project_name=project_name,
+            files=files,
+        )
+        scope = computed_scope
+        if continuing:
+            if source_scope is None or source_scope != computed_scope:
+                if body.selection is not None:
+                    raise HTTPException(409, "The selection or project changed. Select the original draft text to continue.")
+                raise HTTPException(409, "The interrupted answer's evidence or settings changed.")
+            scope = source_scope
         if session.cancelled:
             raise HTTPException(409, "Request cancelled")
         await reauthorize(request, owner)
-        added = await _append(
-            store,
-            owner,
-            thread_id,
-            "user",
-            message,
-            mode=body.mode,
-            turn_key=body.request_key,
-            fingerprint=fingerprint,
-        )
-        if not added or session.cancelled:
+
+        async def accept_prompt() -> None:
+            nonlocal accepted
+            if body.request_key:
+                retry = await asyncio.to_thread(
+                    claim_failed_retry, store, owner, thread_id, body.request_key, fingerprint, scope,
+                )
+                accepted = retry is not None
+            if not accepted and not session.cancelled:
+                accepted = await _append(
+                    store,
+                    owner,
+                    thread_id,
+                    "user",
+                    message,
+                    mode=None if continuing else mode,
+                    turn_key=body.request_key,
+                    fingerprint=fingerprint,
+                    turn_scope=scope,
+                    continuation_from=body.continue_from,
+                    publication=True,
+                    publication_request=request,
+                )
+
+        # The worker may commit after the request is cancelled. Resolve both
+        # a retry claim and a new prompt before deciding whether to mark it failed.
+        acceptance = asyncio.create_task(accept_prompt())
+        try:
+            await asyncio.shield(acceptance)
+        except asyncio.CancelledError:
+            session.cancelled = True
+            await _drain_cancelled_write(acceptance)
+            raise
+        if session.cancelled:
+            raise HTTPException(409, "Request cancelled")
+        if not accepted:
             raise HTTPException(status_code=404, detail="thread not found")
 
         updated = await asyncio.to_thread(store.get_thread, owner, thread_id)
@@ -829,34 +1075,45 @@ async def turn_thread(
             raise HTTPException(status_code=404, detail="thread not found")
         if project_id != updated.get("project_id"):
             raise HTTPException(409, "Project link changed. Review the selection and retry.")
-        files = [*updated.pop("_file_context", []), *context]
         messages = updated.get("messages", [])
         queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         kwargs = {
             "request": request,
             "turn_key": body.request_key,
             "fingerprint": fingerprint,
-            "timezone": body.timezone,
-            "as_of": body.as_of,
+            "timezone": timezone,
+            "as_of": as_of,
             "store": store,
             "owner": owner,
             "thread_id": thread_id,
             "message": message,
             "model": model,
-            "mode": body.mode,
-            "plan": body.plan,
+            "mode": "off" if continuing else mode,
+            "plan": "" if continuing else body.plan,
+            "continuing": continuing,
             "history": messages[:-1],
             "files": files,
             "project_name": project_name,
             "donsetch_url": _donsetch_url(request),
             "grant_digest": _grant_digest(request),
         }
+        session.awaiting_start = True
         task = asyncio.create_task(_produce_turn(key, session, queue, kwargs))
         session.task = task
     except BaseException:
-        async with _active_turns_lock:
-            if _active_turns.get(key) is session:
-                _active_turns.pop(key, None)
+        async def release_prompt() -> None:
+            try:
+                if accepted and body.request_key:
+                    await asyncio.to_thread(mark_turn_failed, store, owner, thread_id, body.request_key, fingerprint)
+            except Exception:
+                logger.error("General Chat failed-turn state could not be updated")
+            finally:
+                async with _active_turns_lock:
+                    if _active_turns.get(key) is session:
+                        _active_turns.pop(key, None)
+
+        # Disconnect and Web off can arrive independently, even during cleanup.
+        await _drain_cancelled_write(asyncio.create_task(release_prompt()))
         raise
     return _TurnResponse(key, session, queue, task)
 
@@ -929,9 +1186,29 @@ async def _review_run_grants(*, recovering: bool = False) -> None:
         await asyncio.sleep(RUN_GRANT_REVIEW_SECONDS)
 
 
+def _recover_saved_work(store: GeneralStore) -> None:
+    store.replay_deletions()
+    recover_interrupted_turns(store)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    await asyncio.to_thread(_store().replay_deletions)
+    store = _store()
+    # Temporary sessions and in-flight admissions belong to one worker. Never
+    # run restart recovery against another worker's active requests.
+    with service_owner(store):
+        recovery = asyncio.create_task(asyncio.to_thread(_recover_saved_work, store))
+        try:
+            await asyncio.shield(recovery)
+        except asyncio.CancelledError:
+            await _drain_cancelled_write(recovery)
+            raise
+        async with _running_service():
+            yield
+
+
+@asynccontextmanager
+async def _running_service() -> AsyncIterator[None]:
     recovered = await _recover_runs()
     expiry_task = asyncio.create_task(_expire_threads_loop())
     run_task = asyncio.create_task(_review_run_grants(recovering=not recovered))
