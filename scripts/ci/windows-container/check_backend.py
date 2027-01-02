@@ -13,10 +13,10 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,583 backend identities for PR #1560, including the expanded date,
-# query screening and conversational support cases. Parameterized cases
-# replace their original single-name entries.
-MEMBERSHIP = "0b25ddecc7696781460643e6cb62da9a8fc3c401a5ccadd3ab630601e57dd3c1"
+# 16,592 backend identities for PR #1560. The latest nine cases cover
+# malformed date components, corrections and scoped dependency names.
+# Parameterized cases replace their original single-name entries.
+MEMBERSHIP = "3687754018f5dc0f3765f940e1f58dbaadb4059f6deea47e79491a9e8f183355"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",

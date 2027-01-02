@@ -1070,6 +1070,55 @@ describe('General Chat isolated workspace', () => {
     expect(api.turn).not.toHaveBeenCalled()
   })
 
+  it.for([
+    { path: 'new conversation', failure: '401', error: new GeneralChatApiError('Unauthorized', 401) },
+    { path: 'new conversation', failure: '403', error: new GeneralChatApiError('Forbidden', 403) },
+    { path: 'new conversation', failure: 'generic', error: new Error('Old client failed') },
+    { path: 'first send', failure: '401', error: new GeneralChatApiError('Unauthorized', 401) },
+    { path: 'first send', failure: '403', error: new GeneralChatApiError('Forbidden', 403) },
+    { path: 'first send', failure: 'generic', error: new Error('Old client failed') },
+  ])('ignores a stale $failure createThread rejection during $path', async ({ path, error }, { onTestFinished }) => {
+    const removeItem = vi.fn()
+    vi.stubGlobal('sessionStorage', { removeItem })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    let rejectCreate!: (reason: unknown) => void
+    const oldApi = makeClient({
+      createThread: vi.fn(() => new Promise<GeneralThread>((_resolve, reject) => { rejectCreate = reject })),
+    })
+    const newApi = makeClient({
+      createThread: vi.fn().mockResolvedValue(makeThread('new-client-thread')),
+    })
+    const view = render(<GeneralChat api={oldApi} />)
+    await screen.findByRole('heading', { name: 'A space to think out loud' })
+    const composer = screen.getByLabelText('Message General Chat')
+
+    if (path === 'new conversation') {
+      fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+    } else {
+      fireEvent.change(composer, { target: { value: 'Old private draft' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    }
+    await waitFor(() => expect(oldApi.createThread).toHaveBeenCalledOnce())
+
+    view.rerender(<GeneralChat api={newApi} />)
+    await screen.findByRole('heading', { name: 'A space to think out loud' })
+    const fresh = screen.getByLabelText('Message General Chat')
+    expect(fresh).toHaveValue('')
+    fireEvent.change(fresh, { target: { value: 'New draft' } })
+    await act(async () => { rejectCreate(error) })
+    expect(removeItem).not.toHaveBeenCalledWith('meridian-general-chat-token')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Message General Chat')).toHaveValue('New draft')
+
+    if (path === 'new conversation') {
+      fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    }
+    await waitFor(() => expect(newApi.createThread).toHaveBeenCalledOnce())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('coalesces rapid sends while the first thread is being created', async () => {
     let resolveCreate!: (thread: GeneralThread) => void
     const createThread = vi.fn(() => new Promise<GeneralThread>((resolve) => { resolveCreate = resolve }))

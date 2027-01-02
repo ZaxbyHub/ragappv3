@@ -92,6 +92,34 @@ def test_future_window_does_not_set_a_historical_cutoff(when):
     assert "forecast window" in clock.prompt_context().lower()
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "events as of 2025-04-05-06",
+        "events as of 2025/04/05/06",
+        "events as of 2025.04.05.06",
+        "events as of 05-04-2025-06",
+        "events from 2025-04-05-06 through 2025-04-07",
+        "events from April 2025 through 2025-05-05-06",
+        "events between 2025-04-05-06 and May 2025",
+    ],
+)
+def test_malformed_explicit_dates_are_not_partially_applied(message):
+    clock = temporal.research_clock("UTC", message)
+
+    assert clock.requested_since is None
+    assert clock.requested_until is None
+    assert clock.unapplied_window
+
+
+def test_explicit_date_keeps_valid_sentence_punctuation():
+    clock = temporal.research_clock("UTC", "events as of 2025-04-05-06, actually as of 2025-04-05.")
+
+    assert clock.requested_until is not None
+    assert clock.requested_until.date().isoformat() == "2025-04-05"
+    assert not clock.unapplied_window
+
+
 def test_explicit_past_window_takes_priority_over_a_leading_preposition():
     observed = datetime(2024, 8, 31, 15, tzinfo=ZoneInfo("UTC"))
     for phrase, expected in (
@@ -520,22 +548,25 @@ async def test_future_events_respect_allow_scheduled_without_as_of(monkeypatch):
         published_at="2024-08-15",
         event_date="9999-12-31",
     )
-    _FakeDonsetch.searches = []
-    _FakeDonsetch.fetches = []
-    _FakeDonsetch.pages_by_url = {candidate.url: (candidate, page)}
+    monkeypatch.setattr(_FakeDonsetch, "pages_by_url", {candidate.url: (candidate, page)})
     monkeypatch.setattr(research, "DonsetchMCPClient", _FakeDonsetch)
 
-    events = [
-        event
-        async for event in research.run_public_research(
-            donsetch_url="https://donsetch.example/mcp",
-            queries=["rocket launch schedule"],
-            deep=False,
-            allow_scheduled=False,
-        )
-    ]
-
-    assert not any(event["type"] == "source" for event in events)
+    for scheduled in (False, True):
+        monkeypatch.setattr(_FakeDonsetch, "searches", [])
+        monkeypatch.setattr(_FakeDonsetch, "fetches", [])
+        events = [
+            event
+            async for event in research.run_public_research(
+                donsetch_url="https://donsetch.example/mcp",
+                queries=["rocket launch schedule"],
+                deep=False,
+                allow_scheduled=scheduled,
+            )
+        ]
+        assert _FakeDonsetch.searches == ["rocket launch schedule"]
+        assert _FakeDonsetch.fetches == [candidate.url]
+        sources = [event["url"] for event in events if event["type"] == "source"]
+        assert sources == ([candidate.url] if scheduled else [])
 
 
 @pytest.mark.asyncio

@@ -176,9 +176,9 @@ _LEADING_DATE = re.compile(
     r"(?!\w)[\s,;:!?.-]*",
     re.IGNORECASE,
 )
-# Keep an unsupported numeric date whole. For example, the year alone is
-# not a valid interpretation of 2025/04/05, even at the end of a range.
-_EXPLICIT_DATE = rf"(?:\d{{1,4}}(?:[./-]\d{{1,4}}){{1,2}}|{_DATE_TOKEN})"
+# Consume the entire numeric token before validating it in _parse_date_span.
+# A fourth component makes the whole date invalid, including a range endpoint.
+_EXPLICIT_DATE = rf"(?:\d{{1,4}}(?:[./-]\d+)+|{_DATE_TOKEN})(?![./-]\d)"
 _CUTOFF = re.compile(
     rf"\b(?:as\s+of|through|no\s+later\s+than|up\s+to(?:\s+and\s+including)?)\s+"
     rf"(?P<value>today|yesterday|now|{_EXPLICIT_DATE})\b",

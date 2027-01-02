@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from datetime import datetime
@@ -21,6 +22,27 @@ _DEPENDENCY_FIELD = re.compile(
     r"^\s*(?:requires?|requirements?|dependenc(?:y|ies))\s*[:=]\s*"
     r"(?:\[\s*)?[\"']?([\w@][\w@.+/-]{1,79})",
     re.I,
+)
+_JSON_DEPENDENCY_FIELDS = frozenset({
+    "dependencies",
+    "devdependencies",
+    "peerdependencies",
+    "optionaldependencies",
+    "require",
+    "require-dev",
+    "requiredev",
+    "requires",
+    "requirements",
+})
+_PACKAGE_SCOPE = r"@[a-z0-9][a-z0-9._-]{0,38}/"
+_PACKAGE_BASE = r"[a-z0-9][a-z0-9._-]{0,78}"
+_DEPENDENCY_NAME = re.compile(rf"(?:{_PACKAGE_SCOPE})?{_PACKAGE_BASE}", re.ASCII | re.I)
+_SCOPED_DEPENDENCY = re.compile(
+    rf"(?<![\w@./-]){_PACKAGE_SCOPE}{_PACKAGE_BASE}(?![\w./-])", re.ASCII | re.I,
+)
+_SENSITIVE_DEPENDENCY_NAME = re.compile(
+    r"(?:^|[.@/_-])(?:secrets?|tokens?|password|passwd|credentials?|"
+    r"(?:api|access|private)[_-]?key)(?:$|[./_-])", re.I,
 )
 # Remove action and time modifiers, never substrings of topic words. In
 # particular, "web" in "web standards" names a subject.
@@ -265,8 +287,44 @@ def _clauses(source: str) -> list[str]:
     return [part for part in _SPLIT.split(source) if part.strip()]
 
 
+def _json_dependency_subjects(text: str) -> list[str]:
+    """Read bounded package names from explicit top-level JSON dependency maps."""
+    # Parse a complete manifest, never a truncated prefix or a description
+    # that happens to resemble a dependency declaration.
+    if len(text) > 64_000:
+        return []
+    try:
+        manifest = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(manifest, dict):
+        return []
+
+    subjects = []
+    for field, dependencies in manifest.items():
+        if field.casefold() not in _JSON_DEPENDENCY_FIELDS:
+            continue
+        if not isinstance(dependencies, dict):
+            continue
+        for name, spec in dependencies.items():
+            if (
+                not isinstance(spec, str)
+                or len(name) > 80
+                or not _DEPENDENCY_NAME.fullmatch(name)
+                or not any(character.isalpha() for character in name)
+                or _SENSITIVE_DEPENDENCY_NAME.search(name)
+            ):
+                continue
+            subjects.append(name)
+            if len(subjects) == 80:
+                return subjects
+    return subjects
+
+
 def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
     """Expose a referenced dependency or concept, not an arbitrary file vocabulary."""
+    if text[:4_000].lstrip().startswith("{"):
+        return _json_dependency_subjects(text) if dependency_lookup else []
     subjects = []
     for line in text[:4_000].splitlines()[:80]:
         # Relationship language alone can describe private people. Only a
@@ -298,6 +356,10 @@ def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
 def _source_match(
     subject: str, inherited: set[str], terms: set[str], query: str, *, whole: bool,
 ) -> bool:
+    # A scope is part of the package identity. A match on just "node" or
+    # "types" cannot turn @types/node into a different dependency.
+    if _SCOPED_DEPENDENCY.fullmatch(subject) and subject.casefold() not in _scoped_packages(query):
+        return False
     aliases = _aliases(subject, [query])
     subject = without_leading_date(subject)
     required = _anchors(subject, _terms(subject) - _only_output_terms(subject))
@@ -310,6 +372,10 @@ def _source_match(
         if inherited <= present and (not whole or terms.intersection(present - _GENERIC)):
             return True
     return False
+
+
+def _scoped_packages(text: str) -> set[str]:
+    return {name.rstrip(".").casefold() for name in _SCOPED_DEPENDENCY.findall(text)}
 
 
 def rank_auto_queries(
@@ -340,14 +406,20 @@ def rank_auto_queries(
     # and user history are independent, never a single word pool.
     previous = subject_context(message, context)
     sources = previous[:1]
+    authorized_packages = None
     if file_reference:
         # "Uses" in ordinary prose does not identify a software dependency.
         dependency_lookup = bool(re.search(
-            r"\b(?:librar(?:y|ies)|framework|package|dependenc(?:y|ies)|SDK|module|import)\b",
+            r"\b(?:librar(?:y|ies)|framework|package|dependenc(?:y|ies)|"
+            r"requires?|requirements?|SDK|module|import)\b",
             message, re.I,
         ))
         for text in file_context or []:
             sources.extend(_file_subjects(text, dependency_lookup=dependency_lookup))
+        if dependency_lookup:
+            authorized_packages = _scoped_packages(message)
+            for subject in sources:
+                authorized_packages.update(_scoped_packages(subject))
     query_words = [_terms(query) - dates for query in safe]
     proposed = set().union(*query_words) - topic
     local: set[str] = set()
@@ -360,6 +432,8 @@ def rank_auto_queries(
         )
     ranked = []
     for index, query in enumerate(safe):
+        if authorized_packages is not None and not _scoped_packages(query) <= authorized_packages:
+            continue
         terms = query_words[index]
         if not terms - _GENERIC:
             continue

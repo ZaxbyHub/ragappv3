@@ -379,6 +379,57 @@ def test_document_dependency_subject_requires_dependency_syntax():
         file_reference=True,
         file_context=['dependencies = ["fastapi"]'],
     ) == ["FastAPI release notes"]
+    assert _rank(
+        ["FastAPI release notes"],
+        "What does the attached file require?",
+        file_reference=True,
+        file_context=['requires = ["fastapi"]'],
+    ) == ["FastAPI release notes"]
+    assert _rank(
+        ["FastAPI release notes"],
+        "What is listed in the attached requirements?",
+        file_reference=True,
+        file_context=['requirements = ["fastapi"]'],
+    ) == ["FastAPI release notes"]
+
+
+def test_json_dependency_manifest_exposes_only_bounded_dependency_names():
+    manifest = (
+        '{"dependencies":{"fastapi":"^0.100","@types/node":"^20",'
+        '"https://example.test/package":"^1","1.2.3":"ignored",'
+        '"api_key":"secret-value"},"author":"Alice",'
+        '"description":"package Alice requires personal details",'
+        '"version":"9.8.7","homepage":"https://example.test"}'
+    )
+    assert query_scope._file_subjects(manifest, dependency_lookup=True) == [
+        "fastapi", "@types/node",
+    ]
+    assert query_scope._file_subjects(manifest, dependency_lookup=False) == []
+    assert query_scope._file_subjects(manifest[:-2], dependency_lookup=True) == []
+    assert query_scope._file_subjects(
+        '{"description":"' + "a" * 5_000 + '","devDependencies":'
+        '{"typescript":"^5","@api_key/name":"1","contact":{"name":"Alice"}}}',
+        dependency_lookup=True,
+    ) == ["typescript"]
+    assert _rank(
+        ["FastAPI release notes"],
+        "Find the package mentioned in the attached manifest.",
+        file_reference=True,
+        file_context=[manifest],
+    ) == ["FastAPI release notes"]
+    for package in ("@types/node", "@other/node", "@types/other", "node", "types"):
+        query = f"{package} release notes"
+        assert _rank(
+            [query],
+            "Find the package mentioned in the attached manifest.",
+            file_reference=True,
+            file_context=[manifest],
+        ) == ([query] if package == "@types/node" else [])
+    assert query_scope._file_subjects(
+        '{"author":"Alice","description":"requires FastAPI",'
+        '"version":"1.2.3","homepage":"https://example.test"}',
+        dependency_lookup=True,
+    ) == []
 
 
 def test_public_pair_heading_accepts_definite_articles():

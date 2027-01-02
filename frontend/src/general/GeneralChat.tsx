@@ -202,7 +202,18 @@ function MessageSources({ sources }: { sources: GeneralSource[] }) {
 }
 
 
-export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProps) {
+export function GeneralChat(props: GeneralChatProps) {
+  // A replacement client owns a separate grant. It must not inherit the old
+  // draft, selected thread, or an in-flight creation lock.
+  const [session, setSession] = useState({ api: props.api, generation: 0 })
+  if (session.api !== props.api) {
+    setSession({ api: props.api, generation: session.generation + 1 })
+    return null
+  }
+  return <GeneralChatWorkspace key={session.generation} {...props} />
+}
+
+function GeneralChatWorkspace({ api, embedded = false, onReopen }: GeneralChatProps) {
   const transport = api.workspace
   const [rail, setRail] = useState<HTMLDivElement | null>(null)
   const [canvasOpen, setCanvasOpen] = useState(false)
@@ -245,8 +256,6 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   const [sessionExpired, setSessionExpired] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
   const sessionExpiredRef = useRef(false)
-  const activeClient = useRef(api)
-  useLayoutEffect(() => { activeClient.current = api }, [api])
   const streamController = useRef<AbortController | null>(null)
   const publicTurn = useRef<AbortController | null>(null)
   const threadCreation = useRef<Promise<string | null> | null>(null)
@@ -353,6 +362,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
   }, [sessionExpired])
 
   const expireSession = useCallback(() => {
+    if (sessionExpiredRef.current) return
     sessionExpiredRef.current = true
     threadLoadSequence.current++
     if (!embedded) clearGeneralChatToken()
@@ -406,7 +416,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     return () => controller.abort()
   }, [handleToolError, sessionExpired, transport])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     sessionExpiredRef.current = false
     return () => {
       sessionExpiredRef.current = true
@@ -614,7 +624,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       setLoadingThread(true)
       const thread = temporary ? await api.createThread(undefined, { temporary: true })
         : projectId ? await api.createThread(undefined, { project_id: projectId }) : await api.createThread()
-      if (sessionExpiredRef.current || activeClient.current !== api) return
+      if (sessionExpiredRef.current) return
       if (threadLoadSequence.current !== requestId) {
         // The server saved this conversation, but the user is now reading
         // another one. Keep it in history without changing that selection.
@@ -635,6 +645,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
       setSidebarOpen(false)
       requestAnimationFrame(() => composer.current?.focus())
     } catch (createError: unknown) {
+      if (sessionExpiredRef.current || (requestId !== null && threadLoadSequence.current !== requestId)) return
       reportApiError(createError, 'A new conversation could not be created.')
     } finally {
       conversationCreation.current = false
@@ -650,7 +661,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
     const creation = (async () => {
       try {
         const thread = projectId ? await api.createThread(undefined, { project_id: projectId }) : await api.createThread()
-        if (sessionExpiredRef.current || activeClient.current !== api) return null
+        if (sessionExpiredRef.current) return null
         if (threadLoadSequence.current !== requestId) {
           updateThreadList(thread)
           return null
@@ -661,6 +672,7 @@ export function GeneralChat({ api, embedded = false, onReopen }: GeneralChatProp
         setDetail({ ...created, messages: [], files: [] })
         return thread.id
       } catch (createError: unknown) {
+        if (sessionExpiredRef.current || threadLoadSequence.current !== requestId) return null
         reportApiError(createError, 'A conversation could not be created.')
         return null
       }
