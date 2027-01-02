@@ -150,6 +150,22 @@ def test_feed_stays_within_budget_on_a_tab_headed_unclosed_opener_flood() -> Non
     )
 
 
+def test_fragmented_prefix_whitespace_stays_fast() -> None:
+    """One-character leading whitespace feeds must not scan the hold in Python."""
+    from app.services.llm_client import _PREFIX_HOLD_LIMIT
+
+    flt = _ThinkStreamFilter()
+    start = time.perf_counter()
+    for _ in range(_PREFIX_HOLD_LIMIT):
+        assert flt.feed(" ") == ""
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    assert elapsed_ms < 750.0, (
+        f"{_PREFIX_HOLD_LIMIT} one-space feeds took {elapsed_ms:.1f} ms; "
+        "prefix whitespace handling rescanned the held buffer in Python"
+    )
+    assert flt.finish() == " " * _PREFIX_HOLD_LIMIT
+
+
 def test_feed_stays_linear_on_a_non_opener_head_flood() -> None:
     """``<think`` followed by a word character is not an opener, but is still a head.
 

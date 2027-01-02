@@ -312,6 +312,8 @@ def test_grounding_matches_legacy_for_tables_protected_periods_and_discard():
         ["No boundary " + "x" * (_MAX_BUFFER + 1), ". final flush"],
         ["x" * (_MAX_BUFFER + 1), "y" * (_MAX_BUFFER + 1), ". end. [1]"],
         ["x " * 2_100, "Dr. " * 1_100, ". end. [1]"],
+        ["a.b " * 1_100],
+        ["a.b " * 1_100, "tail", ". Next. [1]"],
         ["5 Jan.\n2026. Then", " next. [1]"],
         ["5 Jan.\n2026.\nThen", " next. [1]"],
         ["One. Two", " final"],
@@ -376,6 +378,40 @@ def test_think_filter_closed_block_flood_scales_linearly():
     large = _timed(lambda: run(16_000))
     assert large < small * 7 + 0.02
     assert large / 256_000 < 0.000001
+
+
+def test_grounding_table_row_fragments_skip_protected_scans(monkeypatch):
+    import general_chat.grounding as grounding_module
+
+    class CountingPattern:
+        def __init__(self, pattern):
+            self.pattern = pattern
+            self.finditer_calls = 0
+
+        def finditer(self, text):
+            self.finditer_calls += 1
+            return self.pattern.finditer(text)
+
+        def __getattr__(self, name):
+            return getattr(self.pattern, name)
+
+    wrapped = [
+        CountingPattern(pattern)
+        for pattern in (
+            grounding_module._DATE,
+            grounding_module._INITIAL_NAME,
+            grounding_module._ABBREVIATION,
+        )
+    ]
+    monkeypatch.setattr(grounding_module, "_DATE", wrapped[0])
+    monkeypatch.setattr(grounding_module, "_INITIAL_NAME", wrapped[1])
+    monkeypatch.setattr(grounding_module, "_ABBREVIATION", wrapped[2])
+
+    text = "| A. B. value."
+    filt = GroundingFilter(_source())
+    assert [filt.feed(char) for char in text] == [""] * len(text)
+    assert [pattern.finditer_calls for pattern in wrapped] == [0, 0, 0]
+    assert filt.feed("", final=True) == GroundingFilter(_source()).feed(text, final=True)
 
 
 def test_grounding_sentence_flood_scales_linearly():

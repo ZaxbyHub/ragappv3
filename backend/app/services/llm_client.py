@@ -103,6 +103,8 @@ _STREAM_TAIL_DRAIN_TIMEOUT = 5.0
 _THINK_OPEN_HEAD_RE = re.compile(r"<think", re.IGNORECASE)
 # Whitespace as the regex engine defines it (the class the old opener used).
 _WHITESPACE_RE = re.compile(r"\s")
+# One C-level match consumes a leading whitespace run in the prefix hold path.
+_WHITESPACE_RUN_RE = re.compile(r"\s*")
 # Matches any case variant of </think>
 _THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 # Matches a ``<think`` open tag whose attribute run has not reached ``>`` yet
@@ -253,9 +255,8 @@ class _ThinkStreamFilter:
                 self._think_len = 0
                 self._think_tail = ""
             elif self._mode == "prefix":
-                ws = cursor
-                while ws < len(pending) and _WHITESPACE_RE.match(pending, ws):
-                    ws += 1
+                ws_match = _WHITESPACE_RUN_RE.match(pending, cursor)
+                ws = ws_match.end() if ws_match is not None else cursor
                 if pending.startswith("_lhs", ws):
                     logger.debug(
                         "Filtering thinking content from model response (_lhs/_rhs pattern)"

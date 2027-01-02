@@ -264,12 +264,7 @@ class GroundingFilter:
             return ""
         pending = "".join(self._pending_parts) + text
         out = []
-        protected = sorted(
-            span
-            for pattern in (_DATE, _INITIAL_NAME, _ABBREVIATION)
-            for match in pattern.finditer(pending)
-            for span in (match.span(),)
-        )
+        protected: list[tuple[int, int]] | None = None
         protected_index = 0
         pos = 0
         while pos < len(pending):
@@ -284,6 +279,13 @@ class GroundingFilter:
             else:
                 boundary = _BOUNDARY.search(pending, pos)
                 while boundary and pending[boundary.start()] == ".":
+                    if protected is None:
+                        protected = sorted(
+                            span
+                            for pattern in (_DATE, _INITIAL_NAME, _ABBREVIATION)
+                            for match in pattern.finditer(pending)
+                            for span in (match.span(),)
+                        )
                     while (protected_index < len(protected)
                            and (protected[protected_index][1] <= boundary.start()
                                 or protected[protected_index][0] < pos)):

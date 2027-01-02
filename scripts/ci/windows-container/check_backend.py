@@ -13,12 +13,12 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,162 worker identities for PR #1562 head 08430868... with the new
-# backend/tests/test_general_chat_streaming_linearity.py coverage. Recomputed
-# from the PR's CI Linux pair log (run 53176209619, artifact
-# ragapp-backend-linux-pair-1 id 18417236473) plus the added fragmented
-# GroundingFilter regression node. No skip approval.
-MEMBERSHIP = "612d119ec909a370ec10d7c8f25b5b93067d2074c174bee9c39193dbdfb17588"
+# 16,164 worker identities for PR #1562 head a5815490... with the new
+# backend/tests/test_general_chat_streaming_linearity.py and stream-filter
+# regression coverage. Recomputed from the PR's CI Linux pair log (run
+# 53195906249, job 164731997111, artifact ragapp-backend-linux-pair-1 id
+# 18424658037) plus the two added regression nodes. No skip approval.
+MEMBERSHIP = "1797a1139bd87a049b77b33cb50fce55b83cedd1eab8e8343cf8d2fb58097812"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
