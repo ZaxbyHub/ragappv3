@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate, Navigate, Link, useLocation } from "react-router-dom";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { getRecoverableGeneralChatSignOut, subscribeGeneralChatSignOut } from "@/lib/general-chat-signout";
+import { getPeerGeneralChatSignOutFailure, getRecoverableGeneralChatSignOut, subscribeGeneralChatSignOut } from "@/lib/general-chat-signout";
 import { captureAuthOwner, captureAuthPrincipalGeneration, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -39,7 +39,7 @@ export default function LoginPage() {
   const { login, needsSetup, isLoading, authMode, initializationFailed } = useAuthStore();
   const [recovery, setRecovery] = useState(getRecoverableGeneralChatSignOut);
   const [recoveryNow, setRecoveryNow] = useState(Date.now);
-  const [peerFailure, setPeerFailure] = useState<number | null>(null);
+  const [peerFailure, setPeerFailure] = useState(getPeerGeneralChatSignOutFailure);
   const init = useAuthStore((state) => state.init);
   const mountedRef = useRef(true);
   const activeLoginInvocationRef = useRef(0);
@@ -57,16 +57,10 @@ export default function LoginPage() {
   useEffect(() => {
     const refresh = () => {
       setRecovery(getRecoverableGeneralChatSignOut());
+      setPeerFailure(getPeerGeneralChatSignOutFailure());
       setRecoveryNow(Date.now());
     };
-    const unsubscribe = subscribeGeneralChatSignOut((event) => {
-      refresh();
-      if (event.phase === "final" && !event.generalChatRevoked && !getRecoverableGeneralChatSignOut()) {
-        setPeerFailure(event.userId);
-      } else if (event.phase === "session-started" || (event.phase === "final" && event.generalChatRevoked)) {
-        setPeerFailure((current) => current === event.userId ? null : current);
-      }
-    });
+    const unsubscribe = subscribeGeneralChatSignOut(refresh, undefined, undefined, "changes");
     refresh();
     return unsubscribe;
   }, []);

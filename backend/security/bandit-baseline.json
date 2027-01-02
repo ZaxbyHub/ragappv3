@@ -75,7 +75,7 @@
       "SEVERITY.LOW": 51,
       "SEVERITY.MEDIUM": 62,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 125548,
+      "loc": 125550,
       "nosec": 0,
       "skipped_tests": 94
     },
@@ -140,7 +140,7 @@
       "SEVERITY.LOW": 14,
       "SEVERITY.MEDIUM": 0,
       "SEVERITY.UNDEFINED": 0,
-      "loc": 1257,
+      "loc": 1259,
       "nosec": 0,
       "skipped_tests": 0
     },
@@ -2471,7 +2471,7 @@
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1065                             db_ref.rollback()\n1066                         except Exception:\n1067                             pass\n1068                         raise\n",
+      "code": "1067                             db_ref.rollback()\n1068                         except Exception:\n1069                             pass\n1070                         raise\n",
       "col_offset": 24,
       "end_col_offset": 32,
       "filename": "backend/app/api/routes/auth.py",
@@ -2482,17 +2482,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1066,
+      "line_number": 1068,
       "line_range": [
-        1066,
-        1067
+        1068,
+        1069
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1204                     db.rollback()\n1205                 except Exception:\n1206                     pass\n1207                 raise\n",
+      "code": "1206                     db.rollback()\n1207                 except Exception:\n1208                     pass\n1209                 raise\n",
       "col_offset": 16,
       "end_col_offset": 24,
       "filename": "backend/app/api/routes/auth.py",
@@ -2503,17 +2503,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1205,
+      "line_number": 1207,
       "line_range": [
-        1205,
-        1206
+        1207,
+        1208
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1323                         db.rollback()\n1324                     except Exception:\n1325                         pass\n1326                     raise\n",
+      "code": "1325                         db.rollback()\n1326                     except Exception:\n1327                         pass\n1328                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2524,17 +2524,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1324,
+      "line_number": 1326,
       "line_range": [
-        1324,
-        1325
+        1326,
+        1327
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1370         \"access_token\": access_token,\n1371         \"token_type\": \"bearer\",\n1372         \"expires_in\": 15 * 60,\n1373     }\n1374 \n1375 \n1376 @router.get(\"/sessions\", responses={401: {\"description\": \"Authentication required\"}})\n",
+      "code": "1372         \"access_token\": access_token,\n1373         \"token_type\": \"bearer\",\n1374         \"expires_in\": 15 * 60,\n1375     }\n1376 \n1377 \n1378 @router.get(\"/sessions\", responses={401: {\"description\": \"Authentication required\"}})\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2545,20 +2545,20 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1371,
+      "line_number": 1373,
       "line_range": [
-        1369,
-        1370,
         1371,
         1372,
-        1373
+        1373,
+        1374,
+        1375
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",
       "test_name": "hardcoded_password_string"
     },
     {
-      "code": "1466                         db.rollback()\n1467                     except Exception:\n1468                         pass\n1469                     raise\n",
+      "code": "1468                         db.rollback()\n1469                     except Exception:\n1470                         pass\n1471                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2569,17 +2569,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1467,
+      "line_number": 1469,
       "line_range": [
-        1467,
-        1468
+        1469,
+        1470
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1584                         db.rollback()\n1585                     except Exception:\n1586                         pass\n1587                     raise\n",
+      "code": "1586                         db.rollback()\n1587                     except Exception:\n1588                         pass\n1589                     raise\n",
       "col_offset": 20,
       "end_col_offset": 28,
       "filename": "backend/app/api/routes/auth.py",
@@ -2590,17 +2590,17 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Try, Except, Pass detected.",
-      "line_number": 1585,
+      "line_number": 1587,
       "line_range": [
-        1585,
-        1586
+        1587,
+        1588
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b110_try_except_pass.html",
       "test_id": "B110",
       "test_name": "try_except_pass"
     },
     {
-      "code": "1626         \"access_token\": access_token,\n1627         \"token_type\": \"bearer\",\n1628         \"expires_in\": 15 * 60,\n1629     }\n",
+      "code": "1628         \"access_token\": access_token,\n1629         \"token_type\": \"bearer\",\n1630         \"expires_in\": 15 * 60,\n1631     }\n",
       "col_offset": 8,
       "end_col_offset": 20,
       "filename": "backend/app/api/routes/auth.py",
@@ -2611,13 +2611,13 @@
       },
       "issue_severity": "LOW",
       "issue_text": "Possible hardcoded password: 'bearer'",
-      "line_number": 1627,
+      "line_number": 1629,
       "line_range": [
-        1625,
-        1626,
         1627,
         1628,
-        1629
+        1629,
+        1630,
+        1631
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b105_hardcoded_password_string.html",
       "test_id": "B105",

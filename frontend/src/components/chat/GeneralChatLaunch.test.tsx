@@ -75,9 +75,13 @@ describe("General Chat handoff", () => {
     const view = render(<GeneralChatLaunch />);
     fireEvent.click(await screen.findByRole("button", { name: "General Chat" }));
     const oldOwner = authMocks.owner;
+    const launchSignal = vi.mocked(apiClient.post).mock.calls[0]?.[2]?.signal;
+    expect(launchSignal).toBeInstanceOf(AbortSignal);
+    expect(launchSignal?.aborted).toBe(false);
     act(() => {
       authMocks.owner = new AbortController();
       oldOwner.abort();
+      expect(launchSignal?.aborted).toBe(true);
       for (const listener of [...authMocks.ownerListeners]) listener();
     });
     await waitFor(() => expect(apiClient.get).toHaveBeenCalledTimes(2));

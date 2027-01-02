@@ -724,24 +724,47 @@ class TestAuthRoutes(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/refresh").status_code, 401)
 
     def test_repeated_logout_confirms_the_same_previously_ended_session(self):
-        registered = self.client.post(
-            "/api/auth/register", json={"username": "logouttwice", "password": "Password123"}
-        )
+        import json
+
+        from app.services.auth_service import decode_access_token
+
+        credentials = {"username": "logouttwice", "password": "Password123"}
+        registered = self.client.post("/api/auth/register", json=credentials)
         self.assertEqual(registered.status_code, 200, registered.text)
         headers = {"Authorization": "Bearer " + registered.json()["access_token"]}
-        # One malformed older entry must neither confirm a sign-out nor
-        # prevent a later valid receipt from confirming this exact session.
+        # The older session is already absent. A live session would prevent
+        # the recovery lookup from ever needing to examine its audit entry.
+        with closing(TestClient(self.app)) as earlier:
+            login = earlier.post("/api/auth/login", json=credentials)
+            self.assertEqual(login.status_code, 200, login.text)
+        token = login.json()["access_token"]
+        session_id = decode_access_token(token)["sid"]
+        user_id = registered.json()["user"]["id"]
+        malformed = json.dumps({"session_id": session_id, "general_chat_revoked": True})[:-1]
         db = self.test_pool.get_connection()
         try:
+            deleted = db.execute(
+                "DELETE FROM user_sessions WHERE id = ? AND user_id = ?", (session_id, user_id)
+            )
+            self.assertEqual(deleted.rowcount, 1)
             db.execute(
                 "INSERT INTO security_audit_log "
                 "(event_type, actor_user_id, metadata_json, key_version, hmac_sha256) "
                 "VALUES ('auth.logout', ?, ?, 'fixture', 'fixture')",
-                (registered.json()["user"]["id"], '{"session_id":'),
+                (user_id, malformed),
             )
             db.commit()
         finally:
             self.test_pool.release_connection(db)
+
+        with closing(TestClient(self.app)) as tab:
+            rejected = {"Authorization": "Bearer " + token}
+            self.assertEqual(tab.get("/api/auth/me", headers=rejected).status_code, 401)
+            malformed_recovery = tab.post("/api/auth/refresh/logout", headers=rejected)
+            self.assertEqual(malformed_recovery.status_code, 200, malformed_recovery.text)
+            self.assertFalse(malformed_recovery.json()["general_chat_revoked"])
+
+        # A valid receipt for the live session must still work beside the bad row.
         self.assertTrue(self.client.post("/api/auth/refresh/logout", headers=headers).json()[
             "general_chat_revoked"
         ])

@@ -32,12 +32,33 @@ interface Subscription {
   owner?: AuthOwner;
   userId?: number;
   readonly seenEventIds: Set<string>;
-  readonly delivery: "all" | "peers";
+  readonly delivery: "all" | "peers" | "changes";
   closeTransport?: () => void;
 }
 
 const activeEpochs = new Map<number, string>();
 let recoveryPrincipal: { userId: number; sessionEpoch: string } | null = null;
+// Read storage on first use. Null records an explicit clear in this tab.
+let peerFailure: GeneralChatSignOutTicket | null | undefined;
+
+function clearPeerFailure(): void {
+  peerFailure = null;
+  try {
+    window.sessionStorage.removeItem(`${generalChatSignOutChannel()}:peer-failure`);
+  } catch {
+    // The in-memory clear still applies when storage is unavailable.
+  }
+}
+
+function rememberPeerFailure(ticket: GeneralChatSignOutTicket): void {
+  const { userId, sessionEpoch, eventId } = ticket;
+  peerFailure = { userId, sessionEpoch, eventId };
+  try {
+    window.sessionStorage.setItem(`${generalChatSignOutChannel()}:peer-failure`, JSON.stringify(peerFailure));
+  } catch {
+    // The notice remains available for in-app navigation in this tab.
+  }
+}
 
 function selectRecoveryPrincipal(userId: number, sessionEpoch: string): void {
   recoveryPrincipal = { userId, sessionEpoch };
@@ -77,9 +98,15 @@ const MAX_EVENT_IDS = 256;
 const DELIVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
 let observedTime = 0;
 
+function readDeliveryClock(raw: string | null): number | null {
+  if (!raw || raw.length > 16) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 && String(value) === raw ? value : null;
+}
+
 function deliveryTime(): number {
-  const stored = Number(readStorageItem(`${generalChatSignOutChannel()}:delivery-clock`));
-  observedTime = Math.max(observedTime, Date.now(), Number.isSafeInteger(stored) && stored >= 0 ? stored : 0);
+  const stored = readDeliveryClock(readStorageItem(`${generalChatSignOutChannel()}:delivery-clock`));
+  observedTime = Math.max(observedTime, Date.now(), stored ?? 0);
   return observedTime;
 }
 
@@ -132,6 +159,7 @@ export function bindGeneralChatSession(owner: AuthOwner, userId: number): string
 /** Start a new interactive session only after its login has fully succeeded. */
 export function activateGeneralChatSession(owner: AuthOwner, userId: number): string {
   clearRecoveryPrincipal();
+  clearPeerFailure();
   const epoch = createOpaqueId();
   lastInteractiveLogin.set(userId, Date.now());
   writeSessionEpoch(userId, epoch);
@@ -228,6 +256,23 @@ export function getRecoverableGeneralChatSignOut(): IncompleteGeneralChatSignOut
   return record?.sessionEpoch === principal.sessionEpoch ? record : null;
 }
 
+/** A peer notice is informational and never selects an account for retry. */
+export function getPeerGeneralChatSignOutFailure(): number | null {
+  let ticket: unknown = peerFailure;
+  if (ticket === undefined) {
+    try {
+      ticket = JSON.parse(window.sessionStorage.getItem(`${generalChatSignOutChannel()}:peer-failure`) ?? "null");
+    } catch {
+      return null;
+    }
+  }
+  if (!ticket || typeof ticket !== "object" || !isValidTicket(ticket as GeneralChatSignOutTicket)) return null;
+  const selected = ticket as GeneralChatSignOutTicket;
+  if (getCurrentSessionEpoch(selected.userId) !== selected.sessionEpoch) return null;
+  return storedAttempts(selected.userId).some(record => record.eventId === selected.eventId &&
+    record.sessionEpoch === selected.sessionEpoch && record.status === "incomplete") ? selected.userId : null;
+}
+
 /** Backwards-compatible entry point for callers that only need to signal start. */
 export function publishGeneralChatSignOut(userId: number): GeneralChatSignOutTicket | null {
   return beginGeneralChatSignOut({ id: -1, signal: new AbortController().signal }, userId);
@@ -237,7 +282,7 @@ export function subscribeGeneralChatSignOut(
   listener: (event: GeneralChatSignOutEvent) => void,
   owner?: AuthOwner,
   userId?: number,
-  delivery: "all" | "peers" = "all",
+  delivery: Subscription["delivery"] = "all",
 ): () => void {
   const subscription: Subscription = { listener, owner, userId, delivery, seenEventIds: new Set(settledDeliveries) };
   subscriptions.add(subscription);
@@ -360,16 +405,19 @@ function receiveFor(subscription: Subscription, value: unknown, local = false, b
       rememberAttempt(event, "pending");
     } else if (event.generalChatRevoked) {
       removeAttempt(event.userId, event.eventId);
-      // Do not cancel another ticket's recovery timer with an all-clear.
-      if (getIncompleteGeneralChatSignOut(event.userId)) return;
+      // A successful retry can retire the displayed ticket while another
+      // attempt is pending. State observers need to re-read their ticket,
+      // but an all-clear would cancel unrelated subscribers' recovery timers.
+      if (subscription.delivery !== "changes" && getIncompleteGeneralChatSignOut(event.userId)) return;
     } else {
       rememberAttempt(event, "incomplete");
+      if (!local) rememberPeerFailure(event);
     }
   }
 
   // Mark local delivery seen even for peer-only views. Another channel
   // in this document may receive a delayed copy of our own message.
-  if (!local || subscription.delivery === "all") subscription.listener(event);
+  if (!local || subscription.delivery !== "peers") subscription.listener(event);
 }
 
 function isGeneralChatSignOutEvent(value: unknown): value is GeneralChatSignOutEvent {
@@ -552,8 +600,10 @@ function pruneReplacementMarkers(userId: number): void {
   const clockKey = `${generalChatSignOutChannel()}:delivery-clock`;
   try {
     // Do not remove durable protection unless the expiry cutoff is durable.
-    if (Number(storage.getItem(clockKey)) < now) storage.setItem(clockKey, String(now));
-    if (Number(storage.getItem(clockKey)) < now) return;
+    const clock = readDeliveryClock(storage.getItem(clockKey));
+    if (clock === null || clock < now) storage.setItem(clockKey, String(now));
+    const confirmed = readDeliveryClock(storage.getItem(clockKey));
+    if (confirmed === null || confirmed < now) return;
     for (const key of storedKeys(storage, supersededPrefix(userId))) {
       const raw = storage.getItem(key);
       const marker = raw ? parseMessage(raw) as { expiresAt?: unknown } | null : null;

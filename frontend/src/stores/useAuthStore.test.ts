@@ -545,16 +545,38 @@ describe("useAuthStore", () => {
       mockPost?.mockRejectedValueOnce(new Error("Network error"));
 
       const notices = vi.spyOn(console, "error").mockImplementation(() => undefined);
-      const result = await logout();
-      const observed = notices.mock.calls.map(args => args.slice());
-      notices.mockRestore();
-      expect(observed).toEqual([["Logout request failed", "transport"]]);
+      try {
+        await expect(logout()).resolves.toEqual({ generalChatRevoked: false });
+        expect(notices.mock.calls).toEqual([["Logout request failed", "transport"]]);
+      } finally {
+        notices.mockRestore();
+      }
 
       const state = useAuthStore.getState();
       expect(state.user).toBeNull();
       expect(state.accessToken).toBeNull();
       expect(state.isAuthenticated).toBe(false);
-      expect(result).toEqual({ generalChatRevoked: false });
+    });
+
+    it.each([
+      ["ERR_NETWORK", "ERR_NETWORK"],
+      ["ERR_CANCELED", "ERR_CANCELED"],
+      ["ECONNABORTED", "ECONNABORTED"],
+      ["ETIMEDOUT", "ETIMEDOUT"],
+      ["private error text", "transport"],
+    ])("limits the logout diagnostic for %s to a known code or category", async (code, reason) => {
+      useAuthStore.setState({ user: mockUser, accessToken: "jwt123", isAuthenticated: true, authMode: "jwt" });
+      mockPost.mockRejectedValueOnce({
+        code, message: "private message", config: { headers: { Authorization: "private header" } },
+      });
+      const notices = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        await expect(useAuthStore.getState().logout()).resolves.toEqual({ generalChatRevoked: false });
+        expect(notices.mock.calls).toEqual([["Logout request failed", reason]]);
+        expect(useAuthStore.getState().accessToken).toBeNull();
+      } finally {
+        notices.mockRestore();
+      }
     });
   });
 

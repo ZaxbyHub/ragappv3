@@ -189,6 +189,26 @@ let latestProfileMutation = 0;
 type LogoutFlight = { owner: AuthOwner; promise: Promise<LogoutResult> };
 let activeLogout: LogoutFlight | null = null;
 
+// Axios errors may contain the full request, credentials and response body.
+// Only log known transport codes and validated HTTP statuses.
+function logoutFailureReason(error: unknown): string {
+  const failure = error as { code?: unknown; response?: { status?: unknown } } | null;
+  const status = failure?.response?.status;
+  if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) {
+    return `HTTP ${status}`;
+  }
+  const code = failure?.code;
+  switch (code) {
+    case "ERR_NETWORK":
+    case "ERR_CANCELED":
+    case "ECONNABORTED":
+    case "ETIMEDOUT":
+      return code;
+    default:
+      return "transport";
+  }
+}
+
 /** Reserve the promise before synchronous flush handlers can request logout again. */
 function singleLogout(start: (flight: LogoutFlight) => Promise<LogoutResult>): Promise<LogoutResult> {
   if (activeLogout && isCurrentAuthOwner(activeLogout.owner)) return activeLogout.promise;
@@ -743,13 +763,7 @@ export const useAuthStore = create<AuthState>()(
             timeoutFailure = error;
           }
           if (error instanceof StaleAuthOwnerError) throw error;
-          // The transport error can carry request headers, response data and
-          // user-controlled text. Only report a fixed category or HTTP status.
-          const status = (error as { response?: { status?: unknown } } | null)?.response?.status;
-          const reason = timeoutFailure ? "timeout"
-            : typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599
-              ? `HTTP ${status}` : "transport";
-          console.error("Logout request failed", reason);
+          console.error("Logout request failed", timeoutFailure ? "timeout" : logoutFailureReason(error));
         }
         if (!isCurrentAuthOwner(owner)) throw new StaleAuthOwnerError();
         if (signOutTicket && !finishGeneralChatSignOut(owner, signOutTicket, generalChatRevoked)) {

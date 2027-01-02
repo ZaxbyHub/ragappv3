@@ -104,6 +104,62 @@ describe("General Chat cross-tab sign-out feedback", () => {
     expect(fresh.getRecoverableGeneralChatSignOut()).toBeNull();
   });
 
+  it("restores a peer notice across reload without granting retry authority", async () => {
+    installPersistentStorage();
+    const owner = createOwner();
+    const userId = nextUserId++;
+    const epoch = activateGeneralChatSession(owner, userId);
+    const stop = subscribeGeneralChatSignOut(vi.fn(), owner, userId, "peers");
+    dispatchStorageEvent({ type: "account-signout", phase: "final", userId, sessionEpoch: epoch,
+      eventId: "peer-observed", generalChatRevoked: false });
+    stop();
+    vi.resetModules();
+    const fresh = await import("./general-chat-signout");
+    expect(fresh.getPeerGeneralChatSignOutFailure()).toBe(userId);
+    expect(fresh.getRecoverableGeneralChatSignOut()).toBeNull();
+    fresh.activateGeneralChatSession(createOwner(), nextUserId++);
+    expect(fresh.getPeerGeneralChatSignOutFailure()).toBeNull();
+  });
+
+  it.each(["NaN", "Infinity", "1e20", " 123", "9007199254740992"])(
+    "retains replacement protection when malformed clock %s cannot be repaired", async (malformed) => {
+      const storage = installPersistentStorage();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000_000_000);
+      vi.resetModules();
+      const fresh = await import("./general-chat-signout");
+      const userId = nextUserId++;
+      const owner = createOwner();
+      fresh.activateGeneralChatSession(owner, userId);
+      const old = fresh.beginGeneralChatSignOut(owner, userId)!;
+      fresh.finishGeneralChatSignOut(owner, old, false);
+      const retry = fresh.beginGeneralChatSignOut(owner, userId)!;
+      fresh.finishGeneralChatSignOut(owner, retry, true);
+      const prefix = fresh.generalChatSignOutChannel();
+      const markerKey = `${prefix}:replaced:${userId}:${old.eventId}`;
+      const clockKey = `${prefix}:delivery-clock`;
+      storage.setItem(clockKey, malformed);
+      const write = storage.setItem.bind(storage);
+      vi.spyOn(storage, "setItem").mockImplementation((key, value) => {
+        if (key !== clockKey) write(key, value);
+      });
+      clock.mockReturnValue(old.startedAt! + 24 * 60 * 60 * 1000 + 1);
+      const next = fresh.beginGeneralChatSignOut(owner, userId)!;
+      fresh.finishGeneralChatSignOut(owner, next, false);
+      fresh.beginGeneralChatSignOut(owner, userId);
+      expect(storage.getItem(markerKey)).not.toBeNull();
+      clock.mockReturnValue(old.startedAt!);
+      vi.resetModules();
+      const reloaded = await import("./general-chat-signout");
+      const listener = vi.fn();
+      const unsubscribe = reloaded.subscribeGeneralChatSignOut(listener);
+      try {
+        dispatchStorageEvent({ ...old, type: "account-signout", phase: "final", generalChatRevoked: false });
+        expect(listener).not.toHaveBeenCalled();
+        expect(reloaded.getIncompleteGeneralChatSignOut(userId)?.eventId).not.toBe(old.eventId);
+      } finally { unsubscribe(); }
+    },
+  );
+
   it("prunes expired replacement markers without reviving a delayed delivery or losing concurrent attempts", async () => {
     const storage = installPersistentStorage();
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000_000_000);

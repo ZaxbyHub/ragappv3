@@ -8,6 +8,7 @@ import {
   finishGeneralChatSignOut,
   generalChatSignOutChannel,
   getIncompleteGeneralChatSignOut,
+  subscribeGeneralChatSignOut,
 } from "@/lib/general-chat-signout";
 import LoginPage from "./LoginPage";
 
@@ -89,6 +90,33 @@ describe("LoginPage incomplete sign-out feedback", () => {
       }));
     });
     expect(screen.getByRole("status").textContent).toContain("in another tab could not be confirmed");
+    expect(screen.queryByRole("button", { name: "Retry sign-out" })).toBeNull();
+  });
+
+  it("restores an observed peer failure on navigation and clears it after a successful retry", () => {
+    const owner = captureAuthOwner();
+    const epoch = activateGeneralChatSession(owner, 71);
+    const stop = subscribeGeneralChatSignOut(() => {}, owner, 71, "peers");
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: `${generalChatSignOutChannel()}:event:independent-pending`,
+      newValue: JSON.stringify({ type: "account-signout", phase: "pending", userId: 71,
+        sessionEpoch: epoch, eventId: "independent-pending", startedAt: Date.now() }),
+    }));
+    const failure = { type: "account-signout", phase: "final", userId: 71,
+      sessionEpoch: epoch, eventId: "peer-before-login", generalChatRevoked: false };
+    window.dispatchEvent(new StorageEvent("storage", {
+      key: `${generalChatSignOutChannel()}:event:peer-before-login`, newValue: JSON.stringify(failure),
+    }));
+    stop();
+    render(<MemoryRouter><LoginPage /></MemoryRouter>);
+    expect(screen.getByRole("status").textContent).toContain("in another tab could not be confirmed");
+    expect(screen.queryByRole("button", { name: "Retry sign-out" })).toBeNull();
+    act(() => window.dispatchEvent(new StorageEvent("storage", {
+      key: `${generalChatSignOutChannel()}:event:peer-retry`,
+      newValue: JSON.stringify({ ...failure, eventId: "peer-retry", retryOf: failure.eventId, generalChatRevoked: true }),
+    })));
+    expect(getIncompleteGeneralChatSignOut(71)?.eventId).toBe("independent-pending");
+    expect(screen.queryByRole("status")).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry sign-out" })).toBeNull();
   });
   it("keeps the incomplete outcome visible and offers recovery across login page remounts", async () => {
