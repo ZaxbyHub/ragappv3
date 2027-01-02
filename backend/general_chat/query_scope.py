@@ -24,15 +24,18 @@ _DEPENDENCY_FIELD = re.compile(
     r"(?=$|[\s\"',;\]}]|(?:==|!=|~=|[<>]=?)\s*\d)",
     re.I,
 )
-_SOURCE_IMPORT = re.compile(
-    r"^\s*(?:from\s+([\w.]{1,80})\s+import\b|"
-    r"import\s+[\"']?([\w@][\w@.+/-]{1,79})(?=[\s,;\"']|$))",
-    re.I,
+_IMPORT_LINE = re.compile(r"^[ \t]*(?:import\b|from[ \t]+[\w.]+[ \t]+import\b)", re.M)
+_FROM_IMPORT = re.compile(r"from[ \t]+([\w.]+)[ \t]+import\b")
+_MODULE_ALIAS = re.compile(r"([\w.]+)(?:[ \t]+as[ \t]+[^\W\d]\w*)?")
+_NAMED_BINDINGS = r"(?:\*\s+as\s+[\w$]+|\{[^{};]*\})"
+_QUOTED_IMPORT = re.compile(
+    rf"(?:(?:type\s+)?(?:[\w$]+(?:\s*,\s*{_NAMED_BINDINGS})?|{_NAMED_BINDINGS})\s*\bfrom\s*)?"
+    r"""(?P<quote>["'])(?P<module>[^"'\r\n]+)(?P=quote)""",
 )
 # Match comments and quoted strings as units before considering a line
 # start. This keeps declaration-shaped text inside a block out of lookup.
 _SOURCE_TOKEN = re.compile(
-    r"//[^\n]*|#[^\n]*|/\*.*?(?:\*/|\Z)"
+    r"(?P<comment>//[^\n]*|#[^\n]*|/\*.*?(?:\*/|\Z))"
     r"|(?P<prefixed>\b[A-Za-z_]\w*#*[\"'])"
     r"|(?P<quote>\"{3}|'{3}|[\"'`])(?:\\.|(?!(?P=quote))[^\\])*(?:(?P=quote)|\\?\Z)"
     r"|(?P<start>^[ \t]*(?=[A-Za-z]))",
@@ -341,27 +344,77 @@ def _json_dependency_subjects(text: str) -> list[str] | None:
     return subjects
 
 
-def _source_block_dependencies(text: str) -> list[str]:
-    block = "\n".join(text.splitlines()[:80])
-    subjects = []
+def _imported_modules(statement: str, *, truncated: bool) -> list[str]:
+    """Only a module specifier may supply a subject, never a local binding."""
+    if match := _FROM_IMPORT.match(statement):
+        return [match[1]]
+    if not statement.startswith("import") or not statement[6:7].isspace():
+        return []
+    if match := _QUOTED_IMPORT.match(statement[6:].lstrip()):
+        return [match["module"]]
+    # Consume the entire list before trusting any name. This also rejects
+    # incomplete named imports and unsupported aliases rather than guessing
+    # that the first binding is a package.
+    line, _, following = statement.partition("\n")
+    if re.match(r"""\s*from\s*["']""", following) or (truncated and not following.strip()):
+        return []
+    names = []
+    for part in line.split(";"):
+        part = part.strip()
+        if not part.startswith(("import ", "import\t")):
+            break
+        modules = []
+        for item in part[6:].split(","):
+            match = _MODULE_ALIAS.fullmatch(item.strip())
+            if not match:
+                return names
+            modules.append(match[1])
+        names.extend(modules)
+    return names
+
+
+def _source_block_dependencies(
+    text: str, *, truncated: bool, include_notes: bool = False,
+) -> list[str]:
+    lines = text.splitlines()
+    block = "\n".join(lines[:80])
+    truncated = truncated or len(lines) > 80
+    starts = []
+    masked = list(block)
     for token in _SOURCE_TOKEN.finditer(block):
         # A prefixed literal may use a custom delimiter. Keep earlier
         # declarations, but do not guess where that literal ends.
         if token.lastgroup == "prefixed":
+            del masked[token.start():]
+            truncated = True
             break
-        if token.lastgroup != "start":
+        if token.lastgroup == "comment":
+            masked[token.start():token.end()] = " " * len(token[0])
+        elif token.lastgroup == "start":
+            starts.append(token.end())
+    block = "".join(masked)
+    subjects: dict[str, None] = {}
+    for start in starts:
+        statement = block[start:]
+        line = statement.partition("\n")[0]
+        if "://" in line:
             continue
-        line = block[token.start():].partition("\n")[0]
-        declaration = _DEPENDENCY_FIELD.match(line) or _SOURCE_IMPORT.match(line)
-        if declaration and "://" not in line:
-            name = next(group for group in declaration.groups() if group)
-            if _is_dependency_name(name):
-                subjects.append(name)
-    return subjects
+        if include_notes and not _IMPORT_LINE.match(line):
+            candidates = _note_subjects([line], dependency_lookup=True)
+        else:
+            declaration = _DEPENDENCY_FIELD.match(line)
+            names = [declaration[1]] if declaration else _imported_modules(statement, truncated=truncated)
+            candidates = [name for name in names if _is_dependency_name(name)]
+        for name in candidates:
+            subjects[name] = None
+            if len(subjects) == 80:
+                return list(subjects)
+    return list(subjects)
 
 
 def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
     """Expose a referenced dependency or concept, not an arbitrary file vocabulary."""
+    truncated = len(text) > 4_000
     prefix = text[:4_000].lstrip()
     if prefix.startswith("{"):
         if not dependency_lookup:
@@ -374,32 +427,35 @@ def _file_subjects(text: str, *, dependency_lookup: bool) -> list[str]:
         text = prefix[1:]
         if text.lstrip().startswith(('"', "'")):
             return []
-        return _source_block_dependencies(text)
+        return _source_block_dependencies(text, truncated=truncated)
+    if dependency_lookup and _IMPORT_LINE.search(prefix):
+        return _source_block_dependencies(prefix, truncated=truncated, include_notes=True)
+    return _note_subjects(text[:4_000].splitlines()[:80], dependency_lookup=dependency_lookup)
+
+
+def _note_subjects(lines: list[str], *, dependency_lookup: bool) -> list[str]:
     subjects = []
-    for line in text[:4_000].splitlines()[:80]:
+    for line in lines:
         # Relationship language alone can describe private people. Only a
         # complete public pair in a heading can supply a missing subject.
         if len(line) <= 128 and _RELATION.search(line):
             if public_pair_heading(_fold(_canonical(" ".join(line.split())))):
                 subjects.append(line)
             continue
-        if dependency_lookup:
-            dependency = _DEPENDENCY_FIELD.match(line)
-            if dependency:
-                subjects.append(dependency[1].strip("."))
+        if not dependency_lookup:
+            continue
+        dependency = _DEPENDENCY_FIELD.match(line)
+        if dependency and _is_dependency_name(dependency[1]):
+            subjects.append(dependency[1])
         for match in re.finditer(
-            r"\b(?:uses?|using|import|library|package|framework|dependency)"
-            r"[\s:=]+[\"']?([\w@][\w@.+/-]{1,79})", line, re.I,
+            r"\b(?:uses?|using|library|package|framework|dependency)"
+            r"[\s:=]+[\"']?([\w@][\w@.+/-]{1,79})(?=$|[\s\"',;:)\]}])", line, re.I,
         ):
             word = match[1].strip(".")
-            if re.match(r"uses?\b|using\b", match[0], re.I) and (
-                not dependency_lookup or not re.search(r"[.+/@-]", word)
-            ):
+            if re.match(r"uses?\b|using\b", match[0], re.I) and not re.search(r"[.+/@-]", word):
                 continue
-            subjects.append(word)
-        imported = re.match(r"^\s*from\s+([\w.]{1,80})\s+import\s+", line)
-        if imported:
-            subjects.append(imported[1])
+            if _is_dependency_name(word) and word not in subjects:
+                subjects.append(word)
     return subjects
 
 

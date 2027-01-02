@@ -1093,10 +1093,14 @@ describe('General Chat isolated workspace', () => {
     const composer = screen.getByLabelText('Message General Chat')
 
     if (path === 'new conversation') {
-      fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+      const newConversation = screen.getByRole('button', { name: 'New conversation' })
+      await waitFor(() => expect(newConversation).toBeEnabled())
+      fireEvent.click(newConversation)
     } else {
       fireEvent.change(composer, { target: { value: 'Old private draft' } })
-      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      const sendMessage = screen.getByRole('button', { name: 'Send message' })
+      await waitFor(() => expect(sendMessage).toBeEnabled())
+      fireEvent.click(sendMessage)
     }
     await waitFor(() => expect(oldApi.createThread).toHaveBeenCalledOnce())
 
@@ -1111,9 +1115,13 @@ describe('General Chat isolated workspace', () => {
     expect(screen.getByLabelText('Message General Chat')).toHaveValue('New draft')
 
     if (path === 'new conversation') {
-      fireEvent.click(screen.getByRole('button', { name: 'New conversation' }))
+      const newConversation = screen.getByRole('button', { name: 'New conversation' })
+      await waitFor(() => expect(newConversation).toBeEnabled())
+      fireEvent.click(newConversation)
     } else {
-      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      const sendMessage = screen.getByRole('button', { name: 'Send message' })
+      await waitFor(() => expect(sendMessage).toBeEnabled())
+      fireEvent.click(sendMessage)
     }
     await waitFor(() => expect(newApi.createThread).toHaveBeenCalledOnce())
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()

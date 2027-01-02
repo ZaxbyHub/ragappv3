@@ -475,6 +475,81 @@ def test_brace_leading_source_recovers_import_for_public_ranking():
     ) == ["FastAPI release notes"]
 
 
+def test_file_dependency_imports_include_later_modules_without_aliases():
+    imports = (
+        "import fastapi, uvicorn as server, pydantic  # import CommentOnly\n"
+        "import requests, sqlalchemy as db\n"
+        "from fastapi import LocalName\n"
+    )
+    for source in (imports, "{\n" + imports + "}"):
+        assert query_scope._file_subjects(source, dependency_lookup=True) == [
+            "fastapi", "uvicorn", "pydantic", "requests", "sqlalchemy",
+        ]
+        assert _rank(
+            ["Pydantic release notes", "LocalName release notes"],
+            "Find the package mentioned in the attached source file.",
+            file_reference=True,
+            file_context=[source],
+        ) == ["Pydantic release notes"]
+        assert query_scope._file_subjects(
+            source.replace("from fastapi import LocalName", "import pytest; import httpx; print('ready')"),
+            dependency_lookup=True,
+        )[-2:] == ["pytest", "httpx"]
+
+
+def test_file_dependency_imports_never_authorize_local_bindings():
+    imports = (
+        'import Alice from "fastapi";\n'
+        'import DefaultBinding, { thing as Local } from "@types/node";\n'
+        'import Alice\n from "fastapi";\n'
+        'import type { LocalType } from "react";\n'
+        'import * as PrivateName from "react";\n'
+        'import Alice /* private */ from "./local";\n'
+        "# import CommentOnly, PrivateName\n"
+    )
+    for source in (imports, "{\n" + imports + "}"):
+        subjects = query_scope._file_subjects(source, dependency_lookup=True)
+        assert subjects == ["fastapi", "@types/node", "react"]
+        assert _rank(
+            ["FastAPI release notes", "Alice release notes"],
+            "Find the package mentioned in the attached source file.",
+            file_reference=True,
+            file_context=[source],
+        ) == ["FastAPI release notes"]
+    assert query_scope._file_subjects(
+        'library react\nimport Alice from "fastapi"', dependency_lookup=True,
+    ) == ["react", "fastapi"]
+    for whitespace in (" " * 4_000, "\n" * 80):
+        assert query_scope._file_subjects(
+            'import Alice' + whitespace + ' from "fastapi"', dependency_lookup=True,
+        ) == []
+
+
+def test_generic_attachment_request_cannot_authorize_dependency_identifiers():
+    for source in (
+        "import Bluebird",
+        "from Bluebird import Local",
+        'import Local from "Bluebird";',
+        "library Bluebird",
+        "package Bluebird",
+        'dependencies = ["Bluebird"]',
+        "{\n import Bluebird\n}",
+        '{"dependencies":{"Bluebird":"^3"}}',
+    ):
+        assert query_scope._file_subjects(source, dependency_lookup=False) == []
+        assert query_scope._file_subjects(source, dependency_lookup=True) == ["Bluebird"]
+        assert not rank_auto_queries(
+            ["Bluebird release notes"], "Search the attached file", [], local_texts=[source],
+            file_reference=True, file_context=[source], cutoff=None,
+        )
+    for rejected in ("private-key", "token", "123", "x" * 81):
+        for form in ("library {}", "import {}", "from {} import Local", "dependencies: {}"):
+            assert query_scope._file_subjects(form.format(rejected), dependency_lookup=True) == []
+    assert query_scope._file_subjects(
+        "import Bluebird\nUS relations with Cuba", dependency_lookup=False,
+    ) == ["US relations with Cuba"]
+
+
 def test_malformed_and_oversized_json_do_not_leak_file_vocabulary():
     malformed = (
         '{\n'
