@@ -163,6 +163,8 @@ export interface ChatTurn extends ChatContext {
 
 export interface GeneralChatClient {
   readonly workspace?: WorkspaceTransport
+  /** The view owns all outstanding work on its scoped transport. */
+  setViewActive?(active: boolean): void
   getConfig(signal?: AbortSignal): Promise<GeneralConfig>
   listThreads(signal?: AbortSignal): Promise<GeneralThread[]>
   createThread(signal?: AbortSignal, options?: ThreadOptions): Promise<GeneralThread>

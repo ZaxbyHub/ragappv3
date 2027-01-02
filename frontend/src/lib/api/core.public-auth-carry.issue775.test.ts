@@ -254,7 +254,11 @@ describe("public core auth refresh carry contracts for issue #775", () => {
       expect(secondSettled).toBe(false);
       logoutBody.resolve({});
       logoutReleased = true;
-      await expect(logoutOutcome).resolves.toMatchObject({ status: "fulfilled", value: undefined });
+      // A settled legacy response releases the queue without confirming revocation.
+      await expect(logoutOutcome).resolves.toEqual({
+        status: "fulfilled",
+        value: { generalChatRevoked: false },
+      });
       await expect(secondOutcome).resolves.toMatchObject({ status: "fulfilled", value: null });
       expect(refreshCalls).toBe(1);
 
@@ -297,7 +301,7 @@ describe("public core auth refresh carry contracts for issue #775", () => {
         user: { id: number; username: string; full_name: string; role: "member"; is_active: boolean };
       };
     }>();
-    const logoutBody = deferred<{ data: Record<string, never> }>();
+    const logoutBody = deferred<{ data: { general_chat_revoked?: boolean } }>();
     const refreshBody = deferred<unknown>();
     let loginReleased = false;
     let logoutReleased = false;
@@ -353,9 +357,9 @@ describe("public core auth refresh carry contracts for issue #775", () => {
       await vi.waitFor(() => expect(axiosPostMock.mock.calls.some(([path]) => path === "/auth/refresh/logout")).toBe(true));
       expect(refreshCalls).toBe(0);
 
-      logoutBody.resolve({ data: {} });
+      logoutBody.resolve({ data: { general_chat_revoked: true } });
       logoutReleased = true;
-      await expect(logout).resolves.toBeUndefined();
+      await expect(logout).resolves.toEqual({ generalChatRevoked: true });
       await vi.waitFor(() => expect(refreshCalls).toBe(1));
       let refreshSettled = false;
       void refreshOutcome.then(() => {

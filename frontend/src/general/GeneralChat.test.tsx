@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { GeneralChat } from './GeneralChat'
-import { GeneralChatApiError } from './api'
+import { GeneralChatApi, GeneralChatApiError } from './api'
 import type { GeneralChatClient, GeneralConfig, GeneralThread, GeneralTurnEvent } from './types'
 
 function makeThread(id = 'thread-1'): GeneralThread {
@@ -53,6 +53,36 @@ describe('General Chat isolated workspace', () => {
     expect(signals[0]?.aborted).toBe(false)
     await act(async () => { finish() })
     expect(await screen.findByText(/Finished locally/)).toBeVisible()
+  })
+
+  it('closes an active multipart request on unmount without starting another upload', async ({ onTestFinished }) => {
+    const transport = new GeneralChatApi('first-view')
+    const thread = makeThread()
+    const calls: AbortSignal[] = []
+    const fetcher = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      const signal = init.signal!
+      calls.push(signal)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    vi.stubGlobal('fetch', fetcher)
+    onTestFinished(() => vi.unstubAllGlobals())
+    const api = makeClient({
+      listThreads: vi.fn().mockResolvedValue([thread]),
+      setViewActive: (active) => transport.setViewActive(active),
+      uploadFile: vi.fn(transport.uploadFile.bind(transport)),
+    })
+    const view = render(<GeneralChat api={api} embedded />)
+    await screen.findByRole('heading', { name: 'New conversation' })
+    fireEvent.change(screen.getByLabelText('Choose files to attach'), {
+      target: { files: [new File(['first'], 'one.txt'), new File(['second'], 'two.txt')] },
+    })
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1))
+    expect(calls[0].aborted).toBe(false)
+    expect(fetcher.mock.calls[0][1].body).toBeInstanceOf(FormData)
+    view.unmount()
+    expect(calls[0].aborted).toBe(true)
+    await expect(fetcher.mock.results[0].value).rejects.toMatchObject({ name: 'AbortError' })
+    expect(api.uploadFile).toHaveBeenCalledTimes(1)
   })
 
   it('remembers Web off before a first turn across revisits', async ({ onTestFinished }) => {

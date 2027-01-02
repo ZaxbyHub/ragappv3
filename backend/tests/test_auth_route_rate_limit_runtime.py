@@ -182,8 +182,8 @@ class TestLoginRouteRuntimeRateLimit(_AuthRouteRateLimitBase):
         """Calls 1-10 return 401 (unknown user) and count; call 11 returns 429.
 
         Non-existent usernames keep every pre-limit call on the unknown-user
-        401 path (a real username would trip the 5-strike account lockout at
-        auth.py:495-515 and return 423 from call 5).
+        401 path (a real username would trip the five-strike account lockout
+        in the login route and return 423 from call 5).
         """
         for i in range(10):
             resp = self.client.post(

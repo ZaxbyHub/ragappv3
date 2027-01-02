@@ -5,10 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,373 Vitest identities in 664 files for PR #1560. Six new cases cover
-# a replaced client's failure during first send or explicit creation.
-# Keep both HTTP 502 scenarios in the multiset.
-MEMBERSHIP = "cacfe1e6b4bbe9e7b2206c405f6ef447b2029ee1cf4228039c3c76341b019036"
+# 4,437 reviewed Vitest identities in 667 files for research and sign-out.
+# Retain both HTTP 502 scenarios in the multiset.
+MEMBERSHIP = "36d5f9234f16e8cbe66d626432006e6975f5f746473e8b17480586057935c180"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

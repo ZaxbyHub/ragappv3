@@ -2,10 +2,18 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MemoryRouter, BrowserRouter } from "react-router-dom";
 import { NavigationRail } from "./NavigationRail";
+import { reportLogout } from "./logoutFeedback";
+import { AuthTransportTimeoutError } from "@/lib/api/auth-lifecycle";
 import { useThemeStore } from "@/stores/useThemeStore";
 import type { NavItemId } from "./navigationTypes";
 
-const mockLogout = vi.hoisted(() => vi.fn());
+const { mockLogout, toastSuccess, toastError } = vi.hoisted(() => ({
+  mockLogout: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
 
 // NOTE: We intentionally do NOT mock "@hugeicons/react". The real HugeiconsIcon
 // spreads its `icon` prop (`[...icon]`), so it throws "currentIcon is not
@@ -25,7 +33,7 @@ vi.mock("@/stores/useThemeStore", () => ({
 
 // Mock useAuthStore — default to admin so all nav items are visible
 vi.mock("@/stores/useAuthStore", () => ({
-  useAuthStore: vi.fn((selector: (s: { user: { role: string } | null; logout: () => Promise<void> }) => unknown) =>
+  useAuthStore: vi.fn((selector: (s: { user: { role: string } | null; logout: () => Promise<{ generalChatRevoked: boolean }> }) => unknown) =>
     selector({ user: { role: "admin" }, logout: mockLogout })
   ),
 }));
@@ -48,8 +56,10 @@ const mockHealthStatus = {
 
 describe("NavigationRail", () => {
   beforeEach(() => {
-    mockLogout.mockResolvedValue(undefined);
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
     mockLogout.mockClear();
+    toastSuccess.mockReset();
+    toastError.mockReset();
   });
 
   describe("Navigation Items", () => {
@@ -197,6 +207,48 @@ describe("NavigationRail", () => {
       fireEvent.click(screen.getByLabelText("Log out"));
 
       await waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith(
+        "Signed out. Existing General Chat sessions were revoked."
+      ));
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("completes a later mobile observer once when the rail already observes sign-out", async () => {
+      const operation = Promise.resolve({ generalChatRevoked: true });
+      const first = reportLogout(operation);
+      const closeMenu = vi.fn();
+      const repeated = vi.fn();
+      reportLogout(operation, closeMenu);
+      reportLogout(operation, repeated);
+      await first;
+      expect(closeMenu).toHaveBeenCalledTimes(1);
+      expect(repeated).not.toHaveBeenCalled();
+      expect(toastSuccess).toHaveBeenCalledTimes(1);
+    });
+
+    it("closes the observing mobile menu once when local logout completes after a timeout", async () => {
+      const operation = Promise.reject(new AuthTransportTimeoutError());
+      const first = reportLogout(operation);
+      const closeMenu = vi.fn();
+      reportLogout(operation, closeMenu);
+      await first;
+      expect(closeMenu).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastSuccess).not.toHaveBeenCalled();
+    });
+
+    it("reports incomplete General Chat revocation after clearing the local session", async () => {
+      mockLogout.mockResolvedValueOnce({ generalChatRevoked: false });
+      render(
+        <MemoryRouter>
+          <NavigationRail healthStatus={mockHealthStatus} />
+        </MemoryRouter>
+      );
+
+      fireEvent.click(screen.getByLabelText("Log out"));
+
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(expect.stringContaining("Sign-out is incomplete")));
+      expect(toastSuccess).not.toHaveBeenCalled();
     });
   });
 

@@ -3,14 +3,18 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
 
-const { mockLogout, navigateMock } = vi.hoisted(() => ({
+const { mockLogout, navigateMock, toastSuccess, toastError } = vi.hoisted(() => ({
   mockLogout: vi.fn(),
   navigateMock: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastError: vi.fn(),
 }));
+
+vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
 
 vi.mock("@/stores/useAuthStore", () => ({
   useAuthStore: vi.fn(
-    (selector: (state: { user: { role: string } | null; logout: () => Promise<void> }) => unknown) =>
+    (selector: (state: { user: { role: string } | null; logout: () => Promise<{ generalChatRevoked: boolean }> }) => unknown) =>
       selector({ user: { role: "admin" }, logout: mockLogout }),
   ),
 }));
@@ -61,7 +65,9 @@ describe("public MobileBottomNav logout carry contracts for issue #775", () => {
   beforeEach(() => {
     mockLogout.mockReset();
     navigateMock.mockReset();
-    mockLogout.mockResolvedValue(undefined);
+    toastSuccess.mockReset();
+    toastError.mockReset();
+    mockLogout.mockResolvedValue({ generalChatRevoked: true });
   });
 
   afterEach(() => {
@@ -78,10 +84,23 @@ describe("public MobileBottomNav logout carry contracts for issue #775", () => {
     expect(mockLogout).toHaveBeenCalledWith();
     await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/login", { replace: true }));
     expect(navigateMock).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("shows incomplete revocation feedback while still navigating after local sign-out", async () => {
+    mockLogout.mockResolvedValueOnce({ generalChatRevoked: false });
+    renderNav();
+    fireEvent.click(screen.getByLabelText("More navigation options"));
+    fireEvent.click(screen.getByLabelText("Log out"));
+
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/login", { replace: true }));
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 
   it("does not navigate after the public caller unmounts before logout settles", async () => {
-    const pendingLogout = deferred<void>();
+    const pendingLogout = deferred<{ generalChatRevoked: boolean }>();
     mockLogout.mockReturnValue(pendingLogout.promise);
     const { unmount } = renderNav();
     fireEvent.click(screen.getByLabelText("More navigation options"));
@@ -89,9 +108,10 @@ describe("public MobileBottomNav logout carry contracts for issue #775", () => {
     await waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1));
 
     unmount();
-    pendingLogout.resolve();
+    pendingLogout.resolve({ generalChatRevoked: true });
     await Promise.resolve();
     expect(navigateMock).not.toHaveBeenCalled();
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
   });
 
   it("contains a rejected public logout at the caller boundary without navigation", async () => {
@@ -115,5 +135,7 @@ describe("public MobileBottomNav logout carry contracts for issue #775", () => {
     await expect(completion).resolves.toEqual({ status: "fulfilled" });
     expect(mockLogout).toHaveBeenCalledWith();
     expect(navigateMock).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 });

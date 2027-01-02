@@ -28,6 +28,33 @@ from general_chat.config import settings as isolated
 ENDPOINT = "https://research.example.org/mcp"
 
 
+def test_owner_pause_fences_overlapping_launches_without_blocking_other_users():
+    import hashlib
+
+    from app.general_access import issue, pause_owner
+
+    revoke()
+    try:
+        before = generation()
+        existing = issue(401, "", before)
+        digest = hashlib.sha256(existing.encode()).digest()
+        assert resolve_grant(digest) is not None
+        with pause_owner(401):
+            during = generation()
+            assert issue(401, "", during) is None
+            assert resolve_grant(digest) is None
+            assert issue(402, "", during) is not None
+            with pause_owner(401):
+                assert issue(401, "", generation()) is None
+            assert issue(401, "", generation()) is None
+        assert resolve_grant(digest) is not None
+        assert issue(401, "", before) is None
+        assert issue(401, "", during) is None
+        assert issue(401, "", generation()) is not None
+    finally:
+        revoke()
+
+
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
     monkeypatch.setenv("GENERAL_CHAT_GRANTS", str(tmp_path))

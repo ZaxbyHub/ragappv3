@@ -27,6 +27,7 @@ import { MeridianLogo } from "../icons/MeridianLogo";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
 import { useGeneralChatVisible } from "@/hooks/useGeneralChatVisible";
 import { DRAFT_ROOM_NAV_LABEL } from "@/components/draft-room/labels";
+import { reportLogout } from "./logoutFeedback";
 
 // Re-export types for backward compatibility
 export type { NavItemId, NavigationProps };
@@ -173,6 +174,8 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
   const isAdmin = isAdminRole(userRole);
   const draftRoomVisible = useDraftRoomVisible();
   const generalChatVisible = useGeneralChatVisible();
+
+  const handleLogout = () => reportLogout(logout());
 
   // Global search state (issue #515 / PRODUCT-ENH-11) — submitting routes to
   // the /search results page, which owns the unified API call.
@@ -410,7 +413,7 @@ export function NavigationRail({ healthStatus }: NavigationRailProps) {
           {/* Logout */}
           <button
             type="button"
-            onClick={() => logout()}
+            onClick={handleLogout}
             className="flex items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground text-sm transition-all focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring w-full gap-2 px-3 py-1.5 h-8"
             aria-label="Log out"
           >

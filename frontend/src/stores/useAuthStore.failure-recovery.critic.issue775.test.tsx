@@ -98,6 +98,24 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+function createPersistentStorage(): Storage {
+  const entries = new Map<string, string>();
+  return {
+    get length() {
+      return entries.size;
+    },
+    clear: () => entries.clear(),
+    getItem: (key) => entries.get(String(key)) ?? null,
+    key: (index) => [...entries.keys()][index] ?? null,
+    removeItem: (key) => {
+      entries.delete(String(key));
+    },
+    setItem: (key, value) => {
+      entries.set(String(key), String(value));
+    },
+  };
+}
+
 function authenticatedState(user = userA, token = "jwt-a") {
   transport.jwtAccessToken = token;
   useAuthStore.setState({
@@ -272,6 +290,137 @@ describe("useAuthStore failure recovery", () => {
     } finally {
       await physical.promise;
       await Promise.resolve();
+    }
+  });
+
+  it("starts a distinct logout after the active owner is replaced", async () => {
+    const firstPhysical = deferred<{ data: unknown }>();
+    const secondPhysical = deferred<{ data: unknown }>();
+    authenticatedState();
+    let logoutCalls = 0;
+    transport.post.mockImplementation((path: string) => {
+      if (path.endsWith("/auth/refresh/logout")) {
+        logoutCalls += 1;
+        return logoutCalls === 1 ? firstPhysical.promise : secondPhysical.promise;
+      }
+      return Promise.reject(new Error("unexpected POST " + path));
+    });
+
+    const firstLogout = useAuthStore.getState().logout();
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(transport.post).toHaveBeenCalledTimes(1);
+
+      reserveReplacementAuthOwner();
+      transport.jwtAccessToken = "jwt-b";
+      useAuthStore.setState({
+        user: userB,
+        accessToken: "jwt-b",
+        isAuthenticated: true,
+        isLoading: true,
+      });
+      const firstRejection = expect(firstLogout).rejects.toBeInstanceOf(StaleAuthOwnerError);
+      const secondLogout = useAuthStore.getState().logout();
+
+      expect(secondLogout).not.toBe(firstLogout);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(transport.post).toHaveBeenCalledTimes(1);
+
+      firstPhysical.resolve({ data: {} });
+      await firstRejection;
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(transport.post).toHaveBeenCalledTimes(2);
+      expect(transport.post).toHaveBeenNthCalledWith(
+        2,
+        "/auth/refresh/logout",
+        {},
+        expect.objectContaining({
+          headers: expect.objectContaining({ "X-Logout-Owner": String(userB.id) }),
+        }),
+      );
+
+      secondPhysical.resolve({ data: {} });
+      await secondLogout;
+      expect(useAuthStore.getState()).toMatchObject({
+        isAuthenticated: false,
+        user: null,
+        accessToken: null,
+      });
+    } finally {
+      firstPhysical.resolve({ data: {} });
+      secondPhysical.resolve({ data: {} });
+    }
+  });
+
+  it("keeps failed sign-out through a fresh store and completes setup without restoring the session", async () => {
+    // The shared Vitest setup stubs global.localStorage, while this helper
+    // deliberately reads window.localStorage. Use one persistent browser-like
+    // store so the record survives vi.resetModules() in this scenario.
+    const persistentStorage = createPersistentStorage();
+    Object.defineProperty(window, "localStorage", { configurable: true, value: persistentStorage });
+    globalThis.localStorage = persistentStorage;
+    localStorage.clear();
+    const { activateGeneralChatSession, getIncompleteGeneralChatSignOut } = await import("@/lib/general-chat-signout");
+    const { captureAuthOwner } = await import("@/lib/api/auth-lifecycle");
+    authenticatedState();
+    activateGeneralChatSession(captureAuthOwner(), userA.id);
+    transport.post.mockResolvedValueOnce({ data: { general_chat_revoked: false } });
+    await expect(useAuthStore.getState().logout()).resolves.toEqual({ generalChatRevoked: false });
+    expect(transport.post).toHaveBeenCalledWith("/auth/refresh/logout", {}, expect.objectContaining({
+      headers: expect.objectContaining({ "X-Logout-Owner": String(userA.id) }),
+    }));
+    expect(getIncompleteGeneralChatSignOut(userA.id)?.status).toBe("incomplete");
+
+    // Re-import both the store and the sign-out helper. A module-level
+    // record alone cannot satisfy recovery from this new page.
+    vi.resetModules();
+    const auth = await import("@/stores/useAuthStore");
+    const api = await import("@/lib/api");
+    const fresh = await import("@/lib/general-chat-signout");
+    const { captureAuthOwner: currentOwner } = await import("@/lib/api/auth-lifecycle");
+    expect(fresh.getIncompleteGeneralChatSignOut).not.toBe(getIncompleteGeneralChatSignOut);
+    expect(fresh.getIncompleteGeneralChatSignOut(userA.id)?.status).toBe("incomplete");
+    const store = auth.useAuthStore;
+    vi.mocked(api.refreshAccessToken).mockResolvedValueOnce("renewed-a");
+    transport.get.mockImplementation(async (path: string) => {
+      if (path.endsWith("/auth/setup-status")) return { data: { needs_setup: false, auth_mode: "jwt" } };
+      if (path.endsWith("/auth/me")) return { data: userA };
+      throw new Error("Unexpected initialization path");
+    });
+    try {
+      await store.getState().init();
+      expect(api.refreshAccessToken).toHaveBeenCalled();
+      expect(transport.get).toHaveBeenCalledWith("/auth/setup-status");
+      expect(transport.get).toHaveBeenCalledWith("/auth/me", expect.anything());
+      expect(store.getState()).toMatchObject({
+        needsSetup: false, isInitialized: true, initializationFailed: false, isLoading: false,
+        isAuthenticated: false, user: null, accessToken: null, authMode: "jwt",
+      });
+      expect(transport.jwtAccessToken).toBeNull();
+      expect(transport.fetchVaults).not.toHaveBeenCalled();
+      expect(fresh.hasIncompleteGeneralChatSignOut(userA.id)).toBe(true);
+
+      transport.post.mockResolvedValueOnce({ data: { general_chat_revoked: true } });
+      await expect(store.getState().logout()).resolves.toEqual({ generalChatRevoked: true });
+      expect(transport.post).toHaveBeenLastCalledWith("/auth/refresh/logout", {}, expect.objectContaining({
+        headers: expect.objectContaining({ "X-Logout-Owner": String(userA.id) }),
+      }));
+      expect(fresh.hasIncompleteGeneralChatSignOut(userA.id)).toBe(false);
+    } finally {
+      fresh.activateGeneralChatSession(currentOwner(), userA.id);
+      activateGeneralChatSession(captureAuthOwner(), userA.id);
+      auth.resetInitState();
+      localStorage.clear();
     }
   });
 });

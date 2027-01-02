@@ -6,6 +6,7 @@ import { PageShell } from "@/components/layout/PageShell";
 import { useHealthCheck } from "@/hooks/useHealthCheck";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, lazy, Suspense, type ReactNode } from "react";
 import { useAuthStore } from "@/stores/useAuthStore";
+import { GeneralChatSignOutFeedback } from "@/components/chat/GeneralChatSignOutFeedback";
 import { useNavigationGuardStore } from "@/stores/useNavigationGuardStore";
 import type { NavItemId } from "@/components/layout/navigationTypes";
 import { Loader2 } from "lucide-react";
@@ -331,6 +332,7 @@ function App() {
       <BrowserRouter
         basename={APP_BASENAME || undefined}
       >
+        <GeneralChatSignOutFeedback />
         <TestModeSessionBootstrap>
           <Suspense fallback={<PageLoader />}>
             <Routes>

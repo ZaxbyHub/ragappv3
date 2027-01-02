@@ -1220,7 +1220,7 @@ Indexes exist on `event_type`, `actor_user_id`, `target_user_id`, and `created_a
 |--------------|-----------|---------|
 | `auth.login_success` | `POST /api/auth/login` | Successful login (JWT issued) |
 | `auth.login_failed` | `POST /api/auth/login` | Failed login (bad credentials, inactive user, etc.) |
-| `auth.logout` | `POST /api/auth/logout` | Explicit logout (refresh cookie cleared, access token denylisted) |
+| `auth.logout` | `POST /api/auth/refresh/logout` (browser) or `POST /api/auth/logout` (legacy) | Sign-out attempt. Only `general_chat_revoked: true` confirms General Chat revocation. A conflicting account’s cookie stays intact and a failed session update may retain a cookie for retry. See [General Chat](general-chat.md). |
 | `auth.refresh_reuse_detected` | `POST /api/auth/refresh` | A previously-rotated refresh token was replayed — the entire session family is revoked. `metadata.reason` is `stale_token_fetchone` (session already rotated) or `integrity_error` (duplicate-session collision on rotation) |
 | `auth.password_changed` | `POST /api/auth/change-password` | User changed their own password (invalidates prior access tokens via `password_changed_at`) |
 | `auth.session_revoked` | `DELETE /api/auth/sessions/{session_id}` | One session was revoked |

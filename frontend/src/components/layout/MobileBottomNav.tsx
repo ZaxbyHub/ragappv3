@@ -10,7 +10,7 @@ import {
 } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/useAuthStore";
-import { captureAuthOwner, isCurrentAuthOwner } from "@/lib/api/auth-lifecycle";
+import { reportLogout } from "./logoutFeedback";
 import { useNavigate } from "react-router-dom";
 import type { NavItemId } from "./navigationTypes";
 import { useDraftRoomVisible } from "@/hooks/useDraftRoomCapabilities";
@@ -61,19 +61,9 @@ export function MobileBottomNav({ activeItem, onItemSelect }: MobileBottomNavPro
 
   const handleLogout = () => {
     setMoreOpen(false);
-    // The store deliberately rejects stale/deadline logout to its callers.
-    // This UI boundary consumes that rejection so a dropped click never leaks
-    // an unhandled promise, and it navigates only after the current success.
-    const operation = logout();
-    const logoutOwner = captureAuthOwner();
-    return operation.then(
-      () => {
-        if (isMounted.current && isCurrentAuthOwner(logoutOwner)) {
-          navigate("/login", { replace: true });
-        }
-      },
-      () => undefined,
-    );
+    return reportLogout(logout(), () => {
+      if (isMounted.current) navigate("/login", { replace: true });
+    });
   };
 
   return (

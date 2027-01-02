@@ -1,21 +1,27 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
+import type { LogoutResult } from "@/stores/useAuthStore";
 import { MobileBottomNav } from "./MobileBottomNav";
 
 const harness = vi.hoisted(() => ({
-  logout: vi.fn<() => Promise<void>>(),
+  logout: vi.fn<() => Promise<LogoutResult>>(),
+  success: vi.fn(),
+  error: vi.fn(),
   navigate: vi.fn(),
   owner: {} as object,
 }));
 
+vi.mock("sonner", () => ({ toast: { success: harness.success, error: harness.error } }));
+
 vi.mock("@/stores/useAuthStore", () => ({
-  useAuthStore: vi.fn((selector: (state: { user: { role: string }; logout: () => Promise<void> }) => unknown) =>
+  useAuthStore: vi.fn((selector: (state: { user: { role: string }; logout: () => Promise<LogoutResult> }) => unknown) =>
     selector({ user: { role: "admin" }, logout: harness.logout }),
   ),
 }));
 
-vi.mock("@/lib/api/auth-lifecycle", () => ({
+vi.mock("@/lib/api/auth-lifecycle", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api/auth-lifecycle")>(),
   captureAuthOwner: () => harness.owner,
   isCurrentAuthOwner: (owner: object) => owner === harness.owner,
 }));
@@ -31,9 +37,9 @@ vi.mock("react-router-dom", async (importOriginal) => {
 });
 
 function deferred() {
-  let resolve!: () => void;
+  let resolve!: (value: LogoutResult) => void;
   let reject!: (reason: Error) => void;
-  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+  const promise = new Promise<LogoutResult>((resolvePromise, rejectPromise) => {
     resolve = resolvePromise;
     reject = rejectPromise;
   });
@@ -56,6 +62,8 @@ function clickLogout() {
 describe("MobileBottomNav logout completion ownership", () => {
   beforeEach(() => {
     harness.logout.mockReset();
+    harness.success.mockReset();
+    harness.error.mockReset();
     harness.navigate.mockReset();
     harness.owner = {};
   });
@@ -65,7 +73,7 @@ describe("MobileBottomNav logout completion ownership", () => {
     const replacementOwner = {};
     harness.logout.mockImplementation(() => {
       harness.owner = logoutOwner;
-      const operation = Promise.resolve();
+      const operation = Promise.resolve({ generalChatRevoked: true });
       // This reaction is enrolled by logout before the component attaches .then().
       void operation.then(() => { harness.owner = replacementOwner; });
       return operation;
@@ -82,13 +90,15 @@ describe("MobileBottomNav logout completion ownership", () => {
     const logoutOwner = {};
     harness.logout.mockImplementation(() => {
       harness.owner = logoutOwner;
-      return Promise.resolve();
+      return Promise.resolve({ generalChatRevoked: true });
     });
 
     renderNav();
     clickLogout();
 
     await waitFor(() => expect(harness.navigate).toHaveBeenCalledWith("/login", { replace: true }));
+    expect(harness.success).toHaveBeenCalledTimes(1);
+    expect(harness.error).not.toHaveBeenCalled();
   });
 
   it("does not navigate after unmount, even when the operation later succeeds", async () => {
@@ -98,19 +108,20 @@ describe("MobileBottomNav logout completion ownership", () => {
 
     clickLogout();
     view.unmount();
-    await act(async () => { operation.resolve(); await operation.promise; });
+    await act(async () => { operation.resolve({ generalChatRevoked: true }); await operation.promise; });
 
     expect(harness.navigate).not.toHaveBeenCalled();
   });
 
   it("consumes a rejected logout without navigating", async () => {
-    harness.logout.mockReturnValue(Promise.reject(new Error("stale owner")));
+    harness.logout.mockRejectedValue(new Error("stale owner"));
     renderNav();
 
     clickLogout();
 
-    await waitFor(() => expect(harness.logout).toHaveBeenCalledOnce());
-    await act(async () => { await Promise.resolve(); });
+    await waitFor(() => expect(harness.error).toHaveBeenCalledWith(expect.stringContaining("Sign-out is incomplete")));
+    expect(harness.logout).toHaveBeenCalledOnce();
+    expect(harness.success).not.toHaveBeenCalled();
     expect(harness.navigate).not.toHaveBeenCalled();
   });
 });

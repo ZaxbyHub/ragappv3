@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { axiosPostMock, axiosGetMock, axiosPatchMock, axiosPutMock, axiosDeleteMock, navigateMock } =
+const { axiosPostMock, axiosGetMock, axiosPatchMock, axiosPutMock, axiosDeleteMock, navigateMock, toastSuccessMock, toastErrorMock } =
   vi.hoisted(() => ({
     axiosPostMock: vi.fn(),
     axiosGetMock: vi.fn(),
@@ -10,6 +10,8 @@ const { axiosPostMock, axiosGetMock, axiosPatchMock, axiosPutMock, axiosDeleteMo
     axiosPutMock: vi.fn(),
     axiosDeleteMock: vi.fn(),
     navigateMock: vi.fn(),
+    toastSuccessMock: vi.fn(),
+    toastErrorMock: vi.fn(),
   }));
 
 vi.mock("axios", () => ({
@@ -28,6 +30,10 @@ vi.mock("axios", () => ({
   },
 }));
 
+vi.mock("sonner", () => ({
+  toast: { success: toastSuccessMock, error: toastErrorMock },
+}));
+
 vi.mock("@/stores/useVaultStore", () => ({
   useVaultStore: { getState: () => ({ fetchVaults: vi.fn() }) },
 }));
@@ -44,6 +50,8 @@ vi.mock("react-router-dom", async (importOriginal) => ({
 
 import { MobileBottomNav } from "./MobileBottomNav";
 import { resetCsrfToken, setJwtAccessToken } from "@/lib/api";
+import { captureAuthOwner, reserveReplacementAuthOwner } from "@/lib/api/auth-lifecycle";
+import { activateGeneralChatSession } from "@/lib/general-chat-signout";
 import { useAuthStore } from "@/stores/useAuthStore";
 
 interface Deferred<T> {
@@ -88,8 +96,13 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
     axiosPutMock.mockReset();
     axiosDeleteMock.mockReset();
     navigateMock.mockReset();
+    toastSuccessMock.mockReset();
+    toastErrorMock.mockReset();
     resetCsrfToken();
     setJwtAccessToken("current-token");
+    // Each case starts with a new interactive login. Token assignment by
+    // itself intentionally preserves unfinished sign-outs across reloads.
+    activateGeneralChatSession(captureAuthOwner(), 1);
     useAuthStore.setState({
       user: {
         id: 1,
@@ -160,9 +173,8 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
       for (const moreButton of screen.getAllByLabelText("More navigation options")) {
         fireEvent.click(moreButton);
       }
-      for (const logoutButton of screen.getAllByLabelText("Log out")) {
-        fireEvent.click(logoutButton);
-      }
+      const logoutButtons = screen.getAllByLabelText("Log out");
+      fireEvent.click(logoutButtons[0]);
 
       await waitFor(() => expect(logoutCalls).toBe(1));
       expect(axiosPostMock).toHaveBeenCalledWith(
@@ -170,7 +182,7 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
         {},
         expect.objectContaining({
           withCredentials: true,
-          headers: { Authorization: "Bearer current-token" },
+          headers: { Authorization: "Bearer current-token", "X-Logout-Owner": "1" },
         }),
       );
       const queuedPreLogoutRefresh = useAuthStore.getState().refreshToken();
@@ -181,11 +193,39 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
       outcomes.push(queuedPreLogoutOutcome);
       expect(refreshCalls).toBe(0);
 
+      act(() => {
+        reserveReplacementAuthOwner();
+        setJwtAccessToken("replacement-session-token");
+        useAuthStore.setState({
+          user: {
+            id: 2,
+            username: "replacement-user",
+            full_name: "Replacement User",
+            role: "admin",
+            is_active: true,
+          },
+          accessToken: "replacement-session-token",
+          isAuthenticated: true,
+          authMode: "jwt",
+        });
+      });
+      fireEvent.click(logoutButtons[1]);
+      expect(axiosPostMock).toHaveBeenCalledTimes(1);
+
       firstLogout.resolve({});
       firstReleased = true;
       await Promise.resolve();
       expect(navigateMock).not.toHaveBeenCalled();
       await waitFor(() => expect(logoutCalls).toBe(2));
+      expect(axiosPostMock).toHaveBeenNthCalledWith(
+        2,
+        "/auth/refresh/logout",
+        {},
+        expect.objectContaining({
+          withCredentials: true,
+          headers: { Authorization: "Bearer replacement-session-token", "X-Logout-Owner": "2" },
+        }),
+      );
       expect(refreshCalls).toBe(0);
 
       secondLogout.resolve({});
@@ -198,20 +238,25 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
       await expect(publicOutcomes[0]).resolves.toMatchObject({ status: "rejected" });
       await expect(publicOutcomes[1]).resolves.toMatchObject({ status: "fulfilled" });
       expect(refreshCalls).toBe(0);
+      expect(toastErrorMock).toHaveBeenCalledTimes(1);
+      expect(toastSuccessMock).not.toHaveBeenCalled();
 
       // Publish a genuinely new principal/session after logout settlement so
       // the next refresh captures a fresh generation and may dispatch.
-      useAuthStore.setState({
-        user: {
-          id: 2,
-          username: "replacement-user",
-          full_name: "Replacement User",
-          role: "admin",
-          is_active: true,
-        },
-        accessToken: "replacement-session-token",
-        isAuthenticated: true,
-        authMode: "jwt",
+      act(() => {
+        setJwtAccessToken("fresh-session-token");
+        useAuthStore.setState({
+          user: {
+            id: 3,
+            username: "fresh-user",
+            full_name: "Fresh User",
+            role: "admin",
+            is_active: true,
+          },
+          accessToken: "fresh-session-token",
+          isAuthenticated: true,
+          authMode: "jwt",
+        });
       });
       await Promise.resolve();
       const freshRefresh = useAuthStore.getState().refreshToken();
@@ -235,6 +280,38 @@ describe("public MobileBottomNav transport carry contract for issue #775", () =>
         secondLogout.resolve({});
       }
       await Promise.all([...publicOutcomes, ...outcomes]);
+      useAuthStore.setState({ logout: originalLogout });
+    }
+  });
+
+  it("coalesces duplicate logout taps from two mounted navs into one UI completion", async () => {
+    axiosPostMock.mockResolvedValue({ data: { general_chat_revoked: true } });
+    const originalLogout = useAuthStore.getState().logout;
+    const operations: Promise<unknown>[] = [];
+    useAuthStore.setState({
+      logout: () => {
+        const operation = originalLogout();
+        operations.push(operation);
+        return operation;
+      },
+    });
+
+    try {
+      renderNav(2);
+      for (const moreButton of screen.getAllByLabelText("More navigation options")) {
+        fireEvent.click(moreButton);
+      }
+      for (const logoutButton of screen.getAllByLabelText("Log out")) {
+        fireEvent.click(logoutButton);
+      }
+
+      expect(operations).toHaveLength(2);
+      expect(operations[0]).toBe(operations[1]);
+      await waitFor(() => expect(axiosPostMock).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(navigateMock).toHaveBeenCalledTimes(1));
+      expect(toastSuccessMock).toHaveBeenCalledTimes(1);
+      expect(toastErrorMock).not.toHaveBeenCalled();
+    } finally {
       useAuthStore.setState({ logout: originalLogout });
     }
   });

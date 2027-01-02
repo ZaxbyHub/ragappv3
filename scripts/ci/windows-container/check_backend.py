@@ -13,9 +13,9 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,598 backend identities for PR #1560. New cases cover import lists,
-# local bindings and the difference between a file and a dependency lookup.
-MEMBERSHIP = "798f4acbb38369d24b753ab9ed397cf1363d4e8571da3731c8d8c197bb136748"
+# 16,650 worker identities after integrating #1562, sign-out and Auto.
+# Includes the 16 new streaming cases and the reviewed General Chat changes.
+MEMBERSHIP = "0a667488e97ef62ce267096d24b6fa1408f284204d9e5b1193b1a8f306401ec2"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",
