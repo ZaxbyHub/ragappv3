@@ -684,40 +684,40 @@ class _ThinkFilter:
         self._close = "</think>"
 
     def feed(self, chunk: str, *, final: bool = False) -> str:
-        self._pending += chunk
+        pending = self._pending + chunk
         output: list[str] = []
-        while self._pending:
+        pos = 0
+        while pos < len(pending):
             if self._thinking:
-                close_at = self._pending.find(self._close)
+                close_at = pending.find(self._close, pos)
                 if close_at >= 0:
-                    self._pending = self._pending[close_at + len(self._close) :]
+                    pos = close_at + len(self._close)
                     self._thinking = False
                     continue
-                keep = 0 if final else min(len(self._pending), len(self._close) - 1)
-                if keep:
-                    self._pending = self._pending[-keep:]
-                else:
-                    self._pending = ""
+                keep = 0 if final else min(len(pending) - pos, len(self._close) - 1)
+                pos = len(pending) - keep
                 break
-            open_at = self._pending.find(self._open)
+            open_at = pending.find(self._open, pos)
             if open_at >= 0:
-                output.append(self._pending[:open_at])
-                self._pending = self._pending[open_at + len(self._open) :]
+                output.append(pending[pos:open_at])
+                pos = open_at + len(self._open)
                 self._thinking = True
                 continue
             if final:
-                output.append(self._pending)
-                self._pending = ""
+                output.append(pending[pos:])
+                pos = len(pending)
                 break
             # Hold only a possible opening tag. Delaying an arbitrary suffix
             # splits short replies and makes ordinary conversation feel stalled.
-            keep = min(len(self._pending), len(self._open) - 1)
-            while keep and not self._pending.endswith(self._open[:keep]):
+            keep = min(len(pending) - pos, len(self._open) - 1)
+            while keep and pending[len(pending) - keep:] != self._open[:keep]:
                 keep -= 1
-            if keep < len(self._pending):
-                output.append(self._pending[:-keep] if keep else self._pending)
-            self._pending = self._pending[-keep:] if keep else ""
+            end = len(pending) - keep
+            if end > pos:
+                output.append(pending[pos:end])
+            pos = end
             break
+        self._pending = "" if final else pending[pos:]
         return "".join(output)
 
 
