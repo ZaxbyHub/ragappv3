@@ -13,12 +13,13 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,164 worker identities for PR #1562 head 75f7d92... with the new
+# 16,164 worker identities for PR #1562, covering the new
 # backend/tests/test_general_chat_streaming_linearity.py and stream-filter
 # regression coverage. Derived from the archived 16,162-node Linux pair
-# inventory for prior head a5815490 (run 53195906249, job 164731997111,
+# inventory for head a5815490 (run 53195906249, job 164731997111,
 # artifact ragapp-backend-linux-pair-1 id 18424658037) plus the two added
-# regression nodes. No skip approval.
+# regression nodes. CI verifies this membership at the head under test;
+# no skip approval.
 MEMBERSHIP = "1797a1139bd87a049b77b33cb50fce55b83cedd1eab8e8343cf8d2fb58097812"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
