@@ -261,6 +261,11 @@
 .gc-plan-heading span { color: #536159; font-size: 11px; }
 .gc-plan-panel textarea { width: 100%; min-height: 82px; resize: vertical; padding: 10px 11px; color: #56645c; background: #fff; border: 1px solid #e5ece8; border-radius: 7px; font-size: 11px; line-height: 1.65; }
 .gc-plan-panel textarea:focus { border-color: #afcebf; box-shadow: 0 0 0 3px rgb(73 148 132 / 7%); }
+.gc-plan-screening, .gc-research-status { margin: 9px 0 0; padding: 8px 10px; color: #536159; background: #f2f7f4; border: 1px solid #e0ebe5; border-radius: 7px; font-size: 11px; line-height: 1.5; }
+.gc-research-status p { margin: 0; }
+.gc-research-status p + p { margin-top: 4px; }
+.gc-research-status .gc-research-screening { color: #6b552b; }
+.gc-research-recover { margin-top: 6px; }
 .gc-plan-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 9px; }
 .gc-plan-actions > span { color: #536159; font-size: 11px; }
 .gc-plan-start { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; color: #fff; background: #306957; border: 0; border-radius: 7px; font-size: 11px; font-weight: 600; cursor: pointer; }

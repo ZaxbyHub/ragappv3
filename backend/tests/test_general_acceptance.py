@@ -476,8 +476,9 @@ async def test_coding_subject_switch_researches_code_docs_without_old_news_conte
     assert len(observed["planner_payloads"]) == 1
     assert "harbor register" not in planner_messages
     assert "bulletin a1" not in planner_messages
-    assert "renderer-notes.txt" in planner_messages
-    assert "requestanimationframe" in planner_messages
+    # This turn names a new public subject, without referencing the attachment.
+    assert "renderer-notes.txt" not in planner_messages
+    assert "requestanimationframe" not in planner_messages
     assert [query.casefold() for query in observed["queries"]] == [
         "official graphics api browser renderer docs"
     ]

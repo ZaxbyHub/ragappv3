@@ -17,6 +17,17 @@ REVISION = "0123456789abcdef0123456789abcdef"
 OTHER_REVISION = "fedcba9876543210fedcba9876543210"
 
 
+def test_auto_policy_is_forwarded_to_the_chat_controller_in_both_deployments():
+    root = Path(__file__).resolve().parents[2]
+    key = "GENERAL_CHAT_AUTO_POLICY"
+    for name in ("docker-compose.general-chat.yml", "docker-compose.general-chat-embedded.yml"):
+        services = yaml.safe_load((root / name).read_text(encoding="utf-8"))["services"]
+        assert services["general-chat"]["environment"][key] == "${GENERAL_CHAT_AUTO_POLICY:-search-first}", name
+        for service, config in services.items():
+            if service != "general-chat":
+                assert key not in config.get("environment", {}), (name, service)
+
+
 def test_embedded_overlay_keeps_api_private_and_uses_live_donsetch_config():
     root = Path(__file__).resolve().parents[2]
     overlay = yaml.safe_load((root / "docker-compose.general-chat-embedded.yml").read_text(encoding="utf-8"))

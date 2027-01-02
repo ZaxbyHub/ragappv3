@@ -5,6 +5,7 @@ import type {
   GeneralConfig,
   GeneralFile,
   GeneralMode,
+  GeneralPlanResult,
   GeneralThread,
   GeneralThreadDetails,
   GeneralTurnEvent,
@@ -144,7 +145,7 @@ export class GeneralChatApi implements GeneralChatClient {
     })
   }
 
-  plan(id: string, message: string, model: string, signal?: AbortSignal, context: ChatContext = {}): Promise<{ plan: string }> {
+  plan(id: string, message: string, model: string, signal?: AbortSignal, context: ChatContext = {}): Promise<GeneralPlanResult> {
     return this.request(`/threads/${encodeURIComponent(id)}/plan`, {
       method: 'POST',
       body: JSON.stringify({ ...context, message, model, mode: 'deep' }),

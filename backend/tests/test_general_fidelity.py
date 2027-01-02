@@ -61,7 +61,7 @@ def authenticated_service(monkeypatch, tmp_path):
     plan_calls: list[dict[str, object]] = []
     runner_starts: list[dict[str, object]] = []
     answer_parts: list[str] = []
-    approved_plan = "Compare the selected source with the synthetic public reference."
+    approved_plan = "synthetic public reference"
 
     async def plan_turn(**kwargs):
         plan_calls.append(kwargs)

@@ -43,7 +43,7 @@ def _inline_spans(text: str) -> Iterator[tuple[int, int]]:
             width = 0
 
 
-def without_inline_code(text: str, *, keep_terms: bool = False) -> str:
+def without_inline_code(text: str, *, keep_terms: bool = False, placeholder: str = " [code omitted] ") -> str:
     """Project prose for routing. Let the local planner resolve package names."""
     if "`" not in text:
         return text
@@ -53,7 +53,7 @@ def without_inline_code(text: str, *, keep_terms: bool = False) -> str:
         literal = text[start:end].strip("`")
         if keep_terms and re.fullmatch(r"[\w+@#./-]{1,80}", literal):
             continue
-        result.extend((text[copied:start], " [code omitted] "))
+        result.extend((text[copied:start], placeholder))
         copied = end
     result.append(text[copied:])
     return "".join(result)

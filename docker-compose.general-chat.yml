@@ -30,6 +30,7 @@ services:
         condition: service_healthy
     environment:
       GENERAL_CHAT_PRIVATE_TERMS: ${GENERAL_CHAT_PRIVATE_TERMS:-}
+      GENERAL_CHAT_AUTO_POLICY: ${GENERAL_CHAT_AUTO_POLICY:-search-first}
       GENERAL_CHAT_GRANTS: /app/grants
       GENERAL_CHAT_DATA: /app/general-data
       GENERAL_CHAT_DELETION_LEDGER: /app/general-deletions/ledger.sqlite3

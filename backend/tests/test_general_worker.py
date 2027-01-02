@@ -417,7 +417,12 @@ async def test_worker_events_strip_internal_pages_and_redact_every_string(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("queries", [["untrusted"] * 7, ["   "]])
+@pytest.mark.parametrize("queries", [
+    ["untrusted"] * 7, ["   "], ["public subject", "project files [REDACTED]"],
+    ["mail alice@example.org"], ["search private.internal"], ["read /private/report"],
+    ["Sensitive account number 123456"], ["new password: sample-placeholder"],
+    ["public subject\nsecond phrase"], ["word " * 19], ["ｐａｓｓｗｏｒｄ： sample-placeholder"],
+])
 async def test_invalid_auto_queries_rejected_before_stream_or_lookup(monkeypatch, queries):
     async def unexpected(*args, **kwargs):
         pytest.fail("Invalid research requests must fail before resolving any service")

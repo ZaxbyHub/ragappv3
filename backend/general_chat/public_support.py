@@ -34,6 +34,7 @@ class ReviewResult:
     text: str
     omitted: int
     unavailable: bool
+    uncited_prose: bool = False
 
 
 def _literal(value: str) -> str:
@@ -83,6 +84,7 @@ async def check_public_support(
     claim_chars = 0
     candidates: list[tuple[int, str, list[int]]] = []
     omitted = 0
+    uncited_prose = False
     for piece, prose in _pieces(text):
         position = len(pieces)
         pieces.append(piece)
@@ -93,9 +95,14 @@ async def check_public_support(
             pieces[position] = ""
             omitted += 1
             continue
-        narrative = without_inline_code(piece)
+        narrative = without_inline_code(piece, placeholder=" ")
         ids = sorted({int(match[1]) for match in _CITE.finditer(narrative)})
         if not ids:
+            # A mixed response can also contain original writing, local facts
+            # or explanations. Preserve them without implying source review.
+            visible = narrative.lstrip()
+            if visible and not visible.startswith("#") and any(c.isalnum() for c in visible):
+                uncited_prose = True
             continue
         statement = re.sub(r"\s+([.,!?])", r"\1", _CITE.sub("", narrative)).strip()
         if not statement or len(statement) > 4000 or any(i not in by_id for i in ids):
@@ -168,4 +175,4 @@ async def check_public_support(
             pieces[i] = pieces[i].lstrip("\r\n")
             if pieces[i]:
                 break
-    return ReviewResult("".join(pieces), omitted, unavailable)
+    return ReviewResult("".join(pieces), omitted, unavailable, uncited_prose)

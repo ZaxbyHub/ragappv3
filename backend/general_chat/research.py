@@ -44,7 +44,7 @@ def _worker_fetch_slots() -> asyncio.Semaphore:
     return slots
 
 
-_QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_QUERY_TOKEN_RE = re.compile(r"[^\W_]+(?:['’](?!s\b)[^\W_]+)*", re.UNICODE)
 _QUERY_STOP_WORDS = frozenset(
     """
     a about after all also an and any are as at be because been before being
@@ -130,29 +130,16 @@ def _metadata_date(metadata: dict[str, Any], *keys: str) -> str:
         except ValueError:
             return ""
     if parsed.tzinfo is not None:
-        return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+        try:
+            return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
+        except (OverflowError, ValueError):
+            return ""
     return parsed.isoformat(timespec="seconds")
 
 
 def _content_digest(text: str) -> str:
     normalized = " ".join(text.casefold().split())
     return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _research_date(value: str | None) -> date | None:
-    if not value:
-        return None
-    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        try:
-            return datetime.fromisoformat(value[:10]).date()
-        except ValueError:
-            return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc)
-    return parsed.date()
 
 
 def _observation(value: str | None) -> datetime | None:
@@ -190,15 +177,50 @@ def _dated_query(topic: str, cutoff: datetime | None, days: int) -> str:
     return _refine(topic, f"official updates {start.isoformat()} to {day.isoformat()}")
 
 
-def _has_recent_publication(pages: list[tuple[SearchCandidate, FetchedPage]], as_of: str | None) -> bool:
-    observed = (_observation(as_of) or datetime.now(timezone.utc)).date()
-    cutoff = date.fromordinal(max(1, observed.toordinal() - 7))
-    for _, page in pages:
-        dates = [_research_date(page.published_at), _research_date(page.updated_at)]
-        if any(value is not None and cutoff <= value <= observed for value in dates):
-            return True
-    return False
+def _page_in_interval(page: FetchedPage, start: datetime, end: datetime) -> bool:
+    """An event date outranks article dates, including a recent revision."""
+    return _date_in_interval(page.event_date, start, end) if page.event_date else any(
+        _date_in_interval(value, start, end) for value in (page.published_at, page.updated_at)
+    )
 
+
+def _date_in_interval(value: str, start: datetime, end: datetime) -> bool:
+    if not value:
+        return False
+    try:
+        observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError):
+        return False
+    if observed.tzinfo is None:
+        # A calendar date carries no offset. Each end of the user's window
+        # keeps its own date, even when the UTC offset changed at DST.
+        return start.date() <= observed.date() <= end.date()
+    return start <= observed <= end
+
+
+def _has_recent_publication(pages: list[tuple[SearchCandidate, FetchedPage]], as_of: str | None) -> bool:
+    end = _observation(as_of) or datetime.now(timezone.utc)
+    start_day = date.fromordinal(max(1, end.date().toordinal() - 7))
+    start = datetime.combine(start_day, datetime.min.time(), tzinfo=end.tzinfo)
+    return any(_page_in_interval(page, start, end) for _, page in pages)
+
+
+def _has_window_evidence(
+    pages: list[tuple[SearchCandidate, FetchedPage]], since: str, as_of: str | None
+) -> bool:
+    start = _observation(since)
+    end = _observation(as_of) or datetime.now(timezone.utc)
+    if start is None or start > end:
+        return False
+    # A current article is useful background. Only an identified event
+    # inside the interval can establish when the reported change happened.
+    return any(_date_in_interval(page.event_date, start, end) for _, page in pages)
+
+
+def _window_query(topic: str, since: str, as_of: str | None) -> str:
+    end = _observation(as_of) or datetime.now(timezone.utc)
+    start = _observation(since) or end
+    return _refine(topic, f"events from {start.date().isoformat()} through {end.date().isoformat()}")
 
 def _mcp_endpoint(value: str) -> str:
     if not isinstance(value, str) or value != value.strip():
@@ -308,7 +330,7 @@ def _split_meta(text: str) -> tuple[dict[str, Any], str]:
     if first.startswith("[meta] ") and separator:
         try:
             meta = json.loads(first[7:])
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return {}, text
         if isinstance(meta, dict):
             return meta, rest.lstrip()
@@ -404,7 +426,7 @@ def _search_candidates(result: dict[str, Any], text: str, meta: dict[str, Any]) 
 def query_terms(text: str) -> set[str]:
     return {
         token
-        for token in _QUERY_TOKEN_RE.findall(text.casefold())
+        for token in _QUERY_TOKEN_RE.findall(text.casefold().replace("’", "'"))
         if token not in _QUERY_STOP_WORDS
     }
 
@@ -1091,6 +1113,8 @@ async def run_public_research(
     config_guard: Callable[[], Awaitable[None]] | None = None,
     freshness_required: bool = False,
     as_of: str | None = None,
+    since: str | None = None,
+    allow_scheduled: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run public search with only query strings and Donsetch evidence.
 
@@ -1107,6 +1131,20 @@ async def run_public_research(
         yield {"type": "warning", "text": "No safe research query was available."}
         return
 
+    server_now = datetime.now(timezone.utc)
+    requested_until = _observation(as_of)
+    if as_of is not None and requested_until is None:
+        raise DonsetchError("Research observation date is invalid")
+    cutoff = min(requested_until, server_now) if requested_until is not None else server_now
+    evidence_until = cutoff.isoformat(timespec="seconds")
+
+    if since is not None:
+        requested_start = _observation(since)
+        if requested_start is None:
+            raise DonsetchError("Research start date is invalid")
+        if requested_start > cutoff:
+            raise DonsetchError("Research start date is after its observation cutoff")
+
     planned: list[str] = []
     for query in normalized:
         if query.casefold() not in {q.casefold() for q in planned}:
@@ -1116,7 +1154,10 @@ async def run_public_research(
     attempted: set[str] = set()
     seen_final: set[str] = set()
     failed = excluded = False
-    cutoff = _observation(as_of)
+    # A dated hit for one topic cannot settle an independent question.
+    origins: dict[str, set[str]] = {}
+    covered: set[str] = set()
+    followup_topics: dict[str, str] = {}
 
     def source_event(page: FetchedPage) -> dict[str, Any]:
         digest = page.content_digest or _content_digest(page.text)
@@ -1157,6 +1198,7 @@ async def run_public_research(
             for candidate in hits:
                 key = candidate.url.rstrip("/").casefold()
                 if key not in attempted and key not in seen_final:
+                    origins.setdefault(key, set()).add(followup_topics.get(query, query))
                     candidates.setdefault(key, candidate)
         if not candidates:
             return
@@ -1174,7 +1216,18 @@ async def run_public_research(
             if cutoff and any(_after_cutoff(value, cutoff) for value in (page.published_at, page.updated_at)):
                 excluded = True
                 continue
+            if _after_cutoff(page.event_date, cutoff) and (since is not None or not allow_scheduled):
+                # A future event is not evidence of an outcome in an earlier window.
+                excluded = True
+                continue
             pages.append((candidate, page))
+            if since and _has_window_evidence([(candidate, page)], since, evidence_until):
+                matches = origins.get(candidate.url.rstrip("/").casefold(), set())
+                if len(matches) <= 1:
+                    covered.update(matches)
+                else:
+                    support = query_terms(page.title + " " + page.text[:4000])
+                    covered.update(term for term in matches if query_terms(term) <= support)
             yield source_event(page)
 
     try:
@@ -1182,40 +1235,80 @@ async def run_public_research(
             donsetch_url, api_key=api_key, config_guard=config_guard
         ) as client:
             initial = planned[:8] if deep else planned[:1]
-            async for event in round_trip(client, initial, 18 if deep else 5):
+            if since is not None and not deep:
+                # Leave half of the bounded search calls available for checking
+                # each selected topic against the requested date interval.
+                initial = planned[: max(1, search_budget // 2)]
+            targeted_reserve = (
+                min(len(initial), search_budget - len(initial)) if since is not None else 0
+            )
+            initial_reads = 18 if deep else min(read_budget, max(5, 2 * len(initial)))
+            if since is not None:
+                initial_reads = min(initial_reads, read_budget - targeted_reserve)
+            async for event in round_trip(client, initial, initial_reads):
                 yield event
-            if deep:
+            if since is not None:
+                for term in initial:
+                    if term not in covered:
+                        targeted = _window_query(term, since, evidence_until)
+                        followup_topics.setdefault(targeted, term)
+            if since is not None:
+                if deep:
+                    # Preserve the approved Deep terms ahead of generated work.
+                    followups = [*planned[len(initial) :], *followup_topics]
+                    followups.extend(_deep_followup_queries(initial, pages))
+                else:
+                    # Search every distinct topic before repeating one. When
+                    # the broad pass came up short, target the date interval
+                    # directly on the outstanding topics, then retry missing
+                    # first-pass topics with any budget that remains.
+                    retries = list(followup_topics)
+                    followups = []
+                    for topic in planned[len(initial) :]:
+                        term = _window_query(topic, since, evidence_until) if retries else topic
+                        # A suffix must never displace a distinguishing part
+                        # of a topic that has not yet been searched.
+                        if (not term.startswith(topic) or term in followup_topics
+                                or term.casefold() in searched or term in planned):
+                            term = topic
+                        followup_topics[term] = topic
+                        followups.append(term)
+                    followups.extend(retries)
+                async for event in round_trip(client, followups, read_budget):
+                    yield event
+            elif deep:
+                # Always give owner-approved terms priority over automatic refinements.
                 followups = [*planned[8:], *_deep_followup_queries(initial, pages)]
                 async for event in round_trip(client, followups, read_budget):
                     yield event
             else:
-                # A planned second facet is a distinct request. If dates
-                # are weak, add a materially different time-bounded search.
-                stale = freshness_required and not _has_recent_publication(pages, as_of)
-                second = planned[1:2]
-                if stale:
-                    second.extend(planned[2:3] or [_dated_query(initial[0], cutoff, 7)])
-                async for event in round_trip(client, second, 3):
+                # Choose all follow-up facets once. The first five reads can
+                # trigger one bounded retry, never a new decision per failure.
+                stale = freshness_required and not _has_recent_publication(pages, evidence_until)
+                followups = planned[1:] if stale else planned[1:2]
+                if stale and len(followups) < 2:
+                    followups.append(_dated_query(initial[0], cutoff, 7))
+                if stale and len(followups) < 2:
+                    followups.append(_refine(initial[0], "independent reporting"))
+                async for event in round_trip(client, followups, read_budget if stale else 3):
                     yield event
-                if freshness_required and not _has_recent_publication(pages, as_of):
-                    # Only executed queries enter searched. Reuse untried
-                    # public facets before widening to a month of background.
-                    third = [*planned[2:], _dated_query(initial[0], cutoff, 30),
-                             _refine(initial[0], "independent reporting")]
-                    async for event in round_trip(client, third, read_budget):
-                        yield event
     except DonsetchConfigurationChanged:
         raise
     except DonsetchError:
         failed = True
-        yield {"type": "warning", "text": "Donsetch public research is unavailable."}
 
-    if not pages:
+    if not pages and failed:
+        yield {"type": "warning", "code": "unavailable", "text": "Donsetch public research is unavailable."}
+    elif not pages:
         yield {"type": "warning", "text": (
-            "The available pages were published or updated after the requested cutoff."
+            "The available pages were outside the requested interval or after its cutoff."
             if excluded else "No usable public source passages were returned."
         )}
-    elif freshness_required and not _has_recent_publication(pages, as_of):
+    elif since is not None and not _has_window_evidence(pages, since, evidence_until):
+        yield {"type": "warning", "text": "I found useful background but could not confirm an event inside the requested window."}
+    elif since is not None and any(term not in covered for term in planned):
+        yield {"type": "warning", "text": "Only some requested topics had dated evidence in this interval."}
+    elif since is None and freshness_required and not _has_recent_publication(pages, evidence_until):
         yield {"type": "warning", "text": "I found background but could not confirm a recent update."}
     elif failed:
         yield {"type": "warning", "text": "Some public searches or reads failed; the evidence may have gaps."}

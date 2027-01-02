@@ -13,9 +13,9 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
-# 16,200 worker identities for #1559 on #1562. Preserve all 16,164 cases
-# on master and the 36 reviewed sign-out and grant additions.
-MEMBERSHIP = "c64291fe10f6bc9594cb8bcb7140c4c54d7f023e51ba83bee0817cf337a6e133"
+# 16,650 worker identities after integrating #1562, sign-out and Auto.
+# Includes the 16 new streaming cases and the reviewed General Chat changes.
+MEMBERSHIP = "0a667488e97ef62ce267096d24b6fa1408f284204d9e5b1193b1a8f306401ec2"
 CANARY = "('C:\\\\src\\\\backend\\\\tests\\\\test_ci_hang_canary.py', 46, 'Skipped: hang-class canary: runs only under its dedicated CI step (RUN_CI_HANG_CANARY=1); see issue #1021')"
 XPASS = (
     "tests.test_auth_service_async_adversarial.TestAsyncVerifyPasswordThreadPoolExhaustion",

@@ -29,6 +29,10 @@ class InferenceUnavailable(ValueError):
     """The private inference service could not complete the request."""
 
 
+class PlanLimitReached(InferenceUnavailable):
+    """The planner used its completion budget without producing a complete plan."""
+
+
 class InferenceUnauthorized(ValueError):
     """The private inference service rejected the grant digest."""
 
@@ -56,7 +60,7 @@ def _validate_model_request(
     *, op: str, digest: str, model: str, messages: list[dict[str, str]]
 ) -> dict[str, Any]:
     if (
-        op not in {"plan", "verify", "answer", "claims", "public_claims"}
+        op not in {"plan", "auto_plan", "verify", "answer", "claims", "public_claims"}
         or not isinstance(model, str)
         or model not in _MODELS
     ):
@@ -103,6 +107,8 @@ def _decode_frame(line: bytes) -> dict[str, Any]:
     if set(value) == {"error"}:
         if value["error"] == "unauthorized":
             raise InferenceUnauthorized
+        if value["error"] == "plan_limit":
+            raise PlanLimitReached
         if value["error"] == "unavailable":
             raise InferenceUnavailable
         raise InferenceUnavailable
@@ -205,9 +211,11 @@ async def _text_frames(
 
 async def embedded_plan(
     *, digest: str, model: str, messages: list[dict[str, str]], verify: bool = False,
+    automatic: bool = False,
 ) -> str:
     payload = _validate_model_request(
-        op="verify" if verify else "plan", digest=digest, model=model, messages=messages
+        op="verify" if verify else ("auto_plan" if automatic else "plan"),
+        digest=digest, model=model, messages=messages,
     )
     pieces: list[str] = []
     async with aclosing(_text_frames(payload, timeout=_PLAN_TIMEOUT)) as frames:

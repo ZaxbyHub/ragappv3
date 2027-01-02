@@ -5,10 +5,9 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-# 4,413 Vitest identities in 667 files for PR #1559.
-# The 64 sign-out cases include recovery across navigation, clock
-# rollback and transport diagnostics. Keep all 4,349 master entries.
-MEMBERSHIP = "4e1c066466c15e3ccc6670d8af1f01900bd544a6fd33655b92a80e5651a6b277"
+# 4,437 reviewed Vitest identities in 667 files for research and sign-out.
+# Retain both HTTP 502 scenarios in the multiset.
+MEMBERSHIP = "36d5f9234f16e8cbe66d626432006e6975f5f746473e8b17480586057935c180"
 
 
 WINDOWS_ROOT = PureWindowsPath("C:/src/frontend")

@@ -524,9 +524,9 @@ async def test_auto_resolves_a_public_subject_from_a_referenced_file_and_keeps_t
         files=[{"name": "notes.txt", "text": "Project Bluebird uses Three.js."}],
         planner=planner, worker=worker, reply="I could not verify the migration guide.",
     )
-    # Number-like strings are screened from free text. The worker gets the
-    # validated date through the dedicated cutoff field for dated refinement.
-    assert sent == [(["Three.js migration guide"], "2026-12-28T23:59:59.999999+00:00", True)]
+    # A valid calendar date is a public search term. Keep the exact,
+    # timezone-aware cutoff separate so it remains binding on the worker.
+    assert sent == [(["Three.js migration guide 2026-12-28"], "2026-12-28T23:59:59.999999+00:00", True)]
 
 
 @pytest.mark.asyncio

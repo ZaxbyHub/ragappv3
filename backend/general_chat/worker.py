@@ -6,14 +6,16 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .query_safety import is_screened_query
 from .research import (
     DonsetchConfigurationChanged,
     DonsetchError,
@@ -61,6 +63,35 @@ class Job(Destination):
     deep: bool
     freshness_required: bool = False
     as_of: str | None = Field(default=None, max_length=80)
+    since: str | None = Field(default=None, max_length=80)
+    allow_scheduled: bool = False
+
+    @field_validator("as_of")
+    @classmethod
+    def validate_cutoff(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (ValueError, OverflowError):
+            raise ValueError("as_of must be an ISO date or datetime") from None
+        return value
+
+    @field_validator("since")
+    @classmethod
+    def validate_since(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except (TypeError, ValueError):
+            raise ValueError("since must be an ISO datetime") from None
+        if "T" not in value and "t" not in value:
+            raise ValueError("since must be an ISO datetime")
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc).isoformat()
+        return parsed.isoformat()
 
 
 async def _read_private_config() -> PrivateConfig | None:
@@ -201,6 +232,8 @@ async def _events(job: Job, config: PrivateConfig, *, embedded: bool) -> AsyncIt
                 deep=job.deep,
                 freshness_required=job.freshness_required,
                 as_of=job.as_of,
+                since=job.since,
+                **({"allow_scheduled": True} if job.allow_scheduled else {}),
             ):
                 passage = event.get("passage")
                 if isinstance(passage, str):
@@ -214,9 +247,11 @@ async def _events(job: Job, config: PrivateConfig, *, embedded: bool) -> AsyncIt
                             public_event[key] = value.replace(config.api_key, "[redacted]")
                 yield (json.dumps(public_event, ensure_ascii=False) + "\n").encode()
     except DonsetchConfigurationChanged:
-        yield b'{"type":"warning","text":"Research configuration changed; research stopped."}\n'
+        yield b'{"type":"warning","code":"unavailable","text":"Research configuration changed; research stopped."}\n'
     except TimeoutError:
-        yield b'{"type":"warning","text":"Research timed out. Evidence may be incomplete."}\n'
+        yield b'{"type":"warning","code":"unavailable","text":"Research timed out. Evidence may be incomplete."}\n'
+    except DonsetchError:
+        yield b'{"type":"warning","code":"unavailable","text":"Research window is invalid or unavailable."}\n'
 
 
 @app.post("/ready")
@@ -256,7 +291,7 @@ async def probe(target: TestTarget):
 
 @app.post("/research")
 async def research(job: Job):
-    if (not job.deep and len(job.queries) > 6) or any(not query.strip() for query in job.queries):
+    if (not job.deep and len(job.queries) > 6) or not all(map(is_screened_query, job.queries)):
         raise HTTPException(422, "Invalid research request")
     embedded = os.getenv("GENERAL_CHAT_EMBEDDED") == "1"
     config = await _configuration_for(job.endpoint)
