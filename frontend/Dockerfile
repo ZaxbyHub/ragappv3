@@ -3,7 +3,7 @@
 # enforced by scripts/check_runtime_contract.py. Digest pin (issue #404 / #391)
 # freezes the base image for supply-chain integrity; dependabot (docker
 # ecosystem, "/frontend") opens PRs on new digests.
-FROM node:22.22-alpine@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS build
+FROM node:22.24-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS build
 
 WORKDIR /app
 
